@@ -1166,6 +1166,55 @@ step("Cache Phase 1 R4 contracts: SW strict EOF/pre-put fence & >10MiB zero-leak
   assert.ok(appJs.includes("if (activePhotosUnbindOpToken === myUnbindToken)"), "SWR-BINDING-COMPLETION: only active unbind token may release photosUnbindBusy");
 });
 
+step("Topbar brand icon: zero-request inline default, persistent topbar DOM & immutable custom icon contract", () => {
+  const appJs = read("family-hub/public/app.js");
+  const serverJs = read("family-hub/server.js");
+  const stylesCss = read("family-hub/public/styles.css");
+
+  // 1. Default Orange Hub brand icon is inlined as a compact WebP data URI (0 network requests, instant first frame)
+  assert.ok(
+    /const DEFAULT_BRAND_ICON_DATA_URI\s*=\s*"data:image\/webp;base64,[A-Za-z0-9+/=]{200,}"/.test(appJs),
+    "app.js must inline DEFAULT_BRAND_ICON_DATA_URI as a WebP data URI for 0-request first-frame display"
+  );
+  const topbarBlock = appJs.slice(appJs.indexOf("function renderTopbar()"), appJs.indexOf("function renderBottomNav()"));
+  assert.ok(
+    topbarBlock.includes('src="${esc(BRAND_ICON_SRC)}"') && topbarBlock.includes('decoding="sync"'),
+    "renderTopbar() must render BRAND_ICON_SRC with decoding=\"sync\""
+  );
+  assert.ok(
+    !topbarBlock.includes("/assets/family/icons/icon-192.png"),
+    "renderTopbar() must NOT hardcode a network fetch to /assets/family/icons/icon-192.png"
+  );
+  const authGateBlock = appJs.slice(appJs.indexOf("function renderAuthGate()"), appJs.indexOf("function renderAvatar("));
+  assert.ok(
+    authGateBlock.includes('src="${esc(BRAND_ICON_SRC)}"') && !authGateBlock.includes("/assets/family/icons/icon-192.png"),
+    "renderAuthGate() must reuse BRAND_ICON_SRC instead of triggering a separate network icon fetch"
+  );
+
+  // 2. Persistent topbar shell preserves .brand-mark-img DOM node across render() calls
+  assert.ok(
+    appJs.includes('data-persistent-topbar="1"') &&
+      appJs.includes("function mountOrUpdateShell(") &&
+      appJs.includes("mountOrUpdateShell("),
+    "app.js must preserve the persistent topbar DOM node across render() updates via mountOrUpdateShell()"
+  );
+
+  // 3. Open-source custom brand icon configurability with content-hashed immutable Cache-Control
+  assert.ok(
+    serverJs.includes("function resolveBrandIconConfig()") &&
+      serverJs.includes("BRAND_ICON_PATH") &&
+      serverJs.includes("BRAND_ICON_URL") &&
+      serverJs.includes('app.get("/assets/family/brand-icon"') &&
+      serverJs.includes("brandIconUrl: BRAND_ICON_CONFIG.url") &&
+      serverJs.includes("ASSET_FILE_HASHES"),
+    "server.js must support BRAND_ICON_PATH / BRAND_ICON_URL and per-file content-hash immutable caching"
+  );
+  assert.ok(
+    /\.brand-mark-img\s*\{[\s\S]*?background:\s*#fff5e8;/i.test(stylesCss),
+    "styles.css .brand-mark-img must define warm #fff5e8 background fallback to avoid blank flash"
+  );
+});
+
 step("Android notification click-to-deep-link contract, validator parity & security invariants", () => {
   runAndroidNotificationDeepLinkChecks();
 });

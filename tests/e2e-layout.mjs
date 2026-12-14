@@ -402,9 +402,15 @@ async function runUniversalUiGuardrailsSuite() {
     await bctx.addCookies([ownerCookieObj]);
     const page = await bctx.newPage();
     const errors = [];
+    const brandImgNetworkRequests = [];
     page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
     page.on("console", (m) => {
       if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
+    });
+    page.on("request", (req) => {
+      if (req.resourceType() === "image" && /\/assets\/family\/(?:icons\/icon-192\.png|brand-icon)(?:\?|$)/.test(req.url())) {
+        brandImgNetworkRequests.push(req.url());
+      }
     });
 
     try {
@@ -458,6 +464,74 @@ async function runUniversalUiGuardrailsSuite() {
       await assertCleanMobileLayout(page, "390px Core Home/Dashboard");
       await assertGeometricHealth(page, "390px Core Home/Dashboard");
       await maybeSaveGuardScreenshot(page, "home-390.png");
+
+      // (a2) Topbar brand icon: 0 network requests, immediately visible & non-blank, DOM preserved across tab switches
+      assert.equal(
+        brandImgNetworkRequests.length,
+        0,
+        `Default Orange Hub topbar brand icon must trigger 0 network image requests; got: ${brandImgNetworkRequests.join(", ")}`
+      );
+      const brandInitial = await page.evaluate(() => {
+        const img = document.querySelector(".brand-mark-img");
+        if (!img) return { found: false };
+        window.__INITIAL_BRAND_MARK_EL__ = img;
+        const rect = img.getBoundingClientRect();
+        let nonBlankPixels = 0;
+        let orangePixels = 0;
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = 38;
+          canvas.height = 38;
+          const ctx2d = canvas.getContext("2d");
+          ctx2d.drawImage(img, 0, 0, 38, 38);
+          const data = ctx2d.getImageData(0, 0, 38, 38).data;
+          for (let i = 0; i < data.length; i += 4) {
+            const r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3];
+            if (a > 200 && (r < 245 || g < 235 || b < 220)) nonBlankPixels++;
+            if (a > 200 && r > 180 && g > 80 && g < 200 && b < 120) orangePixels++;
+          }
+        } catch (_e) {}
+        return {
+          found: true,
+          srcPrefix: (img.getAttribute("src") || "").slice(0, 32),
+          complete: img.complete,
+          naturalWidth: img.naturalWidth,
+          naturalHeight: img.naturalHeight,
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          inViewport: rect.top >= 0 && rect.left >= 0 && rect.right <= window.innerWidth,
+          nonBlankPixels,
+          orangePixels,
+        };
+      });
+      assert.equal(brandInitial.found, true, "Expected .brand-mark-img in mobile topbar");
+      assert.ok(
+        brandInitial.srcPrefix.startsWith("data:image/webp;base64,"),
+        `Expected inline WebP data URI for default brand icon, got prefix: ${brandInitial.srcPrefix}`
+      );
+      assert.equal(brandInitial.complete, true, "Inline brand icon must be complete immediately");
+      assert.ok(brandInitial.naturalWidth >= 96 && brandInitial.naturalHeight >= 96, `Brand icon natural dimensions too small: ${brandInitial.naturalWidth}x${brandInitial.naturalHeight}`);
+      assert.ok(brandInitial.width >= 36 && brandInitial.height >= 36, `Brand icon rendered box too small: ${brandInitial.width}x${brandInitial.height}`);
+      assert.equal(brandInitial.inViewport, true, "Brand icon must be fully inside 390px viewport");
+      assert.ok(brandInitial.nonBlankPixels >= 200 && brandInitial.orangePixels >= 40, `Brand icon appears blank: nonBlank=${brandInitial.nonBlankPixels}, orange=${brandInitial.orangePixels}`);
+
+      // Switch across all 3 mobile bottom tabs and verify the EXACT same .brand-mark-img DOM node is preserved (zero flicker/rebuild)
+      for (const action of ["nav-photos", "nav-mine", "nav-store"]) {
+        await page.click(`.bottom-nav [data-action="${action}"]`);
+        await page.waitForTimeout(80);
+        const preserved = await page.evaluate(() => {
+          const img = document.querySelector(".brand-mark-img");
+          const rect = img ? img.getBoundingClientRect() : null;
+          return {
+            sameNode: Boolean(img && img === window.__INITIAL_BRAND_MARK_EL__),
+            complete: Boolean(img && img.complete && img.naturalWidth >= 96),
+            visible: Boolean(rect && rect.width >= 36 && rect.height >= 36 && rect.top >= 0),
+          };
+        });
+        assert.equal(preserved.sameNode, true, `Switching tab (${action}) must preserve .brand-mark-img DOM node without rebuilding`);
+        assert.equal(preserved.complete && preserved.visible, true, `Brand icon must remain visible after ${action}`);
+      }
+      assert.equal(brandImgNetworkRequests.length, 0, "Tab switches must trigger 0 brand icon network requests");
 
       // (b) Share Modal
       await page.click('.store-card [data-action="open-qr"]');
@@ -2331,9 +2405,12 @@ try {
     await page.goto(ctx.baseUrl, { waitUntil: "networkidle" });
     await page.waitForSelector("#store-search");
 
-    // [M11] Brand icon uses dynamic ?v=<10-char-hex>, not hardcoded ?v=3
+    // [M11+] Default brand icon uses 0-request inlined WebP data URI (custom icons use content-hashed immutable URL)
     const brandSrc = await page.getAttribute(".brand-mark-img", "src");
-    assert.match(brandSrc || "", /\/assets\/family\/icons\/icon-192\.png\?v=[a-f0-9]{10}$/, `Expected dynamic versioned brand icon, got: ${brandSrc}`);
+    assert.ok(
+      (brandSrc || "").startsWith("data:image/webp;base64,"),
+      `Expected zero-request inline WebP data URI for default brand icon, got: ${(brandSrc || "").slice(0, 64)}`
+    );
 
     // [M12] Chinese IME composition in #store-search never rebuilds <input> or steals focus
     const imeResult = await page.evaluate(() => {

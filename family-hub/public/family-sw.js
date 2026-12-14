@@ -1151,7 +1151,11 @@ self.addEventListener("fetch", (event) => {
   const lowerAssetPath = url.pathname.toLowerCase();
   if (lowerAssetPath === "/assets/family/family-sw.js" || lowerAssetPath === "/assets/family/manifest.webmanifest") return;
 
-  const isImmutable = url.searchParams.get("v") === ASSET_VER;
+  const verParam = url.searchParams.get("v") || "";
+  const isImmutable =
+    verParam === ASSET_VER ||
+    ((lowerAssetPath === "/assets/family/brand-icon" || lowerAssetPath.startsWith("/assets/family/icons/")) &&
+      /^[a-f0-9]{10}$/.test(verParam));
   if (isImmutable) {
     event.respondWith(
       caches.match(event.request).then(

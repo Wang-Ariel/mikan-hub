@@ -14884,11 +14884,17 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
     assert.ok((sharePageRes.headers.get("cache-control") || "").toLowerCase().includes("no-cache"));
 
     // 2. Content-versioned ?v=<exact-hash> static assets MUST return public, max-age=31536000, immutable
+    const icon192FileHash = crypto
+      .createHash("sha1")
+      .update(fs.readFileSync(path.join(REPO_ROOT, "family-hub/public/icons/icon-192.png")))
+      .digest("hex")
+      .slice(0, 10);
     for (const assetPath of [
       `/assets/family/app.js?v=${ver}`,
       `/assets/family/styles.css?v=${ver}`,
       `/assets/family/jsQR.js?v=${ver}`,
       `/assets/family/icons/icon-192.png?v=${ver}`,
+      `/assets/family/icons/icon-192.png?v=${icon192FileHash}`,
     ]) {
       const aRes = await fetch(`${ctx.baseUrl}${assetPath}`);
       assert.equal(aRes.status, 200, `Expected 200 on ${assetPath}`);

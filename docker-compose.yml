@@ -58,6 +58,8 @@ services:
       - APP_NAME=${APP_NAME:-Orange Hub}
       - APP_DESCRIPTION=${APP_DESCRIPTION:-Private file sharing, hosted pages, and cloud photo hub}
       - DEFAULT_LOCALE=${DEFAULT_LOCALE:-zh-CN}
+      - BRAND_ICON_PATH=${BRAND_ICON_PATH:-}
+      - BRAND_ICON_URL=${BRAND_ICON_URL:-}
       - ACME_EMAIL=${ACME_EMAIL:-}
       - VAPID_SUBJECT=${VAPID_SUBJECT:-}
       - SEED_PINNED_SHARE_ID=${SEED_PINNED_SHARE_ID:-}

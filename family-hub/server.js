@@ -40,6 +40,18 @@ const { DatabaseSync } = require("node:sqlite");
 
 const PORT = parseInt(process.env.PORT || "3100", 10);
 const PDFJS_LEGACY_DIR = path.dirname(require.resolve("pdfjs-dist/legacy/build/pdf.min.mjs"));
+const PUBLIC_DIR = path.join(__dirname, "public");
+const STOCK_BRAND_ICON_SHA1 = "621352dd46e8c76d190ffb63e70c348306b50a79";
+const BRAND_ICON_MIME_MAP = new Map([
+  [".png", "image/png"],
+  [".webp", "image/webp"],
+  [".svg", "image/svg+xml; charset=utf-8"],
+  [".jpg", "image/jpeg"],
+  [".jpeg", "image/jpeg"],
+  [".gif", "image/gif"],
+  [".avif", "image/avif"],
+]);
+const ASSET_FILE_HASHES = new Map();
 const ASSET_VER = (() => {
   const hash = crypto.createHash("sha1");
   for (const rel of [
@@ -51,9 +63,11 @@ const ASSET_VER = (() => {
     "icons/icon-512.png",
     "icons/icon-maskable-512.png",
   ]) {
-    const full = path.join(__dirname, "public", rel);
+    const full = path.join(PUBLIC_DIR, rel);
     if (fs.existsSync(full)) {
-      hash.update(fs.readFileSync(full));
+      const buf = fs.readFileSync(full);
+      hash.update(buf);
+      ASSET_FILE_HASHES.set(rel.toLowerCase(), crypto.createHash("sha1").update(buf).digest("hex").slice(0, 10));
     }
   }
   for (const extraFull of [
@@ -67,6 +81,70 @@ const ASSET_VER = (() => {
   }
   return hash.digest("hex").slice(0, 10);
 })();
+
+function resolveBrandIconConfig() {
+  const rawPath = String(process.env.BRAND_ICON_PATH || "").trim();
+  if (rawPath) {
+    try {
+      const resolved = path.resolve(rawPath);
+      const ext = path.extname(resolved).toLowerCase();
+      const mime = BRAND_ICON_MIME_MAP.get(ext);
+      const st = mime && fs.existsSync(resolved) ? fs.statSync(resolved) : null;
+      if (st && st.isFile() && st.size > 0 && st.size <= 2 * 1024 * 1024) {
+        const buf = fs.readFileSync(resolved);
+        const contentHash = crypto.createHash("sha1").update(buf).digest("hex").slice(0, 10);
+        return {
+          url: `/assets/family/brand-icon?v=${contentHash}`,
+          customFile: { buf, mime, hash: contentHash, isSvg: ext === ".svg" },
+        };
+      }
+    } catch (_e) {
+      // Fall through to BRAND_ICON_URL / default inline icon
+    }
+  }
+
+  const rawUrl = String(process.env.BRAND_ICON_URL || "").trim();
+  if (rawUrl) {
+    if (rawUrl.startsWith("/assets/family/") && !rawUrl.includes("..") && !/[\u0000-\u001f\s"'<>]/.test(rawUrl)) {
+      const qIdx = rawUrl.indexOf("?");
+      const pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+      const rel = pathname.slice("/assets/family/".length).replace(/^\/+/, "");
+      const full = path.resolve(PUBLIC_DIR, rel);
+      const relCheck = path.relative(PUBLIC_DIR, full);
+      if (relCheck && !relCheck.startsWith("..") && !path.isAbsolute(relCheck) && fs.existsSync(full)) {
+        try {
+          const st = fs.statSync(full);
+          if (st.isFile() && st.size > 0) {
+            const contentHash = crypto.createHash("sha1").update(fs.readFileSync(full)).digest("hex").slice(0, 10);
+            ASSET_FILE_HASHES.set(rel.replace(/\\/g, "/").toLowerCase(), contentHash);
+            return { url: `${pathname}?v=${contentHash}`, customFile: null };
+          }
+        } catch (_e) {}
+      }
+      return { url: rawUrl, customFile: null };
+    }
+    if (/^https:\/\/[^\s"'<>]+$/i.test(rawUrl)) {
+      return { url: rawUrl, customFile: null };
+    }
+  }
+
+  // Auto-detect self-hosted replacements of public/icons/icon-192.png; stock icon uses 0-request inline data URI in app.js.
+  try {
+    const icon192Path = path.join(PUBLIC_DIR, "icons/icon-192.png");
+    if (fs.existsSync(icon192Path)) {
+      const sha1 = crypto.createHash("sha1").update(fs.readFileSync(icon192Path)).digest("hex");
+      if (sha1 !== STOCK_BRAND_ICON_SHA1) {
+        const contentHash = sha1.slice(0, 10);
+        ASSET_FILE_HASHES.set("icons/icon-192.png", contentHash);
+        return { url: `/assets/family/icons/icon-192.png?v=${contentHash}`, customFile: null };
+      }
+    }
+  } catch (_e) {}
+
+  return { url: "", customFile: null };
+}
+
+const BRAND_ICON_CONFIG = resolveBrandIconConfig();
 const SHARE_ID_RE = /^[A-Za-z0-9_-]{3,50}$/;
 const MANIFEST_BODY = fs
   .readFileSync(path.join(__dirname, "public", "manifest.webmanifest"), "utf8")
@@ -1834,6 +1912,7 @@ function renderHtmlShell({ title, mode, shareId, authFlowId = null, mobileAuthCo
     authFlowId: authFlowId ? String(authFlowId) : null,
     mobileAuthCompleted: Boolean(mobileAuthCompleted),
     appName: CANONICAL_APP_NAME,
+    brandIconUrl: BRAND_ICON_CONFIG.url,
     photosUrl: IMMICH_ENABLED ? PHOTOS_PUBLIC_URL : "",
     androidAppShareId: ANDROID_APP_SHARE_ID,
     features: {
@@ -1844,6 +1923,7 @@ function renderHtmlShell({ title, mode, shareId, authFlowId = null, mobileAuthCo
   const safeTitle = escapeHtmlText(title || `${CANONICAL_APP_NAME} · 家庭共享广场`);
   const safeLang = escapeHtmlText(DEFAULT_LOCALE);
   const safeAppName = escapeHtmlText(CANONICAL_APP_NAME);
+  const faviconHref = escapeHtmlText(BRAND_ICON_CONFIG.url || `/assets/family/icons/icon-192.png?v=${ASSET_VER}`);
   return `<!DOCTYPE html>
 <html lang="${safeLang}">
 <head>
@@ -1855,8 +1935,8 @@ function renderHtmlShell({ title, mode, shareId, authFlowId = null, mobileAuthCo
   <meta name="apple-mobile-web-app-title" content="${safeAppName}" />
   <title>${safeTitle}</title>
   <link rel="manifest" href="/manifest.webmanifest?v=${ASSET_VER}" />
-  <link rel="icon" type="image/png" href="/assets/family/icons/icon-192.png?v=${ASSET_VER}" />
-  <link rel="apple-touch-icon" href="/assets/family/icons/icon-192.png?v=${ASSET_VER}" />
+  <link rel="icon" type="image/png" href="${faviconHref}" />
+  <link rel="apple-touch-icon" href="${faviconHref}" />
   <link rel="stylesheet" href="/assets/family/styles.css?v=${ASSET_VER}" />
 </head>
 <body>
@@ -1914,8 +1994,16 @@ app.use(express.json({ limit: "256kb" }));
 const THUMB_CACHE_CONTROL = "private, max-age=86400, stale-while-revalidate=604800";
 const REVOCABLE_THUMB_CACHE_CONTROL = "private, no-cache, must-revalidate";
 
-function matchesCurrentAssetVersion(req) {
-  return Boolean(req && req.query && typeof req.query.v === "string" && req.query.v.trim() === ASSET_VER);
+function matchesCurrentAssetVersion(req, relPath) {
+  const v = req && req.query && typeof req.query.v === "string" ? req.query.v.trim() : "";
+  if (!v) return false;
+  if (v === ASSET_VER) return true;
+  if (relPath) {
+    const normalized = String(relPath).replace(/^\/+/, "").toLowerCase();
+    const fileHash = ASSET_FILE_HASHES.get(normalized);
+    if (fileHash && v === fileHash) return true;
+  }
+  return false;
 }
 
 app.use(["/api/auth", "/api/family/auth", "/api/family/mobile"], (_req, res, next) => {
@@ -1961,11 +2049,24 @@ app.get("/assets/family/pdfjs/pdf.worker.min.mjs", (req, res) => {
   res.sendFile(path.join(PDFJS_LEGACY_DIR, "pdf.worker.min.mjs"));
 });
 
+app.get("/assets/family/brand-icon", (req, res) => {
+  const cf = BRAND_ICON_CONFIG.customFile;
+  if (!cf) return res.status(404).end();
+  const reqVer = req.query && typeof req.query.v === "string" ? req.query.v.trim() : "";
+  res.set("Content-Type", cf.mime);
+  res.set("X-Content-Type-Options", "nosniff");
+  if (cf.isSvg) {
+    res.set("Content-Security-Policy", "default-src 'none'; sandbox");
+  }
+  res.set("Cache-Control", reqVer === cf.hash ? "public, max-age=31536000, immutable" : "no-cache");
+  return res.send(cf.buf);
+});
+
 app.use("/assets/family", (req, res, next) => {
   const relPath = String(req.path || "").toLowerCase();
   if (relPath === "/family-sw.js" || relPath === "/manifest.webmanifest") {
     res.set("Cache-Control", "no-cache, no-store");
-  } else if (matchesCurrentAssetVersion(req)) {
+  } else if (matchesCurrentAssetVersion(req, relPath)) {
     res.set("Cache-Control", "public, max-age=31536000, immutable");
   } else {
     res.set("Cache-Control", "no-cache");

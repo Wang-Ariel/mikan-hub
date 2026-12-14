@@ -3,10 +3,30 @@
 
   const BOOT = window.__FAMILY_HUB_BOOT__ || { mode: "hub", shareId: null, assetVer: "" };
   const ASSET_VER = BOOT.assetVer ? String(BOOT.assetVer) : "";
+  const APP_NAME = (BOOT && typeof BOOT.appName === "string" && BOOT.appName.trim()) || "Orange Hub";
+  const CUSTOM_BRAND_ICON_URL = (BOOT && typeof BOOT.brandIconUrl === "string" ? BOOT.brandIconUrl.trim() : "");
   const IS_IMMICH_ENABLED = !(BOOT.features && BOOT.features.immich === false);
   const DEFAULT_PHOTOS_URL = (BOOT && typeof BOOT.photosUrl === "string" ? BOOT.photosUrl : "").trim();
   const ANDROID_APP_SHARE_ID =
     (BOOT && typeof BOOT.androidAppShareId === "string" && BOOT.androidAppShareId.trim()) || "orange-hub-android";
+  // Inlined 128x128 WebP brand mark (~3 KB): zero network requests and instant first-frame paint.
+  const DEFAULT_BRAND_ICON_DATA_URI =
+    "data:image/webp;base64,UklGRqoLAABXRUJQVlA4IJ4LAAAQMgCdASqAAIAAPlEkjUSjoiEVidZIOAUEoA0QCKUvyd7R/m96uoDzP+bfJJ6ovMA/WbpUeYnzaf+F6qPQA/r3Ug+gb0s39y/7Neh8P/NN7imJHFfUV8lxF8Aj2X4AO7VAJ9bv97x5/Wf/d/Zz8J/+W5MagB+Yf+b6oX+p5pPz//Qf9f/PfAP/Mv7J/zOx1+0vspfsOkWGovnIEyiFGvE6zKGMCGUJ9ytM9ZhIjfDaGHZ/PJ5D+wvxyLs2PFumcMhgUr/v+AQ2D05j+NOL8mJc7fwSM0EW/ZTTeBfi8Sp3CoXbcOKjyv8CrCn5oStX8UjaXelHV2JGm+UooZjT+qtODAc+ax90F3ZlX+lyzh/oyWPPMHjRDGO4EL6sbRnWyOgHTukCQHo84pLber7Za55oS+1VgJ8oc8KZALgb7HeUTfXS18b8hW1yr+bEWzJpCkss6pDQRQ9/mVqY47PXg5AowWW+sLPC5p/I5YV+xIaPsUnHfo6kKf4lcjTdQngjg8Uma9L9+wTjfBHYdsGBVAZUB+dXKBKw9hTAAP79ucjzwiljg+22Y2cAAIbeWXrWoHlofL4T/uBe6vsTraX8ItSbiRZE1h5ORkTxOH9w7+XRa38VI9z7IA9a1C/QdWfe7vGjmAn/vXpvOV66q2v195QE2GP33viBHa3aQDFYg5/ahs+Ja7YPLME8zQiLPsUWcJEFfxeOhcZYQsqHobO3w8kAzEuW9BUVMJxwnSSIEVYIo/p6A/jc4Lkhj5yfIyzj3q26ZqUMfdxthZ309p/1vETNFu/Q5sCjW3qRxbgSWBgSIgDUP/wwIe6t8Gl+Yw9m2sRJtXUeYO4Gk2QV4ml3MEtjtSmbg0Jb62oCe0cO1wW3SKw+LBZju794X8z3O5fLodOP/fHqsQl5RASICflZEkDWuq+fcP6rczetKG+mJIsihlOvwd4hYqd7mjZiQHfRKeWa+u8XntKNDBH0xBbCiSalY4U1uPMjzp0c07/TLt81+2FZfElBMmVYqXGU4Ud5PEK96MrItLwYXC2W1AUu5MR6CIydzRc//0s6mnKno1x03yULWy45t2gp4EWBUqNuZa7505jtoBdTEHpBTAjPLw6vFoUHCvIwWWfRXM1iqFCPcYEL/+M5ObPf4SnsEL0dBsyC1/SRFPuTdxbOmf0iodx9xDKB6i0yvXI4wVq8p99RfBxYvmGKxSrtGqtDsTonYvkJZ9+EwVtI4aeWYs9A18ZwUJfBAHo1fb5RvYGxaJtpEojSFV05AdnP9f+7TFe8brf5ibcSfftpOf01LGWb+q7LpKWHGldyjKa8K3J8/DNwmL3jWWOAn9iWfpFuh5lXCreUKumBx2IjmVSiURdt/zKYnrpNknq0DCFpZA3sk+/dG4QLLeJ9r+V2+uThNEZkNdMtbXUBoqoRlUdSrvkGmxN/xzURor3J8/FNVN2Imz5jYbdIvzN/2pvE7NlyJy01JM0BmVk7aIcPhHw4OzSAkM2SMwvNeVXkDuAa+YT+7TmnVCwhA+Yz9QoNnkJIO3mjuNiAvwu+SCAWVonKR/D2VvaPxSsEjQd+qSfZ0FfTlvMN/RlDFh6GUT4esxvD1FiLMnytVn4HYUKS5fHZ7e0A2+RBPPLgFbiWLtKTla0NcDVsDVgYGQDH6dQd+ekR557pw7+Bm53GbzgFKvc6nP8YEP8SFSZCKC8V2xFyf1RAkdb2BXiS0ik+XLjCdrMYlZCfgYeGyYqxFE55YAAwcJmXXXJ7F3of9V6d79m/BlhgfXkzRAb7/9O2KfMMMD3bl9PzmTiqaheGGiQpAAI+V7HrDD9wEgTtLJjQGxbz6W+lgyq2raF/d/2ArQOgzJIA8uXLZnIAPkCHpB5u2rCNscJyyQLJN48per/UzOqHyeMqYaCReN7n/JeBJEa/zvKg4FrIUBnPigaiaeVYl20SgawjOo5JobRzwWwKwBhxuOIOjIaMFpyTzhz/KffCZuJfdm/zlWvBKeP7tDuXhOWXZE3eBKoLvQYq4ADU/wahMKBIHf3nm7FCPn3xilqAE3lUXJiGqcnNKXXiBtSqQBZAqz5kHJogT4YBw1diJujkAf4hGWPW80T6/c44qMd/o+GFOun+7IMzOQwdWaod3IjYsCe5un1TxlPAL1oNnHo5WC55UO0QyVc7uPM+qnmXubZXda2hgZrVvK3KXaGRD8k3JdPud/B5USku3rLE4G3sU7W2+S58kqZOhRUis5dnVbDCfZju9B2tAjSZlYmB1Pf/7Tze7L5Y4cVyVaijmvSP88BdBWlf3qgHtVwXLJAAELsYIj7lvZ4S7jZx+Uvtb0wjDX0kgWvcb5zo+NXDZfnBwGyqYzDV9+KqIHw6HixJboIzhJVOiXhGoR7Pt2VlNA0n4yRWXRlqXeJIhO82ssKycC+VkvvKdmaBtkH7PgfsjfUUf1jT5vv5vsN3aUv9v/My/LCW6PM0BFPWXS4UfWX2NSnjEU6khdcos465ibxVtVeoDo+LITz97WytNS5fgjBiSbz/vcUU/1enlj1NlvY90HvEc517Tawsdz8LGKXfGk3rutlKUOUqH/yX3AifcM/ijVkY/XM7nVCkTALOjw5VW/h2CzCi83Sj7ly4r/mU5BzkIHE5KOwuppvENL1iE5zFSIXCLGkywYkPcqtt0ZYidpHPGCcd/BYwgORPbgImvB1b69cAj2Dc423G5/lMDhQPmD1clobFYnxNQ+980GhH2RmfpIl7kc7VAh5I7YUgdIiqhfvaMxJFMA399Tau1hdmbWuhNaHwdgEiXdt1YZQtJJJE70rPC2oPqhhmbe6ZDAN/lm7sT6rfiYEThitOJwetakb/MTVO74AlCXnRZEkC6x95DfmLO0Ra42qqIF6sRxAfWHOUwucU27ArGncTztwO+56jzXMzyRanG+OLw/8cVdvH6g/93YHDXnIxNnHPmlt/XXuKXPFVZ6nnQsPZK99Ag9M0R+HT7EzY3EA5/+D5DKSXmvKNdn4Xtxv94pP5CfuIsZbolCCyi+kDmnGHFIwwDtOAzX+FYlAkdyItyOcWCkFpVVXm7Ep8yeoaxlYdreCzmN9nJ/2rd/N5E2Y2V/0Hd/XWSybE25Wjqccv/ZowZ/FwG/fzBKYWmoDOeen26hBTas706JwEDGInE6FSCpn93Dwwot5WoIX86Ea2GV/StHsPSg1qjjCN85F2unnUKz3DDldLzjbEeFqMPZFp10qD0o0+UAbzHEq6LW8LmMHkk2+hIVyhodBiSmsTsUzsLziEnHXu0pi/4LF7zjo2QUY1dUqLzn2rgTTlmIP1WvhSjsvElTIpsFEL50fUwGqatd58NvV/efL1bJcNDm3oHhHnKCb60NJKKmj5F8DIHL1JAKSPitlQJE/cXPevHXaNcxIFk3SRWvFX/gvqCdiNvYYMuXoPfr3//T/eAeazNkFfeBUgXwsJMOPnnu3WN6ikyfFiwZeUUcdQ5PRsgEcadcoSmkZ+o0b+0ln/571c4YaM0P2BHfdWMST++GZiBdhtsmPKB20rsSx0RF9CsxoUkorYnS7xY0rLi6vtkuO0BB41zrdOdd2QWFbIL0bJpomxBrRKaWttCuLTnJgibTEY0cjNJLYZMQD73hp0hJZjmRKXNukffcVr83TUijVxVMUgeM8fM4wjNb+q+qLML19075b/pVeE+/oyOazHdQ0RejxJTQxJQJfxIXNlq1akWRf1utJXhR0sLuNraE+o6Qcw+qgzoDm037I4XPCRVIsnoHkhTRQj5OBRhF17RaefzM0FLu6gkJ0ACFLQnazATj2iZVqHEMKjO5xWMdEhNLc8/NOvI/1Tx5bNCKhArCm84a+zQrLhODvImu1z/fe9JVHolJqHLWILsDKdfOAknDAxcNRAuQEbXUbEj6o98t3FTyqc7LRbKn9F4MtbZOe6Hn2XcJtKIXt5ytB06mrrBAm5Nuq2fHpdJ7JbRAC9nGLgnjz8lJJZcAAA";
+
+  function resolveBrandIconSrc() {
+    if (CUSTOM_BRAND_ICON_URL && (/^\/assets\/family\//.test(CUSTOM_BRAND_ICON_URL) || /^https:\/\//i.test(CUSTOM_BRAND_ICON_URL))) {
+      return CUSTOM_BRAND_ICON_URL;
+    }
+    return DEFAULT_BRAND_ICON_DATA_URI;
+  }
+  const BRAND_ICON_SRC = resolveBrandIconSrc();
+  if (CUSTOM_BRAND_ICON_URL && BRAND_ICON_SRC === CUSTOM_BRAND_ICON_URL && typeof Image === "function") {
+    try {
+      const preloadBrand = new Image();
+      preloadBrand.decoding = "sync";
+      preloadBrand.src = BRAND_ICON_SRC;
+    } catch (_e) {}
+  }
 
   function hasNativeChannel() {
     return Boolean(
@@ -15625,8 +15645,8 @@
     return `
       <div class="center-card-wrap">
         <div class="gate-card">
-          <div class="gate-icon"><img src="${esc(assetUrl("/assets/family/icons/icon-192.png"))}" alt="Orange Hub" /></div>
-          <h2>${isShare ? "请先登录" : "Orange Hub"}</h2>
+          <div class="gate-icon"><img src="${esc(BRAND_ICON_SRC)}" alt="${esc(APP_NAME)}" width="72" height="72" decoding="sync" draggable="false" /></div>
+          <h2>${isShare ? "请先登录" : esc(APP_NAME)}</h2>
           <div class="oauth-stack" style="margin-top:16px">${buttonsHtml}</div>
         </div>
       </div>
@@ -15642,66 +15662,58 @@
     return `<span class="avatar ${extraClass || ""}" style="${sz}">${esc(initial)}</span>`;
   }
 
+  function renderTopbarNavInnerHtml(isShareMode) {
+    if (isShareMode) {
+      return `
+        <a class="nav-tab" href="/">${icon("home", 15)}<span>家庭广场</span></a>
+        ${IS_IMMICH_ENABLED ? `<a class="nav-tab" href="/?tab=photos">${icon("cloud", 15)}<span>云相册</span></a>` : ""}
+        <a class="nav-tab" href="/?tab=mine">${icon("user", 15)}<span>我的</span></a>
+      `;
+    }
+    return `
+      <button class="nav-tab ${state.tab === "store" ? "active" : ""}" data-action="tab" data-tab="store">
+        ${icon("home", 15)}<span>家庭广场</span> <span class="count-pill">${state.storeItems.length}</span>
+      </button>
+      ${IS_IMMICH_ENABLED ? `<button class="nav-tab ${state.tab === "photos" ? "active" : ""}" data-action="tab" data-tab="photos">
+        ${icon("cloud", 15)}<span>云相册</span>
+      </button>` : ""}
+      <button class="nav-tab ${state.tab === "mine" ? "active" : ""}" data-action="tab" data-tab="mine">
+        ${icon("user", 15)}<span>我的</span> <span class="count-pill">${state.mineItems.length}</span>
+      </button>
+    `;
+  }
+
+  function renderTopbarRightInnerHtml(user, isShareMode) {
+    if (!user) {
+      return `<a class="btn btn-primary btn-sm" href="/">登录</a>`;
+    }
+    return `
+      ${
+        !isShareMode
+          ? `<button class="btn btn-primary btn-sm topbar-upload-btn" data-action="open-upload" aria-label="上传">${icon("upload", 15)}<span>上传</span></button>
+             <button class="btn btn-secondary btn-sm topbar-scan-btn" data-action="open-scanner" aria-label="扫一扫" title="扫一扫">${icon("scan", 16)}<span class="desktop-only">扫码</span></button>`
+          : ""
+      }
+      <button type="button" class="user-chip" data-action="nav-mine" title="${esc(user.email)}（点击进入我的）" aria-label="进入我的账号">
+        ${renderAvatar(user, "", 28)}
+        <span class="user-email">${esc(user.displayName)}</span>
+      </button>
+    `;
+  }
+
   function renderTopbar() {
     const user = state.me && state.me.authenticated ? state.me.user : null;
     const isShareMode = BOOT.mode === "share";
 
-    if (!user) {
-      return `
-        <header class="topbar">
-          <div class="topbar-inner">
-            <a class="brand" href="/">
-              <img class="brand-mark-img" src="${esc(assetUrl("/assets/family/icons/icon-192.png"))}" alt="Orange Hub" />
-              <div class="brand-title">Orange Hub</div>
-            </a>
-            <div class="topbar-right">
-              <a class="btn btn-primary btn-sm" href="/">登录</a>
-            </div>
-          </div>
-        </header>
-      `;
-    }
-
     return `
-      <header class="topbar">
+      <header class="topbar" data-persistent-topbar="1">
         <div class="topbar-inner">
           <a class="brand" href="/">
-            <img class="brand-mark-img" src="${esc(assetUrl("/assets/family/icons/icon-192.png"))}" alt="Orange Hub" />
-            <div class="brand-title">Orange Hub</div>
+            <img class="brand-mark-img" src="${esc(BRAND_ICON_SRC)}" alt="${esc(APP_NAME)}" width="38" height="38" decoding="sync" draggable="false" />
+            <div class="brand-title">${esc(APP_NAME)}</div>
           </a>
-
-          ${
-            isShareMode
-              ? `<div class="nav-tabs">
-                   <a class="nav-tab" href="/">${icon("home", 15)}<span>家庭广场</span></a>
-                   ${IS_IMMICH_ENABLED ? `<a class="nav-tab" href="/?tab=photos">${icon("cloud", 15)}<span>云相册</span></a>` : ""}
-                   <a class="nav-tab" href="/?tab=mine">${icon("user", 15)}<span>我的</span></a>
-                 </div>`
-              : `<div class="nav-tabs">
-                   <button class="nav-tab ${state.tab === "store" ? "active" : ""}" data-action="tab" data-tab="store">
-                     ${icon("home", 15)}<span>家庭广场</span> <span class="count-pill">${state.storeItems.length}</span>
-                   </button>
-                   ${IS_IMMICH_ENABLED ? `<button class="nav-tab ${state.tab === "photos" ? "active" : ""}" data-action="tab" data-tab="photos">
-                     ${icon("cloud", 15)}<span>云相册</span>
-                   </button>` : ""}
-                   <button class="nav-tab ${state.tab === "mine" ? "active" : ""}" data-action="tab" data-tab="mine">
-                     ${icon("user", 15)}<span>我的</span> <span class="count-pill">${state.mineItems.length}</span>
-                   </button>
-                 </div>`
-          }
-
-          <div class="topbar-right">
-            ${
-              !isShareMode
-                ? `<button class="btn btn-primary btn-sm topbar-upload-btn" data-action="open-upload" aria-label="上传">${icon("upload", 15)}<span>上传</span></button>
-                   <button class="btn btn-secondary btn-sm topbar-scan-btn" data-action="open-scanner" aria-label="扫一扫" title="扫一扫">${icon("scan", 16)}<span class="desktop-only">扫码</span></button>`
-                : ""
-            }
-            <button type="button" class="user-chip" data-action="nav-mine" title="${esc(user.email)}（点击进入我的）" aria-label="进入我的账号">
-              ${renderAvatar(user, "", 28)}
-              <span class="user-email">${esc(user.displayName)}</span>
-            </button>
-          </div>
+          ${user ? `<div class="nav-tabs">${renderTopbarNavInnerHtml(isShareMode)}</div>` : ""}
+          <div class="topbar-right">${renderTopbarRightInnerHtml(user, isShareMode)}</div>
         </div>
       </header>
     `;
@@ -16459,7 +16471,6 @@
       const isRetryable = Boolean(state.shareError.retryable);
       const user = isAuthed ? state.me.user : null;
       return `
-        ${renderTopbar()}
         <div class="center-card-wrap">
           <div class="gate-card" data-state="${isRetryable ? "load-error" : "share-error"}">
             <div class="gate-icon locked">${icon(isRetryable ? "refresh" : isPrivate ? "lock" : "folder", 30)}</div>
@@ -16487,10 +16498,9 @@
       `;
     }
     if (!state.detailItem) {
-      return `${renderTopbar()}<div class="boot-loader"><div class="spinner"></div><p>加载分享中…</p></div>${renderBottomNav()}`;
+      return `<div class="boot-loader"><div class="spinner"></div><p>加载分享中…</p></div>${renderBottomNav()}`;
     }
     return `
-      ${renderTopbar()}
       <div class="detail-page-wrap">
         ${
           isAuthed
@@ -17342,18 +17352,72 @@
     `;
   }
 
+  let lastTopbarNavHtml = null;
+  let lastTopbarRightHtml = null;
+
+  function mountOrUpdateShell(root, bodyHtml) {
+    const user = state.me && state.me.authenticated ? state.me.user : null;
+    const isShareMode = BOOT.mode === "share";
+    const nextNavHtml = user ? renderTopbarNavInnerHtml(isShareMode) : null;
+    const nextRightHtml = renderTopbarRightInnerHtml(user, isShareMode);
+
+    let topbarEl = root.querySelector(':scope > header.topbar[data-persistent-topbar="1"]');
+    let bodyEl = root.querySelector(":scope > #app-shell-body");
+
+    if (!topbarEl || !bodyEl) {
+      root.innerHTML = `${renderTopbar()}<div id="app-shell-body"></div>`;
+      topbarEl = root.querySelector(':scope > header.topbar[data-persistent-topbar="1"]');
+      bodyEl = root.querySelector(":scope > #app-shell-body");
+      lastTopbarNavHtml = nextNavHtml;
+      lastTopbarRightHtml = nextRightHtml;
+    } else {
+      const inner = topbarEl.querySelector(".topbar-inner");
+      if (inner) {
+        let navEl = inner.querySelector(".nav-tabs");
+        const rightEl = inner.querySelector(".topbar-right");
+        if (nextNavHtml === null) {
+          if (navEl) navEl.remove();
+          lastTopbarNavHtml = null;
+        } else {
+          if (!navEl) {
+            navEl = document.createElement("div");
+            navEl.className = "nav-tabs";
+            if (rightEl) inner.insertBefore(navEl, rightEl);
+            else inner.appendChild(navEl);
+            lastTopbarNavHtml = null;
+          }
+          if (nextNavHtml !== lastTopbarNavHtml) {
+            navEl.innerHTML = nextNavHtml;
+            lastTopbarNavHtml = nextNavHtml;
+          }
+        }
+        if (rightEl && nextRightHtml !== lastTopbarRightHtml) {
+          rightEl.innerHTML = nextRightHtml;
+          lastTopbarRightHtml = nextRightHtml;
+        }
+      }
+    }
+    if (bodyEl) {
+      bodyEl.innerHTML = bodyHtml;
+    }
+  }
+
   function render() {
     const root = document.getElementById("app");
     if (!state.booted) return;
 
     if (state.bootError) {
       closePhotoLightbox();
+      lastTopbarNavHtml = null;
+      lastTopbarRightHtml = null;
       root.innerHTML = renderBootErrorGate();
       return;
     }
 
     if (state.authRecovering) {
       closePhotoLightbox();
+      lastTopbarNavHtml = null;
+      lastTopbarRightHtml = null;
       root.innerHTML = `<div class="gate-wrap"><div class="gate-card" data-state="auth-recovering"><div class="gate-sub">正在验证会话…</div></div></div>`;
       return;
     }
@@ -17366,6 +17430,8 @@
 
     if (!isAuthed && !isPublicShareGuest) {
       closePhotoLightbox();
+      lastTopbarNavHtml = null;
+      lastTopbarRightHtml = null;
       root.innerHTML = renderAuthGate();
       return;
     }
@@ -17389,34 +17455,37 @@
 
     if (BOOT.mode === "share") {
       closePhotoLightbox();
-      root.innerHTML =
+      mountOrUpdateShell(
+        root,
         renderSignOutRevocationBanner() +
-        (!state.uploadOpen ? renderPendingSharedNoticeHtml(false) : "") +
-        renderSharePage() +
-        renderQrModal() +
-        (isAuthed ? renderScannerModal() + renderUploadModal() : "") +
-        renderConfirmModal();
+          (!state.uploadOpen ? renderPendingSharedNoticeHtml(false) : "") +
+          renderSharePage() +
+          renderQrModal() +
+          (isAuthed ? renderScannerModal() + renderUploadModal() : "") +
+          renderConfirmModal()
+      );
     } else {
-      root.innerHTML =
-        renderTopbar() +
+      mountOrUpdateShell(
+        root,
         renderSignOutRevocationBanner() +
-        renderUpdateBanner() +
-        (!state.uploadOpen ? renderPendingSharedNoticeHtml(false) : "") +
-        renderHubMain() +
-        renderBottomNav() +
-        renderDetailModal() +
-        renderSettingsModal() +
-        renderPhotosSettingsModal() +
-        renderPhotoAlbumPickerModal() +
-        renderPhotoShareLinkModal() +
-        renderPhotoAlbumMembersModal() +
-        renderPhotoPersonMergeModal() +
-        renderPhotoSmartRuleModal() +
-        renderPhotoQrUrlModal() +
-        renderQrModal() +
-        renderScannerModal() +
-        renderUploadModal() +
-        renderConfirmModal();
+          renderUpdateBanner() +
+          (!state.uploadOpen ? renderPendingSharedNoticeHtml(false) : "") +
+          renderHubMain() +
+          renderBottomNav() +
+          renderDetailModal() +
+          renderSettingsModal() +
+          renderPhotosSettingsModal() +
+          renderPhotoAlbumPickerModal() +
+          renderPhotoShareLinkModal() +
+          renderPhotoAlbumMembersModal() +
+          renderPhotoPersonMergeModal() +
+          renderPhotoSmartRuleModal() +
+          renderPhotoQrUrlModal() +
+          renderQrModal() +
+          renderScannerModal() +
+          renderUploadModal() +
+          renderConfirmModal()
+      );
     }
     if (state.booted && BOOT.mode !== "share" && isAuthed) {
       persistNavState();
