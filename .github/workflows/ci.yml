@@ -161,7 +161,8 @@ jobs:
 
       - name: Gate 4 — Skipped (+0s, no UI/E2E files changed)
         if: needs.detect-changes.outputs.ui_changed == 'false'
-        run: echo "Gate 4 Playwright E2E skipped (+0s): no UI/E2E or HTML-shell changes detected."
+        run: |
+          echo "Gate 4 Playwright E2E skipped (+0s): no UI/E2E or HTML-shell changes detected."
 
       - name: Upload Gate 4 mobile screenshots
         if: success() && needs.detect-changes.outputs.ui_changed != 'false'

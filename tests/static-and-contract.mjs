@@ -241,6 +241,187 @@ step("Shell syntax check (all scripts/*.sh & contrib/azure/*.sh)", () => {
   }
 });
 
+function validateWorkflowYamlStatic(yamlText, fileLabel = "<workflow>") {
+  const errors = [];
+  const lines = String(yamlText).replace(/\r\n/g, "\n").split("\n");
+  let inBlockScalar = false;
+  let blockParentIndent = -1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const lineNo = i + 1;
+
+    if (inBlockScalar) {
+      if (line.trim() === "") continue;
+      const indent = (line.match(/^ */) || [""])[0].length;
+      if (indent > blockParentIndent) continue;
+      inBlockScalar = false;
+      blockParentIndent = -1;
+    }
+
+    if (/^[ ]*\t/.test(line)) {
+      errors.push(`${fileLabel}:${lineNo}: illegal tab indentation in YAML`);
+      continue;
+    }
+
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
+
+    const m = line.match(/^( *)(?:-\s+)?([A-Za-z0-9_.-]+):(?:\s(.*))?$/);
+    if (!m) continue;
+
+    const leadingSpaces = m[1].length;
+    const key = m[2];
+    const rawRest = m[3];
+    if (rawRest === undefined) continue;
+
+    const val = rawRest.trim();
+    if (!val || val.startsWith("#")) continue;
+
+    if (/^[|>](?:[+-]\d*|\d+[+-]?)(?:\s+#.*)?$/.test(val)) {
+      inBlockScalar = true;
+      blockParentIndent = leadingSpaces;
+      continue;
+    }
+
+    if (!/^["'\[{]/.test(val)) {
+      const scalarPart = val.replace(/\s+#.*$/, "");
+      if (/(?::\s|:$)/.test(scalarPart)) {
+        errors.push(
+          `${fileLabel}:${lineNo}: unquoted single-line "${key}:" value contains ": " or trailing ":" (use block scalar "|" or quotes)`
+        );
+      }
+    }
+  }
+
+  return errors;
+}
+
+step("GitHub Actions workflow YAML static syntax guard (+ PyYAML parse when available)", () => {
+  // Positive & negative self-tests to guarantee the guard catches real YAML colon/tab regressions
+  const badRunYaml = [
+    "name: Bad Workflow",
+    "on: [push]",
+    "jobs:",
+    "  test:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - name: Gate 4 skipped",
+    '        run: echo "Gate 4 Playwright E2E skipped (+0s): no UI/E2E changes."',
+  ].join("\n");
+  assert.ok(
+    validateWorkflowYamlStatic(badRunYaml, "bad-run.yml").length >= 1,
+    "Static YAML guard must reject unquoted single-line run: containing ': '"
+  );
+
+  const badNameYaml = [
+    "name: Bad: Workflow Name",
+    "on: [push]",
+    "jobs:",
+    "  test:",
+    "    steps:",
+    "      - name: Step: colon",
+    "        run: echo ok",
+  ].join("\n");
+  assert.ok(
+    validateWorkflowYamlStatic(badNameYaml, "bad-name.yml").length >= 2,
+    "Static YAML guard must reject unquoted single-line name: containing ': '"
+  );
+
+  const badIfAndTabYaml = [
+    "name: Tab And If Test",
+    "on: [push]",
+    "jobs:",
+    "  test:",
+    "\t\truns-on: ubuntu-latest",
+    "    steps:",
+    "      - if: contains(github.event.head_commit.message, 'ci: skip')",
+    "        run: echo ok",
+  ].join("\n");
+  assert.ok(
+    validateWorkflowYamlStatic(badIfAndTabYaml, "bad-tab-if.yml").length >= 2,
+    "Static YAML guard must reject tab indentation and unquoted if: containing ': '"
+  );
+
+  const goodYaml = [
+    'name: "Good: Quoted Workflow"',
+    "on: [push]",
+    "jobs:",
+    "  test:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    '      - name: "Step: Quoted colon is valid"',
+    "        env:",
+    "          DOC_URL: https://example.com/docs",
+    "        run: |",
+    '          echo "Gate 4 Playwright E2E skipped (+0s): no UI/E2E changes."',
+  ].join("\n");
+  assert.deepEqual(
+    validateWorkflowYamlStatic(goodYaml, "good.yml"),
+    [],
+    "Static YAML guard must accept block-scalar run:, quoted name:, and plain URLs"
+  );
+
+  const workflowsDir = path.join(ROOT, ".github/workflows");
+  assert.ok(fs.existsSync(workflowsDir), "Missing .github/workflows directory");
+  const workflowFiles = fs
+    .readdirSync(workflowsDir)
+    .filter((f) => /\.ya?ml$/i.test(f))
+    .sort()
+    .map((f) => path.join(workflowsDir, f));
+  assert.ok(workflowFiles.length >= 1, "Expected at least one workflow file in .github/workflows/");
+
+  for (const fullPath of workflowFiles) {
+    const rel = path.relative(ROOT, fullPath).replace(/\\/g, "/");
+    const content = fs.readFileSync(fullPath, "utf-8");
+    const errs = validateWorkflowYamlStatic(content, rel);
+    assert.deepEqual(errs, [], `Workflow YAML static syntax error(s):\n  ${errs.join("\n  ")}`);
+  }
+
+  // Real YAML parse via PyYAML when available in the environment (zero new npm dependencies)
+  const py = process.platform === "win32" ? "python" : "python3";
+  execFileSync(
+    py,
+    [
+      "-B",
+      "-c",
+      `
+import pathlib, sys
+try:
+    import yaml
+except ModuleNotFoundError:
+    sys.exit(0)
+
+bad_run = sys.argv[1]
+good_doc = sys.argv[2]
+try:
+    yaml.safe_load(bad_run)
+    raise AssertionError("Expected PyYAML to reject unquoted single-line run: containing ': '")
+except yaml.YAMLError:
+    pass
+
+parsed_good = yaml.safe_load(good_doc)
+assert isinstance(parsed_good, dict) and isinstance(parsed_good.get("jobs"), dict), "Expected valid good_doc"
+
+for p_str in sys.argv[3:]:
+    p = pathlib.Path(p_str)
+    doc = yaml.safe_load(p.read_text(encoding="utf-8"))
+    assert isinstance(doc, dict), f"{p}: top-level YAML must be a mapping"
+    assert isinstance(doc.get("name"), str) and doc["name"].strip(), f"{p}: missing workflow name"
+    assert ("on" in doc or True in doc), f"{p}: missing workflow 'on' trigger"
+    jobs = doc.get("jobs")
+    assert isinstance(jobs, dict) and len(jobs) >= 1, f"{p}: missing workflow jobs"
+`,
+      badRunYaml,
+      goodYaml,
+      ...workflowFiles,
+    ],
+    {
+      stdio: "pipe",
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    }
+  );
+});
+
 step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked files incl. tests/ and lockfiles)", () => {
   const res = scanRepo({ root: ROOT, staged: false });
   assert.ok(res.filesScanned >= 50, `Expected >=50 tracked files scanned, got ${res.filesScanned}`);
