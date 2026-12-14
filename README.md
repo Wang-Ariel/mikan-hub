@@ -1,5 +1,8 @@
 # Orange Hub
 
+[![CI](https://github.com/Wang-Ariel/orange-hub/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Wang-Ariel/orange-hub/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Self-hosted private file sharing, hosted web pages, optional cloud photo album (Immich), and companion Android app.
 
 ## Architecture
