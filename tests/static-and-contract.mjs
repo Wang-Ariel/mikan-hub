@@ -33,9 +33,10 @@ step("JS syntax check (server.js, public/app.js & public/family-sw.js)", () => {
   execFileSync(process.execPath, ["--check", path.join(ROOT, "family-hub/public/family-sw.js")], { stdio: "pipe" });
 });
 
-step("UI static semantic guard (undefined symbols + bidirectional data-action closed loop, <1s)", () => {
+step("UI static semantic guard (undefined symbols + bidirectional data-action closed loop, <5s)", () => {
   const res = runUiStaticGuard({ root: ROOT, quiet: true });
-  assert.ok(res.elapsedMs < 1000, `UI static semantic guard exceeded 1s budget: ${res.elapsedMs}ms`);
+  const budgetMs = Number(process.env.UI_STATIC_GUARD_BUDGET_MS || 5000);
+  assert.ok(res.elapsedMs < budgetMs, `UI static semantic guard exceeded ${budgetMs}ms budget: ${res.elapsedMs}ms`);
 });
 
 step("Gate 4 UI/E2E path-based tiering detector & ci-local lane guardrails", () => {

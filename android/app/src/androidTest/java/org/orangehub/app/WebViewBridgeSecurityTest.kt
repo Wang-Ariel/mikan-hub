@@ -2,7 +2,6 @@ package org.orangehub.app
 
 import android.annotation.SuppressLint
 import android.webkit.WebView
-import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -225,10 +224,11 @@ class WebViewBridgeSecurityTest {
                 }
 
                 // 1. Recreate MainActivity -> simulate permission granted + WRONG signer
-                allowPermission.set(false) // keep false during recreate so onResume doesn't consume early
-                scenario.moveToState(Lifecycle.State.CREATED)
+                // Recreate directly from RESUMED so MainActivity receives exactly one recreated onResume()
+                // (testing R3-M3 first-resume preservation) rather than ActivityScenario's CREATED->STARTED
+                // helper activities triggering a second false-permission onResume() that discards as orphaned.
+                allowPermission.set(false) // keep false during recreate so first recreated onResume preserves pending record
                 scenario.recreate()
-                scenario.moveToState(Lifecycle.State.STARTED)
 
                 allowPermission.set(true)
                 signerValid.set(false)
@@ -252,9 +252,7 @@ class WebViewBridgeSecurityTest {
                     act.apkUpdateCoordinator.markPendingPermission(art2)
                 }
 
-                scenario.moveToState(Lifecycle.State.CREATED)
                 scenario.recreate()
-                scenario.moveToState(Lifecycle.State.STARTED)
 
                 allowPermission.set(true)
                 signerValid.set(true)
