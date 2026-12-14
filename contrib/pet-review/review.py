@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from features import Encoder, digest
+from inbox import collect
 from recognition import METHODS, assess, folds, make_groups, near_duplicate, predict, temporal
 
 
@@ -45,32 +46,43 @@ def apply_feedback(rows, feedback):
     candidates = {r['key']: r for r in rows if r['role'] == 'candidate'}
     names = {r['label'] for r in rows if r['role'] == 'album'}
     seen = set()
-    with feedback.open(encoding='utf-8-sig', newline='') as src:
-        for item in csv.DictReader(src):
-            key, decision = item['key'], item['decision'].strip()
-            if key in seen or key not in candidates:
-                raise ValueError('反馈重复、候选内容变化或不在当前清单中')
-            seen.add(key)
-            if not decision or decision == '未知':
-                continue
-            row = candidates[key]
-            if decision == '都不是':
-                row['role'] = 'rejected'
-            elif decision in names and row['date']:
-                row.update(role='album', label=decision)
-            else:
-                raise ValueError('只接受未知、都不是或明确的相册名；正样本必须有日期')
+    for path in feedback if isinstance(feedback, list) else [feedback]:
+        with path.open(encoding='utf-8-sig', newline='') as src:
+            reader = csv.DictReader(src)
+            if not {'key', 'decision'}.issubset(reader.fieldnames or []):
+                raise ValueError('反馈表缺少 key、decision 列')
+            for item in reader:
+                key, decision = item['key'], (item['decision'] or '').strip()
+                if key in seen or key not in candidates:
+                    raise ValueError('反馈重复、候选内容变化或不在当前清单中')
+                seen.add(key)
+                if not decision or decision == '未知':
+                    continue
+                row = candidates[key]
+                if decision == '都不是':
+                    row['role'] = 'rejected'
+                elif decision in names and row['date']:
+                    row.update(role='album', label=decision)
+                else:
+                    raise ValueError('只接受未知、都不是或明确的相册名；正样本必须有日期')
 
 
-def run(manifest, models, out, cutoff, feedback=None):
+def run(manifest, models, out, cutoff, feedback=None, inbox=None, cache=None, pages=False):
     rows = read_rows(manifest)
+    feedback_files = feedback if isinstance(feedback, list) else ([feedback] if feedback else [])
+    template = out / 'feedback-template.csv'
+    reserved = {p.resolve() for p in (template, out / 'review.json', out / 'summary.json')}
+    if any(p.resolve() in reserved for p in [manifest, *feedback_files]):
+        raise ValueError('请将输入清单和填好的反馈另存，不要与输出文件同名')
+    scan = collect(rows, manifest.resolve().parent, inbox) if inbox else {}
     labels = sorted({r['label'] for r in rows if r['role'] == 'album'})
     if len(labels) != 2 or set(labels) & {'未知', '都不是', '未推荐'}:
         raise ValueError('需要两个不同的宠物相册，且不能使用保留名称')
-    apply_feedback(rows, feedback)
+    apply_feedback(rows, feedback_files)
+    out.mkdir(parents=True, exist_ok=True)
     y = np.array([labels.index(r['label']) if r['role'] == 'album' else -1 for r in rows])
     days = np.array([r['date'] for r in rows])
-    encoder = Encoder(models, out / 'cache')
+    encoder = Encoder(models, cache or out / 'cache')
     records = [encoder.get(r['source'], r['key']) for r in rows]
     whole, crop = np.stack([r['features'] for r in records]).transpose(1, 0, 2)
     prob = np.array([float(r['prob']) for r in records])
@@ -99,7 +111,7 @@ def run(manifest, models, out, cutoff, feedback=None):
                          'per_album': {name: assess(y[idx][y[idx] == k], preds[y[idx] == k, j])
                                        for k, name in enumerate(labels)}}
                 for j, method in enumerate(METHODS)}
-    report = {'album': len(known), 'days': len(set(days[known])), 'groups': len(set(groups[known])),
+    report = {'scan': scan, 'album': len(known), 'days': len(set(days[known])), 'groups': len(set(groups[known])),
               'oof': metrics(known, result[known]), 'cache_hits': encoder.hits, 'new': encoder.misses}
     splits = {}
     if cutoff:
@@ -121,18 +133,19 @@ def run(manifest, models, out, cutoff, feedback=None):
                                 for k, s in [(-1, '未推荐'), *enumerate(labels)]}
                         for j, method in enumerate(METHODS)}
     # 模板不覆盖已有反馈，也不把预测写成确认值。
-    template = out / 'feedback-template.csv'
-    if feedback and template.resolve() == feedback.resolve():
-        raise ValueError('请先把填好的反馈另存为 feedback.csv')
     with template.open('w', encoding='utf-8-sig', newline='') as dest:
         writer = csv.writer(dest)
         writer.writerow(['key', 'decision'])
         writer.writerows((row['key'], '') for row in rows if row['role'] == 'candidate')
     output = []
     for i, row in enumerate(rows):
-        output.append({'path': row['path'], 'key': row['key'], 'role': row['role'], 'label': row['label'],
+        output.append({'path': row['path'], 'date': row['date'], 'key': row['key'],
+                       'role': row['role'], 'label': row['label'],
                        'choices': [labels[z] if z >= 0 else None for z in result[i]],
                        'reason': str(reasons[i]), 'cat_score': round(float(prob[i]), 3)})
+    if pages:
+        from pages import write_pages
+        report['pages'] = write_pages(out, rows, output, labels)
     for name, payload in [('summary', report), ('review', output)]:
         (out / (name + '.json')).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
     return report
@@ -144,6 +157,11 @@ if __name__ == '__main__':
     parser.add_argument('--models', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--cutoff', help='另做时间切分，例如 2026-01-01')
-    parser.add_argument('--feedback', type=Path, help='上一轮经人工填写的候选反馈表')
+    parser.add_argument('--feedback', type=Path, nargs='+', help='上一轮经人工填写的候选反馈表，可指定多页')
+    parser.add_argument('--inbox', type=Path, help='清单目录下的待选图片子目录')
+    parser.add_argument('--cache', type=Path, help='跨轮次复用的本机特征目录')
+    parser.add_argument('--pages', action='store_true', help='生成带缩略图的私密离线复核页')
     args = parser.parse_args()
-    print(json.dumps(run(args.manifest, args.models, args.out, args.cutoff, args.feedback), ensure_ascii=False, indent=2))
+    report = run(args.manifest, args.models, args.out, args.cutoff, args.feedback,
+                 args.inbox, args.cache, args.pages)
+    print(json.dumps(report, ensure_ascii=False, indent=2))

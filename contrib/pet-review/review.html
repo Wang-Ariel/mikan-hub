@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>猫咪相册 · 离线复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f8f7f2;color:#1d312e;font:15px/1.6 'Microsoft YaHei',sans-serif}main,header>div{width:min(1120px,94vw);margin:auto}header{position:sticky;top:0;background:#f8f7f2f5;border-bottom:1px solid #c9cfc9;z-index:2}header>div,nav,aside{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}header>div{padding:14px 0}b{font-size:16px}b i{display:inline-block;width:13px;height:13px;background:#ed7429;border-radius:100%;margin-right:9px}h1{font:700 clamp(28px,5vw,40px)/1.2 'Songti SC',serif;margin:30px 0 10px}p{margin:0 0 16px;color:#52655e}button{border:1px solid #bfcac1;border-radius:10px;background:transparent;font:inherit;font-size:14px;cursor:pointer;padding:8px 14px;color:inherit;min-height:40px;overflow-wrap:anywhere}button:hover{border-color:#217260}button:focus-visible{outline:3px solid #ce611e;outline-offset:2px}button[aria-pressed=true],#save{background:#17594c;color:white;border-color:#17594c}button:disabled{opacity:.48;cursor:not-allowed}nav{margin:20px 0}nav div{display:flex;gap:5px}nav button{padding:5px 10px}#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:22px 16px;padding-bottom:60px}article{min-width:0;padding:12px;background:#fff;border:1px solid #e1e5dd;border-radius:15px}article.done{border-color:#217260}img{width:100%;display:block;object-fit:contain;height:220px;background:#edece7;border-radius:8px}aside{font-size:13px;color:#62736d;margin-bottom:10px}aside span:first-child{font:600 14px monospace;color:#213832}.decisions{display:grid;grid-template-columns:1fr 1fr;gap:6px}.decisions button{padding:6px}article p{min-height:24px;font-size:13px;margin:10px 0;overflow-wrap:anywhere}#status{font-size:13px;color:#17634f}#counter{font-variant-numeric:tabular-nums}#empty{text-align:center;padding:38px 0}#save{padding:9px 17px}@media(max-width:600px){header>div{padding:9px 0}nav{gap:8px}b{font-size:14px}article{padding:10px}h1{margin-top:20px}#counter{font-size:13px}#save{font-size:13px;padding:7px 12px}}
+</style>
+<header><div><b><i></i>猫咪相册 · 离线复核</b><span id="counter" aria-live="polite"></span><button id="save">导出本页反馈</button></div></header>
+<main><h1>这张照片里是谁？</h1>
+<p>只标记能确定的照片。留空或选「未知」不会排除照片；「都不是」只排除这一张。多只猫同框时请留空。</p>
+<p>选择只保留在本页，关闭前请导出 CSV。不会联网，也不会修改相册。</p>
+<nav><div id="filters"></div><span id="status" role="status"></span></nav><div id="grid"></div><p id="empty" hidden>当前筛选下没有照片。</p></main>
+<script>
+'use strict';
+const data=/*DATA*/null;
+const byId=id=>document.getElementById(id);
+const choices=new Map();let filter=0;
+function node(tag,parent,text){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;parent.appendChild(el);return el}
+function paint(){
+ const count=choices.size;
+ byId('counter').textContent=`第 ${data.page}/${data.total} 页 · 已标记 ${count}/${data.items.length}`;
+ let visible=0;
+ for(const [idx,card] of [...byId('grid').children].entries()){
+  const item=data.items[idx],selected=choices.get(item.key);
+  card.hidden=(filter===1&&!!selected)||(filter===2&&!item.suggestion);
+  if(!card.hidden)visible++;
+  card.classList.toggle('done',!!selected);
+  for(const button of card.querySelectorAll('button'))button.setAttribute('aria-pressed',String(selected===button.textContent));
+ }
+ for(const [i,b] of [...byId('filters').children].entries())b.setAttribute('aria-pressed',String(i===filter));
+ byId('empty').hidden=visible!==0;
+}
+['全部','未标记','有建议'].forEach((label,i)=>{node('button',byId('filters'),label).onclick=()=>{filter=i;paint()}});
+for(const [idx,item] of data.items.entries()){
+ const card=node('article',byId('grid')),meta=node('aside',card);
+ const num=String(data.start+idx+1).padStart(3,'0');
+ node('span',meta,'#'+num);node('span',meta,item.date||'拍摄日期未知');
+ const img=node('img',card);img.alt='待复核照片 '+num;img.loading='lazy';img.src='data:image/jpeg;base64,'+item.photo;
+ node('p',card,(item.suggestion?'建议：'+item.suggestion:'未推荐')+' · '+item.reason+(!item.date?' · 补充日期后可确认身份':''));
+ const buttons=node('div',card);buttons.className='decisions';buttons.setAttribute('role','group');buttons.setAttribute('aria-label','照片 '+num);
+ for(const label of [...data.labels,'都不是','未知']){
+  const btn=node('button',buttons,label);btn.disabled=!item.date&&data.labels.includes(label);
+  btn.onclick=()=>{if(choices.get(item.key)===label)choices.delete(item.key);else choices.set(item.key,label);byId('status').textContent='再点已选项可撤销，记得导出。';paint()};
+ }
+}
+byId('save').onclick=()=>{
+ const quote=s=>'"'+s.replaceAll('"','""')+'"';
+ const csv='\ufeffkey,decision\r\n'+data.items.map(it=>it.key+','+quote(choices.get(it.key)||'')).join('\r\n')+'\r\n';
+ const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
+ link.download=`猫咪反馈-${data.page}.csv`;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+ byId('status').textContent='已请求导出本页全部记录，请检查下载。';
+};paint();
+</script></html>

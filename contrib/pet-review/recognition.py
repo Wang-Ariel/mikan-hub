@@ -52,8 +52,6 @@ def view_scores(vectors, y, groups, train, query):
             raise ValueError('每只猫至少需要 6 个独立训练组，建议增加不同日期的清晰照片')
         weights[mask] *= len(train) / (2 * weights[mask].sum())
     svm = SVC(kernel='linear', C=2).fit(vectors[train], y[train], sample_weight=weights)
-    score = svm.decision_function(vectors[query])
-    pred = (score > 0).astype(int)
     # 每组一个向量，取最相近的三个不同拍摄组。只用训练组留一法校准阈值。
     centers, labels = [], []
     for k in (0, 1):
@@ -64,17 +62,31 @@ def view_scores(vectors, y, groups, train, query):
             labels.append(k)
     centers = np.stack(centers)
     labels = np.array(labels)
-    distances = vectors[query] @ centers.T
-    vote = (labels[np.argsort(distances, axis=1)[:, -5:]] == pred[:, None]).sum(axis=1)
-    relative = np.zeros(len(query))
+    thresholds = []
     for k in (0, 1):
         own = centers[labels == k]
         ref = own @ own.T
         np.fill_diagonal(ref, -1)
-        threshold = np.quantile(np.sort(ref, axis=1)[:, -3:].mean(axis=1), .15)
-        selected = pred == k
-        relative[selected] = np.sort(distances[selected][:, labels == k], axis=1)[:, -3:].mean(axis=1) - threshold
-    return pred, np.abs(score), vote, relative
+        thresholds.append(np.quantile(np.sort(ref, axis=1)[:, -3:].mean(axis=1), .15))
+
+    # 候选数量可以远大于训练集。每个视角只拟合一次，分块计算近邻矩阵。
+    pred = np.empty(len(query), dtype=int)
+    margin = np.empty(len(query))
+    vote = np.empty(len(query), dtype=int)
+    relative = np.empty(len(query))
+    for start in range(0, len(query), 256):
+        part = slice(start, start + 256)
+        block = vectors[query[part]]
+        score = svm.decision_function(block)
+        pred[part] = score > 0
+        margin[part] = np.abs(score)
+        distances = block @ centers.T
+        vote[part] = (labels[np.argsort(distances, axis=1)[:, -5:]] == pred[part, None]).sum(axis=1)
+        for k in (0, 1):
+            selected = pred[part] == k
+            nearest = np.sort(distances[selected][:, labels == k], axis=1)[:, -3:]
+            relative[part][selected] = nearest.mean(axis=1) - thresholds[k]
+    return pred, margin, vote, relative
 
 
 def predict(data, train, query):

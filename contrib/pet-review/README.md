@@ -30,13 +30,23 @@ path,date,label,role,prior
 在本目录运行，下列变量代表仓库外的本地路径：
 
 ```bash
-python -B test_review.py -v
+python -B -m unittest discover -s . -p 'test_*.py' -v
 python -B review.py "$MANIFEST" --models "$MODELS" --out "$OUTPUT" --cutoff 2026-01-01
 ```
 
 `--cutoff` 可省略。`summary.json` 给出分拍摄组五折测试、可选的时间外推和新日期留出。`review.json` 每项按顺序给出整图二选一、裁剪严格版、双视角复核，最后一个才是建议；`null` 表示不确定。相册项是折外预测，未知项用全部已知样本拟合。`cat_score` 是检测器分数，不是身份概率。`cache` 以模型文件、预处理版本和图片内容为键；变更预处理需递增 `SCHEMA`。重复运行复用图像向量，重新拟合分类器。特征文件应按私人照片同等级保护。
 
 反馈：把 `feedback-template.csv` 另存为 `feedback.csv`，按 `review.json` 里的 `key` 对应图片，在 `decision` 填入相册名、`都不是` 或 `未知`，也可留空。用 `--feedback "$OUTPUT/feedback.csv"` 重新运行。请保留完整反馈表；每轮从原始清单和该表重新构建标签，留空可撤销之前的决定。`都不是` 只抑制本图，不推断相似图或其他猫的负标签；明确确认的正样本需要拍摄日。不要编辑独立测试集作为训练反馈。
+
+## 目录影子扫描与离线审核页
+
+```bash
+python -B review.py "$MANIFEST" --models "$MODELS" --out "$OUTPUT" --inbox 待选 --cache "$CACHE" --pages
+```
+
+`--inbox` 相对于清单所在目录，递归读取本地 JPEG、PNG、WebP 静态图，不需要为新候选逐个填写清单。请使用单独的子目录，不要放入训练或留出照片。按内容去重，尽量从 EXIF 或 `YYYY-MM-DD` 文件名前缀获取日期。无日期时可以标记未知或都不是；确认身份前应补齐日期。损坏文件及扫描计数见 `summary.json`。用 `--cache` 指向独立的本地缓存，便于把不同轮次的输出分开。处理特征时会读取每张图；每个视角仅拟合一次后分块预测本轮候选。
+
+`--pages` 只把候选照片嵌入离线 HTML，每页不超过 72 张，按 `summary.json` 中的 `pages` 打开本轮文件。页面不含原路径、不联网，仍包含私人缩略图，请勿上传。不会把预测默认当作确认；再次点选同一按钮可撤销。关闭前逐页导出 CSV；筛选不改变导出的范围。下一次传入 `--feedback 第一页.csv 第二页.csv`，请始终提供完整的当前反馈，避免将同一个候选多次提交。如本轮已确认的项不再出现，需保留此前已确认的行并与本轮未重复的记录合并。保持原清单和候选目录不变。任何操作都不写入真实相册。
 
 ## 评估边界
 
