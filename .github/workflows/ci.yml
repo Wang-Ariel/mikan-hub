@@ -1,0 +1,369 @@
+name: Orange Hub CI & Optional Auto-CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  detect-changes:
+    name: Detect Android & Release Eligibility (Zero-Secret Community Default)
+    runs-on: ubuntu-latest
+    outputs:
+      android_changed: ${{ steps.detect.outputs.android_changed }}
+      ui_changed: ${{ steps.detect_ui.outputs.ui_changed }}
+      baseline_status: ${{ steps.detect.outputs.baseline_status }}
+      version_base_ref: ${{ steps.detect.outputs.version_base_ref }}
+      published_version_code: ${{ steps.detect.outputs.published_version_code }}
+      version_code_offset: ${{ steps.detect.outputs.version_code_offset }}
+      version_code_override: ${{ steps.detect.outputs.version_code_override }}
+      android_fingerprint: ${{ steps.detect.outputs.android_fingerprint }}
+      android_tree: ${{ steps.detect.outputs.android_tree }}
+      release_scripts_hash: ${{ steps.detect.outputs.release_scripts_hash }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pinned SSH identity & known_hosts for deploy host (optional Auto-CD baseline lookup)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_AUTO_CD == 'true'
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ secrets.VM_HOST }}
+          DEPLOY_PORT: "22"
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST"
+          test -n "$VM_SSH_KNOWN_HOSTS"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          HOST_ENTRY="$DEPLOY_HOST"
+          if [ "${DEPLOY_PORT:-22}" != "22" ]; then
+            HOST_ENTRY="[${DEPLOY_HOST}]:${DEPLOY_PORT}"
+          fi
+          : > ~/.ssh/known_hosts
+          KEY_COUNT=0
+          while IFS= read -r line; do
+            case "$line" in
+              ""|\#*) continue ;;
+            esac
+            f1="$(printf '%s\n' "$line" | awk '{print $1}')"
+            f2="$(printf '%s\n' "$line" | awk '{print $2}')"
+            f3="$(printf '%s\n' "$line" | awk '{print $3}')"
+            case "$f1" in
+              ssh-*|ecdsa-sha2-*|sk-ssh-*|sk-ecdsa-*)
+                if [ -n "$f2" ]; then
+                  printf '%s %s %s\n' "$HOST_ENTRY" "$f1" "$f2" >> ~/.ssh/known_hosts
+                  KEY_COUNT=$((KEY_COUNT + 1))
+                fi
+                ;;
+              *)
+                if [ -n "$f2" ] && [ -n "$f3" ]; then
+                  printf '%s %s %s\n' "$HOST_ENTRY" "$f2" "$f3" >> ~/.ssh/known_hosts
+                  KEY_COUNT=$((KEY_COUNT + 1))
+                fi
+                ;;
+            esac
+          done <<< "$VM_SSH_KNOWN_HOSTS"
+          test "$KEY_COUNT" -ge 1
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Compute shared Android change decision
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          ENABLE_AUTO_CD: ${{ vars.ENABLE_AUTO_CD }}
+          DEPLOY_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            bash scripts/detect-android-changes.sh --mode pr --base-ref "origin/${BASE_REF}"
+          elif [ "${ENABLE_AUTO_CD:-}" = "true" ]; then
+            SSH_OPTS="-o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=20" \
+              DEPLOY_DIR="${DEPLOY_DIR:-/opt/orange-hub}" \
+              bash scripts/detect-android-changes.sh --mode release --ssh-target "${VM_USER}@${DEPLOY_HOST}"
+          else
+            bash scripts/detect-android-changes.sh --mode git-push --before-ref "${BEFORE_SHA:-}"
+          fi
+
+      - name: Detect UI/E2E changes (Gate 4 path-based tiering)
+        id: detect_ui
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/detect-ui-changes.mjs --mode pr --base-ref "origin/${BASE_REF}"
+          else
+            node scripts/detect-ui-changes.mjs --mode git-push --before-ref "${BEFORE_SHA:-}"
+          fi
+
+  web-and-contract-ci:
+    name: Gates 1-4 (Static, Privacy Guard, Contract, API & Mobile E2E)
+    runs-on: ubuntu-latest
+    needs: [detect-changes]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install family-hub dependencies
+        working-directory: family-hub
+        run: npm ci --omit=dev
+
+      - name: Gate 1 & 2 — Static, Community Privacy Guard, Security & Web<->Android Contract
+        working-directory: tests
+        env:
+          ANDROID_CHANGED: ${{ needs.detect-changes.outputs.android_changed }}
+          ANDROID_BASELINE_STATUS: ${{ needs.detect-changes.outputs.baseline_status }}
+          ANDROID_VERSION_BASE_REF: ${{ needs.detect-changes.outputs.version_base_ref }}
+          ANDROID_PUBLISHED_VERSION_CODE: ${{ needs.detect-changes.outputs.published_version_code }}
+          ANDROID_VERSION_CODE_OFFSET: ${{ needs.detect-changes.outputs.version_code_offset }}
+          ANDROID_VERSION_CODE_OVERRIDE: ${{ needs.detect-changes.outputs.version_code_override }}
+        run: node static-and-contract.mjs
+
+      - name: Gate 3 — Backend API Integration Tests
+        working-directory: tests
+        run: node api-integration.mjs
+
+      - name: Install Playwright Chromium for Gate 4
+        if: needs.detect-changes.outputs.ui_changed != 'false'
+        working-directory: tests
+        run: |
+          npm install
+          npx playwright install --with-deps chromium
+
+      - name: Gate 4 — Mobile (390x844) & Desktop E2E + Layout Tests
+        if: needs.detect-changes.outputs.ui_changed != 'false'
+        working-directory: tests
+        env:
+          E2E_UI_FAST: "0"
+          PHOTOS_GRID_SCREENSHOT: ${{ runner.temp }}/photos-mobile-grid.png
+          PHOTOS_LIGHTBOX_SCREENSHOT: ${{ runner.temp }}/photos-mobile-lightbox.png
+        run: node e2e-layout.mjs --full
+
+      - name: Gate 4 — Skipped (+0s, no UI/E2E files changed)
+        if: needs.detect-changes.outputs.ui_changed == 'false'
+        run: echo "Gate 4 Playwright E2E skipped (+0s): no UI/E2E or HTML-shell changes detected."
+
+      - name: Upload Gate 4 mobile screenshots
+        if: success() && needs.detect-changes.outputs.ui_changed != 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate4-mobile-screenshots
+          path: |
+            ${{ runner.temp }}/photos-mobile-grid.png
+            ${{ runner.temp }}/photos-mobile-lightbox.png
+          if-no-files-found: error
+
+  android-build-ci:
+    name: Gate 5 (Android Kotlin Compile, Unit Tests & Debug APK)
+    runs-on: ubuntu-latest
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.android_changed == 'true'
+    outputs:
+      verified_sha: ${{ steps.record_verified_sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Run Android Security Unit Tests & Compile Debug + AndroidTest APKs
+        working-directory: android
+        run: gradle testDebugUnitTest assembleDebug testReleaseUnitTest assembleDebugAndroidTest compileDebugAndroidTestKotlin --no-daemon
+
+      - name: Enable KVM group permissions for Android Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run Instrumented WebView Bridge Security Tests on Isolated Android Emulator (N1)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: cd android && gradle connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=org.orangehub.app.WebViewBridgeSecurityTest --no-daemon
+
+      - name: Record verified SHA for Gate 5 Android CI
+        id: record_verified_sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  deploy-to-vm:
+    name: Optional Auto-CD Deploy & Gate 6 Live Smoke Test
+    runs-on: ubuntu-latest
+    needs: [detect-changes, web-and-contract-ci, android-build-ci]
+    if: >
+      always() &&
+      vars.ENABLE_AUTO_CD == 'true' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.detect-changes.result == 'success' &&
+      needs.web-and-contract-ci.result == 'success' &&
+      ((needs.detect-changes.outputs.android_changed == 'true' && needs.android-build-ci.result == 'success') ||
+       (needs.detect-changes.outputs.android_changed == 'false' && (needs.android-build-ci.result == 'skipped' || needs.android-build-ci.result == 'success')))
+    concurrency:
+      group: deploy-orange-hub
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pinned SSH identity & known_hosts for deploy host
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ secrets.VM_HOST }}
+          DEPLOY_PORT: "22"
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST"
+          test -n "$VM_SSH_KNOWN_HOSTS"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          HOST_ENTRY="$DEPLOY_HOST"
+          if [ "${DEPLOY_PORT:-22}" != "22" ]; then
+            HOST_ENTRY="[${DEPLOY_HOST}]:${DEPLOY_PORT}"
+          fi
+          : > ~/.ssh/known_hosts
+          KEY_COUNT=0
+          while IFS= read -r line; do
+            case "$line" in
+              ""|\#*) continue ;;
+            esac
+            f1="$(printf '%s\n' "$line" | awk '{print $1}')"
+            f2="$(printf '%s\n' "$line" | awk '{print $2}')"
+            f3="$(printf '%s\n' "$line" | awk '{print $3}')"
+            case "$f1" in
+              ssh-*|ecdsa-sha2-*|sk-ssh-*|sk-ecdsa-*)
+                if [ -n "$f2" ]; then
+                  printf '%s %s %s\n' "$HOST_ENTRY" "$f1" "$f2" >> ~/.ssh/known_hosts
+                  KEY_COUNT=$((KEY_COUNT + 1))
+                fi
+                ;;
+              *)
+                if [ -n "$f2" ] && [ -n "$f3" ]; then
+                  printf '%s %s %s\n' "$HOST_ENTRY" "$f2" "$f3" >> ~/.ssh/known_hosts
+                  KEY_COUNT=$((KEY_COUNT + 1))
+                fi
+                ;;
+            esac
+          done <<< "$VM_SSH_KNOWN_HOSTS"
+          test "$KEY_COUNT" -ge 1
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Locked stale-SHA guard, web/Caddy rollout & optional Android release
+        env:
+          DEPLOY_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+          ANDROID_APP_SHARE_ID: ${{ vars.ANDROID_APP_SHARE_ID }}
+          RELAY_URL: ${{ secrets.RELAY_URL }}
+          GITHUB_SHA: ${{ github.sha }}
+          ANDROID_CI_RESULT: ${{ needs.android-build-ci.result }}
+          ANDROID_CI_VERIFIED_SHA: ${{ needs.android-build-ci.outputs.verified_sha }}
+          PAUSE_ANDROID_RELEASE: ${{ vars.PAUSE_ANDROID_RELEASE }}
+        run: |
+          set -euo pipefail
+          ROLLOUT_ID="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"
+          echo "ROLLOUT_ID=${ROLLOUT_ID}" >> "$GITHUB_ENV"
+          EXTRA_ARGS=()
+          if [ "${PAUSE_ANDROID_RELEASE:-}" = "true" ]; then
+            EXTRA_ARGS+=(--skip-android-release)
+          fi
+          python3 -B scripts/ci-deploy-to-vm.py \
+            --ssh-target "${VM_USER}@${DEPLOY_HOST}" \
+            --ssh-opts "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=20" \
+            --remote-opt-dir "${DEPLOY_DIR:-/opt/orange-hub}" \
+            --android-share-id "${ANDROID_APP_SHARE_ID:-orange-hub-android}" \
+            --github-sha "$GITHUB_SHA" \
+            --rollout-id "$ROLLOUT_ID" \
+            --android-ci-result "$ANDROID_CI_RESULT" \
+            --android-ci-sha "$ANDROID_CI_VERIFIED_SHA" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Gate 6 — Post-Deploy Live Smoke Test & Rollout Promotion (or Automatic Rollback)
+        env:
+          DEPLOY_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+          RELAY_URL: ${{ secrets.RELAY_URL }}
+          PHOTOS_URL: ${{ secrets.PHOTOS_URL }}
+          ENABLE_IMMICH: ${{ vars.ENABLE_IMMICH }}
+          ENABLE_ARTIFACT_HOST: ${{ vars.ENABLE_ARTIFACT_HOST }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS_STR="-o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=20"
+          OPT_DIR="${DEPLOY_DIR:-/opt/orange-hub}"
+          sleep 3
+          # Read deployed feature flags from host .env when runner vars are unset so Gate 6 always enforces deployed state
+          HOST_ENV_JSON="$(ssh $SSH_OPTS_STR "${VM_USER}@${DEPLOY_HOST}" "python3 -B '${OPT_DIR}/scripts/deploy_helpers.py' parse-env '${OPT_DIR}/.env'")"
+          EFF_IMMICH="${ENABLE_IMMICH:-$(printf '%s' "$HOST_ENV_JSON" | python3 -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("ENABLE_IMMICH","false"))')}"
+          EFF_ARTIFACT="${ENABLE_ARTIFACT_HOST:-$(printf '%s' "$HOST_ENV_JSON" | python3 -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("ENABLE_ARTIFACT_HOST","false"))')}"
+          EFF_RELAY="${RELAY_URL:-$(printf '%s' "$HOST_ENV_JSON" | python3 -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("APP_URL",""))')}"
+          EFF_PHOTOS="${PHOTOS_URL:-$(printf '%s' "$HOST_ENV_JSON" | python3 -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("PHOTOS_PUBLIC_URL",""))')}"
+
+          GATE6_RC=0
+          (
+            set -euo pipefail
+            RELAY_URL="$EFF_RELAY" \
+            PHOTOS_URL="$EFF_PHOTOS" \
+            ENABLE_IMMICH="$EFF_IMMICH" \
+            ENABLE_ARTIFACT_HOST="$EFF_ARTIFACT" \
+              bash scripts/smoke-test.sh
+            # Run optional host-local private smoke hook if present on the deploy host
+            ssh $SSH_OPTS_STR "${VM_USER}@${DEPLOY_HOST}" \
+              "if [ -x '${OPT_DIR}/scripts/smoke-test-private.sh' ]; then bash '${OPT_DIR}/scripts/smoke-test-private.sh'; fi"
+          ) || GATE6_RC=$?
+
+          if [ "$GATE6_RC" -ne 0 ]; then
+            echo "Gate 6 failed — rolling back rollout=${ROLLOUT_ID} under host deploy lock..." >&2
+            python3 -B scripts/ci-deploy-to-vm.py \
+              --rollback-rollout \
+              --ssh-target "${VM_USER}@${DEPLOY_HOST}" \
+              --ssh-opts "$SSH_OPTS_STR" \
+              --remote-opt-dir "$OPT_DIR" \
+              --rollout-id "$ROLLOUT_ID"
+            exit "$GATE6_RC"
+          fi
+
+          python3 -B scripts/ci-deploy-to-vm.py \
+            --mark-verified \
+            --ssh-target "${VM_USER}@${DEPLOY_HOST}" \
+            --ssh-opts "$SSH_OPTS_STR" \
+            --remote-opt-dir "$OPT_DIR" \
+            --github-sha "$GITHUB_SHA" \
+            --rollout-id "$ROLLOUT_ID"

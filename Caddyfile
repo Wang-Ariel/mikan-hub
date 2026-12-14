@@ -1,0 +1,114 @@
+# Orange Hub — Public Caddyfile (Three-layer extensible routing)
+# Layer 1: Core site block below (parameterized via {$ACME_EMAIL} and {$APP_DOMAIN})
+# Layer 2: Optional in-site route extensions imported from /etc/caddy/site-addons/*.caddy
+# Layer 3: Optional extra virtual hosts imported from /etc/caddy/conf.d/*.caddy
+
+{
+    email {$ACME_EMAIL}
+}
+
+{$APP_DOMAIN} {
+    encode gzip zstd
+
+    @pingvin_edit {
+        path /share/*/edit
+    }
+    handle @pingvin_edit {
+        reverse_proxy pingvin-share:3000 {
+            transport http {
+                read_timeout 30m
+                write_timeout 30m
+            }
+        }
+    }
+
+    @family_hub_sse {
+        path /api/family/notifications/stream
+    }
+    handle @family_hub_sse {
+        reverse_proxy family-hub:3100 {
+            flush_interval -1
+            transport http {
+                read_timeout 24h
+                write_timeout 24h
+            }
+        }
+    }
+
+    @family_hub {
+        path / /family /family/* /store /store/* /s/* /share/* /manifest.webmanifest /family-sw.js /api/family /api/family/* /assets/family/*
+    }
+    handle @family_hub {
+        reverse_proxy family-hub:3100 {
+            transport http {
+                read_timeout 30m
+                write_timeout 30m
+            }
+        }
+    }
+
+    @pingvin_auth_api {
+        path_regexp (?i)^/+api/+auth(/|$)
+    }
+    handle @pingvin_auth_api {
+        reverse_proxy pingvin-share:3000 {
+            header_down Cache-Control "no-store"
+            header_down Pragma "no-cache"
+            header_down Vary "Cookie"
+            transport http {
+                read_timeout 30m
+                write_timeout 30m
+            }
+        }
+    }
+
+    @guarded_share_api {
+        path_regexp (?i)^/+api/+shares(/|$)
+    }
+    handle @guarded_share_api {
+        forward_auth family-hub:3100 {
+            uri /_auth/api
+            copy_headers X-Family-User X-Family-Visibility
+        }
+        reverse_proxy pingvin-share:3000 {
+            header_down Cache-Control "private, no-store"
+            header_down Vary "Cookie"
+            transport http {
+                read_timeout 30m
+                write_timeout 30m
+            }
+        }
+    }
+
+    # Optional in-site route extensions (e.g. copy caddy/templates/artifact-host.caddy.template
+    # into ./caddy-site-addons/artifact-host.caddy when ENABLE_ARTIFACT_HOST=true).
+    import /etc/caddy/site-addons/*.caddy
+
+    # Fail-closed guard: when artifact-host addon is not enabled, never fall through to pingvin-share:3000.
+    @artifact_disabled_pages {
+        path_regexp (?i)^/+a(/|$)
+    }
+    handle @artifact_disabled_pages {
+        respond "Hosted artifacts module is disabled" 404
+    }
+
+    @artifact_disabled_api {
+        path /api/artifact-host /api/artifact-host/*
+    }
+    handle @artifact_disabled_api {
+        respond "Hosted artifacts module is disabled" 404
+    }
+
+    handle {
+        reverse_proxy pingvin-share:3000 {
+            transport http {
+                read_timeout 30m
+                write_timeout 30m
+            }
+        }
+    }
+}
+
+# Optional extra virtual hosts (e.g. copy caddy/templates/immich.caddy.template
+# into ./caddy-conf.d/immich.caddy when ENABLE_IMMICH=true, or add host-local fragments).
+import /etc/caddy/conf.d/*.caddy

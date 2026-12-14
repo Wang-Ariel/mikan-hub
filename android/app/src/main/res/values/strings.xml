@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- app_name is generated via resValue("string", "app_name", appName) in app/build.gradle.kts -->
+</resources>

@@ -1,0 +1,32 @@
+{
+  "name": "Orange Hub · 家庭广场",
+  "short_name": "Orange Hub",
+  "description": "私密分层文件共享与家庭数字中心",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#faf8f4",
+  "theme_color": "#faf8f4",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/assets/family/icons/icon-192.png?v=__ASSET_VER__",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/family/icons/icon-512.png?v=__ASSET_VER__",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/family/icons/icon-maskable-512.png?v=__ASSET_VER__",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

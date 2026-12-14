@@ -1,0 +1,17 @@
+# Optional Hosted Web Artifacts (/a/* and /api/artifact-host/*) site-addon template.
+# Copy to ./caddy-site-addons/artifact-host.caddy when ENABLE_ARTIFACT_HOST=true.
+@artifact_pages {
+    path_regexp (?i)^/+a(/|$)
+}
+handle @artifact_pages {
+    reverse_proxy {$ARTIFACT_HOST_UPSTREAM:artifact-host:4100} {
+        header_down X-Content-Type-Options "nosniff"
+    }
+}
+
+@artifact_host_api {
+    path /api/artifact-host /api/artifact-host/*
+}
+handle @artifact_host_api {
+    reverse_proxy {$ARTIFACT_HOST_UPSTREAM:artifact-host:4100}
+}

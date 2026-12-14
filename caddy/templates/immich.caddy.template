@@ -1,0 +1,11 @@
+# Optional Immich Cloud Photos virtual host template.
+# Copy to ./caddy-conf.d/immich.caddy when ENABLE_IMMICH=true and PHOTOS_DOMAIN is set in .env.
+{$PHOTOS_DOMAIN} {
+    encode gzip zstd
+    reverse_proxy immich-server:2283 {
+        transport http {
+            read_timeout 30m
+            write_timeout 30m
+        }
+    }
+}

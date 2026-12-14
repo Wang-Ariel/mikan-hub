@@ -1,0 +1,16 @@
+{
+  "name": "home-hub-ci-tests",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:static": "node static-and-contract.mjs",
+    "test:api": "node api-integration.mjs",
+    "test:e2e": "node e2e-layout.mjs",
+    "test": "node static-and-contract.mjs && node api-integration.mjs && node e2e-layout.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.50.0"
+  }
+}

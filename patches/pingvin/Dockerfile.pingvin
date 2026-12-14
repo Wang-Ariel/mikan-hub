@@ -1,0 +1,23 @@
+# Derived Pingvin Share image with Orange Hub build-time patches (no committed upstream compiled files).
+# Pinned to verified Pingvin Share 1.13.0 digest.
+ARG PINGVIN_IMAGE=stonith404/pingvin-share@sha256:6bf2bcd3043ee68cb61264f0857511ccf7f212fdb984382b7f2d491635184ad6
+FROM ${PINGVIN_IMAGE}
+
+ARG APP_NAME="Orange Hub"
+ENV APP_NAME=${APP_NAME}
+
+COPY apply.py /tmp/pingvin-patch/apply.py
+COPY avatars.js /tmp/pingvin-patch/avatars.js
+COPY brand.js /tmp/pingvin-patch/brand.js
+COPY uploadAttempt.js /tmp/pingvin-patch/uploadAttempt.js
+
+RUN set -eu; \
+    apk add --no-cache --virtual .orangehub-patch-deps python3; \
+    python3 /tmp/pingvin-patch/apply.py \
+      --input-dir / \
+      --output-dir / \
+      --app-name "${APP_NAME}" \
+      --verify-hashes \
+      --copy-extras; \
+    apk del .orangehub-patch-deps; \
+    rm -rf /tmp/pingvin-patch

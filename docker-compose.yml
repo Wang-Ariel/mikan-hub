@@ -1,0 +1,89 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: home-caddy
+    restart: unless-stopped
+    # Inject ONLY the minimal variables required for TLS and routing.
+    # Never mount or inject the full .env file into the Caddy container.
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?APP_DOMAIN is required}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required}
+      PHOTOS_DOMAIN: ${PHOTOS_DOMAIN:-}
+      ARTIFACT_HOST_UPSTREAM: ${ARTIFACT_HOST_UPSTREAM:-artifact-host:4100}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy-conf.d:/etc/caddy/conf.d:ro
+      - ./caddy-site-addons:/etc/caddy/site-addons:ro
+      - ./data/caddy/data:/data
+      - ./data/caddy/config:/config
+    depends_on:
+      - pingvin-share
+      - family-hub
+    networks:
+      - home-hub-net
+
+  pingvin-share:
+    build:
+      context: ./patches/pingvin
+      dockerfile: Dockerfile.pingvin
+      args:
+        PINGVIN_IMAGE: ${PINGVIN_IMAGE:-stonith404/pingvin-share@sha256:6bf2bcd3043ee68cb61264f0857511ccf7f212fdb984382b7f2d491635184ad6}
+        APP_NAME: ${APP_NAME:-Orange Hub}
+    container_name: home-pingvin-share
+    restart: unless-stopped
+    environment:
+      - TRUST_PROXY=true
+    volumes:
+      - ./data/pingvin/data:/opt/app/backend/data
+      - ./data/pingvin/images:/opt/app/frontend/public/img
+    networks:
+      - home-hub-net
+
+  family-hub:
+    build: ./family-hub
+    container_name: home-family-hub
+    restart: unless-stopped
+    environment:
+      - PORT=${PORT:-3100}
+      - PINGVIN_DB_PATH=/data/pingvin/pingvin-share.db
+      - PINGVIN_UPLOADS_DIR=/data/pingvin/uploads/shares
+      - PINGVIN_INTERNAL_URL=http://pingvin-share:3000
+      - HUB_DB_PATH=/data/hub/family-hub.db
+      - ARTIFACTS_DIR=/data/artifacts
+      - APP_URL=${APP_URL:?APP_URL is required}
+      - APP_NAME=${APP_NAME:-Orange Hub}
+      - APP_DESCRIPTION=${APP_DESCRIPTION:-Private file sharing, hosted pages, and cloud photo hub}
+      - DEFAULT_LOCALE=${DEFAULT_LOCALE:-zh-CN}
+      - ACME_EMAIL=${ACME_EMAIL:-}
+      - VAPID_SUBJECT=${VAPID_SUBJECT:-}
+      - SEED_PINNED_SHARE_ID=${SEED_PINNED_SHARE_ID:-}
+      - ENABLE_IMMICH=${ENABLE_IMMICH:-false}
+      - PHOTOS_PUBLIC_URL=${PHOTOS_PUBLIC_URL:-}
+      - IMMICH_INTERNAL_URL=${IMMICH_INTERNAL_URL:-http://immich-server:2283}
+      - IMMICH_KEY_USER_BINDINGS=${IMMICH_KEY_USER_BINDINGS:-}
+      - IMMICH_KEY_USER_BINDINGS_FILE=${IMMICH_KEY_USER_BINDINGS_FILE:-/data/hub/immich-key-user-bindings.json}
+      - PHOTOS_MAX_TIMELINE_ITEMS=${PHOTOS_MAX_TIMELINE_ITEMS:-500}
+      - PHOTO_REC_CACHE_TTL_MS=${PHOTO_REC_CACHE_TTL_MS:-300000}
+      - PHOTO_REC_AUTO_ADD_SWEEP_MS=${PHOTO_REC_AUTO_ADD_SWEEP_MS:-600000}
+      - ENABLE_ARTIFACT_HOST=${ENABLE_ARTIFACT_HOST:-false}
+      - ANDROID_APP_SHARE_ID=${ANDROID_APP_SHARE_ID:-orange-hub-android}
+      - MOBILE_URL_SCHEME=${MOBILE_URL_SCHEME:-orangehub}
+    volumes:
+      - ./data/pingvin/data:/data/pingvin:ro
+      - ./data/family-hub:/data/hub
+      - ./data/artifact-host:/data/artifacts
+    depends_on:
+      - pingvin-share
+    networks:
+      - home-hub-net
+
+# Explicit cross-stack network contract shared with immich/docker-compose.yml.
+# Do not rename unilaterally on live deployments.
+networks:
+  home-hub-net:
+    name: home-hub-net
+    driver: bridge
