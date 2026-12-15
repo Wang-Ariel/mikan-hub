@@ -10951,8 +10951,9 @@ async function runAutoAddRulesSweep() {
   }
 }
 
+let autoAddTimer = null;
 if (IMMICH_ENABLED && process.env.NODE_ENV !== "test" && process.env.DISABLE_BG_SWEEPER !== "1") {
-  const autoAddTimer = setInterval(runAutoAddRulesSweep, PHOTO_REC_AUTO_ADD_SWEEP_MS);
+  autoAddTimer = setInterval(runAutoAddRulesSweep, PHOTO_REC_AUTO_ADD_SWEEP_MS);
   if (typeof autoAddTimer.unref === "function") autoAddTimer.unref();
 }
 
@@ -13701,7 +13702,7 @@ app.get("/api/family/notifications/stream", (req, res) => {
   if (!sseClients.has(dev.device_id)) {
     sseClients.set(dev.device_id, new Set());
   }
-  const clientEntry = { res, registrationId: dev.registration_id, generation: Number(dev.generation || 1) };
+  const clientEntry = { res, registrationId: dev.registration_id, generation: Number(dev.generation || 1), pingTimer: null };
   sseClients.get(dev.device_id).add(clientEntry);
 
   const pingTimer = setInterval(() => {
@@ -13711,6 +13712,7 @@ app.get("/api/family/notifications/stream", (req, res) => {
       clearInterval(pingTimer);
     }
   }, 25000);
+  clientEntry.pingTimer = pingTimer;
 
   req.on("close", () => {
     clearInterval(pingTimer);
@@ -13852,7 +13854,88 @@ if (process.argv.includes("--check-immich-bindings")) {
     runExplicitImmichKeyMigrations();
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`${CANONICAL_APP_NAME} listening on :${PORT} (immich=${IMMICH_ENABLED}, artifacts=${ARTIFACT_HOST_ENABLED})`);
   });
+
+  let shuttingDown = false;
+  let hubDbClosed = false;
+  function closeHubDbSafely() {
+    if (hubDbClosed) return;
+    hubDbClosed = true;
+    if (hubDb) {
+      try {
+        hubDb.close();
+      } catch (err) {
+        console.error("[shutdown] Failed to close SQLite:", err && err.message ? err.message : err);
+      }
+      hubDb = null;
+    }
+  }
+
+  function gracefulShutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const rawTimeout = Number(process.env.GRACEFUL_SHUTDOWN_TIMEOUT_MS);
+    const timeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout >= 200 && rawTimeout <= 30000 ? rawTimeout : 3500;
+    console.log(`[shutdown] Received ${signal}, closing HTTP server (timeout=${timeoutMs}ms)...`);
+
+    if (autoAddTimer) {
+      clearInterval(autoAddTimer);
+      autoAddTimer = null;
+    }
+    for (const set of sseClients.values()) {
+      for (const entry of set) {
+        if (entry.pingTimer) {
+          clearInterval(entry.pingTimer);
+          entry.pingTimer = null;
+        }
+        try {
+          entry.res.end();
+        } catch {}
+      }
+    }
+    sseClients.clear();
+
+    let finished = false;
+    const finalize = (code) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(forceTimer);
+      closeHubDbSafely();
+      process.exit(code);
+    };
+
+    const forceTimer = setTimeout(() => {
+      console.warn(`[shutdown] Drain timeout (${timeoutMs}ms) reached, forcing remaining connections closed`);
+      try {
+        if (typeof server.closeAllConnections === "function") {
+          server.closeAllConnections();
+        }
+      } catch {}
+      finalize(0);
+    }, timeoutMs);
+
+    try {
+      server.close((err) => {
+        if (err) {
+          console.error("[shutdown] HTTP server close error:", err && err.message ? err.message : err);
+          finalize(1);
+          return;
+        }
+        console.log("[shutdown] HTTP server drained cleanly");
+        finalize(0);
+      });
+      if (typeof server.closeIdleConnections === "function") {
+        server.closeIdleConnections();
+      }
+    } catch (err) {
+      console.error("[shutdown] Unexpected error while closing server:", err && err.message ? err.message : err);
+      finalize(1);
+    }
+  }
+
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 }

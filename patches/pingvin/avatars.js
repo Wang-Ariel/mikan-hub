@@ -154,7 +154,15 @@ function serveAvatar(req, res, userId) {
         res.set("Cache-Control", "private, no-cache");
         return res.status(404).end();
     }
-    res.set("Cache-Control", "private, no-cache");
+    const requestedVersion = typeof req.query?.v === "string" ? req.query.v.trim() : "";
+    const versionMatches = Boolean(requestedVersion && requestedVersion === meta.etag);
+    res.set(
+        "Cache-Control",
+        versionMatches
+            ? "private, max-age=86400, stale-while-revalidate=604800"
+            : "private, no-cache"
+    );
+    res.set("Vary", "Cookie");
     res.set("ETag", `"${meta.etag}"`);
     if (req.headers["if-none-match"] === `"${meta.etag}"`)
         return res.status(304).end();

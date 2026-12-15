@@ -27,10 +27,11 @@ function step(name, fn) {
 
 console.log("=== Gate 1 & 2: Static Checks, Security & Web<->Native Channel Contract ===");
 
-step("JS syntax check (server.js, public/app.js & public/family-sw.js)", () => {
+step("JS syntax check (server.js, public/app.js, public/family-sw.js & patches/pingvin/avatars.js)", () => {
   execFileSync(process.execPath, ["--check", path.join(ROOT, "family-hub/server.js")], { stdio: "pipe" });
   execFileSync(process.execPath, ["--check", path.join(ROOT, "family-hub/public/app.js")], { stdio: "pipe" });
   execFileSync(process.execPath, ["--check", path.join(ROOT, "family-hub/public/family-sw.js")], { stdio: "pipe" });
+  execFileSync(process.execPath, ["--check", path.join(ROOT, "patches/pingvin/avatars.js")], { stdio: "pipe" });
 });
 
 step("UI static semantic guard (undefined symbols + bidirectional data-action closed loop, <5s)", () => {
@@ -1152,6 +1153,32 @@ step("Cache Phase 1 R4 contracts: SW strict EOF/pre-put fence & >10MiB zero-leak
   assert.ok(
     !appJs.includes("assetIds: confirmedDeletedIds.length > 0 ? confirmedDeletedIds : uniqueIds"),
     "R3-UNCONFIRMED-BULK-DELETE: bulkDeletePhotos MUST NOT broadcast uniqueIds when confirmedDeletedIds is empty"
+  );
+
+  // 5. Avatar cache headers, SW avatar cache + auth clear, zero-broken-avatar fallback, photo cursor recovery, SIGTERM shutdown
+  const avatarsPatchJs = read("patches/pingvin/avatars.js");
+  const serverJs = read("family-hub/server.js");
+  assert.ok(
+    avatarsPatchJs.includes("private, max-age=86400, stale-while-revalidate=604800"),
+    "patches/pingvin/avatars.js must set strong private cache header when ?v=<etag> matches"
+  );
+  assert.ok(
+    swJs.includes("AVATAR_CACHE_PREFIX") && swJs.includes("handleAvatarFetch") && swJs.includes("purgeAvatarBucketsExcept"),
+    "family-sw.js must implement auth-isolated avatar cache with purge on auth clear / account switch"
+  );
+  assert.ok(
+    appJs.includes("handleAvatarImageError") && appJs.includes("retryDegradedAvatars") && appJs.includes("shouldRestoreTopbarAvatar"),
+    "app.js must degrade broken avatar images via capture error listener and allow persistent topbar recovery"
+  );
+  assert.ok(
+    appJs.includes("recoverFromStalePhotoCursor") && appJs.includes('cursorCtx.failureReason === "bucket_drift"'),
+    "app.js must auto-recover from 409 immich_cursor_bucket_missing and trustedTail bucket_drift"
+  );
+  assert.ok(
+    serverJs.includes("function gracefulShutdown(") &&
+      serverJs.includes('process.on("SIGTERM"') &&
+      serverJs.includes('process.on("SIGINT"'),
+    "family-hub/server.js must register graceful SIGTERM and SIGINT shutdown handlers"
   );
   assert.ok(appJs.includes("refetchOnly: true"), "R3-UNCONFIRMED-BULK-DELETE: unconfirmed bulk delete must broadcast refetchOnly: true");
 
