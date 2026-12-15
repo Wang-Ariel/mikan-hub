@@ -37,6 +37,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
+const albumReview = require("./album-review");
 
 const PORT = parseInt(process.env.PORT || "3100", 10);
 const PDFJS_LEGACY_DIR = path.dirname(require.resolve("pdfjs-dist/legacy/build/pdf.min.mjs"));
@@ -509,6 +510,7 @@ function initHubDb() {
     );
   `);
 
+  albumReview.init(hubDb);
   const notifDevCols = hubDb.prepare("PRAGMA table_info(notification_devices)").all().map((c) => c.name);
   if (!notifDevCols.includes("generation")) {
     hubDb.exec("ALTER TABLE notification_devices ADD COLUMN generation INTEGER NOT NULL DEFAULT 1;");
@@ -8796,11 +8798,13 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
   let hasAnyAutoAddActive = false;
   let hasVisualAutoAddActive = false;
   const activeModes = new Map();
+  const managedAlbums = new Set(albumReview.pairs(hubDb, expectedOwner).flatMap(p => p.albums));
   for (let i = 0; i < ownedAlbums.length; i++) {
     const alb = ownedAlbums[i];
     const albId = String(alb.id);
     const rule = rulesMap.get(albId) || { matchMode: "auto", keywords: "", autoAdd: false, maxVisualItems: 48, updatedAt: null };
     rulesOut[albId] = rule;
+    if (managedAlbums.has(albId)) continue;
     if (i < PHOTO_REC_MAX_ACTIVE_ALBUMS && rule.matchMode !== "off" && Number(alb.assetCount || 0) > 0) {
       let spanDays = Infinity;
       if (alb.startDate && alb.endDate) {
@@ -9152,7 +9156,7 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
       const canContinueAutoAdd = () => {
         if (getPhotoRecCacheVersion(userId) !== startVersion) return false;
         const latestRule = getAlbumSmartRule(userId, albId);
-        if (!latestRule || !latestRule.autoAdd || latestRule.matchMode === "off") return false;
+        if (!latestRule || !latestRule.autoAdd || latestRule.matchMode === "off" || albumReview.managed(hubDb, expectedOwner, albId)) return false;
         if (
           latestRule.matchMode !== rule.matchMode ||
           latestRule.keywords !== rule.keywords ||
@@ -9582,11 +9586,27 @@ app.get("/api/family/photos/recommendations", asyncHandler(async (req, res) => {
         message: "相册索引不完整，暂无法生成整理建议，请稍后重试",
       });
     }
-    return res.json(Object.assign({ ready: true }, data));
+    const managedAlbums = albumReview.pairs(hubDb, row.immich_user_id).flatMap(p => p.albums);
+    return res.json({ ready: true, ...data, managedAlbums,
+      addToExisting: data.addToExisting.filter(x => !managedAlbums.includes(x.albumId)) });
   } catch (err) {
     return res.status(502).json({ statusCode: 502, error: "immich_rec_failed", message: `生成整理建议失败：${err.message}` });
   }
 }));
+
+albumReview.install(app, {
+  auth: getAuthUser, binding: getUserImmichKeyRow, snapshot: captureImmichBindingSnapshot,
+  verify: verifyImmichBindingSnapshot, db: () => hubDb, uuid: UUID_RE,
+  get: (route, key) => fetchImmichJson(IMMICH_INTERNAL_URL + route, key, null, 15000),
+  request: (route, key, opts) => fetchImmichNoRedirect(IMMICH_INTERNAL_URL + route, key, opts),
+  albumIds: fetchAlbumAssetIdSet, ownerOf: extractStrictAlbumOwnerId, add: addAssetsToImmichAlbumBatched,
+  cacheDir: path.join(path.dirname(HUB_DB_PATH), 'pet-features'),
+  invalidate: (uid, owner) => {
+    invalidateUserPhotosReadCache(uid, { allUsersAlbums: true });
+    const aliases = hubDb.prepare('SELECT pingvin_user_id FROM immich_backup_keys WHERE immich_user_id=?').all(owner);
+    for (const a of aliases) if (a.pingvin_user_id && a.pingvin_user_id !== uid) invalidatePhotoRecCache(a.pingvin_user_id);
+  },
+});
 
 app.get("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req, res) => {
   res.set("Cache-Control", "private, no-store");
@@ -9594,7 +9614,9 @@ app.get("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req
   if (!user) return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
   const albumId = String(req.params.albumId || "").trim();
   if (!UUID_RE.test(albumId)) return res.status(400).json({ statusCode: 400, error: "invalid_album_id", message: "无效的相册 ID" });
-  return res.json({ albumId, rule: getAlbumSmartRule(user.id, albumId) });
+  const owner = getUserImmichKeyRow(user)?.immich_user_id;
+  return res.json({ albumId, rule: getAlbumSmartRule(user.id, albumId),
+    managed: !!owner && albumReview.managed(hubDb, owner, albumId) });
 }));
 
 app.put("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req, res) => {
@@ -9603,6 +9625,10 @@ app.put("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req
   if (!user) return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
   const albumId = String(req.params.albumId || "").trim();
   if (!UUID_RE.test(albumId)) return res.status(400).json({ statusCode: 400, error: "invalid_album_id", message: "无效的相册 ID" });
+  const reviewOwner = getUserImmichKeyRow(user)?.immich_user_id;
+  if (reviewOwner && albumReview.managed(hubDb, reviewOwner, albumId)) {
+    return res.status(409).json({ message: "此相册使用身份整理，请到探索页管理。" });
+  }
   const matchMode = String((req.body && req.body.matchMode) || "auto").trim();
   if (!["auto", "date_range", "visual", "off"].includes(matchMode)) {
     return res.status(400).json({ statusCode: 400, error: "invalid_match_mode", message: "无效的匹配模式" });
