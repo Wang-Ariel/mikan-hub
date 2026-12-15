@@ -2005,6 +2005,79 @@ try {
     assert.ok((await page.textContent(".photo-album-detail-title")).includes("三亚旅行"), "Reload inside album detail must preserve exact album page!");
     await page.click('[data-action="photo-open-smart-rule"]');
     await page.waitForSelector("#photo-sr-mode");
+    await page.waitForSelector("#photo-sr-autoadd");
+    assert.equal(
+      await page.isChecked("#photo-sr-autoadd"),
+      true,
+      "Unconfigured album Smart Rule modal must default '后台自动加入匹配的新照片' switch to ON"
+    );
+    await maybeSaveGuardScreenshot(page, "smart-rule-modal-390.png");
+    await assertCleanMobileLayout(page, "Mobile Smart Rule Modal (Default ON)");
+    // Explicitly disable autoAdd, save, reload, and verify OFF state is preserved (never overwritten back to ON)
+    await page.locator("label.toggle-row:has(#photo-sr-autoadd)").click();
+    assert.equal(await page.isChecked("#photo-sr-autoadd"), false, "Toggling smart rule switch must uncheck #photo-sr-autoadd");
+    await page.click('[data-action="photo-save-smart-rule"]');
+    await page.waitForSelector("#photo-sr-autoadd", { state: "detached" });
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForSelector('[data-action="photo-open-smart-rule"]');
+    await page.click('[data-action="photo-open-smart-rule"]');
+    await page.waitForSelector("#photo-sr-autoadd");
+    assert.equal(
+      await page.isChecked("#photo-sr-autoadd"),
+      false,
+      "Explicitly disabled autoAdd=false must stay OFF after save + reload"
+    );
+    await page.click('[data-action="close-photo-smart-rule"]');
+    // Negative regression: if GET smart-rule fails (HTTP 500), modal MUST show error + retry and MUST NOT expose save form with default autoAdd=true!
+    let failSmartRuleGetOnce = true;
+    const smartRuleFailHandler = async (route) => {
+      if (route.request().method() === "GET" && failSmartRuleGetOnce) {
+        failSmartRuleGetOnce = false;
+        await route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({ message: "模拟规则读取失败" }),
+        });
+        return;
+      }
+      await route.continue();
+    };
+    await page.route("**/api/family/photos/albums/*/smart-rule", smartRuleFailHandler);
+    const errCountBeforeSmartRule500 = errors.length;
+    try {
+      await page.click('[data-action="photo-open-smart-rule"]');
+      await page.waitForSelector('.modal-card [data-action="photo-open-smart-rule"]');
+      assert.equal(await page.locator("#photo-sr-autoadd").count(), 0, "GET smart-rule failure must NOT render default-ON switch form");
+      assert.equal(await page.locator('[data-action="photo-save-smart-rule"]').count(), 0, "GET smart-rule failure must NOT allow saving over persisted rule");
+      assert.ok((await page.textContent(".modal-card")).includes("模拟规则读取失败"), "GET smart-rule failure must display explicit error state");
+      await page.click('.modal-card [data-action="photo-open-smart-rule"]');
+      await page.waitForSelector("#photo-sr-autoadd");
+      assert.equal(
+        await page.isChecked("#photo-sr-autoadd"),
+        false,
+        "Retrying GET smart-rule after failure must restore persisted autoAdd=false without overwriting"
+      );
+    } finally {
+      await page.unroute("**/api/family/photos/albums/*/smart-rule", smartRuleFailHandler);
+      const addedDuring500 = errors.slice(errCountBeforeSmartRule500);
+      const unexpected500Errors = addedDuring500.filter((e) => !e.includes("status of 500"));
+      assert.deepEqual(unexpected500Errors, [], `Unexpected errors during GET smart-rule 500 test: ${unexpected500Errors.join("; ")}`);
+      errors.splice(errCountBeforeSmartRule500);
+    }
+    // Re-enable autoAdd, save, reload, and verify ON state is persisted
+    await page.locator("label.toggle-row:has(#photo-sr-autoadd)").click();
+    assert.equal(await page.isChecked("#photo-sr-autoadd"), true);
+    await page.click('[data-action="photo-save-smart-rule"]');
+    await page.waitForSelector("#photo-sr-autoadd", { state: "detached" });
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForSelector('[data-action="photo-open-smart-rule"]');
+    await page.click('[data-action="photo-open-smart-rule"]');
+    await page.waitForSelector("#photo-sr-autoadd");
+    assert.equal(
+      await page.isChecked("#photo-sr-autoadd"),
+      true,
+      "Re-enabled autoAdd=true must stay ON after save + reload"
+    );
     await page.click('[data-action="close-photo-smart-rule"]');
     await page.click('[data-action="photo-album-back"]');
 

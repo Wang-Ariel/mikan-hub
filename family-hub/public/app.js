@@ -11923,22 +11923,36 @@
       albumName: albumName || "相册",
       matchMode: "auto",
       keywords: "",
-      autoAdd: false,
+      autoAdd: true,
       loading: true,
+      loadFailed: false,
+      error: "",
       busy: false,
     };
     render();
     try {
       const res = await apiFetch(`/api/family/photos/albums/${encodeURIComponent(albumId)}/smart-rule`);
-      const data = await res.json().catch(() => ({}));
+      const data = await res.json().catch(() => null);
       if (photoBindingEpoch !== bindEpoch) return;
-      if (res.ok && data.rule && state.photoSmartRuleModal && state.photoSmartRuleModal.albumId === albumId) {
-        state.photoSmartRuleModal.managed = Boolean(data.managed);
-        state.photoSmartRuleModal.matchMode = data.rule.matchMode || "auto";
-        state.photoSmartRuleModal.keywords = data.rule.keywords || "";
-        state.photoSmartRuleModal.autoAdd = Boolean(data.rule.autoAdd);
+      if (state.photoSmartRuleModal && state.photoSmartRuleModal.albumId === albumId) {
+        if (res.ok && data && data.rule && typeof data.rule === "object") {
+          state.photoSmartRuleModal.managed = Boolean(data.managed);
+          state.photoSmartRuleModal.matchMode = data.rule.matchMode || "auto";
+          state.photoSmartRuleModal.keywords = data.rule.keywords || "";
+          state.photoSmartRuleModal.autoAdd = data.rule.autoAdd !== undefined ? Boolean(data.rule.autoAdd) : true;
+          state.photoSmartRuleModal.loadFailed = false;
+          state.photoSmartRuleModal.error = "";
+        } else {
+          state.photoSmartRuleModal.loadFailed = true;
+          state.photoSmartRuleModal.error = (data && data.message) || "读取智能规则失败，请稍后重试";
+        }
       }
     } catch (_e) {
+      if (photoBindingEpoch !== bindEpoch) return;
+      if (state.photoSmartRuleModal && state.photoSmartRuleModal.albumId === albumId) {
+        state.photoSmartRuleModal.loadFailed = true;
+        state.photoSmartRuleModal.error = "网络异常，未能读取当前智能规则";
+      }
     } finally {
       if (photoBindingEpoch === bindEpoch && state.photoSmartRuleModal && state.photoSmartRuleModal.albumId === albumId) {
         state.photoSmartRuleModal.loading = false;
@@ -11949,7 +11963,7 @@
 
   async function saveAlbumSmartRule() {
     const m = state.photoSmartRuleModal;
-    if (!m || m.busy) return;
+    if (!m || m.busy || m.loading || m.loadFailed || m.managed) return;
     const bindEpoch = photoBindingEpoch;
     const modeEl = document.getElementById("photo-sr-mode");
     const kwEl = document.getElementById("photo-sr-keywords");
@@ -11981,7 +11995,8 @@
       if (state.photoSmartRuleModal === m) {
         state.photoSmartRuleModal = null;
       }
-      showToast(m.autoAdd ? `已为「${m.albumName}」开启自动归类入册` : "智能归类规则已保存");
+      const effectiveAutoAdd = data.rule ? Boolean(data.rule.autoAdd) : (m.autoAdd && m.matchMode !== "off");
+      showToast(effectiveAutoAdd ? `已为「${m.albumName}」开启自动归类入册` : "智能归类规则已保存");
       loadPhotoRecommendations(true);
       render();
     } catch (_e) {
@@ -17083,6 +17098,11 @@
             ${
               m.loading
                 ? `<div class="photo-state-box" style="padding:18px"><div class="spinner"></div></div>`
+                : m.loadFailed
+                ? `<div class="photo-state-box" style="padding:16px;display:flex;flex-direction:column;align-items:center;gap:10px">
+                     <p class="subject-note" style="margin:0;text-align:center">${esc(m.error || "读取智能规则失败，请稍后重试")}</p>
+                     <button type="button" class="btn btn-secondary btn-sm" data-action="photo-open-smart-rule" data-album-id="${esc(m.albumId)}" data-album-name="${esc(m.albumName)}">重新加载</button>
+                   </div>`
                 : m.managed ? `<p class="subject-note">此相册由「探索 → 智能补充与纠错」管理，仅在确认后调整归属。原智能规则已暂停。</p>`
                 : `<div class="form-field">
                      <label class="form-label" for="photo-sr-mode">自动匹配方式</label>
