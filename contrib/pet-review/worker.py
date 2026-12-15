@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from features import Encoder
-from recognition import folds, make_groups, near_duplicate, predict, reject_unfamiliar
+from recognition import folds, make_groups, near_duplicate, predict, reject_unfamiliar, support_threshold
 
 
 def send(**fields):
@@ -89,6 +89,57 @@ def classify(rows, features):
     return [[rows[i]['id'], int(value)] for i, value in enumerate(result) if value >= 0]
 
 
+def classify_single(rows, features):
+    """家庭共享只开放一本宠物相册时的单目标识别：只用这一本相册作参考，不需要也不读取另一本。
+
+    每个视角按拍摄组求中心，用训练组留一法校准支持阈值；候选必须在整图和裁剪两个视角都
+    达到阈值、可靠检出单只猫才建议加入。没有对比相册，阈值偏严；明确的「都不是」用于二次过滤。
+    """
+    labels = np.array([r['label'] for r in rows])
+    known = np.flatnonzero(labels == 0)
+    negative = np.flatnonzero(labels == 2)
+    undecided = np.flatnonzero(labels < 0)
+    if len(known) < 15:
+        raise ValueError('training')
+    whole, crop = np.stack([r['features'] for r in features]).transpose(1, 0, 2)
+    days = np.array([r['date'] for r in rows])
+    probs = np.array([float(r['prob']) for r in features])
+    blocked = np.array([bool(r['screen'] or r['multiple']) for r in features])
+    hashes = np.array([r['fingerprint'] for r in features])
+    groups = np.arange(len(rows))
+    groups[known] = known[make_groups(days[known], hashes[known], whole[known])]
+    good = known[~blocked[known] & (probs[known] >= .25) & (days[known] != '')]
+    if len(set(groups[good])) < 6:
+        raise ValueError('training')
+    query = undecided[~blocked[undecided] & (probs[undecided] >= .25)]
+    result = np.full(len(rows), -1, dtype=int)
+    if not len(query):
+        return []
+    accept = np.ones(len(query), dtype=bool)
+    for vectors in (whole, crop):
+        centers = []
+        for g in np.unique(groups[good]):
+            avg = vectors[good[groups[good] == g]].mean(axis=0)
+            centers.append(avg / max(np.linalg.norm(avg), 1e-8))
+        centers = np.stack(centers)
+        threshold = support_threshold(centers)
+        for start in range(0, len(query), 256):
+            part = slice(start, start + 256)
+            near = np.sort(vectors[query[part]] @ centers.T, axis=1)[:, -3:].mean(axis=1)
+            accept[part] &= near >= threshold
+    result[query[accept]] = 0
+    y = np.where(labels == 2, -1, np.where(labels == 0, 0, -1))
+    data = y, groups, whole, crop, probs, blocked
+    rejected = reject_unfamiliar(data, good, negative, undecided, result[undecided])
+    result[undecided[rejected]] = -1
+    for i in np.flatnonzero(result >= 0):
+        # 与相册中已有照片近重复的不再重复建议。
+        scores = whole[known] @ whole[i]
+        if any(near_duplicate(scores[j], hashes[i], hashes[known[j]]) for j in np.flatnonzero(scores >= .90)):
+            result[i] = -1
+    return [[rows[i]['id'], 0] for i in np.flatnonzero(result >= 0)]
+
+
 def main():
     if hasattr(os, 'nice') and os.nice(0) < 10:
         os.nice(10 - os.nice(0))
@@ -100,7 +151,7 @@ def main():
         row = json.loads(line)
         if row.get('finish'):
             try:
-                send(matches=classify(rows, features))
+                send(matches=(classify_single if row.get('single') else classify)(rows, features))
             except ValueError:
                 send(error='training')
             return

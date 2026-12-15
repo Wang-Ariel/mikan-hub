@@ -1,0 +1,561 @@
+// 家庭共享推荐与识别：共享宠物相册、共享人物名称、行程匹配已有共享相册，以及未共享内容零泄露。
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { startFixtureServer } from './fixture-server.mjs';
+
+const require = createRequire(import.meta.url);
+const share = require('../family-hub/family-share.js');
+let passed = 0;
+const ok = (label) => { passed++; console.log(`  [PASS] ${label}`); };
+
+// ---------- 纯函数：行程匹配 ----------
+{
+  const rows = (days, geo, extra = {}) => days.map((d, i) => ({ id: `${d}-${i}`, fileCreatedAt: `${d}T08:00:00.000Z`, ...geo, ...extra }));
+  const profileOf = (items) => items.reduce((p, x) => share.addToProfile(p, { ...x, day: x.fileCreatedAt.slice(0, 10), lat: x.latitude ?? null, lon: x.longitude ?? null, thumbhash: x.thumbhash || '' }), share.emptyProfile());
+  const tripAlbum = { id: 'shared-trip', name: '2026-10 Country X', isOwned: false, canAdd: true,
+    profile: profileOf(rows(['2026-09-28', '2026-09-30', '2026-10-03', '2026-10-05'], { city: 'City Y', country: 'Country X' })) };
+  const cross = { items: rows(['2026-10-06', '2026-10-07', '2026-10-08'], { city: 'City W', country: 'Country X' }) };
+  const hit = share.matchTripCluster(cross, [tripAlbum]);
+  assert.equal(hit && hit.album.id, 'shared-trip', '跨城市（相册标国家、聚类标城市）+ 跨月行程应命中');
+  assert.equal(hit.place, 'Country X');
+  ok('行程匹配：相册名写国家、聚类写城市，且行程末日超出相册照片日期，仍凭国家与标题月份命中');
+
+  const home = { items: rows(['2026-10-01', '2026-10-02'], { city: 'Home City', country: 'Home Land' }) };
+  assert.equal(share.matchTripCluster(home, [tripAlbum]), null, '同期但地点不同的家中照片不得推进旅行相册');
+  ok('行程匹配：日期重合但国家/城市/坐标均不一致时排除');
+
+  const far = { items: rows(['2026-12-20', '2026-12-21'], { city: 'City Y', country: 'Country X' }) };
+  assert.equal(share.matchTripCluster(far, [tripAlbum]), null, '日期不重合不得命中');
+  ok('行程匹配：同地点但日期不重合时排除');
+
+  const near = { items: rows(['2026-10-04'], { latitude: 10.0, longitude: 20.0 }) };
+  const geoAlbum = { id: 'geo', name: 'Trip X', isOwned: true, canAdd: true,
+    profile: profileOf(rows(['2026-10-03', '2026-10-05'], { latitude: 10.2, longitude: 20.1 })) };
+  assert.equal(share.matchTripCluster(near, [geoAlbum])?.album.id, 'geo');
+  ok('行程匹配：无地名时以坐标距离（80 km 内）命中');
+
+  const dupAlbum = { id: 'dup', name: 'Album Z', isOwned: false, canAdd: true,
+    profile: profileOf(rows(['2026-06-01', '2026-06-02'], { country: 'Country Z' }, { thumbhash: 'same-thumb' })) };
+  const dupCluster = { items: rows(['2026-06-02'], { country: 'Other Land' }, { thumbhash: 'same-thumb' }) };
+  assert.equal(share.matchTripCluster(dupCluster, [dupAlbum])?.album.id, 'dup');
+  ok('行程匹配：完全相同的缩略图（共享资产交集）可覆盖地名差异');
+
+  assert.deepEqual(share.nameMonthWindows('2026年10月 Trip X').length, 1);
+  assert.deepEqual(share.nameMonthWindows('Trip X').length, 0);
+  ok('相册标题年月解析（2026-10 / 2026年10月）');
+}
+
+// ---------- 纯函数：人脸映射 / 共享宠物对可见性 ----------
+{
+  const face = (x1, y1, x2, y2) => ({ imageWidth: 1000, imageHeight: 800, boundingBoxX1: x1, boundingBoxY1: y1, boundingBoxX2: x2, boundingBoxY2: y2 });
+  const src = { people: [{ id: 'p-a', name: 'User A', faces: [face(100, 100, 300, 300)] }, { id: 'p-b', name: 'User B', faces: [face(600, 100, 800, 300)] }] };
+  const mine = { people: [{ id: 'm-1', name: '', faces: [face(110, 105, 305, 310)] }, { id: 'm-2', name: '', faces: [face(605, 100, 790, 300)] }] };
+  const pairs = share.matchFaces(src, mine, new Set(['User A']));
+  assert.deepEqual(pairs, [{ viewerPersonId: 'm-1', name: 'User A' }], '未允许的名字（未共享人物）必须丢弃');
+  const votes = new Map([['m-1', new Map([['User A', 3]])], ['m-2', new Map([['User A', 2], ['User C', 2]])]]);
+  assert.deepEqual([...share.resolveVotes(votes)], [['m-1', 'User A']]);
+  ok('人脸映射：位置互为最佳才对应；名字白名单外丢弃；投票冲突不映射');
+
+  const shared = [
+    { id: 'a', ownerId: 'u1', isMember: true }, { id: 'b', ownerId: 'u1', isMember: true },
+    { id: 'c', ownerId: 'u3', isMember: true },
+  ];
+  // 输入是只按可见相册 ID 投影出的归属行：未共享的 d-private 根本不会被查询出来。
+  const rows = [{ owner: 'u1', album: 'a' }, { owner: 'u1', album: 'b' }, { owner: 'u3', album: 'c' }];
+  const vis = share.visibleSharedPetPairs(rows, shared, 'u2');
+  assert.deepEqual(vis.map((p) => [p.owner, p.albums.map((a) => a.id)]), [['u1', ['a', 'b']], ['u3', ['c']]]);
+  assert.ok(!JSON.stringify(vis).includes('d-private'), '未共享的那一本不出现在输出中');
+  // 行里混入了本人不可见的相册（或不是成员）也会被丢弃
+  const leaked = share.visibleSharedPetPairs([{ owner: 'u4', album: 'x-private' }], shared, 'u2');
+  assert.deepEqual(leaked, [], '不可见的相册不会成为目标');
+  assert.deepEqual(share.visibleSharedPetPairs(rows, shared, 'u1').map((p) => p.owner), ['u3'], '自己的宠物对不算家人共享');
+  // rev 只由可见范围决定：所有者改动未共享的那一本时，成员看到的 rev 不变
+  const revC = vis.find((p) => p.owner === 'u3').rev;
+  assert.equal(share.visibleSharedPetPairs([{ owner: 'u3', album: 'c' }], shared, 'u2')[0].rev, revC);
+  // 共享范围指纹：撤销共享（成员被移出）后变化
+  const albumsFp = [{ id: 'a', assetCount: 3, updatedAt: 't', albumUsers: [{ user: { id: 'u1' }, role: 'owner' }, { user: { id: 'u2' }, role: 'editor' }] }];
+  const fpOf = (list) => share.sharedScopeFingerprint(list, 'u2', () => 'u1');
+  assert.notEqual(fpOf(albumsFp), fpOf([{ ...albumsFp[0], albumUsers: albumsFp[0].albumUsers.slice(0, 1) }]));
+  assert.notEqual(fpOf(albumsFp), fpOf([{ ...albumsFp[0], albumUsers: [albumsFp[0].albumUsers[0], { user: { id: 'u2' }, role: 'viewer' }] }]));
+  ok('共享宠物相册：按单本开放——共享的那本可见，未共享的那本 ID/名称均不出现');
+}
+
+// ---------- 集成：两个账号的 Immich 模拟 ----------
+const python = ['python3', 'python'].find((c) => spawnSync(c, ['-c', 'import sys; assert sys.version_info[0] == 3']).status === 0);
+assert.ok(python, '需要 Python 3 运行模拟宠物进程');
+const OWNER = 'immich-u-1';
+const MEMBER = 'immich-u-2';
+const ids = () => randomUUID();
+const assets = new Map(); // id -> { id, ownerId, day, city, country, checksum, thumbhash, people }
+const albums = new Map(); // id -> { id, name, owner, members: Map(userId -> role), assets: Set }
+const violations = [];
+const thumbRequests = [];
+const ownerAssetReads = [];
+const ownerCalls = []; // 主账号密钥发出的全部请求（用于审计共享人物只读取白名单内的照片）
+let thumbHold = null; // { arrived, release } —— 让扫描停在读取缩略图处，模拟扫描中途撤销共享
+function addAsset(ownerId, day, extra = {}) {
+  const id = ids();
+  assets.set(id, { id, ownerId, day, city: '', country: '', checksum: `sum-${id}`, thumbhash: `th-${id}`, people: [], ...extra });
+  return id;
+}
+function addAlbum(name, owner, memberRole, assetIds, startDate, endDate) {
+  const id = ids();
+  albums.set(id, { id, name, owner, members: new Map(memberRole ? [[MEMBER, memberRole]] : []), assets: new Set(assetIds), startDate, endDate });
+  return id;
+}
+const days = (start, n) => Array.from({ length: n }, (_, i) => new Date(Date.parse(`${start}T00:00:00Z`) + i * 864e5).toISOString().slice(0, 10));
+const face = (x1, y1, x2, y2) => ({ imageWidth: 1000, imageHeight: 800, boundingBoxX1: x1, boundingBoxY1: y1, boundingBoxX2: x2, boundingBoxY2: y2 });
+
+// 主账号（OWNER）的照片与相册
+const tripOwnerAssets = days('2026-09-28', 8).flatMap((d) => [addAsset(OWNER, d, { city: 'City Y', country: 'Country X' })]);
+const PERSON_A = ids(), PERSON_B = ids(), PERSON_H = ids(), PERSON_U = ids();
+const sharedFace = addAsset(OWNER, '2026-10-02', { city: 'City Y', country: 'Country X', checksum: 'checksum-shared',
+  people: [{ id: PERSON_A, name: 'User A', isHidden: false, faces: [face(100, 100, 300, 300)] },
+    { id: PERSON_H, name: 'Hidden Name', isHidden: true, faces: [face(600, 400, 700, 500)] }] });
+const privateFaceA = addAsset(OWNER, '2026-08-03', { country: 'Country Q', people: [{ id: PERSON_A, name: 'User A', isHidden: false, faces: [face(10, 10, 90, 90)] }] });
+const privateFaceB = addAsset(OWNER, '2026-08-03', { country: 'Country Q', checksum: 'checksum-private',
+  people: [{ id: PERSON_B, name: 'User B', isHidden: false, faces: [face(500, 100, 700, 300)] }] });
+const privateTripAssets = days('2026-08-01', 5).map((d) => addAsset(OWNER, d, { city: 'City Q', country: 'Country Q' }));
+const viewOnlyAssets = days('2026-07-09', 4).map((d) => addAsset(OWNER, d, { city: 'City V', country: 'Country V' }));
+const petA = days('2026-01-01', 16).map((d) => addAsset(OWNER, d));
+const petB = days('2026-02-01', 16).map((d) => addAsset(OWNER, d));
+const petC = days('2026-03-01', 16).map((d) => addAsset(OWNER, d));
+const petD = days('2026-04-01', 16).map((d) => addAsset(OWNER, d));
+const SHARED_TRIP = addAlbum('2026-10 Country X', OWNER, 'editor', [...tripOwnerAssets, sharedFace], '2026-09-28T00:00:00.000Z', '2026-10-05T00:00:00.000Z');
+const PRIVATE_TRIP = addAlbum('Trip X Private', OWNER, null, [...privateTripAssets, privateFaceA, privateFaceB], '2026-08-01T00:00:00.000Z', '2026-08-05T00:00:00.000Z');
+const SHARED_VIEW = addAlbum('Shared View Only', OWNER, 'viewer', viewOnlyAssets, '2026-07-09T00:00:00.000Z', '2026-07-12T00:00:00.000Z');
+const PET_A = addAlbum('Pet A', OWNER, 'editor', petA);
+const PET_B = addAlbum('Pet B', OWNER, 'editor', petB);
+const PET_C = addAlbum('Pet C', OWNER, 'editor', petC);
+const PET_D = addAlbum('Private Pet B', OWNER, null, petD);
+const PET_E = addAlbum('Private Pet B', OWNER, null, days('2026-04-10', 16).map((d) => addAsset(OWNER, d)));
+
+// 家庭成员（MEMBER）自己设备上的照片
+const memberTrip = days('2026-10-06', 3).flatMap((d) => Array.from({ length: 7 }, () => addAsset(MEMBER, d, { city: 'City W', country: 'Country X' })));
+const memberHome = days('2026-10-01', 2).flatMap((d) => Array.from({ length: 8 }, () => addAsset(MEMBER, d, { city: 'Home City', country: 'Home Land' })));
+const memberPrivDates = days('2026-08-02', 3).flatMap((d) => Array.from({ length: 6 }, () => addAsset(MEMBER, d, { city: 'City Q', country: 'Country Q' })));
+const memberView = days('2026-07-10', 2).flatMap((d) => Array.from({ length: 8 }, () => addAsset(MEMBER, d, { city: 'City V', country: 'Country V' })));
+const M_PERSON_1 = ids(), M_PERSON_2 = ids();
+const memberDupShared = addAsset(MEMBER, '2026-03-15', { checksum: 'checksum-shared',
+  people: [{ id: M_PERSON_1, name: '', isHidden: false, faces: [face(105, 98, 305, 302)] }] });
+// 同一人物簇里还有一张本人拍的、与共享照片无关的照片：名字按整个人物簇生效。
+addAsset(MEMBER, '2026-03-20', { people: [{ id: M_PERSON_1, name: '', isHidden: false, faces: [face(400, 300, 500, 420)] }] });
+const memberDupPrivate = addAsset(MEMBER, '2026-03-15', { checksum: 'checksum-private',
+  people: [{ id: M_PERSON_2, name: '', isHidden: false, faces: [face(500, 100, 700, 300)] }] });
+const P1 = addAsset(MEMBER, '2026-05-03');
+const P2 = addAsset(MEMBER, '2026-05-04');
+const P3 = addAsset(MEMBER, '2026-05-05');
+const P4 = addAsset(MEMBER, '2026-05-07');
+albums.get(PET_A).assets.add(P3);
+
+let ownerKey, memberKey;
+const keyUser = (req) => (req.headers['x-api-key'] === ownerKey ? OWNER : req.headers['x-api-key'] === memberKey ? MEMBER : null);
+const canSee = (album, user) => album.owner === user || album.members.has(user);
+const visibleAsset = (id, user) => {
+  const a = assets.get(id);
+  return a && (a.ownerId === user || [...albums.values()].some((al) => canSee(al, user) && al.assets.has(id)));
+};
+function albumJson(al) {
+  const users = [{ user: { id: al.owner, name: 'Account A', email: 'a@example.com' }, role: 'owner' },
+    ...[...al.members].map(([id, role]) => ({ user: { id, name: 'Account B', email: 'b@example.com' }, role }))];
+  return { id: al.id, albumName: al.name, assetCount: al.assets.size, shared: al.members.size > 0, albumUsers: users,
+    startDate: al.startDate, endDate: al.endDate, updatedAt: '2026-11-01T00:00:00.000Z', albumThumbnailAssetId: [...al.assets][0] || null };
+}
+function columnar(list) {
+  return { id: list.map((a) => a.id), ownerId: list.map((a) => a.ownerId), isImage: list.map(() => true), isTrashed: list.map(() => false),
+    fileCreatedAt: list.map((a) => `${a.day}T08:00:00.000Z`), city: list.map((a) => a.city || null), country: list.map((a) => a.country || null),
+    thumbhash: list.map((a) => a.thumbhash) };
+}
+const monthKey = (day) => `${day.slice(0, 7)}-01`;
+function bucketsOf(list) {
+  const counts = new Map();
+  for (const a of list) counts.set(monthKey(a.day), (counts.get(monthKey(a.day)) || 0) + 1);
+  return [...counts].sort((x, y) => y[0].localeCompare(x[0])).map(([timeBucket, count]) => ({ timeBucket, count }));
+}
+function assetJson(a, user) {
+  return { id: a.id, ownerId: a.ownerId, type: 'IMAGE', isTrashed: false, visibility: 'timeline', checksum: a.checksum,
+    fileCreatedAt: `${a.day}T08:00:00.000Z`, updatedAt: '2026-11-01T00:00:00.000Z', exifInfo: { city: a.city, country: a.country },
+    // 与 Immich 一致：非所有者读取时不返回人物
+    people: a.ownerId === user ? a.people : [] };
+}
+
+const upstream = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const p = url.pathname;
+  const user = keyUser(req);
+  const send = (value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+  const chunks = []; for await (const c of req) chunks.push(c);
+  const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
+  if (!user) return send({ message: 'unauthorized' }, 401);
+  if (user === OWNER) ownerCalls.push(`${req.method} ${p}${url.search}`);
+  const deny = (what) => { violations.push(`${user}:${what}`); return send({ message: 'Not found or no album.read access' }, 400); };
+
+  if (p === '/api/albums' && req.method === 'GET') {
+    const filter = url.searchParams.get('assetId');
+    let list = [...albums.values()].filter((al) => canSee(al, user));
+    if (filter) list = list.filter((al) => al.assets.has(filter));
+    else if (url.searchParams.get('shared') === 'true') list = list.filter((al) => al.members.size > 0);
+    else list = list.filter((al) => al.owner === user);
+    return send(list.map(albumJson));
+  }
+  const albumId = url.searchParams.get('albumId');
+  if (p === '/api/timeline/buckets') {
+    if (albumId) {
+      const al = albums.get(albumId);
+      if (!al || !canSee(al, user)) return deny(`buckets:${albumId}`);
+      return send(bucketsOf([...al.assets].map((id) => assets.get(id))));
+    }
+    return send(bucketsOf([...assets.values()].filter((a) => a.ownerId === user)));
+  }
+  if (p === '/api/timeline/bucket') {
+    const tb = url.searchParams.get('timeBucket');
+    let list;
+    if (albumId) {
+      const al = albums.get(albumId);
+      if (!al || !canSee(al, user)) return deny(`bucket:${albumId}`);
+      list = [...al.assets].map((id) => assets.get(id));
+    } else list = [...assets.values()].filter((a) => a.ownerId === user);
+    return send(columnar(list.filter((a) => monthKey(a.day) === tb)));
+  }
+  if (p === '/api/people' && req.method === 'GET') {
+    const seen = new Map();
+    for (const a of assets.values()) if (a.ownerId === user) for (const pe of a.people) seen.set(pe.id, pe);
+    const people = [...seen.values()].filter((pe) => url.searchParams.get('withHidden') === 'true' || !pe.isHidden)
+      .map((pe) => ({ id: pe.id, name: pe.name, isHidden: pe.isHidden }));
+    if (user === OWNER) people.push({ id: PERSON_U, name: '', isHidden: false });
+    return send({ people, total: people.length });
+  }
+  if (p === '/api/search/metadata') {
+    let list = [...assets.values()].filter((a) => a.ownerId === user);
+    if (body.personIds) list = list.filter((a) => a.people.some((pe) => body.personIds.includes(pe.id)));
+    if (body.checksum) list = list.filter((a) => a.checksum === body.checksum);
+    if (body.visibility === 'archive') list = [];
+    if (body.visibility === 'timeline') list = list.filter((a) => a.day.startsWith('2026-05'));
+    return send({ assets: { items: list.map((a) => assetJson(a, user)), nextPage: null } });
+  }
+  if (p === '/api/search/smart') return send({ assets: { items: [], nextPage: null } });
+  const assetMatch = /^\/api\/assets\/([^/]+)(\/thumbnail)?$/.exec(p);
+  if (assetMatch && req.method === 'GET') {
+    const a = assets.get(assetMatch[1]);
+    if (!a || !visibleAsset(a.id, user)) return deny(`asset:${assetMatch[1]}`);
+    if (assetMatch[2]) {
+      thumbRequests.push(a.id);
+      if (thumbHold) { const h = thumbHold; h.arrived(); await h.wait; }
+      res.writeHead(200, { 'Content-Type': 'image/jpeg' }); return res.end(Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    }
+    if (user === OWNER) ownerAssetReads.push(a.id);
+    return send(assetJson(a, user));
+  }
+  const addMatch = /^\/api\/albums\/([^/]+)\/assets$/.exec(p);
+  if (addMatch && req.method === 'PUT') {
+    const al = albums.get(addMatch[1]);
+    const role = al && (al.owner === user ? 'owner' : al.members.get(user));
+    if (!al || (role !== 'owner' && role !== 'editor')) return send({ message: 'Not found or no album.addAsset access' }, 400);
+    return send(body.ids.map((id) => {
+      if (!visibleAsset(id, user)) return { id, success: false, error: 'no_permission' };
+      if (al.assets.has(id)) return { id, success: false, error: 'duplicate' };
+      al.assets.add(id); return { id, success: true };
+    }));
+  }
+  return send({ message: `unhandled ${req.method} ${p}` }, 404);
+});
+await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+
+const petDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-family-'));
+fs.writeFileSync(path.join(petDir, 'worker.py'), [
+  'import json, sys',
+  'rows = []',
+  'for line in sys.stdin:',
+  '    m = json.loads(line)',
+  "    if m.get('finish'):",
+  "        out = [[r['id'], 0 if m.get('single') else int((r.get('date') or '2000-01-02')[8:10]) % 2] for r in rows if r['label'] < 0 and not r.get('both')]",
+  "        print(json.dumps({'matches': out}), flush=True)",
+  '        break',
+  "    if 'bytes' in m:",
+  "        print(json.dumps({'ok': True}), flush=True)",
+  '        continue',
+  '    rows.append(m)',
+  "    print(json.dumps({'need': True}), flush=True)",
+  '',
+].join('\n'));
+for (const model of ['dinov2-small', 'yolov10n']) {
+  fs.mkdirSync(path.join(petDir, model, 'onnx'), { recursive: true });
+  fs.writeFileSync(path.join(petDir, model, 'onnx', 'model.onnx'), '');
+}
+
+let ctx;
+try {
+  ctx = await startFixtureServer({ env: { IMMICH_INTERNAL_URL: `http://127.0.0.1:${upstream.address().port}`,
+    PET_REVIEW_DIR: petDir, PET_MODEL_DIR: petDir, PET_PYTHON: python, PHOTO_REC_CACHE_TTL_MS: '600000' } });
+  ownerKey = ctx.mockImmich.ownerKey;
+  memberKey = ctx.mockImmich.restrictedKey;
+  const call = async (cookie, route, body, method = body ? 'POST' : 'GET') => {
+    const r = await fetch(ctx.baseUrl + route, { method, headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+    const text = await r.text();
+    return { status: r.status, text, json: text ? JSON.parse(text) : null };
+  };
+  const owner = (route, body, method) => call(ctx.ownerCookie, route, body, method);
+  const member = (route, body, method) => call(ctx.restrictedCookie, route, body, method);
+  const PRIVATE_STRINGS = ['Trip X Private', 'Private Pet B', 'User B', 'Hidden Name', PRIVATE_TRIP, PET_D, PET_E, PERSON_B];
+  const assertNoPrivate = (text, where) => {
+    for (const s of PRIVATE_STRINGS) assert.ok(!text.includes(s), `${where} 泄露未共享内容：${s}`);
+  };
+
+  // --- 普通 + 旅拍推荐 ---
+  const rec = await member('/api/family/photos/recommendations?refresh=1');
+  assert.equal(rec.status, 200, rec.text);
+  assertNoPrivate(rec.text, '成员整理建议');
+  const join = rec.json.addToExisting.find((x) => x.albumId === SHARED_TRIP);
+  assert.ok(join, '共享旅行相册应出现在「加入已有相册」');
+  assert.equal(join.source, 'trip');
+  assert.equal(join.shared, true);
+  assert.equal(join.isOwned, false);
+  assert.deepEqual([...join.assetIds].sort(), [...memberTrip].sort());
+  assert.ok(!rec.json.createNew.some((c) => c.startDate === '2026-10-06'), '命中已有共享相册后不得再推「一键建相册」');
+  ok('旅拍推荐：跨城市/跨月的成员聚类命中已有共享相册，卡片改为加入已有相册');
+
+  const homeCard = rec.json.createNew.find((c) => c.startDate === '2026-10-01');
+  assert.ok(homeCard && !homeCard.existingAlbum, '同期家中照片仍为新建建议');
+  const privCard = rec.json.createNew.find((c) => c.startDate === '2026-08-02');
+  assert.ok(privCard, '未共享旅行相册同期的成员照片保持新建建议');
+  assert.equal(privCard.existingAlbum, undefined, '未共享的私有旅行相册绝不成为匹配目标');
+  ok('负向隔离：未共享旅行相册（同日期同地点）不进入候选，也不出现在任何字段');
+
+  // P1：撤销共享后，5 分钟缓存不得再返回已撤销的共享相册
+  const cachedRec = await member('/api/family/photos/recommendations');
+  assert.ok(cachedRec.json.addToExisting.some((x) => x.albumId === SHARED_TRIP), '共享未变时命中缓存');
+  albums.get(SHARED_TRIP).members.delete(MEMBER);
+  const revokedRec = await member('/api/family/photos/recommendations');
+  assert.equal(revokedRec.status, 200, revokedRec.text);
+  assert.ok(!revokedRec.text.includes(SHARED_TRIP) && !revokedRec.text.includes('2026-10 Country X'), '撤销后不再出现该共享相册');
+  assert.ok(revokedRec.json.createNew.some((c) => c.startDate === '2026-10-06'), '撤销后回到新建建议');
+  albums.get(SHARED_TRIP).members.set(MEMBER, 'editor');
+  const restoredRec = await member('/api/family/photos/recommendations');
+  assert.ok(restoredRec.json.addToExisting.some((x) => x.albumId === SHARED_TRIP), '恢复共享后重新可用');
+  ok('撤权即时失效：推荐缓存按当前共享范围核验，撤销后不返回已撤销的共享相册');
+
+  const viewCard = rec.json.createNew.find((c) => c.startDate === '2026-07-10');
+  assert.deepEqual(viewCard && viewCard.existingAlbum, { id: SHARED_VIEW, name: 'Shared View Only', ownerName: 'Account A', canAdd: false });
+  ok('只读共享相册：提示已有相册但不提供加入（保留新建）');
+
+  const denied = await member(`/api/family/photos/albums/${SHARED_VIEW}/assets`, { ids: memberView.slice(0, 2) });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.json.error, 'album_add_forbidden');
+  assert.ok(memberView.every((id) => !albums.get(SHARED_VIEW).assets.has(id)));
+  const added = await member(`/api/family/photos/albums/${SHARED_TRIP}/assets`, { ids: join.assetIds });
+  assert.equal(added.status, 200, added.text);
+  assert.equal(added.json.added, memberTrip.length);
+  ok('加入已有共享相册：编辑成员可加入；查看成员返回 403 明确提示且不写入');
+
+  await new Promise((r) => setTimeout(r, 80));
+  const after = await member('/api/family/photos/recommendations?refresh=1');
+  assert.equal(after.status, 200, after.text);
+  assert.ok(!after.json.addToExisting.some((x) => x.albumId === SHARED_TRIP));
+  assert.ok(!after.json.createNew.some((c) => c.startDate === '2026-10-06'));
+  ok('加入后：已入共享相册的照片计为已整理，不再重复推荐');
+
+  const ownerRec = await owner('/api/family/photos/recommendations?refresh=1');
+  assert.equal(ownerRec.status, 200, ownerRec.text);
+  assert.ok(!ownerRec.text.includes(memberHome[0]), '主账号建议不含成员的未共享照片');
+  ok('反向隔离：主账号的建议不含成员自己的照片');
+
+  // --- 共享人物 ---
+  ownerAssetReads.length = 0;
+  ownerCalls.length = 0;
+  const people = await member('/api/family/photos/people/shared?refresh=1');
+  assert.equal(people.status, 200, people.text);
+  assertNoPrivate(people.text, '共享人物');
+  assert.deepEqual(people.json.identities.map((x) => x.name), ['User A']);
+  assert.equal(people.json.identities[0].count, 1, '只统计共享照片');
+  assert.match(people.json.identities[0].thumbUrl, new RegExp(`${sharedFace}/thumbnail\\?albumId=${SHARED_TRIP}`));
+  assert.deepEqual(people.json.mapping, { [M_PERSON_1]: { name: 'User A', key: people.json.identities[0].key } });
+  assert.ok(!(M_PERSON_2 in people.json.mapping), '仅凭私有照片副本的人物不得映射');
+  // 映射以人物簇 ID 为键：簇内只要有一张共享照片的副本，整簇（含其他照片）都显示该名字。
+  assert.ok(!ownerAssetReads.includes(privateFaceB) && !ownerAssetReads.includes(privateFaceA), '不得读取主账号的私有照片详情');
+  ok('共享人物：共享照片中已命名人物同步给成员，成员副本「待命名」映射为该名字');
+  const visibleShared = new Set([...albums.values()].filter((al) => al.owner === OWNER && al.members.has(MEMBER)).flatMap((al) => [...al.assets]));
+  assert.ok(ownerCalls.length > 0);
+  for (const c of ownerCalls) {
+    const m = /^GET \/api\/assets\/([^/?]+)$/.exec(c);
+    assert.ok(m, `主账号密钥只允许逐张读取共享照片，不得：${c}`);
+    assert.ok(visibleShared.has(m[1]), `读取了成员不可见的照片：${m[1]}`);
+  }
+  ok('P1 零读取：不枚举主账号人物库、不做无范围检索，只读取成员可见白名单中的照片');
+  ok('负向隔离：只出现在私有照片中的人物、隐藏人物均不返回，私有照片副本不参与映射');
+  // P1：撤销共享后，10 分钟缓存不得再返回旧人物名
+  const cachedPeople = await member('/api/family/photos/people/shared');
+  assert.deepEqual(cachedPeople.json.identities.map((x) => x.name), ['User A']);
+  albums.get(SHARED_TRIP).members.delete(MEMBER);
+  const revokedPeople = await member('/api/family/photos/people/shared');
+  assert.equal(revokedPeople.status, 200, revokedPeople.text);
+  assert.deepEqual(revokedPeople.json.identities, [], '撤销后不再返回该共享照片中的人物');
+  assert.deepEqual(revokedPeople.json.mapping, {}, '撤销后成员人物簇不再显示共享名称');
+  albums.get(SHARED_TRIP).members.set(MEMBER, 'editor');
+  assert.deepEqual((await member('/api/family/photos/people/shared')).json.identities.map((x) => x.name), ['User A']);
+  ok('撤权即时失效：共享人物缓存按当前共享范围指纹核验，撤销后立即清空');
+
+  const ownSide = await owner('/api/family/photos/people/shared');
+  assert.equal(ownSide.status, 200);
+  assert.deepEqual(ownSide.json.identities, []);
+  assert.equal((await call('', '/api/family/photos/people/shared')).status, 401);
+  ok('共享人物：主账号不会反向获得成员人物；未登录 401');
+
+  // --- 家庭共享宠物 ---
+  const review = (who, route, body, method) => who(`/api/family/photos/album-review${route}`, body, method);
+  const waitReady = async () => {
+    let s;
+    for (let i = 0; i < 200; i++) {
+      s = await review(member, '/family/status');
+      if (s.json.state !== 'scanning') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(s.json.state, 'ready', s.text);
+    return s;
+  };
+
+  // 场景：主账号的宠物相册对 = (Pet A 已共享且可编辑, Private Pet B 未共享)
+  const setSingle = await review(owner, '/pets', { albums: [PET_A, PET_D] }, 'PUT');
+  assert.equal(setSingle.status, 200, setSingle.text);
+  let mv = await review(member, '');
+  assert.equal(mv.status, 200, mv.text);
+  assertNoPrivate(mv.text, '宠物设置（单本共享）');
+  assert.equal(mv.json.shared.length, 1, '已共享的 Pet A 不能因另一本未共享而被隐藏');
+  assert.equal(mv.json.shared[0].source, OWNER);
+  assert.deepEqual(mv.json.shared[0].albums, [{ id: PET_A, name: 'Pet A', canAdd: true, count: albums.get(PET_A).assets.size, shared: true }]);
+  ok('单本共享：(Pet A 共享, Private Pet B 未共享) 时成员可见且仅可见 Pet A');
+  const revBefore = mv.json.shared[0].rev;
+  const swapPrivate = await review(owner, '/pets', { albums: [PET_A, PET_E], rev: setSingle.json.pair.rev }, 'PUT');
+  assert.equal(swapPrivate.status, 200, swapPrivate.text);
+  const mvSwap = await review(member, '');
+  assertNoPrivate(mvSwap.text, '宠物设置（更换未共享相册后）');
+  assert.equal(mvSwap.json.shared[0].rev, revBefore, '成员可见的 rev 只由可见范围决定，不反映未共享相册的变化');
+  const backSingle = await review(owner, '/pets', { albums: [PET_A, PET_D], rev: swapPrivate.json.pair.rev }, 'PUT');
+  assert.equal(backSingle.status, 200, backSingle.text);
+  setSingle.json.pair.rev = backSingle.json.pair.rev;
+  ok('P1 配置投影：成员路径只按可见相册 ID 查询配置，未共享相册的变化不可观测');
+
+  thumbRequests.length = 0;
+  violations.length = 0;
+  const singleScan = await review(member, '/family/scan', { rev: mv.json.shared[0].rev, source: OWNER });
+  assert.equal(singleScan.status, 200, singleScan.text);
+  let status = await waitReady();
+  assertNoPrivate(status.text, '宠物扫描结果（单本共享）');
+  assert.deepEqual(status.json.albums.map((a) => a.id), [PET_A]);
+  assert.deepEqual(status.json.items.map((x) => [x.id, x.to, x.action]).sort(), [[P1, PET_A, 'add'], [P2, PET_A, 'add'], [P4, PET_A, 'add']].sort());
+  assert.equal(status.json.counts.fix, 0);
+  let thumbSet = new Set(thumbRequests);
+  for (const id of [...petD, ...petB, ...petC, ...privateTripAssets]) assert.ok(!thumbSet.has(id), 'Private Pet B 等未共享或未参与相册的样本零读取');
+  for (const id of [...petA.slice(0, 3), P3, P1, P2, P4]) assert.ok(thumbSet.has(id), 'Pet A 内的照片（含成员已加入的）作为参考样本');
+  assert.deepEqual(violations, [], '成员密钥从未尝试访问未共享相册');
+  ok('单本共享：只以 Pet A 为参考做单目标识别，推荐「加入已有相册 Pet A」；Private Pet B 名称/ID/样本/推荐零泄露');
+
+  // P1：扫描完成后撤销共享 → 旧任务与建议立即作废（不等 6 小时）
+  albums.get(PET_A).members.delete(MEMBER);
+  const revokedStatus = await review(member, '/family/status');
+  assert.equal(revokedStatus.status, 403, revokedStatus.text);
+  assertNoPrivate(revokedStatus.text, '撤销后的状态');
+  assert.equal((await review(member, '/family/status')).json.state, 'idle', '旧任务已删除');
+  const staleDecide = await review(member, '/family/decide', { ticket: status.json.items[0].ticket, action: 'add' });
+  assert.notEqual(staleDecide.status, 200, '旧建议不能再提交');
+  assert.ok(!albums.get(PET_A).assets.has(status.json.items[0].id));
+  albums.get(PET_A).members.set(MEMBER, 'editor');
+  ok('撤权即时失效：扫描结果在撤销共享后立即作废，旧建议无法提交');
+
+  // P1：扫描进行中撤销共享 → 停止识别进程、废弃任务，恢复后需重新扫描
+  mv = await review(member, '');
+  let arrived;
+  const arrivedP = new Promise((res) => { arrived = res; });
+  let release;
+  thumbHold = { arrived, wait: new Promise((res) => { release = res; }) };
+  assert.equal((await review(member, '/family/scan', { rev: mv.json.shared[0].rev, source: OWNER })).status, 200);
+  await arrivedP;
+  albums.get(PET_A).members.delete(MEMBER);
+  const midStatus = await review(member, '/family/status');
+  assert.equal(midStatus.status, 403, midStatus.text);
+  thumbHold = null;
+  release();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal((await review(member, '/family/status')).json.state, 'idle', '扫描中撤销后任务作废、不会续跑出结果');
+  albums.get(PET_A).members.set(MEMBER, 'editor');
+  mv = await review(member, '');
+  assert.equal((await review(member, '/family/scan', { rev: mv.json.shared[0].rev, source: OWNER })).status, 200);
+  status = await waitReady();
+  ok('撤权即时失效：扫描中撤销共享会停止识别进程并废弃任务，恢复后重新扫描');
+
+  // 批次卡片（PR #4）：同一批内加入 / 保留现状 / 都不是
+  const batch = status.json.activeBatch;
+  assert.ok(batch && batch.to === PET_A && batch.action === 'add' && batch.count === 3, '单本共享的建议按批次呈现');
+  assertNoPrivate(JSON.stringify(status.json.batches), '批次摘要');
+  const choice = { [P1]: 'add', [P2]: 'keep', [P4]: 'neither' };
+  const batchDone = await review(member, '/family/batch-decide', { batchId: batch.id, batchSize: 24, requestId: 'family-single-1',
+    decisions: batch.items.map((x) => ({ ticket: x.ticket, action: choice[x.id] })) });
+  assert.equal(batchDone.status, 200, batchDone.text);
+  assert.deepEqual([batchDone.json.applied, batchDone.json.kept, batchDone.json.neither], [1, 1, 1]);
+  assert.ok(albums.get(PET_A).assets.has(P1));
+  assert.ok(!albums.get(PET_A).assets.has(P2) && !albums.get(PET_A).assets.has(P4));
+  assert.ok(!albums.get(PET_D).assets.has(P1));
+  ok('单本共享确认（批次）：成员照片加入 Pet A 并核实，保留/都不是只记反馈，从不触及 Private Pet B');
+
+  // 两本都共享时：两本都参与识别并互相区分
+  const setAB = await review(owner, '/pets', { albums: [PET_A, PET_B], rev: setSingle.json.pair.rev }, 'PUT');
+  assert.equal(setAB.status, 200, setAB.text);
+  mv = await review(member, '');
+  assert.equal(mv.json.shared.length, 1);
+  assert.deepEqual(mv.json.shared[0].albums.map((a) => a.name).sort(), ['Pet A', 'Pet B']);
+  assert.equal((await review(member, '/family', { albums: [PET_A, PET_B] }, 'PUT')).status, 400, '成员不能修改他人的宠物设置');
+  const memberRec = await member('/api/family/photos/recommendations?refresh=1');
+  assert.ok(!memberRec.json.addToExisting.some((x) => [PET_A, PET_B].includes(x.albumId)), '共享宠物相册交给身份整理');
+  ok('两本均共享：成员可见两本，设置只读，普通推荐不再重复处理');
+
+  thumbRequests.length = 0;
+  violations.length = 0;
+  const scanned = await review(member, '/family/scan', { rev: mv.json.shared[0].rev, source: OWNER });
+  assert.equal(scanned.status, 200, scanned.text);
+  status = await waitReady();
+  assertNoPrivate(status.text, '宠物扫描结果');
+  // 服务端按相册 ID 排序两本相册；模拟进程按拍摄日奇偶给出第 0/1 本。
+  const [first, second] = [PET_A, PET_B].sort();
+  assert.deepEqual(status.json.items.map((x) => [x.id, x.to, x.action]).sort(), [[P2, first, 'add'], [P4, second, 'add']].sort());
+  assert.equal(status.json.counts.fix, 0, '成员不对他人照片给出纠错');
+  thumbSet = new Set(thumbRequests);
+  for (const id of [...petC, ...petD, ...privateTripAssets]) assert.ok(!thumbSet.has(id), '未参与或未共享相册的样本不得读取');
+  for (const id of [...petA.slice(0, 3), ...petB.slice(0, 3), P2, P4]) assert.ok(thumbSet.has(id));
+  assert.deepEqual(violations, []);
+  ok('两本均共享：两本互相区分，成员照片推荐加入对应的已有共享宠物相册');
+
+  const item = status.json.items.find((x) => x.id === P4);
+  const decided = await review(member, '/family/decide', { ticket: item.ticket, action: 'add' });
+  assert.equal(decided.status, 200, decided.text);
+  assert.ok(albums.get(item.to).assets.has(P4));
+  const other = status.json.items.find((x) => x.id === P2);
+  albums.get(other.to).members.set(MEMBER, 'viewer');
+  const viewOnly = await review(member, '/family/decide', { ticket: other.ticket, action: 'add' });
+  assert.equal(viewOnly.status, 403, viewOnly.text);
+  assert.ok(!albums.get(other.to).assets.has(P2));
+  ok('家庭宠物确认：加入共享宠物相册并核实；权限降为查看后拒绝写入');
+
+  // 主账号取消其中一本的共享：成员只剩另一本；两本都取消后整对消失
+  albums.get(other.to).members.delete(MEMBER);
+  mv = await review(member, '');
+  assert.deepEqual(mv.json.shared.map((p) => p.albums.map((a) => a.id)), [[item.to]]);
+  assert.ok(!mv.text.includes(other.to), '取消共享的相册 ID 不再返回');
+  albums.get(item.to).members.delete(MEMBER);
+  mv = await review(member, '');
+  assert.deepEqual(mv.json.shared, []);
+  const gone = await review(member, '/family/scan', { rev: setAB.json.pair.rev, source: OWNER });
+  assert.equal(gone.status, 403, '无共享相册时不能扫描');
+  ok('撤销共享：按单本即时生效，全部取消后成员看不到、也无法使用');
+
+  console.log(`PASS 家庭共享推荐与识别（${passed} 项）`);
+} finally {
+  if (ctx) await ctx.stop();
+  upstream.closeAllConnections();
+  upstream.close();
+  fs.rmSync(petDir, { recursive: true, force: true });
+}
