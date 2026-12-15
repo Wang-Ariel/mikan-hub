@@ -10236,6 +10236,395 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
   }
 }));
 
+// === Admin Duplicate Detection Threshold Setting (Immich machineLearning.duplicateDetection.maxDistance) ===
+const DUP_THRESHOLD_MIN = 0.005;
+const DUP_THRESHOLD_MAX = 0.1;
+const DUP_THRESHOLD_PRESETS = Object.freeze([0.01, 0.03, 0.05]);
+const DUP_RESCAN_COOLDOWN_MS = (() => {
+  const raw = process.env.DUP_RESCAN_COOLDOWN_MS;
+  if (raw === undefined || raw === "") return 90 * 1000;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 90 * 1000;
+  return Math.floor(parsed);
+})();
+let duplicateThresholdLastRescanAt = 0;
+let duplicateThresholdPendingRescan = false;
+let duplicateThresholdUpdateInFlight = false;
+
+function getDuplicateRescanCooldownRemainingSec(nowMs = Date.now()) {
+  if (!duplicateThresholdLastRescanAt || DUP_RESCAN_COOLDOWN_MS <= 0) return 0;
+  const remainingMs = duplicateThresholdLastRescanAt + DUP_RESCAN_COOLDOWN_MS - nowMs;
+  return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
+}
+
+function parseImmichDuplicateQueueStatus(jobsData) {
+  const dup =
+    jobsData && typeof jobsData === "object" && !Array.isArray(jobsData)
+      ? jobsData.duplicateDetection
+      : null;
+  if (!dup || typeof dup !== "object" || Array.isArray(dup)) {
+    return { known: false, scanning: false };
+  }
+  const counts = dup.jobCounts && typeof dup.jobCounts === "object" && !Array.isArray(dup.jobCounts)
+    ? dup.jobCounts
+    : null;
+  const status = dup.queueStatus && typeof dup.queueStatus === "object" && !Array.isArray(dup.queueStatus)
+    ? dup.queueStatus
+    : null;
+  if (!counts || !status) {
+    return { known: false, scanning: false };
+  }
+  const isNonNegInt = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+  if (
+    !isNonNegInt(counts.active) ||
+    !isNonNegInt(counts.waiting) ||
+    (counts.delayed !== undefined && !isNonNegInt(counts.delayed)) ||
+    typeof status.isActive !== "boolean"
+  ) {
+    return { known: false, scanning: false };
+  }
+  const delayed = counts.delayed || 0;
+  return {
+    known: true,
+    scanning: counts.active > 0 || counts.waiting > 0 || delayed > 0 || status.isActive === true,
+  };
+}
+
+function isImmichDuplicateQueueScanning(jobsData) {
+  return parseImmichDuplicateQueueStatus(jobsData).scanning;
+}
+
+function parseDuplicateThresholdInput(raw) {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return {
+      ok: false,
+      message: `灵敏度阈值必须是 ${DUP_THRESHOLD_MIN} 到 ${DUP_THRESHOLD_MAX.toFixed(2)} 之间的有限数字`,
+    };
+  }
+  if (raw < DUP_THRESHOLD_MIN || raw > DUP_THRESHOLD_MAX) {
+    return {
+      ok: false,
+      message: `灵敏度阈值必须在 ${DUP_THRESHOLD_MIN} 到 ${DUP_THRESHOLD_MAX.toFixed(2)} 之间`,
+    };
+  }
+  const normalized = Math.round(raw * 10000) / 10000;
+  if (normalized < DUP_THRESHOLD_MIN || normalized > DUP_THRESHOLD_MAX) {
+    return {
+      ok: false,
+      message: `灵敏度阈值必须在 ${DUP_THRESHOLD_MIN} 到 ${DUP_THRESHOLD_MAX.toFixed(2)} 之间`,
+    };
+  }
+  return { ok: true, value: normalized };
+}
+
+function buildDuplicateThresholdPayload(systemConfig, extras = {}) {
+  const ml =
+    systemConfig && typeof systemConfig === "object" && !Array.isArray(systemConfig) && systemConfig.machineLearning && typeof systemConfig.machineLearning === "object"
+      ? systemConfig.machineLearning
+      : {};
+  const dup =
+    ml.duplicateDetection && typeof ml.duplicateDetection === "object" && !Array.isArray(ml.duplicateDetection)
+      ? ml.duplicateDetection
+      : {};
+  const maxDistance =
+    typeof dup.maxDistance === "number" && Number.isFinite(dup.maxDistance)
+      ? Math.round(dup.maxDistance * 10000) / 10000
+      : null;
+  const enabled = Boolean(ml.enabled !== false && dup.enabled !== false);
+  const payload = {
+    enabled,
+    maxDistance,
+    min: DUP_THRESHOLD_MIN,
+    max: DUP_THRESHOLD_MAX,
+    presets: [...DUP_THRESHOLD_PRESETS],
+    scanning: Boolean(extras.scanning),
+    cooldownRemainingSec: Math.max(0, Math.floor(Number(extras.cooldownRemainingSec || 0))),
+  };
+  if (typeof extras.changed === "boolean") payload.changed = extras.changed;
+  if (typeof extras.rescanTriggered === "boolean") payload.rescanTriggered = extras.rescanTriggered;
+  if (typeof extras.rescanSkippedReason === "string" && extras.rescanSkippedReason) {
+    payload.rescanSkippedReason = extras.rescanSkippedReason;
+  }
+  if (typeof extras.message === "string" && extras.message) {
+    payload.message = extras.message;
+  }
+  return payload;
+}
+
+function mapImmichSystemConfigError(err, actionLabel) {
+  if (err && err.code === "IMMICH_AUTH") {
+    return {
+      status: 403,
+      body: {
+        statusCode: 403,
+        error: "immich_admin_required",
+        message: "当前绑定的 Immich 密钥缺少管理员系统配置权限（systemConfig.read/update）",
+      },
+    };
+  }
+  if (err && err.code === "IMMICH_REDIRECT") {
+    return {
+      status: 502,
+      body: { statusCode: 502, error: "immich_redirect_blocked", message: "云相册响应异常" },
+    };
+  }
+  if (err && (err.code === "IMMICH_TIMEOUT" || err.name === "TimeoutError")) {
+    return {
+      status: 504,
+      body: { statusCode: 504, error: "immich_timeout", message: `${actionLabel}超时，请稍后重试` },
+    };
+  }
+  return {
+    status: 502,
+    body: { statusCode: 502, error: "immich_system_config_failed", message: `${actionLabel}失败，请稍后重试` },
+  };
+}
+
+app.get("/api/family/photos/settings/duplicate-threshold", asyncHandler(async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  res.set("Vary", "Cookie");
+  const user = getAuthUser(req);
+  if (!user) {
+    return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
+  }
+  if (user.isAdmin !== true) {
+    return res.status(403).json({ statusCode: 403, error: "admin_required", message: "仅家庭管理员可查看或配置相似照片灵敏度" });
+  }
+  const row = getUserImmichKeyRow(user);
+  if (!row || !row.api_key) {
+    return res.status(400).json({ statusCode: 400, error: "immich_not_linked", message: "当前管理员账号尚未绑定云相册" });
+  }
+  try {
+    const [systemConfig, jobsData] = await Promise.all([
+      fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/system-config`, row.api_key, undefined, 10000),
+      fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/jobs`, row.api_key, undefined, 6000).catch(() => null),
+    ]);
+    if (!systemConfig || typeof systemConfig !== "object" || Array.isArray(systemConfig)) {
+      return res.status(502).json({
+        statusCode: 502,
+        error: "immich_system_config_invalid",
+        message: "读取云相册系统配置失败",
+      });
+    }
+    return res.json(
+      buildDuplicateThresholdPayload(systemConfig, {
+        scanning: isImmichDuplicateQueueScanning(jobsData),
+        cooldownRemainingSec: getDuplicateRescanCooldownRemainingSec(),
+      })
+    );
+  } catch (err) {
+    const mapped = mapImmichSystemConfigError(err, "读取相似照片灵敏度");
+    return res.status(mapped.status).json(mapped.body);
+  }
+}));
+
+app.put("/api/family/photos/settings/duplicate-threshold", asyncHandler(async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  res.set("Vary", "Cookie");
+  const user = getAuthUser(req);
+  if (!user) {
+    return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
+  }
+  if (user.isAdmin !== true) {
+    return res.status(403).json({ statusCode: 403, error: "admin_required", message: "仅家庭管理员可配置相似照片灵敏度" });
+  }
+  const rawMaxDistance =
+    req.body && typeof req.body === "object" && !Array.isArray(req.body) && Object.prototype.hasOwnProperty.call(req.body, "maxDistance")
+      ? req.body.maxDistance
+      : undefined;
+  const parsed = parseDuplicateThresholdInput(rawMaxDistance);
+  if (!parsed.ok) {
+    return res.status(400).json({ statusCode: 400, error: "invalid_max_distance", message: parsed.message });
+  }
+  const nextMaxDistance = parsed.value;
+
+  const row = getUserImmichKeyRow(user);
+  if (!row || !row.api_key) {
+    return res.status(400).json({ statusCode: 400, error: "immich_not_linked", message: "当前管理员账号尚未绑定云相册" });
+  }
+  if (duplicateThresholdUpdateInFlight) {
+    return res.status(409).json({
+      statusCode: 409,
+      error: "update_in_progress",
+      message: "正在保存灵敏度配置，请稍后再试",
+    });
+  }
+
+  duplicateThresholdUpdateInFlight = true;
+  try {
+    const currentConfig = await fetchImmichJson(
+      `${IMMICH_INTERNAL_URL}/api/system-config`,
+      row.api_key,
+      undefined,
+      10000
+    );
+    if (
+      !currentConfig ||
+      typeof currentConfig !== "object" ||
+      Array.isArray(currentConfig) ||
+      !currentConfig.machineLearning ||
+      typeof currentConfig.machineLearning !== "object" ||
+      Array.isArray(currentConfig.machineLearning) ||
+      !currentConfig.machineLearning.duplicateDetection ||
+      typeof currentConfig.machineLearning.duplicateDetection !== "object" ||
+      Array.isArray(currentConfig.machineLearning.duplicateDetection)
+    ) {
+      return res.status(502).json({
+        statusCode: 502,
+        error: "immich_system_config_invalid",
+        message: "云相册系统配置结构异常，已取消写入以保护现有配置",
+      });
+    }
+
+    const prevMaxDistance = currentConfig.machineLearning.duplicateDetection.maxDistance;
+    const changed =
+      typeof prevMaxDistance !== "number" ||
+      !Number.isFinite(prevMaxDistance) ||
+      Math.abs(prevMaxDistance - nextMaxDistance) > 1e-9;
+
+    let effectiveConfig = currentConfig;
+    if (changed) {
+      const nextConfig = structuredClone(currentConfig);
+      nextConfig.machineLearning.duplicateDetection.maxDistance = nextMaxDistance;
+      // Record pending rescan BEFORE the upstream PUT so an uncertain timeout/disconnect
+      // after Immich commits never silently loses the required rescan on retry.
+      const prevPendingRescan = duplicateThresholdPendingRescan;
+      duplicateThresholdPendingRescan = true;
+
+      const putRes = await fetchImmichNoRedirect(`${IMMICH_INTERNAL_URL}/api/system-config`, row.api_key, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(nextConfig),
+        timeoutMs: 15000,
+      });
+      if (putRes.status === 401 || putRes.status === 403) {
+        duplicateThresholdPendingRescan = prevPendingRescan;
+        try { await putRes.body?.cancel(); } catch {}
+        return res.status(403).json({
+          statusCode: 403,
+          error: "immich_admin_required",
+          message: "当前绑定的 Immich 密钥缺少管理员系统配置权限（systemConfig.update）",
+        });
+      }
+      if (putRes.status >= 400 && putRes.status < 500) {
+        duplicateThresholdPendingRescan = prevPendingRescan;
+        try { await putRes.body?.cancel(); } catch {}
+        return res.status(502).json({
+          statusCode: 502,
+          error: "immich_system_config_update_failed",
+          message: `保存云相册系统配置失败（HTTP ${putRes.status}）`,
+        });
+      }
+      if (!putRes.ok && putRes.status !== 204) {
+        try { await putRes.body?.cancel(); } catch {}
+        return res.status(502).json({
+          statusCode: 502,
+          error: "immich_system_config_update_failed",
+          message: `保存云相册系统配置失败（HTTP ${putRes.status}）`,
+        });
+      }
+      // Cancel upstream full-config response stream without buffering sensitive fields;
+      // nextConfig already carries the exact committed enabled & maxDistance values.
+      try { await putRes.body?.cancel(); } catch {}
+      effectiveConfig = nextConfig;
+    }
+
+    const jobsData = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/jobs`, row.api_key, undefined, 6000).catch(() => null);
+    const queueStatus = parseImmichDuplicateQueueStatus(jobsData);
+    let scanning = queueStatus.scanning;
+    let cooldownRemainingSec = getDuplicateRescanCooldownRemainingSec();
+    const dupEnabled = Boolean(
+      effectiveConfig.machineLearning.enabled !== false &&
+      effectiveConfig.machineLearning.duplicateDetection.enabled !== false
+    );
+    const shouldAttemptRescan = changed || duplicateThresholdPendingRescan;
+
+    let rescanTriggered = false;
+    let rescanSkippedReason = "";
+    let message = "";
+
+    if (!shouldAttemptRescan) {
+      rescanSkippedReason = "unchanged";
+      message = "灵敏度未变化，无需重算";
+    } else if (!dupEnabled) {
+      duplicateThresholdPendingRescan = false;
+      rescanSkippedReason = "disabled";
+      message = changed ? "阈值已保存，但 Immich 相似照片检测未启用" : "Immich 相似照片检测未启用";
+    } else if (!queueStatus.known) {
+      duplicateThresholdPendingRescan = true;
+      rescanSkippedReason = "queue_status_unknown";
+      message = changed
+        ? "阈值已保存，暂时无法确认后台队列状态，为保护服务器未自动触发重算"
+        : "暂时无法确认后台队列状态，请稍后再试";
+    } else if (scanning) {
+      duplicateThresholdPendingRescan = true;
+      rescanSkippedReason = "already_scanning";
+      message = changed
+        ? "阈值已保存，后台正在扫描相似照片，未重复触发队列"
+        : "后台正在扫描相似照片，请稍候完成后再试";
+    } else if (cooldownRemainingSec > 0) {
+      duplicateThresholdPendingRescan = true;
+      rescanSkippedReason = "cooldown";
+      message = changed
+        ? `阈值已保存，冷却保护中，${cooldownRemainingSec} 秒后可再次触发后台重算`
+        : `冷却保护中，请 ${cooldownRemainingSec} 秒后再试`;
+    } else {
+      // Reserve cooldown BEFORE dispatching so an accepted-but-unacknowledged rescan
+      // (timeout / 5xx) cannot be immediately double-triggered on retry.
+      const prevLastRescanAt = duplicateThresholdLastRescanAt;
+      duplicateThresholdLastRescanAt = Date.now();
+      const jobRes = await fetchImmichNoRedirect(
+        `${IMMICH_INTERNAL_URL}/api/jobs/duplicateDetection`,
+        row.api_key,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ command: "start", force: true }),
+          timeoutMs: 12000,
+        }
+      ).catch(() => null);
+      if (jobRes && (jobRes.ok || jobRes.status === 204)) {
+        try { await jobRes.body?.cancel(); } catch {}
+        duplicateThresholdPendingRescan = false;
+        rescanTriggered = true;
+        scanning = true;
+        cooldownRemainingSec = getDuplicateRescanCooldownRemainingSec();
+        message = changed ? "灵敏度已保存，已触发后台全量重算" : "已触发后台全量重算";
+      } else {
+        if (jobRes && jobRes.status >= 400 && jobRes.status < 500) {
+          // Definitive 4xx rejection: Immich did not enqueue a job, so release cooldown reservation
+          duplicateThresholdLastRescanAt = prevLastRescanAt;
+        }
+        if (jobRes) {
+          try { await jobRes.body?.cancel(); } catch {}
+        }
+        duplicateThresholdPendingRescan = true;
+        cooldownRemainingSec = getDuplicateRescanCooldownRemainingSec();
+        rescanSkippedReason = "job_trigger_failed";
+        message = changed
+          ? "阈值已保存，但自动触发后台重算失败，请稍后在 Immich 后台手动重算"
+          : "自动触发后台重算失败，请稍后再试";
+      }
+    }
+
+    return res.json(
+      buildDuplicateThresholdPayload(effectiveConfig, {
+        scanning,
+        cooldownRemainingSec,
+        changed,
+        rescanTriggered,
+        rescanSkippedReason,
+        message,
+      })
+    );
+  } catch (err) {
+    const mapped = mapImmichSystemConfigError(err, "保存相似照片灵敏度");
+    return res.status(mapped.status).json(mapped.body);
+  } finally {
+    duplicateThresholdUpdateInFlight = false;
+  }
+}));
+
 const PHOTO_REC_AUTO_ADD_SWEEP_MS = Math.max(
   25,
   parseInt(process.env.PHOTO_REC_AUTO_ADD_SWEEP_MS || String(10 * 60 * 1000), 10) || 10 * 60 * 1000

@@ -1467,6 +1467,22 @@
     photoDupKeepMap: {}, // duplicateId -> array of kept assetIds
     photoDupLightboxItems: [],
     photoDupBusy: false,
+    photoDupThreshold: {
+      loaded: false,
+      loading: false,
+      saving: false,
+      error: "",
+      enabled: true,
+      maxDistance: null,
+      draft: "",
+      min: 0.005,
+      max: 0.1,
+      presets: [0.01, 0.03, 0.05],
+      scanning: false,
+      cooldownRemainingSec: 0,
+      statusText: "",
+      statusTone: "",
+    },
     photoRecTargetAlbum: null, // { albumId, albumName } when previewing a suggestion in Explore results
     photoRecPreviewKey: null, // Deterministic key for active recommendation preview ("existing:<albumId>" | "new:<clusterKey>")
     photoRecPreviewStale: false,
@@ -2530,6 +2546,22 @@
       state.photoDupKeepMap = {};
       state.photoDupLightboxItems = [];
       state.photoDupBusy = false;
+      state.photoDupThreshold = {
+        loaded: false,
+        loading: false,
+        saving: false,
+        error: "",
+        enabled: true,
+        maxDistance: null,
+        draft: "",
+        min: 0.005,
+        max: 0.1,
+        presets: [0.01, 0.03, 0.05],
+        scanning: false,
+        cooldownRemainingSec: 0,
+        statusText: "",
+        statusTone: "",
+      };
       state.photoRecTargetAlbum = null;
       state.photoRecPreviewKey = null;
       state.photoRecPreviewStale = false;
@@ -11478,6 +11510,163 @@
     }
   }
 
+  let photoDupThresholdLoadSeq = 0;
+
+  function isCurrentUserAdmin() {
+    return Boolean(state.me && state.me.authenticated === true && state.me.user && state.me.user.isAdmin === true);
+  }
+
+  function formatDupThresholdValue(val) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return "";
+    const rounded = Math.round(val * 10000) / 10000;
+    const str = String(rounded);
+    const dot = str.indexOf(".");
+    if (dot === -1) return rounded.toFixed(2);
+    return str.length - dot - 1 < 2 ? rounded.toFixed(2) : str;
+  }
+
+  function applyPhotoDupThresholdPayload(data, opts) {
+    const o = opts || {};
+    const dt = state.photoDupThreshold;
+    const min = typeof data.min === "number" && Number.isFinite(data.min) ? data.min : 0.005;
+    const max = typeof data.max === "number" && Number.isFinite(data.max) ? data.max : 0.1;
+    const presets = Array.isArray(data.presets) && data.presets.length === 3
+      ? data.presets.filter((x) => typeof x === "number" && Number.isFinite(x))
+      : [0.01, 0.03, 0.05];
+    dt.enabled = data.enabled !== false;
+    dt.maxDistance = typeof data.maxDistance === "number" && Number.isFinite(data.maxDistance) ? data.maxDistance : null;
+    dt.min = min;
+    dt.max = max;
+    dt.presets = presets.length === 3 ? presets : [0.01, 0.03, 0.05];
+    dt.scanning = Boolean(data.scanning);
+    dt.cooldownRemainingSec = Math.max(0, Math.floor(Number(data.cooldownRemainingSec || 0)));
+    dt.loaded = true;
+    dt.error = "";
+    if (!o.preserveDraft && dt.maxDistance !== null) {
+      dt.draft = formatDupThresholdValue(dt.maxDistance);
+    }
+  }
+
+  async function loadPhotoDupThreshold(opts) {
+    if (!IS_IMMICH_ENABLED || !isCurrentUserAdmin() || !isCurrentAccountBackupReady()) return;
+    const force = Boolean(opts && opts.force);
+    const dt = state.photoDupThreshold;
+    if (!force && (dt.loading || dt.loaded)) return;
+    const seq = ++photoDupThresholdLoadSeq;
+    const originUid = getCurrentAccountKey();
+    const originAccountEpoch = swrAccountEpoch;
+    const originTransitionEpoch = accountTransitionEpoch;
+    const originBindEpoch = photoBindingEpoch;
+    const isEpochAlive = () =>
+      seq === photoDupThresholdLoadSeq &&
+      !signOutInProgress &&
+      isCurrentUserAdmin() &&
+      getCurrentAccountKey() === originUid &&
+      swrAccountEpoch === originAccountEpoch &&
+      accountTransitionEpoch === originTransitionEpoch &&
+      photoBindingEpoch === originBindEpoch;
+
+    dt.loading = true;
+    dt.error = "";
+    render();
+    try {
+      const res = await apiFetch("/api/family/photos/settings/duplicate-threshold");
+      if (!isEpochAlive()) return;
+      const data = await res.json().catch(() => ({}));
+      if (!isEpochAlive()) return;
+      if (!res.ok) {
+        state.photoDupThreshold.error = data.message || `读取灵敏度配置失败（HTTP ${res.status}）`;
+        return;
+      }
+      applyPhotoDupThresholdPayload(data);
+    } catch (_e) {
+      if (!isEpochAlive()) return;
+      state.photoDupThreshold.error = "无法读取相似照片灵敏度，请稍后重试";
+    } finally {
+      if (isEpochAlive()) {
+        state.photoDupThreshold.loading = false;
+        render();
+      }
+    }
+  }
+
+  async function savePhotoDupThreshold() {
+    if (!IS_IMMICH_ENABLED || !isCurrentUserAdmin() || !isCurrentAccountBackupReady()) return;
+    const dt = state.photoDupThreshold;
+    if (dt.saving) return;
+    const inp = document.getElementById("dup-threshold-input");
+    const rawStr = inp ? String(inp.value || "").trim() : String(dt.draft || "").trim();
+    dt.draft = rawStr;
+    const num = Number(rawStr);
+    const min = typeof dt.min === "number" ? dt.min : 0.005;
+    const max = typeof dt.max === "number" ? dt.max : 0.1;
+    if (!rawStr || !Number.isFinite(num) || num < min || num > max) {
+      const msg = `请输入 ${min} 到 ${max.toFixed(2)} 之间的数值`;
+      dt.statusText = msg;
+      dt.statusTone = "err";
+      showToast(msg);
+      render();
+      return;
+    }
+
+    const originUid = getCurrentAccountKey();
+    const originAccountEpoch = swrAccountEpoch;
+    const originTransitionEpoch = accountTransitionEpoch;
+    const originBindEpoch = photoBindingEpoch;
+    const isEpochAlive = () =>
+      !signOutInProgress &&
+      isCurrentUserAdmin() &&
+      getCurrentAccountKey() === originUid &&
+      swrAccountEpoch === originAccountEpoch &&
+      accountTransitionEpoch === originTransitionEpoch &&
+      photoBindingEpoch === originBindEpoch;
+
+    dt.saving = true;
+    dt.statusText = "";
+    dt.statusTone = "";
+    render();
+    try {
+      const res = await apiFetch("/api/family/photos/settings/duplicate-threshold", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ maxDistance: Math.round(num * 10000) / 10000 }),
+      });
+      if (!isEpochAlive()) return;
+      const data = await res.json().catch(() => ({}));
+      if (!isEpochAlive()) return;
+      if (!res.ok) {
+        const errMsg = data.message || `保存失败（HTTP ${res.status}）`;
+        state.photoDupThreshold.statusText = errMsg;
+        state.photoDupThreshold.statusTone = "err";
+        showToast(errMsg);
+        return;
+      }
+      applyPhotoDupThresholdPayload(data);
+      const skipped = String(data.rescanSkippedReason || "");
+      const msg = data.message || (data.rescanTriggered ? "灵敏度已保存，已触发后台全量重算" : "设置已保存");
+      state.photoDupThreshold.statusText = msg;
+      state.photoDupThreshold.statusTone = !data.rescanTriggered && skipped && skipped !== "unchanged" ? "warn" : "ok";
+      const toastMsg = data.rescanTriggered
+        ? "灵敏度已保存，已触发后台重算"
+        : data.changed
+          ? "阈值已保存"
+          : skipped && skipped !== "unchanged"
+            ? "暂未触发重算"
+            : "灵敏度未变化";
+      showToast(toastMsg);
+    } catch (_e) {
+      if (!isEpochAlive()) return;
+      state.photoDupThreshold.statusText = "网络异常，保存灵敏度失败";
+      state.photoDupThreshold.statusTone = "err";
+      showToast(state.photoDupThreshold.statusText);
+    } finally {
+      if (isEpochAlive()) {
+        state.photoDupThreshold.saving = false;
+        render();
+      }
+    }
+  }
+
   async function loadPhotoRecommendations(force, opts) {
     if (!force && (state.photoRecs.loading || state.photoRecs.loaded)) return true;
     const retryFromError = Boolean(opts && opts.retryFromError);
@@ -17520,6 +17709,86 @@
     `;
   }
 
+  function renderPhotoDupThresholdCard() {
+    if (!isCurrentUserAdmin()) return "";
+    const ready = isCurrentAccountBackupReady();
+    const dt = state.photoDupThreshold;
+    const presetDefs = [
+      { label: "严格", value: dt.presets[0] ?? 0.01 },
+      { label: "均衡", value: dt.presets[1] ?? 0.03 },
+      { label: "宽松", value: dt.presets[2] ?? 0.05 },
+    ];
+    let badgeHtml = `<span class="badge badge-family">管理员</span>`;
+    if (ready && dt.loaded) {
+      if (dt.scanning) {
+        badgeHtml = `<span class="badge badge-public">后台重算中</span>`;
+      } else if (dt.enabled === false) {
+        badgeHtml = `<span class="badge badge-private">未启用</span>`;
+      } else if (dt.maxDistance !== null) {
+        badgeHtml = `<span class="badge badge-family dup-threshold-val-badge">当前 ${esc(formatDupThresholdValue(dt.maxDistance))}</span>`;
+      }
+    }
+
+    let bodyHtml = "";
+    if (!ready) {
+      bodyHtml = `<div class="dup-threshold-hint">绑定云相册后可调整家庭全局相似照片灵敏度</div>`;
+    } else if (!dt.loaded && dt.loading) {
+      bodyHtml = `<div class="dup-threshold-hint">正在读取当前灵敏度配置…</div>`;
+    } else if (!dt.loaded && dt.error) {
+      bodyHtml = `
+        <div class="dup-threshold-status is-err" role="status" aria-live="polite">${esc(dt.error)}</div>
+        <div style="margin-top:8px">
+          <button type="button" class="btn btn-secondary btn-sm" data-action="dup-threshold-retry">${icon("refresh", 14)}<span>重新加载</span></button>
+        </div>
+      `;
+    } else {
+      const draftStr = dt.draft !== "" ? dt.draft : formatDupThresholdValue(dt.maxDistance);
+      const parsedDraft = draftStr !== "" ? Number(draftStr) : NaN;
+      const presetBtns = presetDefs
+        .map((p) => {
+          const active = Number.isFinite(parsedDraft) && Math.abs(parsedDraft - p.value) < 1e-6;
+          const valText = formatDupThresholdValue(p.value);
+          return `<button type="button" class="btn btn-secondary btn-sm dup-threshold-preset-btn ${active ? "is-active" : ""}" data-action="dup-threshold-preset" data-value="${esc(valText)}" aria-pressed="${active ? "true" : "false"}" ${dt.saving ? "disabled" : ""}><span>${esc(p.label)} ${esc(valText)}</span></button>`;
+        })
+        .join("");
+
+      let receiptText = dt.statusText || "";
+      let receiptTone = dt.statusTone || "";
+      if (!receiptText) {
+        if (dt.scanning) {
+          receiptText = "后台正在重算相似照片，完成后在重复照片页生效";
+          receiptTone = "ok";
+        } else if (dt.cooldownRemainingSec > 0) {
+          receiptText = `冷却保护中，${dt.cooldownRemainingSec} 秒后可再次触发重算`;
+          receiptTone = "warn";
+        }
+      }
+      const toneClass = receiptTone === "err" ? "is-err" : receiptTone === "warn" ? "is-warn" : receiptTone === "ok" ? "is-ok" : "";
+
+      bodyHtml = `
+        <div class="action-grid-3 dup-threshold-presets" role="group" aria-label="相似照片灵敏度快捷档位">${presetBtns}</div>
+        <div class="dup-threshold-custom-row">
+          <input type="number" id="dup-threshold-input" class="form-input dup-threshold-input" min="${dt.min}" max="${dt.max}" step="0.005" inputmode="decimal" value="${esc(draftStr)}" placeholder="0.005–0.10" aria-label="自定义相似照片灵敏度" ${dt.saving ? "disabled" : ""} />
+          <button type="button" class="btn btn-primary btn-sm dup-threshold-save-btn" data-action="dup-threshold-save" ${dt.saving ? "disabled" : ""}>${
+            dt.saving ? `<span class="btn-spinner" aria-hidden="true"></span><span>保存中</span>` : `${icon("check", 14)}<span>保存</span>`
+          }</button>
+        </div>
+        <div class="dup-threshold-hint">家庭全局生效，保存后后台重算</div>
+        ${receiptText ? `<div class="dup-threshold-status ${toneClass}" role="status" aria-live="polite">${esc(receiptText)}</div>` : ""}
+      `;
+    }
+
+    return `
+      <section class="settings-account-card photo-dup-threshold-card" data-admin-section="duplicate-threshold">
+        <div class="dup-threshold-header">
+          <div class="dup-threshold-title">${icon("sliders", 15)}<span>相似照片灵敏度</span></div>
+          ${badgeHtml}
+        </div>
+        ${bodyHtml}
+      </section>
+    `;
+  }
+
   function renderPhotosSettingsModal() {
     if (!IS_IMMICH_ENABLED || !state.photosSettingsOpen || !state.me || !state.me.authenticated) return "";
     const cfg = state.photosConfig || { photosUrl: DEFAULT_PHOTOS_URL, backupReady: false };
@@ -17572,6 +17841,7 @@
               </div>
             </section>
             <div id="photo-backup-panel-slot">${renderBackupCardHtml()}</div>
+            ${renderPhotoDupThresholdCard()}
           </div>
         </div>
       </div>
@@ -18602,6 +18872,27 @@
     if (upPhotoFav) upPhotoFav.addEventListener("change", (e) => (state.uploadPhotoFavorite = Boolean(e.target.checked)));
     const upPhotoArch = document.getElementById("up-photo-arch");
     if (upPhotoArch) upPhotoArch.addEventListener("change", (e) => (state.uploadPhotoArchive = Boolean(e.target.checked)));
+
+    const dupThreshInput = document.getElementById("dup-threshold-input");
+    if (dupThreshInput) {
+      dupThreshInput.addEventListener("input", (e) => {
+        const val = String(e.target.value || "");
+        state.photoDupThreshold.draft = val;
+        const parsed = Number(val);
+        document.querySelectorAll('[data-action="dup-threshold-preset"]').forEach((btn) => {
+          const pv = Number(btn.getAttribute("data-value"));
+          const active = val.trim() !== "" && Number.isFinite(parsed) && Math.abs(parsed - pv) < 1e-6;
+          btn.classList.toggle("is-active", active);
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+      });
+      dupThreshInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          savePhotoDupThreshold();
+        }
+      });
+    }
 
     const unlockForm = document.getElementById("unlock-form");
     if (unlockForm && state.detailItem) {
@@ -19953,12 +20244,40 @@
     } else if (action === "open-photos-settings") {
       state.photosSettingsOpen = true;
       state.photosBindFormOpen = false;
+      state.photoDupThreshold.statusText = "";
+      state.photoDupThreshold.statusTone = "";
       refreshAndroidBackupState().then(() => render());
+      if (isCurrentUserAdmin()) {
+        if (isCurrentAccountBackupReady()) {
+          loadPhotoDupThreshold({ force: true });
+        } else {
+          loadPhotosConfig().then(() => {
+            if (state.photosSettingsOpen && isCurrentUserAdmin() && isCurrentAccountBackupReady()) {
+              loadPhotoDupThreshold({ force: true });
+            }
+          });
+        }
+      }
       render();
     } else if (action === "close-photos-settings" || (action === "close-photos-settings-backdrop" && e.target === el)) {
       state.photosSettingsOpen = false;
       state.photosBindFormOpen = false;
       render();
+    } else if (action === "dup-threshold-preset") {
+      if (!isCurrentUserAdmin() || state.photoDupThreshold.saving) return;
+      const val = Number(el.getAttribute("data-value"));
+      if (Number.isFinite(val)) {
+        state.photoDupThreshold.draft = formatDupThresholdValue(val);
+        if (state.photoDupThreshold.statusTone === "err") {
+          state.photoDupThreshold.statusText = "";
+          state.photoDupThreshold.statusTone = "";
+        }
+        render();
+      }
+    } else if (action === "dup-threshold-save") {
+      savePhotoDupThreshold();
+    } else if (action === "dup-threshold-retry") {
+      loadPhotoDupThreshold({ force: true });
     } else if (action === "photos-toggle-bind-form") {
       state.photosBindFormOpen = !state.photosBindFormOpen;
       render();
@@ -20005,6 +20324,9 @@
           return;
         }
         loadPhotoTimeline(true);
+        if (state.photosSettingsOpen && isCurrentUserAdmin() && isCurrentAccountBackupReady()) {
+          loadPhotoDupThreshold({ force: true });
+        }
         showToast("已刷新云相册绑定状态");
         render();
       });
