@@ -112,6 +112,36 @@ def predict(data, train, query):
     return np.column_stack([a, baseline, np.where(accept, b, -1)]), reason
 
 
+def reject_unfamiliar(data, known, negatives, query, predictions):
+    """仅使用明确的「都不是」，对本轮未知照片做可选二次过滤，不更改现有评估口径。"""
+    y, groups, whole, crop, prob, blocked = data
+    if (not np.isin(y[known], [0, 1]).all() or np.any(y[negatives] >= 0)
+            or set(query) & (set(known) | set(negatives))):
+        raise ValueError('训练标签或查询集合冲突')
+    mask = np.zeros(len(query), dtype=bool)
+    if not len(negatives):
+        return mask
+    fit = np.r_[known[~blocked[known] & (prob[known] >= .25)], negatives]
+    target = (y[fit] >= 0).astype(int)
+    repeats = Counter(zip(y[fit], groups[fit]))
+    weights = np.array([1 / repeats[y[i], groups[i]] for i in fit])
+    if not target.any():
+        raise ValueError('缺少有效正样本')
+    weights[target == 0] *= min(8., weights[target == 1].sum() / weights[target == 0].sum())
+
+    def joint(idx):
+        return np.concatenate((whole[idx], crop[idx]), axis=1) / np.sqrt(2.)
+
+    eligible = np.flatnonzero(predictions >= 0)
+    if not len(eligible):
+        return mask
+    model = SVC(kernel='linear', C=2).fit(joint(fit), target, sample_weight=weights)
+    for start in range(0, len(eligible), 256):
+        selected = eligible[start:start + 256]
+        mask[selected] = model.decision_function(joint(query[selected])) <= 0
+    return mask
+
+
 def folds(y, groups, known, n=5):
     cv = StratifiedGroupKFold(n_splits=n, shuffle=True, random_state=41)
     for tr, te in cv.split(known, y[known], groups[known]):

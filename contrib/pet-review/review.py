@@ -9,7 +9,7 @@ import numpy as np
 
 from features import Encoder, digest
 from inbox import collect
-from recognition import METHODS, assess, folds, make_groups, near_duplicate, predict, temporal
+from recognition import METHODS, assess, folds, make_groups, near_duplicate, predict, reject_unfamiliar, temporal
 
 
 def read_rows(path):
@@ -67,7 +67,8 @@ def apply_feedback(rows, feedback):
                     raise ValueError('只接受未知、都不是或明确的相册名；正样本必须有日期')
 
 
-def run(manifest, models, out, cutoff, feedback=None, inbox=None, cache=None, pages=False):
+def run(manifest, models, out, cutoff, feedback=None, inbox=None, cache=None, pages=False,
+        learn_rejections=False):
     rows = read_rows(manifest)
     feedback_files = feedback if isinstance(feedback, list) else ([feedback] if feedback else [])
     template = out / 'feedback-template.csv'
@@ -93,6 +94,8 @@ def run(manifest, models, out, cutoff, feedback=None, inbox=None, cache=None, pa
     groups = np.arange(len(rows))
     groups[known] = known[make_groups(days[known], [records[i]['fingerprint'] for i in known], whole[known])]
     data = (y, groups, whole, crop, prob, blocked)
+    negatives = np.array([i for i, r in enumerate(rows) if r['role'] == 'rejected'], dtype=int)
+    extra_rejected = 0
     result = np.full((len(y), 3), -1, dtype=int)
     reasons = np.full(len(y), '人工明确排除', dtype='U40')
     for tr, te in folds(y, groups, known):
@@ -106,6 +109,18 @@ def run(manifest, models, out, cutoff, feedback=None, inbox=None, cache=None, pa
                 result[i] = -1
                 reasons[i] = '疑似已有相册样本'
 
+    if learn_rejections and len(negatives):
+        # 独立留出与交叉验证不能被反馈门控改变。只在未确认的候选上试验。
+        pending = np.array([i for i in unknown if rows[i]['role'] == 'candidate'], dtype=int)
+        fit = np.r_[known, negatives]
+        adjusted = groups.copy()
+        adjusted[fit] = fit[make_groups(days[fit], [records[i]['fingerprint'] for i in fit], whole[fit])]
+        mask = reject_unfamiliar((y, adjusted, whole, crop, prob, blocked), known, negatives,
+                                 pending, result[pending, -1])
+        extra_rejected = int(mask.sum())
+        result[pending[mask], -1] = -1
+        reasons[pending[mask]] = '与明确否定样本相似'
+
     def metrics(idx, preds):
         return {method: {'all': assess(y[idx], preds[:, j]),
                          'per_album': {name: assess(y[idx][y[idx] == k], preds[y[idx] == k, j])
@@ -113,6 +128,8 @@ def run(manifest, models, out, cutoff, feedback=None, inbox=None, cache=None, pa
                 for j, method in enumerate(METHODS)}
     report = {'scan': scan, 'album': len(known), 'days': len(set(days[known])), 'groups': len(set(groups[known])),
               'oof': metrics(known, result[known]), 'cache_hits': encoder.hits, 'new': encoder.misses}
+    report['explicit_feedback'] = {'enabled': learn_rejections, 'negatives': len(negatives),
+                                   'candidate_abstentions': extra_rejected}
     splits = {}
     if cutoff:
         splits['future'] = temporal(days, groups, known, date.fromisoformat(cutoff).isoformat())
@@ -161,7 +178,9 @@ if __name__ == '__main__':
     parser.add_argument('--inbox', type=Path, help='清单目录下的待选图片子目录')
     parser.add_argument('--cache', type=Path, help='跨轮次复用的本机特征目录')
     parser.add_argument('--pages', action='store_true', help='生成带缩略图的私密离线复核页')
+    parser.add_argument('--learn-rejections', action='store_true',
+                        help='可选：将明确标为都不是的图片用于陌生对象过滤；仅影响候选')
     args = parser.parse_args()
     report = run(args.manifest, args.models, args.out, args.cutoff, args.feedback,
-                 args.inbox, args.cache, args.pages)
+                 args.inbox, args.cache, args.pages, args.learn_rejections)
     print(json.dumps(report, ensure_ascii=False, indent=2))
