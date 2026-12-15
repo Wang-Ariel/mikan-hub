@@ -1313,6 +1313,7 @@
     if (valid !== state.tab) {
       if (typeof invalidateDetailNavGen === "function") invalidateDetailNavGen();
       if (typeof photoNavEpoch === "number") photoNavEpoch += 1;
+      if (typeof allowAvatarRetryForNavigation === "function") allowAvatarRetryForNavigation();
     }
     if (state.tab === "photos" && valid !== "photos") {
       const activeRecKey = typeof getActivePhotoRecPreviewKey === "function" ? getActivePhotoRecPreviewKey() : state.photoRecPreviewKey;
@@ -2447,6 +2448,13 @@
     if (state.photoDuplicates && typeof state.photoDuplicates === "object") state.photoDuplicates.loading = false;
     state.photosBindBusy = false;
     state.photosUnbindBusy = false;
+    state.photoBatchBusy = false;
+    state.photoDupBusy = false;
+    state.__photoCursorAutoRecoveryCount = 0;
+    state.__photoCursorResetNeeded = false;
+    if (typeof avatarFailedMeta !== "undefined" && avatarFailedMeta && typeof avatarFailedMeta.clear === "function") {
+      avatarFailedMeta.clear();
+    }
     if (typeof detailNavGen === "number") detailNavGen += 1;
     if (typeof backupConfigEpoch === "number") backupConfigEpoch += 1;
     if (typeof notifConfigEpoch === "number") notifConfigEpoch += 1;
@@ -2561,7 +2569,9 @@
       state.photoDuplicatesOpen = false;
       state.photoDupKeepMap = {};
       state.photoDupLightboxItems = [];
+      state.photoBatchBusy = false;
       state.photoDupBusy = false;
+      state.busyActions = {};
       state.photoDupThreshold = {
         loaded: false,
         loading: false,
@@ -8828,18 +8838,6 @@
       if (trustedTargetIdx === -1) {
         return null;
       }
-      // Every previously known bucket from targetBucket through the end of trustedOrder MUST
-      // remain present in orderFromResp at/after respTargetIdx in order (never treat catalog
-      // omission/shrinkage as exhaustion or silently drop previously known older buckets).
-      const trustedTail = trustedOrder.slice(trustedTargetIdx);
-      let prevRespPos = respTargetIdx - 1;
-      for (const tb of trustedTail) {
-        const pos = orderFromResp.indexOf(tb);
-        if (pos === -1 || pos <= prevRespPos) {
-          return null;
-        }
-        prevRespPos = pos;
-      }
 
       if (hasMore) {
         if (nextBucket === targetBucket) {
@@ -8874,7 +8872,7 @@
         }
       } else {
         // Claiming hasMore === false on a continuation MUST prove contiguous exhaustion from
-        // targetBucket through the very last bucket (including every known tail bucket) with ZERO gaps.
+        // targetBucket through the very last bucket with ZERO gaps.
         const expectedTailLoaded = orderFromResp.slice(respTargetIdx);
         if (
           expectedTailLoaded.length === 0 ||
@@ -8883,6 +8881,25 @@
         ) {
           return null;
         }
+      }
+
+      // Every previously known bucket from targetBucket through the end of trustedOrder MUST
+      // remain present in orderFromResp at/after respTargetIdx in order (never treat catalog
+      // omission/shrinkage as exhaustion or silently drop previously known older buckets).
+      // Evaluated after response self-consistency so genuinely vanished older buckets (e.g. bulk
+      // deletion) are distinguished as retryable bucket_drift while malformed responses stay errors.
+      const trustedTail = trustedOrder.slice(trustedTargetIdx);
+      let prevRespPos = respTargetIdx - 1;
+      for (const tb of trustedTail) {
+        const pos = orderFromResp.indexOf(tb);
+        if (pos === -1) {
+          cursorCtx.failureReason = "bucket_drift";
+          return null;
+        }
+        if (pos <= prevRespPos) {
+          return null;
+        }
+        prevRespPos = pos;
       }
     }
 
@@ -9051,7 +9068,11 @@
       state.photosLoadingMore = false;
       state.photosError = "";
       state.photosLoadMoreError = "";
-      if (forceReload && state.photoLightboxIndex !== null) {
+      state.__photoCursorResetNeeded = false;
+      if (!(opts && opts.fromCursorRecovery)) {
+        state.__photoCursorAutoRecoveryCount = 0;
+      }
+      if (forceReload && !(opts && opts.keepLightboxOpen) && state.photoLightboxIndex !== null) {
         closePhotoLightbox();
       }
       if (isTimelineViewActive()) render();
@@ -9963,6 +9984,8 @@
     state.photoAlbumMembersOpen = false;
     state.photoQrUrlModal = null;
     state.photoBatchBusy = false;
+    state.__photoCursorAutoRecoveryCount = 0;
+    state.__photoCursorResetNeeded = false;
 
     // Explore, people, places, memories, search, recommendations, duplicates, partners
     state.photoPeople = [];
@@ -13039,7 +13062,7 @@
   }
 
   function renderPhotoLoadMoreHtml() {
-    if (!state.photoNextBucket) return "";
+    if (!state.photoNextBucket && !state.photosLoadMoreError) return "";
     if (state.photosLoadMoreError) {
       return `<div class="photo-load-more photo-load-more-error" id="photo-load-sentinel">
         <span class="photo-load-more-err-msg">${esc(state.photosLoadMoreError)}</span>
@@ -13112,7 +13135,29 @@
   }
 
   async function loadMorePhotos(isManualRetry) {
-    if (state.photosLoadingMore || state.photosLoading || !state.photoNextBucket) return;
+    if (state.photosLoadingMore || state.photosLoading) return;
+    if (isManualRetry && state.__photoCursorResetNeeded) {
+      state.__photoCursorResetNeeded = false;
+      state.__photoCursorAutoRecoveryCount = 1;
+      state.photosLoadMoreError = "";
+      state.photoTimelineBuckets = [];
+      state.photoLoadedBuckets = [];
+      state.photoNextBucket = null;
+      state.photoNextOffset = 0;
+      state.__photoTimelineHasLoadedMore = false;
+      state.__photoTimelineFirstPageIds = [];
+      if (typeof loadPhotoTimeline === "function") {
+        await loadPhotoTimeline(true, {
+          bypassServerCache: true,
+          keepLightboxOpen: true,
+          fromCursorRecovery: true,
+        });
+      } else if (state.tab === "photos") {
+        if (!updatePhotoLoadMoreSlot()) render();
+      }
+      return;
+    }
+    if (!state.photoNextBucket) return;
     if (!isManualRetry && state.photosLoadMoreError) return;
     const gen = photoTimelineGen;
     const getPageGen = () => (typeof photoPaginationGen === "number" ? photoPaginationGen : Number(state.__photoPaginationGen || 0));
@@ -13156,6 +13201,34 @@
       if (!updatePhotoLoadMoreSlot()) render();
     }
     let appendedToDom = false;
+    let handledStaleCursor = false;
+    const recoverFromStalePhotoCursor = async (staleMsg) => {
+      state.photoTimelineBuckets = [];
+      state.photoLoadedBuckets = [];
+      state.photoNextBucket = null;
+      state.photoNextOffset = 0;
+      state.__photoTimelineHasLoadedMore = false;
+      state.__photoTimelineFirstPageIds = [];
+      const autoCount = Number(state.__photoCursorAutoRecoveryCount) || 0;
+      const canCleanReload = typeof loadPhotoTimeline === "function" && (isManualRetry || autoCount < 1);
+      if (canCleanReload) {
+        state.__photoCursorAutoRecoveryCount = Math.max(1, autoCount + 1);
+        state.__photoCursorResetNeeded = false;
+        state.photosLoadMoreError = "";
+        state.photosLoadingMore = false;
+        if (typeof photoLoadMoreAbort !== "undefined" && photoLoadMoreAbort === ctrl) photoLoadMoreAbort = null;
+        handledStaleCursor = true;
+        await loadPhotoTimeline(true, {
+          bypassServerCache: true,
+          keepLightboxOpen: true,
+          fromCursorRecovery: true,
+        });
+        return;
+      }
+      state.__photoCursorResetNeeded = true;
+      state.photosLoadMoreError = staleMsg || "云相册时间分组已变更，请点击重试刷新";
+      showToast(state.photosLoadMoreError);
+    };
     try {
       const qs = new URLSearchParams({ bucket: targetBucket });
       if (targetOffset > 0) qs.set("offset", String(targetOffset));
@@ -13166,10 +13239,17 @@
       if (!isPaginationCurrent(res)) return;
       if (!res.ok) {
         let msg = "加载更多失败";
+        let errCode = "";
         try {
           const b = await res.json();
           if (b && b.message) msg = b.message;
+          if (b && typeof b.error === "string") errCode = b.error;
         } catch {}
+        if (!isPaginationCurrent(res)) return;
+        if (res.status === 409 && errCode === "immich_cursor_bucket_missing") {
+          await recoverFromStalePhotoCursor(msg);
+          return;
+        }
         throw new Error(msg);
       }
       const data = await res.json();
@@ -13177,13 +13257,19 @@
       // P0-05: Validate the ENTIRE continuation response (including explicit cursor presence,
       // hasMore/nextBucket/nextOffset consistency, and strict cursor progression) before mutating
       // photoItems or advancing pagination cursor!
-      const validated = validateAndNormalizePhotoTimelineResponse(data, true, {
+      const cursorCtx = {
         targetBucket,
         targetOffset,
         loadedBuckets: state.photoLoadedBuckets,
         knownBuckets: state.photoTimelineBuckets,
-      });
+        failureReason: "",
+      };
+      const validated = validateAndNormalizePhotoTimelineResponse(data, true, cursorCtx);
       if (!validated) {
+        if (cursorCtx.failureReason === "bucket_drift") {
+          await recoverFromStalePhotoCursor("云相册时间分组已变更，请点击重试刷新");
+          return;
+        }
         throw new Error("云相册续页游标或数据格式异常，请重试");
       }
       const prevLen = state.photoItems.length;
@@ -13199,6 +13285,7 @@
       state.photoNextBucket = validated.nextBucket;
       state.photoNextOffset = validated.nextOffset;
       state.__photoTimelineHasLoadedMore = true;
+      state.__photoCursorResetNeeded = false;
       if (typeof validated.totalCount === "number") state.photosTotalCount = validated.totalCount;
       state.photosLoadMoreError = "";
       state.photosLoadingMore = false;
@@ -13218,7 +13305,7 @@
       state.photosLoadMoreError = (err && err.message) || "加载更多失败";
       showToast(state.photosLoadMoreError);
     } finally {
-      if (myPageGen === getPageGen()) {
+      if (!handledStaleCursor && myPageGen === getPageGen()) {
         state.photosLoadingMore = false;
         if (typeof photoLoadMoreAbort !== "undefined" && photoLoadMoreAbort === ctrl) photoLoadMoreAbort = null;
         if (!appendedToDom && isPaginationCurrent(null)) {
@@ -17165,13 +17252,114 @@
     `;
   }
 
+  const avatarFailedMeta = new Map(); // avatarUrl -> { failedAt: number, retries: number }
+  const AVATAR_RETRY_COOLDOWN_MS = 10000;
+  const AVATAR_MAX_RETRIES = 3;
+  let lastAvatarOnlineRetryAt = 0;
+
+  function isAvatarUrlInCooldown(avatarUrl) {
+    if (!avatarUrl || !avatarFailedMeta.has(avatarUrl)) return false;
+    const meta = avatarFailedMeta.get(avatarUrl);
+    if (!meta) return false;
+    if (meta.retries >= AVATAR_MAX_RETRIES) return true;
+    return Date.now() - meta.failedAt < AVATAR_RETRY_COOLDOWN_MS;
+  }
+
+  function allowAvatarRetryForNavigation() {
+    for (const meta of avatarFailedMeta.values()) {
+      if (meta && meta.retries < AVATAR_MAX_RETRIES) {
+        meta.failedAt = 0;
+      }
+    }
+  }
+
   function renderAvatar(u, extraClass, sizePx) {
     const initial = ((u && u.displayName) || "U").slice(0, 1);
+    const clsExtra = String(extraClass || "").trim();
+    const extraSuffix = clsExtra ? ` ${clsExtra}` : "";
     const sz = sizePx ? `width:${sizePx}px;height:${sizePx}px;font-size:${Math.max(10, Math.round(sizePx * 0.46))}px;` : "";
-    if (u && u.avatarUrl) {
-      return `<img class="avatar avatar-img ${extraClass || ""}" style="${sz}" src="${esc(u.avatarUrl)}" alt="${esc(initial)}" loading="lazy" />`;
+    const avatarUrl = u && typeof u.avatarUrl === "string" ? u.avatarUrl : "";
+    if (avatarUrl) {
+      if (isAvatarUrlInCooldown(avatarUrl)) {
+        return `<span class="avatar avatar-fallback${extraSuffix}" style="${sz}" data-avatar-fallback="1" data-avatar-src="${esc(avatarUrl)}" data-avatar-initial="${esc(initial)}" data-avatar-extra="${esc(clsExtra)}" data-avatar-size="${sizePx ? esc(String(sizePx)) : ""}">${esc(initial)}</span>`;
+      }
+      return `<img class="avatar avatar-img${extraSuffix}" style="${sz}" src="${esc(avatarUrl)}" alt="${esc(initial)}" data-avatar-src="${esc(avatarUrl)}" data-avatar-initial="${esc(initial)}" data-avatar-extra="${esc(clsExtra)}" data-avatar-size="${sizePx ? esc(String(sizePx)) : ""}" loading="lazy" />`;
     }
-    return `<span class="avatar ${extraClass || ""}" style="${sz}">${esc(initial)}</span>`;
+    return `<span class="avatar${extraSuffix}" style="${sz}">${esc(initial)}</span>`;
+  }
+
+  function handleAvatarImageError(img) {
+    if (!img || !img.parentNode) return;
+    const avatarSrc = img.getAttribute("data-avatar-src") || img.getAttribute("src") || "";
+    const initial = img.getAttribute("data-avatar-initial") || img.getAttribute("alt") || "U";
+    const clsExtra = String(img.getAttribute("data-avatar-extra") || "").trim();
+    const sizeAttr = img.getAttribute("data-avatar-size") || "";
+    if (avatarSrc) {
+      const now = Date.now();
+      const prev = avatarFailedMeta.get(avatarSrc);
+      const isSameBurst = Boolean(prev && prev.failedAt > 0 && now - prev.failedAt < 500);
+      avatarFailedMeta.set(avatarSrc, {
+        failedAt: now,
+        retries: !prev ? 0 : isSameBurst ? prev.retries : prev.retries + 1,
+      });
+    }
+    const span = document.createElement("span");
+    span.className = `avatar avatar-fallback${clsExtra ? ` ${clsExtra}` : ""}`;
+    const styleAttr = img.getAttribute("style");
+    if (styleAttr) span.setAttribute("style", styleAttr);
+    span.setAttribute("data-avatar-fallback", "1");
+    if (avatarSrc) span.setAttribute("data-avatar-src", avatarSrc);
+    span.setAttribute("data-avatar-initial", initial);
+    span.setAttribute("data-avatar-extra", clsExtra);
+    if (sizeAttr) span.setAttribute("data-avatar-size", sizeAttr);
+    span.textContent = initial;
+    img.parentNode.replaceChild(span, img);
+  }
+
+  function handleAvatarImageLoad(img) {
+    if (!img) return;
+    const avatarSrc = img.getAttribute("data-avatar-src") || img.getAttribute("src") || "";
+    if (avatarSrc && avatarFailedMeta.has(avatarSrc)) {
+      avatarFailedMeta.delete(avatarSrc);
+    }
+  }
+
+  function retryDegradedAvatars(opts) {
+    const resetCounters = Boolean(opts && opts.resetCounters);
+    const bypassCooldown = Boolean(opts && opts.bypassCooldown);
+    if (resetCounters) {
+      avatarFailedMeta.clear();
+    }
+    const fallbacks = document.querySelectorAll('[data-avatar-fallback="1"]');
+    let retriedTopbar = false;
+    for (const el of fallbacks) {
+      const avatarSrc = el.getAttribute("data-avatar-src") || "";
+      if (!avatarSrc || !el.parentNode) continue;
+      const meta = avatarFailedMeta.get(avatarSrc);
+      if (meta) {
+        if (meta.retries >= AVATAR_MAX_RETRIES) continue;
+        if (!bypassCooldown && Date.now() - meta.failedAt < AVATAR_RETRY_COOLDOWN_MS) continue;
+      }
+      const initial = el.getAttribute("data-avatar-initial") || el.textContent || "U";
+      const clsExtra = String(el.getAttribute("data-avatar-extra") || "").trim();
+      const sizeAttr = el.getAttribute("data-avatar-size") || "";
+      const img = document.createElement("img");
+      img.className = `avatar avatar-img${clsExtra ? ` ${clsExtra}` : ""}`;
+      const styleAttr = el.getAttribute("style");
+      if (styleAttr) img.setAttribute("style", styleAttr);
+      img.setAttribute("src", avatarSrc);
+      img.setAttribute("alt", initial);
+      img.setAttribute("data-avatar-src", avatarSrc);
+      img.setAttribute("data-avatar-initial", initial);
+      img.setAttribute("data-avatar-extra", clsExtra);
+      if (sizeAttr) img.setAttribute("data-avatar-size", sizeAttr);
+      img.setAttribute("loading", "lazy");
+      if (el.closest(".topbar-right")) retriedTopbar = true;
+      el.parentNode.replaceChild(img, el);
+    }
+    if (retriedTopbar) {
+      lastTopbarRightHtml = null;
+    }
   }
 
   function renderTopbarNavInnerHtml(isShareMode) {
@@ -19042,9 +19230,13 @@
             lastTopbarNavHtml = nextNavHtml;
           }
         }
-        if (rightEl && nextRightHtml !== lastTopbarRightHtml) {
-          rightEl.innerHTML = nextRightHtml;
-          lastTopbarRightHtml = nextRightHtml;
+        if (rightEl) {
+          const hasDegradedTopbarAvatar = Boolean(rightEl.querySelector('[data-avatar-fallback="1"]'));
+          const shouldRestoreTopbarAvatar = hasDegradedTopbarAvatar && nextRightHtml.includes("avatar-img");
+          if (nextRightHtml !== lastTopbarRightHtml || shouldRestoreTopbarAvatar) {
+            rightEl.innerHTML = nextRightHtml;
+            lastTopbarRightHtml = nextRightHtml;
+          }
         }
       }
     }
@@ -19452,6 +19644,7 @@
         render();
       }
     } else if (action === "photos-refresh") {
+      retryDegradedAvatars({ resetCounters: true, bypassCooldown: true });
       loadPhotoTimeline(true);
     } else if (action === "photos-load-more") {
       loadMorePhotos(true);
@@ -21445,7 +21638,12 @@
     "error",
     (e) => {
       const target = e.target;
-      if (!target || target.tagName !== "IMG" || !target.classList || !target.classList.contains("qr-img")) return;
+      if (!target || target.tagName !== "IMG" || !target.classList) return;
+      if (target.classList.contains("avatar-img")) {
+        handleAvatarImageError(target);
+        return;
+      }
+      if (!target.classList.contains("qr-img")) return;
       const fallback = target.getAttribute("data-fallback-src");
       if (fallback && !target.dataset.qrFallbackTried) {
         target.dataset.qrFallbackTried = "1";
@@ -21461,6 +21659,25 @@
     },
     true
   );
+
+  document.addEventListener(
+    "load",
+    (e) => {
+      const target = e.target;
+      if (!target || target.tagName !== "IMG" || !target.classList) return;
+      if (target.classList.contains("avatar-img")) {
+        handleAvatarImageLoad(target);
+      }
+    },
+    true
+  );
+
+  window.addEventListener("online", () => {
+    const now = Date.now();
+    if (now - lastAvatarOnlineRetryAt < 2000) return;
+    lastAvatarOnlineRetryAt = now;
+    retryDegradedAvatars({ resetCounters: true, bypassCooldown: true });
+  });
 
   function initPullToRefresh() {
     if (window.__orangeHubPtrInit) return;
@@ -21576,6 +21793,7 @@
         } else {
           await bootstrap();
         }
+        retryDegradedAvatars({ resetCounters: true, bypassCooldown: true });
         render();
         showToast("已刷新");
       } catch (_e) {

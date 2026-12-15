@@ -2,14 +2,19 @@ const ASSET_VER = "__ASSET_VER__";
 const CACHE_PREFIX = "family-hub-shell-";
 const CACHE_NAME = `${CACHE_PREFIX}${ASSET_VER}`;
 const THUMB_CACHE_PREFIX = "fh-thumbs-v1-u-";
+const AVATAR_CACHE_PREFIX = "fh-avatars-v1-u-";
 let THUMB_MAX_ENTRIES = 400;
 let THUMB_MAX_BYTES = 40 * 1024 * 1024;
 const THUMB_MAX_SINGLE_BYTES = 10 * 1024 * 1024;
 const THUMB_FRESH_MAX_AGE_MS = 86400 * 1000;
+const AVATAR_MAX_ENTRIES = 64;
+const AVATAR_MAX_SINGLE_BYTES = 2 * 1024 * 1024;
+const AVATAR_FRESH_MAX_AGE_MS = 86400 * 1000;
 const THUMB_USER_ID_RE = /^[A-Za-z0-9._-]{1,120}$/;
 const THUMB_ASSET_PATH_RE = /^\/api\/family\/photos\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/thumbnail$/i;
 const THUMB_PERSON_PATH_RE = /^\/api\/family\/photos\/people\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/thumbnail$/i;
 const THUMB_VIEW_PATH_RE = /^\/api\/family\/photos\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/view$/i;
+const AVATAR_PATH_RE = /^\/api\/avatars\/(?:me|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const SW_INSTANCE_ID = `sw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 
 let verifiedThumbUserId = "";
@@ -81,6 +86,10 @@ function thumbBucketName(userId) {
   return `${THUMB_CACHE_PREFIX}${userId}`;
 }
 
+function avatarBucketName(userId) {
+  return `${AVATAR_CACHE_PREFIX}${userId}`;
+}
+
 function enqueueThumbOp(fn) {
   const next = thumbOpChain.then(fn, fn);
   thumbOpChain = next.catch(() => {});
@@ -127,6 +136,16 @@ function purgeThumbBucketsExcept(keepUserId) {
   });
 }
 
+function purgeAvatarBucketsExcept(keepUserId) {
+  const keepName = keepUserId ? avatarBucketName(keepUserId) : "";
+  return enqueueThumbOp(async () => {
+    const keys = await caches.keys();
+    const targets = keys.filter((k) => k.startsWith(AVATAR_CACHE_PREFIX) && k !== keepName);
+    await Promise.all(targets.map((k) => caches.delete(k).catch(() => false)));
+    return targets.length;
+  });
+}
+
 function purgeAllThumbBuckets() {
   thumbAuthEpoch += 1;
   sessionVerifySeq += 1;
@@ -135,7 +154,9 @@ function purgeAllThumbBuckets() {
   verifiedThumbUserId = "";
   verifiedMediaRev = "";
   cancelActiveThumbReaders({ all: true });
-  return purgeThumbBucketsExcept("");
+  return Promise.all([purgeThumbBucketsExcept(""), purgeAvatarBucketsExcept("")]).then(
+    ([thumbs, avatars]) => thumbs + avatars
+  );
 }
 
 function advanceThumbMediaRev(uid, nextMediaRev, expectedEpoch) {
@@ -293,7 +314,7 @@ function ensureVerifiedSession(opts) {
       verifiedThumbUserId = uid;
       verifiedMediaRev = nextMediaRev;
       cancelActiveThumbReaders();
-      await purgeThumbBucketsExcept(uid);
+      await Promise.all([purgeThumbBucketsExcept(uid), purgeAvatarBucketsExcept(uid)]);
       if (activeEpoch !== thumbAuthEpoch) return { status: "superseded" };
       await purgeStaleMediaRevEntries(uid, nextMediaRev, activeEpoch);
       if (activeEpoch !== thumbAuthEpoch) return { status: "superseded" };
@@ -320,7 +341,7 @@ function ensureVerifiedSession(opts) {
       verifiedThumbUserId = uid;
       verifiedMediaRev = nextMediaRev;
       cancelActiveThumbReaders();
-      await purgeThumbBucketsExcept(uid);
+      await Promise.all([purgeThumbBucketsExcept(uid), purgeAvatarBucketsExcept(uid)]);
       if (activeEpoch !== thumbAuthEpoch) return { status: "superseded" };
       await purgeStaleMediaRevEntries(uid, nextMediaRev, activeEpoch);
       if (activeEpoch !== thumbAuthEpoch) return { status: "superseded" };
@@ -362,6 +383,22 @@ function isCacheablePhotoThumbnailRequest(request, url) {
   if (THUMB_PERSON_PATH_RE.test(p)) return true;
   if (THUMB_VIEW_PATH_RE.test(p) && url.searchParams.get("type") === "image") return true;
   return false;
+}
+
+function isCacheableAvatarRequest(request, url) {
+  if (isStrictlyNetworkOnlyRequest(request, url)) return false;
+  const p = url.pathname || "";
+  return AVATAR_PATH_RE.test(p);
+}
+
+function isCacheableAvatarResponse(res) {
+  if (!res || res.status !== 200) return false;
+  if (res.type !== "basic") return false;
+  const cc = (res.headers.get("cache-control") || "").toLowerCase();
+  if (cc.includes("no-store")) return false;
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (!ct.startsWith("image/")) return false;
+  return true;
 }
 
 function isRevocableThumbRequest(url, cachedResp) {
@@ -515,15 +552,17 @@ async function storeThumbResponse(bucketName, cacheKeyUrl, res, expectedUid, exp
 async function readBoundedThumbBody(res, isStillValid, opts) {
   const epoch = opts && typeof opts.epoch === "number" ? opts.epoch : thumbAuthEpoch;
   const controller = opts && opts.controller ? opts.controller : null;
+  const maxBytes =
+    opts && typeof opts.maxBytes === "number" && opts.maxBytes > 0 ? opts.maxBytes : THUMB_MAX_SINGLE_BYTES;
   if (!isStillValid()) {
     try {
       if (res && res.body && typeof res.body.cancel === "function") res.body.cancel().catch(() => {});
     } catch {}
     return { aborted: true };
   }
-  // R2-B02: Reject known >10 MiB payloads before buffering or exposing any prefix bytes
+  // R2-B02: Reject known >maxBytes payloads before buffering or exposing any prefix bytes
   const clHeader = res && res.headers ? parseInt(res.headers.get("content-length") || "", 10) : NaN;
-  if (Number.isFinite(clHeader) && clHeader > THUMB_MAX_SINGLE_BYTES) {
+  if (Number.isFinite(clHeader) && clHeader > maxBytes) {
     try {
       if (res && res.body && typeof res.body.cancel === "function") await res.body.cancel().catch(() => {});
     } catch {}
@@ -557,8 +596,8 @@ async function readBoundedThumbBody(res, isStillValid, opts) {
         const val = step.value;
         if (!val || !val.byteLength) continue;
         const view = val instanceof Uint8Array ? val : new Uint8Array(val.buffer, val.byteOffset || 0, val.byteLength);
-        if (totalBytes + view.byteLength > THUMB_MAX_SINGLE_BYTES) {
-          // R2-B02: Never stream prefix bytes for >10 MiB bodies — cancel upstream and return controlled error
+        if (totalBytes + view.byteLength > maxBytes) {
+          // R2-B02: Never stream prefix bytes for >maxBytes bodies — cancel upstream and return controlled error
           try {
             if (!entry.canceled) {
               entry.canceled = true;
@@ -599,7 +638,7 @@ async function readBoundedThumbBody(res, isStillValid, opts) {
     throw err;
   }
   if (!isStillValid()) return { aborted: true };
-  if (buf.byteLength > THUMB_MAX_SINGLE_BYTES) {
+  if (buf.byteLength > maxBytes) {
     return { aborted: false, oversized: true };
   }
   return {
@@ -1086,6 +1125,274 @@ async function handleThumbFetch(event, request, url) {
   });
 }
 
+function evictSingleAvatarEntry(bucketName, cacheKeyUrl, expectedUid, expectedEpoch) {
+  return enqueueThumbOp(async () => {
+    if (expectedEpoch !== thumbAuthEpoch || verifiedThumbUserId !== expectedUid) return;
+    const hasBucket = await caches.has(bucketName).catch(() => false);
+    if (!hasBucket) return;
+    const cache = await caches.open(bucketName);
+    if (expectedEpoch !== thumbAuthEpoch || verifiedThumbUserId !== expectedUid) return;
+    await cache.delete(cacheKeyUrl).catch(() => false);
+  });
+}
+
+async function storeAvatarBuffer(bucketName, cacheKeyUrl, pathname, buf, headersSource, statusText, expectedUid, expectedEpoch) {
+  if (!buf || buf.byteLength === 0 || buf.byteLength > AVATAR_MAX_SINGLE_BYTES) return;
+  const isFenceValid = () => expectedEpoch === thumbAuthEpoch && verifiedThumbUserId === expectedUid;
+  if (!isFenceValid()) return;
+
+  const headers = new Headers(headersSource);
+  headers.set("x-fh-avatar-owner", expectedUid);
+  headers.set("x-fh-avatar-at", String(Date.now()));
+  headers.set("x-fh-avatar-bytes", String(buf.byteLength));
+  const wrapped = new Response(buf, {
+    status: 200,
+    statusText: statusText || "OK",
+    headers,
+  });
+
+  await enqueueThumbOp(async () => {
+    if (!isFenceValid()) return;
+    const cache = await caches.open(bucketName);
+    if (!isFenceValid()) return;
+    const existingKeys = await cache.keys();
+    for (const reqKey of existingKeys) {
+      if (!isFenceValid()) return;
+      try {
+        const keyUrl = new URL(reqKey.url);
+        if (keyUrl.pathname === pathname) {
+          await cache.delete(reqKey).catch(() => false);
+        }
+      } catch {}
+    }
+    if (!isFenceValid()) return;
+    await cache.put(cacheKeyUrl, wrapped);
+    if (!isFenceValid()) return;
+    const afterKeys = await cache.keys();
+    let excess = afterKeys.length - AVATAR_MAX_ENTRIES;
+    for (let i = 0; i < afterKeys.length && excess > 0; i++) {
+      if (!isFenceValid()) return;
+      await cache.delete(afterKeys[i]).catch(() => false);
+      excess -= 1;
+    }
+  });
+}
+
+function applyAvatar304Update(bucketName, cacheKeyUrl, freshEtag, expectedUid, expectedEpoch) {
+  const isFenceValid = () => expectedEpoch === thumbAuthEpoch && verifiedThumbUserId === expectedUid;
+  return enqueueThumbOp(async () => {
+    if (!isFenceValid()) return false;
+    const cache = await caches.open(bucketName);
+    if (!isFenceValid()) return false;
+    const cur = await cache.match(cacheKeyUrl);
+    if (!cur || !isFenceValid()) return false;
+    const curOwner = sanitizeThumbUserId(cur.headers.get("x-fh-avatar-owner"));
+    if (curOwner !== expectedUid) return false;
+    const buf = await cur.arrayBuffer().catch(() => null);
+    if (!buf || !isFenceValid()) return false;
+    const h = new Headers(cur.headers);
+    h.set("x-fh-avatar-at", String(Date.now()));
+    if (freshEtag) h.set("etag", freshEtag);
+    await cache.delete(cacheKeyUrl).catch(() => false);
+    if (!isFenceValid()) return false;
+    await cache.put(cacheKeyUrl, new Response(buf, { status: 200, statusText: cur.statusText, headers: h }));
+    return true;
+  });
+}
+
+async function revalidateAvatarInBackground(request, bucketName, cacheKeyUrl, pathname, cachedResp, expectedUid, expectedEpoch) {
+  let netRes = null;
+  let handedToRead = false;
+  const isFenceValid = () => expectedEpoch === thumbAuthEpoch && verifiedThumbUserId === expectedUid;
+  const bgController = typeof AbortController === "function" ? new AbortController() : null;
+  const bgEntry = bgController
+    ? { reader: null, epoch: expectedEpoch, controller: bgController, canceled: false }
+    : null;
+  if (bgEntry) {
+    activeThumbReaders.add(bgEntry);
+    if (!isFenceValid()) {
+      activeThumbReaders.delete(bgEntry);
+      bgEntry.canceled = true;
+      try {
+        bgController.abort();
+      } catch {}
+      return;
+    }
+  }
+  try {
+    const sentEtag = cachedResp.headers.get("etag") || "";
+    const fetchInit = { credentials: "same-origin", cache: "no-store" };
+    if (bgController) fetchInit.signal = bgController.signal;
+    if (sentEtag) fetchInit.headers = { "If-None-Match": sentEtag };
+    netRes = await fetch(request.url, fetchInit);
+    if (netRes.status === 401) {
+      cancelThumbResponseBody(netRes);
+      await purgeThumbBucketsIfEpoch(expectedEpoch, "http_401", expectedUid);
+      return;
+    }
+    if (!isFenceValid()) {
+      cancelThumbResponseBody(netRes);
+      return;
+    }
+    if (netRes.status === 403 || netRes.status === 404 || netRes.status === 410) {
+      cancelThumbResponseBody(netRes);
+      await evictSingleAvatarEntry(bucketName, cacheKeyUrl, expectedUid, expectedEpoch);
+      return;
+    }
+    if (netRes.status === 304) {
+      cancelThumbResponseBody(netRes);
+      await applyAvatar304Update(bucketName, cacheKeyUrl, netRes.headers.get("etag") || "", expectedUid, expectedEpoch);
+      return;
+    }
+    if (isCacheableAvatarResponse(netRes)) {
+      handedToRead = true;
+      const readRes = await readBoundedThumbBody(netRes, isFenceValid, {
+        epoch: expectedEpoch,
+        controller: bgController,
+        maxBytes: AVATAR_MAX_SINGLE_BYTES,
+      });
+      if (!readRes || readRes.aborted || readRes.oversized || !readRes.buffer || !isFenceValid()) return;
+      await storeAvatarBuffer(
+        bucketName,
+        cacheKeyUrl,
+        pathname,
+        readRes.buffer,
+        netRes.headers,
+        netRes.statusText,
+        expectedUid,
+        expectedEpoch
+      );
+    } else {
+      cancelThumbResponseBody(netRes);
+    }
+  } catch {
+    if (netRes && !handedToRead) cancelThumbResponseBody(netRes);
+  } finally {
+    if (bgEntry) activeThumbReaders.delete(bgEntry);
+  }
+}
+
+async function handleAvatarFetch(event, request, url) {
+  const startUserId = verifiedThumbUserId;
+  const verifyResult = await ensureVerifiedSession({ detailed: true });
+  if (!verifyResult || verifyResult.status === "superseded") {
+    return buildStaleAuthThumbResponse("superseded_verification");
+  }
+  if (verifyResult.status !== "ok") {
+    if (startUserId || verifyResult.epoch !== thumbAuthEpoch || verifiedThumbUserId) {
+      return buildStaleAuthThumbResponse(startUserId ? "session_invalidated" : "stale_auth_epoch");
+    }
+    const fallbackEpoch = verifyResult.epoch;
+    const res = await fetch(request.url, { credentials: "same-origin", cache: "no-store" });
+    if (res.status === 401) {
+      event.waitUntil(purgeThumbBucketsIfEpoch(fallbackEpoch, "http_401", ""));
+      return res;
+    }
+    if (
+      (fallbackEpoch !== thumbAuthEpoch || verifiedThumbUserId) &&
+      (res.status === 200 || res.status === 206 || res.status === 304)
+    ) {
+      cancelThumbResponseBody(res);
+      return buildStaleAuthThumbResponse("stale_auth_epoch");
+    }
+    return res;
+  }
+  if (startUserId && verifyResult.uid !== startUserId) {
+    return buildStaleAuthThumbResponse("account_switched");
+  }
+  if (verifyResult.epoch !== thumbAuthEpoch || verifiedThumbUserId !== verifyResult.uid) {
+    return buildStaleAuthThumbResponse("stale_auth_epoch");
+  }
+
+  const { uid, epoch } = verifyResult;
+  const isFenceValid = () => epoch === thumbAuthEpoch && verifiedThumbUserId === uid;
+  const bucketName = avatarBucketName(uid);
+  const cacheKeyUrl = url.href;
+  const pathname = url.pathname || "";
+  const requestedVersion = (url.searchParams.get("v") || "").trim();
+  const hasVersionParam = Boolean(requestedVersion);
+
+  let cached = null;
+  try {
+    if (isFenceValid()) {
+      const hasBucket = await caches.has(bucketName).catch(() => false);
+      if (hasBucket && isFenceValid()) {
+        const cache = await caches.open(bucketName);
+        const hit = await cache.match(cacheKeyUrl);
+        if (hit && isFenceValid()) {
+          const hitOwner = sanitizeThumbUserId(hit.headers.get("x-fh-avatar-owner"));
+          const hitCt = (hit.headers.get("content-type") || "").toLowerCase();
+          if (hitOwner === uid && hit.status === 200 && hitCt.startsWith("image/")) {
+            cached = hit;
+          } else {
+            event.waitUntil(evictSingleAvatarEntry(bucketName, cacheKeyUrl, uid, epoch));
+          }
+        }
+      }
+    }
+  } catch {}
+
+  if (cached) {
+    if (!isFenceValid()) {
+      return buildStaleAuthThumbResponse("stale_auth_epoch");
+    }
+    const cachedAt = parseInt(cached.headers.get("x-fh-avatar-at") || "0", 10) || 0;
+    const cachedCc = (cached.headers.get("cache-control") || "").toLowerCase();
+    const cachedEtag = (cached.headers.get("etag") || "").replace(/^W\//i, "").replace(/^"|"$/g, "").trim();
+    const versionVerified =
+      hasVersionParam &&
+      !cachedCc.includes("no-cache") &&
+      (!cachedEtag || cachedEtag === requestedVersion);
+    const isStale = !versionVerified || !cachedAt || Date.now() - cachedAt > AVATAR_FRESH_MAX_AGE_MS;
+    if (isStale) {
+      event.waitUntil(
+        revalidateAvatarInBackground(request, bucketName, cacheKeyUrl, pathname, cached, uid, epoch)
+      );
+    }
+    return cached;
+  }
+
+  const res = await fetch(request.url, { credentials: "same-origin", cache: "no-store" });
+  if (res.status === 401) {
+    event.waitUntil(purgeThumbBucketsIfEpoch(epoch, "http_401", uid));
+    return res;
+  }
+  if (!isFenceValid()) {
+    cancelThumbResponseBody(res);
+    return buildStaleAuthThumbResponse("stale_auth_epoch");
+  }
+  if (!isCacheableAvatarResponse(res)) {
+    return res;
+  }
+  const readRes = await readBoundedThumbBody(res, isFenceValid, {
+    epoch,
+    maxBytes: AVATAR_MAX_SINGLE_BYTES,
+  });
+  if (!readRes || readRes.aborted || !isFenceValid()) {
+    return buildStaleAuthThumbResponse("stale_auth_epoch");
+  }
+  if (readRes.oversized) {
+    return buildOversizedThumbResponse();
+  }
+  const buf = readRes.buffer;
+  if (!buf || buf.byteLength > AVATAR_MAX_SINGLE_BYTES) {
+    return buildOversizedThumbResponse();
+  }
+  if (buf.byteLength > 0) {
+    const cacheBuf = buf.slice(0);
+    const cacheHeaders = new Headers(res.headers);
+    const cacheStatusText = res.statusText;
+    event.waitUntil(
+      storeAvatarBuffer(bucketName, cacheKeyUrl, pathname, cacheBuf, cacheHeaders, cacheStatusText, uid, epoch)
+    );
+  }
+  return new Response(buf, {
+    status: 200,
+    statusText: res.statusText,
+    headers: new Headers(res.headers),
+  });
+}
+
 const SHELL_ASSETS = [
   `/assets/family/styles.css?v=${ASSET_VER}`,
   `/assets/family/app.js?v=${ASSET_VER}`,
@@ -1144,6 +1451,11 @@ self.addEventListener("fetch", (event) => {
 
   if (isCacheablePhotoThumbnailRequest(event.request, url)) {
     event.respondWith(handleThumbFetch(event, event.request, url));
+    return;
+  }
+
+  if (isCacheableAvatarRequest(event.request, url)) {
+    event.respondWith(handleAvatarFetch(event, event.request, url));
     return;
   }
 
@@ -1399,7 +1711,11 @@ self.addEventListener("message", (event) => {
         const purged = await purgeAllThumbBuckets();
         return { ok: false, userId: verifiedThumbUserId, epoch: thumbAuthEpoch, swInstanceId: SW_INSTANCE_ID, purged };
       }
-      const purged = await purgeThumbBucketsExcept(result.uid);
+      const [purgedThumbs, purgedAvatars] = await Promise.all([
+        purgeThumbBucketsExcept(result.uid),
+        purgeAvatarBucketsExcept(result.uid),
+      ]);
+      const purged = purgedThumbs + purgedAvatars;
       return { ok: true, userId: result.uid, mediaRev: result.mediaRev, epoch: result.epoch, swInstanceId: SW_INSTANCE_ID, purged };
     })();
     event.waitUntil(

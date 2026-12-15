@@ -23380,6 +23380,901 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
     });
   });
 
+  await test("[Avatar Cache] patches/pingvin/avatars.js serveAvatar sets strong private cache on matching ?v=<etag> and no-cache otherwise", async () => {
+    const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fh-avatar-cache-unit-"));
+    try {
+      const { default: Module } = await import("node:module");
+      const reqLocal = Module.createRequire(path.join(REPO_ROOT, "family-hub/package.json"));
+      const jwtLib = reqLocal("jsonwebtoken");
+      const avatarsSrc = fs.readFileSync(path.join(REPO_ROOT, "patches/pingvin/avatars.js"), "utf8");
+      const mod = { exports: {} };
+      const fakeCommon = {
+        Logger: class {
+          log() {}
+          warn() {}
+        },
+      };
+      const fakeConstants = { DATA_DIRECTORY: tmpDataDir };
+      const customRequire = (id) => {
+        if (id === "jsonwebtoken") return jwtLib;
+        if (id === "@nestjs/common") return fakeCommon;
+        if (id === "./constants") return fakeConstants;
+        return reqLocal(id);
+      };
+      vm.runInNewContext(
+        `(function(exports, require, module) {\n${avatarsSrc}\n})`,
+        { Buffer, console, process, URLSearchParams, fetch, AbortSignal, Date, Map, Set }
+      )(mod.exports, customRequire, mod);
+
+      const userId = "11111111-2222-4333-8444-555555555555";
+      const missingUserId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+      const etag = "a1b2c3d4e5f60708";
+      const imgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+      const avatarDir = path.join(tmpDataDir, "avatars");
+      fs.mkdirSync(avatarDir, { recursive: true });
+      fs.writeFileSync(path.join(avatarDir, `${userId}.img`), imgBytes);
+      fs.writeFileSync(
+        path.join(avatarDir, `${userId}.json`),
+        JSON.stringify({ etag, contentType: "image/jpeg", source: "google" })
+      );
+
+      let mountedHandler = null;
+      const fakeApp = {
+        use(prefix, fn) {
+          assert.equal(prefix, "/api/avatars");
+          mountedHandler = fn;
+        },
+      };
+      const jwtSecret = "avatar-unit-test-secret";
+      const fakeConfig = {
+        get(key) {
+          if (key === "general.appUrl") return "https://hub.example.test";
+          if (key === "internal.jwtSecret") return jwtSecret;
+          return "";
+        },
+      };
+      mod.exports.mount(fakeApp, fakeConfig);
+      assert.equal(typeof mountedHandler, "function");
+
+      const validToken = jwtLib.sign({ sub: userId, email: "u@example.com" }, jwtSecret, { expiresIn: "1h" });
+      const invokeAvatar = ({ reqPath, query = {}, headers = {}, authenticated = true }) =>
+        new Promise((resolve, reject) => {
+          const outHeaders = {};
+          const chunks = [];
+          let statusCode = 200;
+          let contentType = "";
+          const { Writable } = reqLocal("stream");
+          const res = new Writable({
+            write(chunk, _enc, cb) {
+              chunks.push(Buffer.from(chunk));
+              cb();
+            },
+          });
+          res.set = (k, v) => {
+            outHeaders[String(k).toLowerCase()] = String(v);
+            return res;
+          };
+          res.type = (t) => {
+            contentType = String(t);
+            outHeaders["content-type"] = contentType;
+            return res;
+          };
+          res.status = (code) => {
+            statusCode = code;
+            return res;
+          };
+          res.on("finish", () => {
+            resolve({ statusCode, headers: outHeaders, body: Buffer.concat(chunks) });
+          });
+          res.on("error", reject);
+          const req = {
+            method: "GET",
+            path: reqPath,
+            query,
+            headers,
+            cookies: authenticated ? { access_token: validToken } : {},
+          };
+          mountedHandler(req, res, () => resolve({ statusCode: 404, headers: outHeaders, body: Buffer.alloc(0), passedNext: true }));
+        });
+
+      // 1. Matching ?v=<etag> -> strong private cache + Vary: Cookie + ETag
+      const hitRes = await invokeAvatar({ reqPath: `/${userId}`, query: { v: etag } });
+      assert.equal(hitRes.statusCode, 200);
+      assert.equal(hitRes.headers["cache-control"], "private, max-age=86400, stale-while-revalidate=604800");
+      assert.equal(hitRes.headers["vary"], "Cookie");
+      assert.equal(hitRes.headers["etag"], `"${etag}"`);
+      assert.equal(hitRes.headers["content-type"], "image/jpeg");
+      assert.deepEqual(hitRes.body, imgBytes);
+
+      // 2. Matching ?v=<etag> with matching If-None-Match -> 304 preserving strong cache header
+      const notModRes = await invokeAvatar({
+        reqPath: `/${userId}`,
+        query: { v: etag },
+        headers: { "if-none-match": `"${etag}"` },
+      });
+      assert.equal(notModRes.statusCode, 304);
+      assert.equal(notModRes.headers["cache-control"], "private, max-age=86400, stale-while-revalidate=604800");
+      assert.equal(notModRes.headers["etag"], `"${etag}"`);
+
+      // 3. No ?v param -> private, no-cache + ETag
+      const noVerRes = await invokeAvatar({ reqPath: `/${userId}` });
+      assert.equal(noVerRes.statusCode, 200);
+      assert.equal(noVerRes.headers["cache-control"], "private, no-cache");
+      assert.equal(noVerRes.headers["etag"], `"${etag}"`);
+
+      // 4. Mismatched ?v param -> private, no-cache + current ETag
+      const staleVerRes = await invokeAvatar({ reqPath: `/${userId}`, query: { v: "oldoldold0000000" } });
+      assert.equal(staleVerRes.statusCode, 200);
+      assert.equal(staleVerRes.headers["cache-control"], "private, no-cache");
+      assert.equal(staleVerRes.headers["etag"], `"${etag}"`);
+
+      // 5. Missing avatar -> 404 with private, no-cache
+      const missRes = await invokeAvatar({ reqPath: `/${missingUserId}`, query: { v: etag } });
+      assert.equal(missRes.statusCode, 404);
+      assert.equal(missRes.headers["cache-control"], "private, no-cache");
+
+      // 6. Unauthenticated -> 401 with private, no-cache
+      const unauthRes = await invokeAvatar({ reqPath: `/${userId}`, query: { v: etag }, authenticated: false });
+      assert.equal(unauthRes.statusCode, 401);
+      assert.equal(unauthRes.headers["cache-control"], "private, no-cache");
+    } finally {
+      fs.rmSync(tmpDataDir, { recursive: true, force: true });
+    }
+  });
+
+  await test("[SW Avatar Cache] family-sw.js caches 200 image avatars, rejects 401/404/502/non-image, skips OAuth routes, and purges on AUTH_CLEAR & account switch", async () => {
+    const swSrc = fs.readFileSync(path.join(REPO_ROOT, "family-hub/public/family-sw.js"), "utf8");
+    const makeMockCaches = () => {
+      const store = new Map();
+      return {
+        _store: store,
+        async keys() { return Array.from(store.keys()); },
+        async has(name) { return store.has(name); },
+        async delete(name) { return store.delete(name); },
+        async open(name) {
+          if (!store.has(name)) store.set(name, new Map());
+          const m = store.get(name);
+          return {
+            async keys() { return Array.from(m.keys()).map((u) => ({ url: u })); },
+            async match(req) {
+              const k = typeof req === "string" ? req : req.url;
+              const v = m.get(k);
+              return v ? v.clone() : undefined;
+            },
+            async put(req, resp) {
+              const k = typeof req === "string" ? req : req.url;
+              m.set(k, resp.clone());
+            },
+            async delete(req) {
+              const k = typeof req === "string" ? req : req.url;
+              return m.delete(k);
+            },
+          };
+        },
+      };
+    };
+
+    const mockCaches = makeMockCaches();
+    let activeUser = { id: "user-A", mediaRev: "revA:1" };
+    let nextAvatarMode = "ok";
+    const fetchLog = [];
+    const listeners = {};
+    const swSelf = {
+      location: { origin: "https://hub.example.test" },
+      addEventListener(type, fn) { listeners[type] = fn; },
+      skipWaiting() {},
+      clients: {
+        claim: async () => {},
+        matchAll: async () => [],
+      },
+    };
+    vm.runInNewContext(swSrc, {
+      self: swSelf,
+      URL,
+      Headers,
+      Response,
+      Request,
+      AbortController,
+      caches: mockCaches,
+      fetch: async (input) => {
+        const u = typeof input === "string" ? input : input.url;
+        fetchLog.push(u);
+        if (u.endsWith("/api/family/me")) {
+          return new Response(
+            JSON.stringify({ authenticated: true, user: { id: activeUser.id }, mediaRev: activeUser.mediaRev }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        const mkBasic = (body, status, ct) => {
+          const r = new Response(body, {
+            status,
+            headers: {
+              "Content-Type": ct,
+              "Cache-Control": status === 200 ? "private, max-age=86400, stale-while-revalidate=604800" : "private, no-cache",
+              ETag: '"av01"',
+            },
+          });
+          Object.defineProperty(r, "type", { value: "basic" });
+          return r;
+        };
+        if (nextAvatarMode === "404") return mkBasic("", 404, "text/plain");
+        if (nextAvatarMode === "502") return mkBasic("Bad Gateway", 502, "text/html");
+        if (nextAvatarMode === "401") return mkBasic("", 401, "text/plain");
+        if (nextAvatarMode === "html200") return mkBasic("<html>err</html>", 200, "text/html");
+        return mkBasic(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]), 200, "image/png");
+      },
+      setTimeout,
+      clearTimeout,
+      Promise,
+    });
+
+    const dispatchFetch = async (url) => {
+      let respPromise = null;
+      const waitUntils = [];
+      listeners.fetch({
+        request: { method: "GET", mode: "cors", url, headers: new Headers() },
+        respondWith(p) { respPromise = p; },
+        waitUntil(p) { waitUntils.push(p); },
+      });
+      if (!respPromise) return { intercepted: false };
+      const resp = await respPromise;
+      await Promise.all(waitUntils);
+      return { intercepted: true, resp };
+    };
+
+    const dispatchMessage = async (data) => {
+      let reply = null;
+      const waitUntils = [];
+      listeners.message({
+        data,
+        ports: [{ postMessage(m) { reply = m; } }],
+        waitUntil(p) { waitUntils.push(p); },
+      });
+      await Promise.all(waitUntils);
+      return reply;
+    };
+
+    // 1. OAuth avatar routes MUST NOT be intercepted
+    for (const oauthUrl of [
+      "https://hub.example.test/api/avatars/connect/msa?auto=1",
+      "https://hub.example.test/api/avatars/callback/msa?code=abc&state=123",
+    ]) {
+      const r = await dispatchFetch(oauthUrl);
+      assert.equal(r.intercepted, false, `OAuth route ${oauthUrl} must NOT be intercepted by SW avatar cache`);
+    }
+
+    // 2. 200 image avatar -> cached in user-A bucket; 2nd fetch hits cache with 0 extra /api/avatars/ network hits
+    const avUrl = "https://hub.example.test/api/avatars/11111111-1111-4111-8111-111111111101?v=av01";
+    const first = await dispatchFetch(avUrl);
+    assert.equal(first.intercepted, true);
+    assert.equal(first.resp.status, 200);
+    assert.equal(mockCaches._store.has("fh-avatars-v1-u-user-A"), true);
+    const avatarFetchesBeforeHit = fetchLog.filter((u) => u.includes("/api/avatars/")).length;
+    assert.equal(avatarFetchesBeforeHit, 1);
+
+    const second = await dispatchFetch(avUrl);
+    assert.equal(second.intercepted, true);
+    assert.equal(second.resp.status, 200);
+    assert.equal(
+      fetchLog.filter((u) => u.includes("/api/avatars/")).length,
+      avatarFetchesBeforeHit,
+      "Fresh versioned avatar hit must be served cache-first with 0 /api/avatars/ network requests"
+    );
+
+      // 2b. Mismatched ?v=stale with private, no-cache must NOT suppress background revalidation
+      const staleVerUrl = "https://hub.example.test/api/avatars/11111111-1111-4111-8111-111111111101?v=staleold";
+      await dispatchFetch(staleVerUrl);
+      const fetchesBeforeStaleHit = fetchLog.filter((u) => u.includes("/api/avatars/")).length;
+      const staleHit = await dispatchFetch(staleVerUrl);
+      assert.equal(staleHit.resp.status, 200);
+      assert.equal(
+        fetchLog.filter((u) => u.includes("/api/avatars/")).length,
+        fetchesBeforeStaleHit + 1,
+        "Mismatched ?v= against ETag must revalidate in background (SWR), not suppress revalidation for 24h"
+      );
+
+      // 3. 404, 502, and 200 text/html MUST NEVER be cached
+    for (const [mode, expectedStatus] of [
+      ["404", 404],
+      ["502", 502],
+      ["html200", 200],
+    ]) {
+      nextAvatarMode = mode;
+      const errUrl = `https://hub.example.test/api/avatars/22222222-2222-4222-8222-222222222202?v=${mode}`;
+      const r = await dispatchFetch(errUrl);
+      assert.equal(r.resp.status, expectedStatus);
+      const bucket = mockCaches._store.get("fh-avatars-v1-u-user-A");
+      assert.equal(bucket && bucket.has(errUrl), false, `SW must NEVER cache ${mode} avatar response`);
+    }
+
+    // 4. 401 MUST NEVER be cached AND must immediately purge user-A's avatar bucket
+    nextAvatarMode = "401";
+    const r401 = await dispatchFetch("https://hub.example.test/api/avatars/33333333-3333-4333-8333-333333333303?v=bad401");
+    assert.equal(r401.resp.status, 401);
+    assert.equal(mockCaches._store.has("fh-avatars-v1-u-user-A"), false, "401 on avatar fetch must purge avatar cache bucket");
+
+    // 5. Re-populate user-A avatar cache, then FAMILY_HUB_AUTH_CLEAR must completely wipe it
+    nextAvatarMode = "ok";
+    const repop = await dispatchFetch(avUrl);
+    assert.equal(repop.resp.status, 200);
+    assert.equal(mockCaches._store.has("fh-avatars-v1-u-user-A"), true);
+    const clearAck = await dispatchMessage({ type: "FAMILY_HUB_AUTH_CLEAR" });
+    assert.equal(clearAck.ok, true);
+    assert.equal(clearAck.cleared, true);
+    assert.equal(mockCaches._store.has("fh-avatars-v1-u-user-A"), false, "FAMILY_HUB_AUTH_CLEAR must wipe all avatar caches");
+
+    // 6. Re-populate user-A, then switch account to user-B via FAMILY_HUB_AUTH_SYNC -> user-A avatar bucket wiped
+    await dispatchFetch(avUrl);
+    assert.equal(mockCaches._store.has("fh-avatars-v1-u-user-A"), true);
+    activeUser = { id: "user-B", mediaRev: "revB:1" };
+    const syncAck = await dispatchMessage({ type: "FAMILY_HUB_AUTH_SYNC", userId: "user-B" });
+    assert.equal(syncAck.ok, true);
+    assert.equal(syncAck.userId, "user-B");
+    assert.equal(mockCaches._store.has("fh-avatars-v1-u-user-A"), false, "Account switch must purge previous user's avatar cache");
+  });
+
+  await test("[Photo Cursor Recovery & Batch Lock Reset] 409 immich_cursor_bucket_missing / trustedTail drift auto-recover once without loop, manual retry resets cleanly, and clearAllClientCaches resets photoBatchBusy", async () => {
+    const appSrc = fs.readFileSync(path.join(REPO_ROOT, "family-hub/public/app.js"), "utf8");
+    const sliceBetween = (startMarker, endMarker) => {
+      const s = appSrc.indexOf(startMarker);
+      assert.notEqual(s, -1, `Missing start marker: ${startMarker}`);
+      const e = appSrc.indexOf(endMarker, s);
+      assert.notEqual(e, -1, `Missing end marker: ${endMarker}`);
+      return appSrc.slice(s, e);
+    };
+
+    const mkPhoto = (id, bucket) => ({
+      id,
+      type: "IMAGE",
+      bucket,
+      fileCreatedAt: `${bucket}T12:00:00.000Z`,
+      createdAt: `${bucket}T12:00:00.000Z`,
+      filename: `${id}.jpg`,
+      isFavorite: false,
+      isArchived: false,
+      isTrashed: false,
+      thumbUrl: `/api/family/photos/assets/${id}/thumbnail`,
+      viewUrl: `/api/family/photos/assets/${id}/view?type=image`,
+      downloadUrl: `/api/family/photos/assets/${id}/download`,
+    });
+
+    const buildCursorVm = (fetchHandler) => {
+      const toasts = [];
+      const sb = vm.createContext({
+        URL,
+        URLSearchParams,
+        Headers,
+        Response,
+        AbortController,
+        Date,
+        Map,
+        Set,
+        Promise,
+        Number,
+        String,
+        Boolean,
+        Array,
+        Object,
+        JSON,
+        Math,
+        console,
+        swrCache: new Map(),
+        swrAccountEpoch: 1,
+        photoNavEpoch: 1,
+        photoBindingEpoch: 1,
+        storeSwrGen: 0,
+        storeRevCheckGen: 0,
+        mineSwrGen: 0,
+        mineRevCheckGen: 0,
+        photoTimelineGen: 0,
+        photoTimelineSilentGen: 0,
+        photoPaginationGen: 0,
+        photoAlbumsGen: 0,
+        photoAlbumDetailGen: 0,
+        photoAlbumPickerGen: 0,
+        photoExploreDataGen: 0,
+        photoExploreSearchGen: 0,
+        photoRecsLoadGen: 0,
+        photoDuplicatesLoadGen: 0,
+        photoSharedLinksLoadGen: 0,
+        photoPartnersLoadGen: 0,
+        photoMutationReconcileGen: 0,
+        photosBindOpToken: 0,
+        activePhotosBindOpToken: 0,
+        photosUnbindOpToken: 0,
+        activePhotosUnbindOpToken: 0,
+        photoTimelineLoadingGen: 0,
+        photoTimelineLoadingNavEpoch: -1,
+        photoAlbumsLoadingGen: 0,
+        photoAlbumsLoadingNavEpoch: -1,
+        photoExploreLoadingGen: 0,
+        photoExploreLoadingNavEpoch: -1,
+        photoTimelineAbort: null,
+        photoTimelineSilentAbort: null,
+        photoLoadMoreAbort: null,
+        backupConfigAbort: null,
+        signOutInProgress: false,
+        PHOTO_BUCKET_RE: /^\d{4}-\d{2}-\d{2}$/,
+        MAX_PHOTO_TIMELINE_OFFSET: 1000000,
+        avatarFailedMeta: new Map([["/api/avatars/u1?v=1", { failedAt: Date.now(), retries: 1 }]]),
+        state: {
+          me: { authenticated: true, user: { id: "user-A" } },
+          tab: "photos",
+          photoSubTab: "timeline",
+          photoTimelineFilter: "all",
+          photosLoading: false,
+          photosLoaded: false,
+          photosLoadingMore: false,
+          photosError: "",
+          photosLoadMoreError: "",
+          photosConnected: true,
+          photosTotalCount: 0,
+          photoTimelineBuckets: [],
+          photoLoadedBuckets: [],
+          photoNextBucket: null,
+          photoNextOffset: 0,
+          photoItems: [],
+          photoLightboxIndex: null,
+          photoLightboxAssetId: null,
+          photoLightboxSource: "timeline",
+          photoBatchBusy: false,
+          photoDupBusy: false,
+          photosBindBusy: false,
+          photosUnbindBusy: false,
+          busyActions: {},
+          photoPartners: { sharedBy: [], sharedWith: [], loaded: false, loading: false },
+          photoRecs: { addToExisting: [], createNew: [], autoAdded: [], rules: {}, loaded: false, loading: false },
+          photoDuplicates: { groups: [], totalGroups: 0, totalSavingsBytes: 0, loaded: false, loading: false },
+        },
+        getCurrentAccountKey: () => "user-A",
+        getActiveTimelineFilterParam: () => "all",
+        render: () => {},
+        showToast: (m) => toasts.push(String(m || "")),
+        closePhotoLightbox: () => {},
+        syncPhotoLightbox: () => {},
+        appendPhotoItemsToDom: () => false,
+        updatePhotoLoadMoreSlot: () => false,
+        clearSwThumbCache: () => Promise.resolve(),
+        broadcastAuthEvent: () => {},
+        apiFetch: fetchHandler,
+      });
+
+      vm.runInContext(
+        sliceBetween("function clearAllClientCaches(reason, opts)", "function triggerActiveViewFreshLoad()") +
+          "\n" +
+          sliceBetween("function validateAndNormalizePhotoItem(raw)", "async function loadPhotoAlbumsList(") +
+          "\n" +
+          sliceBetween("async function loadMorePhotos(isManualRetry)", "function formatPhotoMonthLabel("),
+        sb
+      );
+      return { sb, toasts };
+    };
+
+    // Part A: 409 immich_cursor_bucket_missing -> auto-recovers 1x, stops on persistent 409 (no infinite loop), manual retry recovers cleanly
+    {
+      const calls = [];
+      let mode = "recover_once";
+      const { sb } = buildCursorVm(async (url) => {
+        calls.push(url);
+        const u = new URL(url, "https://hub.example.test");
+        const bucket = u.searchParams.get("bucket");
+        const refresh = u.searchParams.get("refresh");
+        if (!bucket) {
+          if (mode === "recover_once" && refresh === "1") {
+            return new Response(
+              JSON.stringify({
+                connected: true,
+                totalCount: 2,
+                buckets: [
+                  { timeBucket: "2026-10-01", count: 1 },
+                  { timeBucket: "2026-08-01", count: 1 },
+                ],
+                loadedBuckets: ["2026-10-01"],
+                hasMore: true,
+                nextBucket: "2026-08-01",
+                nextOffset: 0,
+                items: [mkPhoto("oct-1", "2026-10-01")],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          if (mode === "manual_recover" && refresh === "1") {
+            return new Response(
+              JSON.stringify({
+                connected: true,
+                totalCount: 1,
+                buckets: [{ timeBucket: "2026-10-01", count: 1 }],
+                loadedBuckets: ["2026-10-01"],
+                hasMore: false,
+                nextBucket: null,
+                nextOffset: 0,
+                items: [mkPhoto("oct-clean", "2026-10-01")],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              connected: true,
+              totalCount: 3,
+              buckets: [
+                { timeBucket: "2026-10-01", count: 1 },
+                { timeBucket: "2026-09-01", count: 1 },
+                { timeBucket: "2026-08-01", count: 1 },
+              ],
+              loadedBuckets: ["2026-10-01"],
+              hasMore: true,
+              nextBucket: "2026-09-01",
+              nextOffset: 0,
+              items: [mkPhoto("oct-1", "2026-10-01")],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            statusCode: 409,
+            error: "immich_cursor_bucket_missing",
+            retryable: true,
+            message: "云相册目标时间分组已变更，请重试或刷新相册",
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } }
+        );
+      });
+
+      await sb.loadPhotoTimeline(false);
+      assert.equal(sb.state.photoNextBucket, "2026-09-01");
+
+      // 1st stale 409 -> clears stale cursor & auto-reloads page 1 once with refresh=1!
+      await sb.loadMorePhotos(false);
+      assert.equal(sb.state.photoNextBucket, "2026-08-01", "409 must auto-recover to fresh bucket cursor 2026-08-01");
+      assert.equal(sb.state.photosLoadMoreError, "");
+      assert.equal(calls.filter((u) => u.includes("refresh=1")).length, 1);
+
+      // 2nd consecutive stale 409 without an intervening successful continuation -> MUST NOT infinite-loop!
+      await sb.loadMorePhotos(false);
+      assert.equal(calls.filter((u) => u.includes("refresh=1")).length, 1, "Anti-loop guard must cap auto-recovery at 1 attempt");
+      assert.equal(sb.state.photoNextBucket, null, "Stale cursor must remain cleared when auto-recovery budget is exhausted");
+      assert.equal(sb.state.__photoCursorResetNeeded, true);
+      assert.ok(sb.state.photosLoadMoreError.length > 0, "Should surface actionable error for manual retry");
+
+      // Manual click on Retry -> cleanly reloads from page 1 (refresh=1, no stale bucket= param!)
+      mode = "manual_recover";
+      await sb.loadMorePhotos(true);
+      assert.equal(calls.filter((u) => u.includes("refresh=1")).length, 2, "Manual retry must perform clean page-1 reload");
+      assert.equal(sb.state.photosLoadMoreError, "");
+      assert.equal(sb.state.__photoCursorResetNeeded, false);
+      assert.deepEqual(Array.from(sb.state.photoItems, (i) => i.id), ["oct-clean"]);
+    }
+
+    // Part B: Client trustedTail bucket_drift validation failure -> clears stale cursor & auto-recovers 1x
+    {
+      const calls = [];
+      const { sb } = buildCursorVm(async (url) => {
+        calls.push(url);
+        const u = new URL(url, "https://hub.example.test");
+        const bucket = u.searchParams.get("bucket");
+        const refresh = u.searchParams.get("refresh");
+        if (!bucket && refresh !== "1") {
+          return new Response(
+            JSON.stringify({
+              connected: true,
+              totalCount: 3,
+              buckets: [
+                { timeBucket: "2026-10-01", count: 1 },
+                { timeBucket: "2026-09-01", count: 1 },
+                { timeBucket: "2026-08-01", count: 1 },
+              ],
+              loadedBuckets: ["2026-10-01"],
+              hasMore: true,
+              nextBucket: "2026-09-01",
+              nextOffset: 0,
+              items: [mkPhoto("oct-1", "2026-10-01")],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (bucket === "2026-09-01") {
+          // Older bucket 2026-08-01 was completely deleted -> fails trustedTail!
+          return new Response(
+            JSON.stringify({
+              connected: true,
+              totalCount: 2,
+              buckets: [
+                { timeBucket: "2026-10-01", count: 1 },
+                { timeBucket: "2026-09-01", count: 1 },
+              ],
+              loadedBuckets: ["2026-09-01"],
+              hasMore: false,
+              nextBucket: null,
+              nextOffset: 0,
+              items: [mkPhoto("sep-1", "2026-09-01")],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            connected: true,
+            totalCount: 2,
+            buckets: [
+              { timeBucket: "2026-10-01", count: 1 },
+              { timeBucket: "2026-09-01", count: 1 },
+            ],
+            loadedBuckets: ["2026-10-01"],
+            hasMore: true,
+            nextBucket: "2026-09-01",
+            nextOffset: 0,
+            items: [mkPhoto("oct-fresh", "2026-10-01")],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      });
+
+      await sb.loadPhotoTimeline(false);
+      await sb.loadMorePhotos(false);
+      assert.equal(calls.some((u) => u.includes("refresh=1")), true, "trustedTail bucket_drift must trigger clean refresh=1 reload");
+      assert.equal(sb.state.photosLoadMoreError, "");
+      assert.deepEqual(Array.from(sb.state.photoItems, (i) => i.id), ["oct-fresh"]);
+      assert.deepEqual(Array.from(sb.state.photoTimelineBuckets, (b) => b.timeBucket), ["2026-10-01", "2026-09-01"]);
+    }
+
+    // Part C: clearAllClientCaches resets photoBatchBusy, photoDupBusy, busyActions & avatarFailedMeta across auth epochs
+    {
+      const { sb } = buildCursorVm(async () => new Response("{}", { status: 200 }));
+      sb.state.photoBatchBusy = true;
+      sb.state.photoDupBusy = true;
+      sb.state.busyActions = { "batch:delete": true };
+      sb.state.__photoCursorAutoRecoveryCount = 2;
+      sb.state.__photoCursorResetNeeded = true;
+
+      // Without resetState (e.g. signout start) -> photoBatchBusy & photoDupBusy MUST STILL reset!
+      await sb.clearAllClientCaches("signout");
+      assert.equal(sb.state.photoBatchBusy, false, "clearAllClientCaches must reset photoBatchBusy even without resetState");
+      assert.equal(sb.state.photoDupBusy, false, "clearAllClientCaches must reset photoDupBusy even without resetState");
+      assert.equal(sb.state.__photoCursorAutoRecoveryCount, 0);
+      assert.equal(sb.state.__photoCursorResetNeeded, false);
+      assert.equal(sb.avatarFailedMeta.size, 0, "clearAllClientCaches must clear avatarFailedMeta");
+
+      // With resetState (e.g. account switch / signout complete) -> busyActions also cleared
+      sb.state.photoBatchBusy = true;
+      sb.state.photoDupBusy = true;
+      sb.state.busyActions = { "batch:delete": true, "batch:fav": true };
+      await sb.clearAllClientCaches("account_switch", { resetState: true });
+      assert.equal(sb.state.photoBatchBusy, false);
+      assert.equal(sb.state.photoDupBusy, false);
+      assert.deepEqual(Object.keys(sb.state.busyActions), []);
+    }
+
+    // Part D (Codex P1 #2): Stale 409 whose res.json() resolves AFTER timeline/filter epoch changes MUST NOT reset newer timeline
+    {
+      let release409Json = null;
+      const calls = [];
+      const { sb } = buildCursorVm(async (url) => {
+        calls.push(url);
+        const u = new URL(url, "https://hub.example.test");
+        const bucket = u.searchParams.get("bucket");
+        if (!bucket) {
+          return new Response(
+            JSON.stringify({
+              connected: true,
+              totalCount: 2,
+              buckets: [
+                { timeBucket: "2026-10-01", count: 1 },
+                { timeBucket: "2026-09-01", count: 1 },
+              ],
+              loadedBuckets: ["2026-10-01"],
+              hasMore: true,
+              nextBucket: "2026-09-01",
+              nextOffset: 0,
+              items: [mkPhoto("oct-1", "2026-10-01")],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return {
+          ok: false,
+          status: 409,
+          json: () =>
+            new Promise((resolve) => {
+              release409Json = () =>
+                resolve({
+                  statusCode: 409,
+                  error: "immich_cursor_bucket_missing",
+                  retryable: true,
+                  message: "stale 409",
+                });
+            }),
+        };
+      });
+      await sb.loadPhotoTimeline(false);
+      const pendingLoadMore = sb.loadMorePhotos(false);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(typeof release409Json, "function", "Deferred 409 json() must be pending");
+      // Invalidate pagination epoch & install a newer timeline state BEFORE releasing stale 409 JSON!
+      sb.photoTimelineGen += 1;
+      sb.state.photoNextBucket = "2026-07-01";
+      sb.state.photosLoadingMore = false;
+      release409Json();
+      await pendingLoadMore;
+      assert.equal(sb.state.photoNextBucket, "2026-07-01", "Stale 409 must NOT clear newer timeline cursor");
+      assert.equal(calls.filter((u) => u.includes("refresh=1")).length, 0, "Stale 409 must NOT trigger a fresh reload");
+    }
+
+    // Part E (Codex P1 #3): Repeating Page1 -> B(200) -> C(409) -> reload -> B(200) -> C(409) MUST NOT infinite-loop
+    {
+      const calls = [];
+      const { sb } = buildCursorVm(async (url) => {
+        calls.push(url);
+        const u = new URL(url, "https://hub.example.test");
+        const bucket = u.searchParams.get("bucket");
+        if (!bucket) {
+          return new Response(
+            JSON.stringify({
+              connected: true,
+              totalCount: 3,
+              buckets: [
+                { timeBucket: "2026-10-01", count: 1 },
+                { timeBucket: "2026-09-01", count: 1 },
+                { timeBucket: "2026-08-01", count: 1 },
+              ],
+              loadedBuckets: ["2026-10-01"],
+              hasMore: true,
+              nextBucket: "2026-09-01",
+              nextOffset: 0,
+              items: [mkPhoto("oct-1", "2026-10-01")],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (bucket === "2026-09-01") {
+          return new Response(
+            JSON.stringify({
+              connected: true,
+              totalCount: 3,
+              buckets: [
+                { timeBucket: "2026-10-01", count: 1 },
+                { timeBucket: "2026-09-01", count: 1 },
+                { timeBucket: "2026-08-01", count: 1 },
+              ],
+              loadedBuckets: ["2026-09-01"],
+              hasMore: true,
+              nextBucket: "2026-08-01",
+              nextOffset: 0,
+              items: [mkPhoto("sep-1", "2026-09-01")],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            statusCode: 409,
+            error: "immich_cursor_bucket_missing",
+            retryable: true,
+            message: "bucket C vanished",
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } }
+        );
+      });
+
+      await sb.loadPhotoTimeline(false);
+      await sb.loadMorePhotos(false); // B succeeds -> nextBucket = 2026-08-01
+      assert.equal(sb.state.photoNextBucket, "2026-08-01");
+      await sb.loadMorePhotos(false); // C returns 409 -> 1st auto-reload (refresh=1)
+      assert.equal(calls.filter((u) => u.includes("refresh=1")).length, 1);
+      await sb.loadMorePhotos(false); // B succeeds again -> MUST NOT reset recovery budget!
+      assert.equal(sb.state.photoNextBucket, "2026-08-01");
+      await sb.loadMorePhotos(false); // C returns 409 again -> MUST stop without a 2nd auto-reload!
+      assert.equal(calls.filter((u) => u.includes("refresh=1")).length, 1, "Intermediate page B success must NOT defeat 1-shot auto-recovery loop guard");
+      assert.equal(sb.state.__photoCursorResetNeeded, true);
+      assert.ok(sb.state.photosLoadMoreError.length > 0);
+    }
+  });
+
+  await test("[Graceful Shutdown] family-hub/server.js handles SIGTERM cleanly (drains HTTP, closes SQLite, exits 0 promptly)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fh-sigterm-test-"));
+    try {
+      const pingvinDbPath = path.join(tmpDir, "pingvin-share.db");
+      const hubDbPath = path.join(tmpDir, "family-hub.db");
+      const uploadsDir = path.join(tmpDir, "uploads");
+      fs.mkdirSync(uploadsDir, { recursive: true });
+      const pdb = new DatabaseSync(pingvinDbPath);
+      pdb.exec(`
+        CREATE TABLE Config (category TEXT NOT NULL, name TEXT NOT NULL, value TEXT, defaultValue TEXT NOT NULL DEFAULT '');
+        CREATE TABLE User (id TEXT PRIMARY KEY, username TEXT NOT NULL, email TEXT NOT NULL, isAdmin INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE Share (id TEXT PRIMARY KEY, createdAt INTEGER NOT NULL, name TEXT, description TEXT, creatorId TEXT NOT NULL, expiration INTEGER NOT NULL, uploadLocked INTEGER NOT NULL DEFAULT 1, isZipReady INTEGER NOT NULL DEFAULT 0, views INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE ShareSecurity (shareId TEXT PRIMARY KEY, password TEXT, maxViews INTEGER);
+        CREATE TABLE File (id TEXT PRIMARY KEY, name TEXT NOT NULL, size TEXT NOT NULL, shareId TEXT NOT NULL);
+      `);
+      const ins = pdb.prepare("INSERT INTO Config (category, name, value, defaultValue) VALUES (?, ?, ?, ?)");
+      ins.run("internal", "jwtSecret", "sigterm-test-jwt-secret", "sigterm-test-jwt-secret");
+      ins.run("general", "appName", "Orange Hub", "Orange Hub");
+      ins.run("general", "appUrl", "https://hub.example.test", "http://localhost:3000");
+      pdb.close();
+
+      // Allocate a free ephemeral port
+      const port = await new Promise((resolve, reject) => {
+        const probe = http.createServer();
+        probe.listen(0, "127.0.0.1", () => {
+          const p = probe.address().port;
+          probe.close(() => resolve(p));
+        });
+        probe.on("error", reject);
+      });
+
+      const serverPath = path.join(REPO_ROOT, "family-hub/server.js");
+      const childEnv = {
+        ...process.env,
+        PORT: String(port),
+        HUB_DB_PATH: hubDbPath,
+        PINGVIN_DB_PATH: pingvinDbPath,
+        PINGVIN_UPLOADS_DIR: uploadsDir,
+        IMMICH_ENABLED: "false",
+        ARTIFACT_HOST_ENABLED: "false",
+        DISABLE_BG_SWEEPER: "1",
+        GRACEFUL_SHUTDOWN_TIMEOUT_MS: "2500",
+      };
+
+      const usePosixSignal = process.platform !== "win32";
+      const child = usePosixSignal
+        ? spawn(process.execPath, [serverPath], { env: childEnv, stdio: ["ignore", "pipe", "pipe"] })
+        : spawn(
+            process.execPath,
+            [
+              "-e",
+              `require(${JSON.stringify(serverPath)}); process.on("message", (m) => { if (m === "sigterm") process.emit("SIGTERM"); });`,
+            ],
+            { env: childEnv, stdio: ["ignore", "pipe", "pipe", "ipc"] }
+          );
+
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d.toString()));
+      child.stderr.on("data", (d) => (stderr += d.toString()));
+
+      try {
+        // Wait until listening
+        const deadline = Date.now() + 8000;
+        let ready = false;
+        while (Date.now() < deadline) {
+          try {
+            const r = await fetch(`http://127.0.0.1:${port}/api/family/me`);
+            if (r.status === 200) {
+              ready = true;
+              break;
+            }
+          } catch {}
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        assert.equal(ready, true, `Isolated server failed to become ready. stderr=${stderr}`);
+
+        const startMs = Date.now();
+        const exitPromise = new Promise((resolve) => {
+          child.once("exit", (code, signal) => resolve({ code, signal, elapsedMs: Date.now() - startMs }));
+        });
+        if (usePosixSignal) {
+          child.kill("SIGTERM");
+        } else {
+          child.send("sigterm");
+        }
+        const exited = await Promise.race([
+          exitPromise,
+          new Promise((_, rej) => setTimeout(() => rej(new Error("SIGTERM shutdown timed out (>4s)")), 4000)),
+        ]);
+        assert.equal(exited.code, 0, `Expected clean exit code 0 on SIGTERM, got code=${exited.code} signal=${exited.signal} stderr=${stderr}`);
+        assert.ok(exited.elapsedMs < 3000, `Expected prompt shutdown (<3000ms), took ${exited.elapsedMs}ms`);
+        assert.ok(stdout.includes("[shutdown] Received SIGTERM"), `Missing shutdown start log: ${stdout}`);
+        assert.ok(stdout.includes("[shutdown] HTTP server drained cleanly"), `Missing clean drain log: ${stdout}`);
+      } finally {
+        if (child.exitCode === null) {
+          try { child.kill("SIGKILL"); } catch {}
+        }
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    }
+  });
+
   console.log("ALL Gate 3 API integration tests passed!\n");
 } finally {
   await ctx.stop();

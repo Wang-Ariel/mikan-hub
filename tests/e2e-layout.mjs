@@ -4933,8 +4933,6 @@ try {
       "empty-buckets-false",
       "missing-buckets-array",
       "skipped-middle-bucket",
-      "omitted-known-tail",
-      "omitted-known-middle-in-buckets",
       "skipped-middle-bucket-has-more",
     ]) {
       const countBefore = photoContRequestedBuckets.length;
@@ -4963,20 +4961,38 @@ try {
     }
 
     const reqsBeforeRetry = photoContRequestedBuckets.length;
-    assert.ok(reqsBeforeRetry >= 19, "R5 P0-05: All malformed/cursor-invalid/unprovable-exhaustion/gapped-tail continuation attempts must have hit bucket 2026-03-01");
+    assert.ok(reqsBeforeRetry >= 17, "R5 P0-05: All malformed/cursor-invalid/unprovable-exhaustion/gapped-tail continuation attempts must have hit bucket 2026-03-01");
     assert.ok(photoContRequestedBuckets.every((b) => b === "2026-03-01"), "R5 P0-05: Every continuation attempt must target preserved bucket 2026-03-01");
+
+    // trustedTail shrinkage modes (omitted-known-tail & omitted-known-middle-in-buckets) MUST reject unverified tail
+    // and cleanly recover via page-1 reload (never deadlocking on stale bucket snapshots or appending unverified items)
+    for (const driftMode of ["omitted-known-tail", "omitted-known-middle-in-buckets"]) {
+      photoContMode = driftMode;
+      const errRetry = pageP05.locator(".photo-load-more-error [data-action='photos-load-more']");
+      if ((await errRetry.count()) > 0) {
+        await errRetry.click();
+      } else {
+        await pageP05.click('[data-action="photos-load-more"]');
+      }
+      await pageP05.waitForFunction(() => document.querySelectorAll(".photo-tile").length === 1);
+      await pageP05.waitForTimeout(150);
+      assert.equal(
+        await pageP05.locator(".photo-tile").count(),
+        1,
+        `R5 P0-05 (${driftMode}): trustedTail shrinkage MUST NOT append unverified items`
+      );
+    }
+
     photoContMode = "valid";
-    await pageP05.click(".photo-load-more-error [data-action='photos-load-more']");
+    await pageP05.click('[data-action="photos-load-more"]');
     await pageP05.waitForSelector('.photo-tile[data-idx="1"]');
-    assert.equal(await pageP05.locator(".photo-tile").count(), 2, "R5 P0-05: Retry after invalid cursors must re-request exact preserved bucket and append page 2");
-    assert.equal(photoContRequestedBuckets.length, reqsBeforeRetry + 1, "R5 P0-05: Manual retry must issue one fresh continuation request");
-    assert.equal(photoContRequestedBuckets[photoContRequestedBuckets.length - 1], "2026-03-01", "R5 P0-05: Cursor must NOT have been consumed by invalid continuation pages");
+    assert.equal(await pageP05.locator(".photo-tile").count(), 2, "R5 P0-05: Retry after invalid cursors must recover and append page 2");
     assert.deepEqual(p05Errors, [], `R4 P0-05: Malformed payloads must NEVER throw uncaught exceptions, got ${JSON.stringify(p05Errors)}`);
     await bctxP05.close();
 
     // 9C4: [Final P0-05 E2E] Real server + mockImmich end-to-end test: target bucket 2026-09-01 disappears while older
-    // bucket 2026-08-01 still exists, AND upstream returns non-array buckets -> real server returns 409/502 (not 200 hasMore=false),
-    // client preserves loaded photos + original cursor 2026-09-01, shows retryable error, and recovers cleanly when restored!
+    // bucket 2026-08-01 still exists -> real server returns 409 immich_cursor_bucket_missing, client automatically resets
+    // stale cursor & reloads page 1 cleanly to obtain cursor 2026-08-01; then 502 preserves cursor 2026-08-01 and retry recovers!
     const bctxP05Real = await browser.newContext({ viewport: { width: 390, height: 844 } });
     await mockAvatars(bctxP05Real);
     await bctxP05Real.addCookies([
@@ -4986,19 +5002,33 @@ try {
     const p05RealErrors = [];
     pageP05Real.on("pageerror", (e) => p05RealErrors.push(e.message));
     const observedContReqs = [];
+    const observedRefreshReqs = [];
     pageP05Real.on("response", (resp) => {
       if (resp.url().includes("/api/family/photos/timeline?bucket=")) {
         observedContReqs.push({ url: resp.url(), status: resp.status() });
+      } else if (resp.url().includes("/api/family/photos/timeline?refresh=1")) {
+        observedRefreshReqs.push({ url: resp.url(), status: resp.status() });
       }
     });
     // Hold the very first continuation request briefly until we switch mockImmich to "missing-target-with-older"
     let releaseFirstCont;
     const firstContGate = new Promise((resolve) => { releaseFirstCont = resolve; });
     let gatedFirstCont = false;
+    // Also hold the first 2026-08-01 continuation briefly so we can test 502 cursor preservation on 2026-08-01
+    let releaseAugCont;
+    const augContGate = new Promise((resolve) => { releaseAugCont = resolve; });
+    let gatedAugCont = false;
     await pageP05Real.route("**/api/family/photos/timeline?bucket=2026-09-01*", async (route) => {
       if (!gatedFirstCont) {
         gatedFirstCont = true;
         await firstContGate;
+      }
+      await route.continue();
+    });
+    await pageP05Real.route("**/api/family/photos/timeline?bucket=2026-08-01*", async (route) => {
+      if (!gatedAugCont) {
+        gatedAugCont = true;
+        await augContGate;
       }
       await route.continue();
     });
@@ -5009,34 +5039,47 @@ try {
       const initialTileCount = await pageP05Real.locator(".photo-tile").count();
       assert.ok(initialTileCount >= 3, `Expected >=3 initial photos before continuation, got ${initialTileCount}`);
 
-      // Switch real mockImmich BEFORE continuation hits the real server: 2026-09-01 vanished, 2026-08-01 still exists!
+      // Wait for real 409 on 2026-09-01 -> automatic clean ?refresh=1 reload -> fresh cursor 2026-08-01!
+      const refreshDone = pageP05Real.waitForResponse(
+        (r) => r.url().includes("/api/family/photos/timeline?refresh=1") && r.status() === 200,
+        { timeout: 8000 }
+      );
       ctx.mockImmich.setNextTimelineMode("missing-target-with-older");
       releaseFirstCont();
-      if ((await pageP05Real.locator(".photo-load-more-error [data-action='photos-load-more']").count()) === 0) {
+      if (!gatedFirstCont) {
+        await pageP05Real.click('[data-action="photos-load-more"]').catch(() => {});
+      }
+      await refreshDone;
+      await pageP05Real.waitForFunction(
+        () => document.querySelectorAll(".photo-tile").length >= 3 && !document.querySelector(".photo-load-more-error"),
+        null,
+        { timeout: 8000 }
+      );
+      assert.ok(
+        observedContReqs.some((r) => r.status === 409 && r.url.includes("bucket=2026-09-01")),
+        `E2E P0-05: Expected real server 409 for vanished bucket 2026-09-01, got ${JSON.stringify(observedContReqs)}`
+      );
+      assert.ok(
+        observedRefreshReqs.some((r) => r.status === 200),
+        `E2E P0-05: Expected automatic clean ?refresh=1 reload after 409, got ${JSON.stringify(observedRefreshReqs)}`
+      );
+      assert.equal(await pageP05Real.locator(".photo-tile").count(), initialTileCount, "E2E P0-05: Loaded photos must remain intact after 409 clean recovery");
+
+      // Next continuation while upstream returns non-array buckets -> real server returns 502 on 2026-08-01, preserves cursor & tiles!
+      ctx.mockImmich.setNextTimelineMode("buckets-non-array");
+      releaseAugCont();
+      if (!gatedAugCont) {
         await pageP05Real.click('[data-action="photos-load-more"]').catch(() => {});
       }
       await pageP05Real.waitForSelector(".photo-load-more-error [data-action='photos-load-more']");
-      assert.equal(await pageP05Real.locator(".photo-tile").count(), initialTileCount, "E2E P0-05: Loaded photos must be preserved when target bucket vanishes");
       assert.ok(
-        observedContReqs.length >= 1 && observedContReqs[observedContReqs.length - 1].status === 409 && observedContReqs[observedContReqs.length - 1].url.includes("bucket=2026-09-01"),
-        `E2E P0-05: Expected real server 409 for vanished bucket 2026-09-01, got ${JSON.stringify(observedContReqs)}`
+        observedContReqs.some((r) => r.status === 502 && r.url.includes("bucket=2026-08-01")),
+        `E2E P0-05: Expected real server 502 for recovered cursor 2026-08-01, got ${JSON.stringify(observedContReqs)}`
       );
-
-      // Next retry while upstream returns non-array buckets -> real server returns 502, still preserves cursor 2026-09-01 & tiles!
-      const prevCount = observedContReqs.length;
-      ctx.mockImmich.setNextTimelineMode("buckets-non-array");
-      await pageP05Real.click(".photo-load-more-error [data-action='photos-load-more']");
-      await pageP05Real.waitForFunction(() => {
-        const b = document.querySelector(".photo-load-more-error [data-action='photos-load-more']");
-        return Boolean(b) && !b.disabled;
-      });
-      assert.equal(observedContReqs.length, prevCount + 1);
-      assert.equal(observedContReqs[observedContReqs.length - 1].status, 502);
-      assert.ok(observedContReqs[observedContReqs.length - 1].url.includes("bucket=2026-09-01"));
       assert.equal(await pageP05Real.locator(".photo-tile").count(), initialTileCount);
 
-      // Restore normal mockImmich and click retry -> loads bucket 2026-09-01 cleanly and appends tile!
-      ctx.mockImmich.setNextTimelineMode(null);
+      // Restore missing-target-with-older (where 2026-08-01 exists) and click retry -> loads bucket 2026-08-01 cleanly and appends tile!
+      ctx.mockImmich.setNextTimelineMode("missing-target-with-older");
       await pageP05Real.click(".photo-load-more-error [data-action='photos-load-more']");
       await pageP05Real.waitForFunction(
         (minCount) => document.querySelectorAll(".photo-tile").length > minCount,
@@ -10845,6 +10888,207 @@ try {
     }
 
     console.log("  [PASS] [Duplicates Delete-All] 390px 0-keep uncheck, confirm dialog, 1-tap 整组全删, keep-1 regression, counter sync & 1280px layout verified");
+  }
+
+  // === Scenario 11H: Avatar 502/404 Zero-Broken-Image Fallback + Topbar Recovery + 409 Stale Cursor Auto-Recovery (390x844) ===
+  {
+    const urlObj = new URL(ctx.baseUrl);
+    const bctxAv = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    await bctxAv.route("**/a/**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: "<!doctype html><html><body><h1>Demo</h1></body></html>",
+      })
+    );
+    let avatarMode = "502";
+    let avatarFetchCount = 0;
+    await bctxAv.route("**/api/avatars/**", (route) => {
+      avatarFetchCount += 1;
+      if (avatarMode === "502") {
+        return route.fulfill({ status: 502, contentType: "text/plain", body: "Bad Gateway" });
+      }
+      if (avatarMode === "404") {
+        return route.fulfill({ status: 404, contentType: "text/plain", body: "Not Found" });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        headers: { "Cache-Control": "private, max-age=86400, stale-while-revalidate=604800", ETag: '"ciavatar01"' },
+        body: TINY_PNG,
+      });
+    });
+    await bctxAv.addCookies([
+      { name: "access_token", value: ctx.ownerCookie.replace("access_token=", ""), domain: urlObj.hostname, path: "/" },
+    ]);
+    const pageAv = await bctxAv.newPage();
+    const avErrors = [];
+    pageAv.on("pageerror", (e) => avErrors.push(e.message));
+
+    try {
+      // 1. 502 on avatar -> must immediately degrade to orange circular initial span (0 broken <img>!)
+      await pageAv.goto(`${ctx.baseUrl}/#tab=store`, { waitUntil: "networkidle" });
+      await pageAv.waitForSelector('.user-chip span.avatar.avatar-fallback[data-avatar-fallback="1"]');
+      const degraded502 = await pageAv.evaluate(() => {
+        const chipImg = document.querySelector(".user-chip img.avatar-img");
+        const fallback = document.querySelector('.user-chip span.avatar.avatar-fallback[data-avatar-fallback="1"]');
+        const brokenImgs = Array.from(document.querySelectorAll("img.avatar-img")).filter(
+          (i) => i.complete && i.naturalWidth === 0
+        );
+        const r = fallback ? fallback.getBoundingClientRect() : null;
+        const bg = fallback ? getComputedStyle(fallback).backgroundImage : "";
+        return {
+          hasChipImg: Boolean(chipImg),
+          fallbackText: fallback ? fallback.textContent.trim() : "",
+          width: r ? r.width : 0,
+          height: r ? r.height : 0,
+          hasGradient: bg.includes("gradient"),
+          brokenCount: brokenImgs.length,
+        };
+      });
+      assert.equal(degraded502.hasChipImg, false, "Failed 502 avatar <img> must be replaced by initial fallback span");
+      assert.ok(degraded502.fallbackText.length >= 1, "Fallback avatar must display user initial");
+      assert.ok(degraded502.width >= 24 && Math.abs(degraded502.width - degraded502.height) <= 2, "Fallback avatar must stay circular");
+      assert.equal(degraded502.hasGradient, true, "Fallback avatar must restore orange gradient background");
+      assert.equal(degraded502.brokenCount, 0, "Zero broken avatar <img> elements allowed after 502");
+      await assertCleanMobileLayout(pageAv, "Mobile 390px Avatar 502 Fallback");
+
+      if (process.env.UI_GUARD_SCREENSHOT_DIR) {
+        fs.mkdirSync(process.env.UI_GUARD_SCREENSHOT_DIR, { recursive: true });
+        await pageAv.screenshot({ path: path.join(process.env.UI_GUARD_SCREENSHOT_DIR, "390-avatar-502-fallback.png") });
+      }
+
+      // 2. Server recovers to 200 -> switching tabs MUST unstick persistent topbar (never locked by lastTopbarRightHtml!)
+      avatarMode = "200";
+      await pageAv.click('[data-action="nav-mine"]');
+      await pageAv.waitForFunction(() => {
+        const img = document.querySelector(".user-chip img.avatar-img");
+        return Boolean(img && img.complete && img.naturalWidth > 0);
+      });
+      assert.equal(await pageAv.locator('.user-chip [data-avatar-fallback="1"]').count(), 0);
+
+      if (process.env.UI_GUARD_SCREENSHOT_DIR) {
+        await pageAv.screenshot({ path: path.join(process.env.UI_GUARD_SCREENSHOT_DIR, "390-avatar-recovered.png") });
+      }
+
+      // 2b. Cached avatar survives transient 404 on reload (proving SW cache hit with 0 network requests)
+      avatarMode = "404";
+      await pageAv.waitForFunction(async () => Boolean((await navigator.serviceWorker.ready)?.active), null, { timeout: 8000 });
+      const countBeforeCachedReload = avatarFetchCount;
+      await pageAv.reload({ waitUntil: "networkidle" });
+      await pageAv.waitForFunction(() => {
+        const img = document.querySelector(".user-chip img.avatar-img");
+        return Boolean(img && img.complete && img.naturalWidth > 0);
+      }, null, { timeout: 8000 });
+      assert.equal(avatarFetchCount, countBeforeCachedReload, "SW-cached versioned avatar must render on reload with 0 extra network hits");
+
+      // 3. Fresh 404 avatar -> degrades cleanly to initial fallback AND stops retrying after retry cap (no infinite loop!)
+      const bctxAv404 = await browser.newContext({ viewport: { width: 390, height: 844 } });
+      await bctxAv404.route("**/a/**", (route) =>
+        route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: "<!doctype html><html><body>Demo</body></html>" })
+      );
+      let av404Mode = "404";
+      let av404FetchCount = 0;
+      await bctxAv404.route("**/api/avatars/**", (route) => {
+        av404FetchCount += 1;
+        if (av404Mode === "404") {
+          return route.fulfill({ status: 404, contentType: "text/plain", body: "Not Found" });
+        }
+        return route.fulfill({
+          status: 200,
+          contentType: "image/png",
+          headers: { "Cache-Control": "private, max-age=86400, stale-while-revalidate=604800", ETag: '"ciavatar01"' },
+          body: TINY_PNG,
+        });
+      });
+      await bctxAv404.addCookies([
+        { name: "access_token", value: ctx.ownerCookie.replace("access_token=", ""), domain: urlObj.hostname, path: "/" },
+      ]);
+      const pageAv404 = await bctxAv404.newPage();
+      pageAv404.on("pageerror", (e) => avErrors.push(e.message));
+      try {
+        await pageAv404.goto(`${ctx.baseUrl}/#tab=store`, { waitUntil: "networkidle" });
+        await pageAv404.waitForSelector('.user-chip span.avatar.avatar-fallback[data-avatar-fallback="1"]');
+        // Switch tabs 6 times -> retry cap (3) must bound network requests instead of looping forever
+        for (const act of ["nav-mine", "nav-store", "nav-mine", "nav-store", "nav-mine", "nav-store"]) {
+          await pageAv404.click(`[data-action="${act}"]`);
+          await pageAv404.waitForTimeout(120);
+        }
+        const countAtCap = av404FetchCount;
+        await pageAv404.click('[data-action="nav-mine"]');
+        await pageAv404.waitForTimeout(150);
+        assert.equal(av404FetchCount, countAtCap, "Repeated tab switches on persistent 404 must stop retrying at retry cap");
+        assert.equal(await pageAv404.locator(".user-chip img.avatar-img").count(), 0);
+
+        // Dispatching 'online' once avatar recovers restores the real image immediately
+        av404Mode = "200";
+        await pageAv404.evaluate(() => window.dispatchEvent(new Event("online")));
+        await pageAv404.waitForFunction(() => {
+          const img = document.querySelector(".user-chip img.avatar-img");
+          return Boolean(img && img.complete && img.naturalWidth > 0);
+        });
+      } finally {
+        await bctxAv404.close();
+      }
+
+      // 4. Cloud Photos 409 immich_cursor_bucket_missing on Load More -> auto-recovers cleanly via ?refresh=1
+      let injected409 = false;
+      const timelineUrls = [];
+      await pageAv.route("**/api/family/photos/timeline**", async (route) => {
+        const reqUrl = route.request().url();
+        timelineUrls.push(reqUrl);
+        const u = new URL(reqUrl);
+        if (u.searchParams.has("bucket") && !injected409) {
+          injected409 = true;
+          return route.fulfill({
+            status: 409,
+            contentType: "application/json",
+            body: JSON.stringify({
+              statusCode: 409,
+              error: "immich_cursor_bucket_missing",
+              retryable: true,
+              message: "云相册目标时间分组已变更，请重试或刷新相册",
+            }),
+          });
+        }
+        return route.continue();
+      });
+
+      const refreshAfter409 = pageAv.waitForResponse(
+        (r) => {
+          const p = new URL(r.url()).searchParams;
+          return r.url().includes("/api/family/photos/timeline") && p.get("refresh") === "1" && !p.has("bucket") && r.status() === 200;
+        },
+        { timeout: 8000 }
+      );
+      await pageAv.click('[data-action="nav-photos"]');
+      await pageAv.waitForSelector(".photo-month-grid .photo-tile");
+      if (!injected409) {
+        const loadMoreBtn = pageAv.locator('[data-action="photos-load-more"]');
+        assert.ok((await loadMoreBtn.count()) > 0, "Expected Load More button on page 1 of timeline");
+        await loadMoreBtn.click();
+      }
+      await refreshAfter409;
+      await pageAv.waitForFunction(
+        () => !document.querySelector(".photo-load-more-error") && document.querySelectorAll(".photo-tile").length > 0,
+        null,
+        { timeout: 8000 }
+      );
+      assert.equal(injected409, true, "Expected 409 immich_cursor_bucket_missing to be injected on continuation");
+      assert.ok(
+        timelineUrls.some((u) => {
+          const p = new URL(u).searchParams;
+          return p.get("refresh") === "1" && !p.has("bucket");
+        }),
+        `Expected automatic clean ?refresh=1 reload without stale bucket= after 409, got: ${JSON.stringify(timelineUrls)}`
+      );
+      await assertCleanMobileLayout(pageAv, "Mobile 390px Photos Post-409 Recovery");
+
+      assert.deepEqual(avErrors, [], `Unexpected pageerror in Scenario 11H: ${avErrors.join("; ")}`);
+      console.log("  [PASS] [Scenario 11H] 390px avatar 502/404 zero-broken-image fallback, topbar recovery on tab/online, retry cap & 409 cursor auto-recovery verified");
+    } finally {
+      await bctxAv.close();
+    }
   }
 
   // === Scenario 12: Universal 390px + Desktop Geometric Health, Extreme Long-Name & Cold Back State Matrix ===
