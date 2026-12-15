@@ -388,6 +388,9 @@ _verify_vm_lock(lp, tok)
 
 sys.path.insert(0, os.path.join(cand, 'scripts'))
 import deploy_helpers
+import pet_runtime
+from pathlib import Path
+root = Path(opt).resolve()
 
 host_env = deploy_helpers.parse_compose_env_file(os.path.join(opt, '.env'))
 enable_immich = (host_env.get('ENABLE_IMMICH') or 'false').strip().lower() == 'true'
@@ -431,9 +434,8 @@ subprocess.run(
 
 # 2. Snapshot COMPLETE known-good configs AND running container image IDs (retained through Gate 6)
 backup_dir = os.path.join(opt, f'.deploy-rollback-{rollout_id}')
-if os.path.exists(backup_dir):
-    shutil.rmtree(backup_dir)
-os.makedirs(backup_dir, exist_ok=True)
+os.makedirs(backup_dir, mode=0o700, exist_ok=False)
+pet_runtime.prepare(root, Path(cand), Path(backup_dir), 'true' if enable_immich else 'false')
 for fn in ('Caddyfile', 'docker-compose.yml'):
     src_p = os.path.join(opt, fn)
     if os.path.isfile(src_p):
@@ -453,6 +455,8 @@ prev_images = {
     'pingvinImageId': _inspect_fmt('home-pingvin-share', '{{.Image}}'),
     'pingvinImageTag': _inspect_fmt('home-pingvin-share', '{{.Config.Image}}'),
 }
+if not all(prev_images.values()):
+    raise RuntimeError('Cannot capture all rollback images')
 with open(os.path.join(backup_dir, 'prev-images.json'), 'w', encoding='utf-8') as pf:
     json.dump(prev_images, pf, indent=2)
 
@@ -473,15 +477,17 @@ def _rollback():
         img_tag = (prev_images.get(tag_k) or '').strip()
         if img_id and img_tag:
             subprocess.run(['sudo', 'docker', 'tag', img_id, img_tag], cwd=opt, stdin=subprocess.DEVNULL, check=False)
-    subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', '--no-build', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=False)
+    pet_runtime.restore(root, Path(backup_dir))
+    subprocess.run(pet_runtime.compose(root) + ['up', '-d', '--no-build', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+    pet_runtime.verify_restore(root, Path(backup_dir))
     if need_recreate:
-        subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=False)
+        subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
     else:
         subprocess.run(
             ['sudo', 'docker', 'exec', 'home-caddy', 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile'],
             cwd=opt,
             stdin=subprocess.DEVNULL,
-            check=False,
+            check=True,
         )
     shutil.rmtree(backup_dir, ignore_errors=True)
 
@@ -499,17 +505,21 @@ try:
             shutil.copytree(src_sub, os.path.join(opt, sub), dirs_exist_ok=True)
 
     # 4. Build pingvin-share (derived patch image) & family-hub, check Immich bindings when enabled
-    subprocess.run(['sudo', 'docker', 'compose', 'build', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+    pet_runtime.switch(root, Path(cand), Path(backup_dir))
+    compose = pet_runtime.compose(root)
+    subprocess.run(compose + ['build', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+    pet_runtime.probe(root)
     if enable_immich:
-        subprocess.run(
-            ['sudo', 'docker', 'compose', 'run', '-T', '--rm', '--no-deps', 'family-hub', 'node', 'server.js', '--check-immich-bindings', '--dry-run'],
-            cwd=opt,
-            stdin=subprocess.DEVNULL,
-            check=True,
+        dry = subprocess.run(
+            compose + ['run', '-T', '--rm', '--no-deps', 'family-hub', 'node', 'server.js', '--check-immich-bindings', '--dry-run'],
+            cwd=opt, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
         )
+        if (root / pet_runtime.ACTIVE).exists() and '(0 pending migration)' not in dry.stdout:
+            raise RuntimeError('Pet rollout requires zero pending binding migrations')
 
     _verify_vm_lock(lp, tok)
-    subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+    subprocess.run(compose + ['up', '-d', '--no-build', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+    pet_runtime.check_mount(root)
 
     # 5. Hot-reload Caddy on config-only updates; recreate ONLY when explicitly authorized via --recreate-caddy
     if need_recreate:
@@ -570,7 +580,7 @@ if not os.path.isfile(state_p):
     raise RuntimeError(f'Missing {state_p} for rollback')
 with open(state_p, 'r', encoding='utf-8') as f:
     cur = json.load(f)
-if cur.get('rolloutId') != rollout_id:
+if cur.get('rolloutId') != rollout_id or cur.get('deployState') != 'pending':
     raise RuntimeError(f'Refusing rollback: active rolloutId ({cur.get("rolloutId")}) != {rollout_id}')
 
 backup_dir = os.path.join(opt, f'.deploy-rollback-{rollout_id}')
@@ -599,7 +609,13 @@ if os.path.isfile(prev_img_p):
         if img_id and img_tag:
             subprocess.run(['sudo', 'docker', 'tag', img_id, img_tag], cwd=opt, stdin=subprocess.DEVNULL, check=False)
 
-subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', '--no-build', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+from pathlib import Path
+sys.path.insert(0, backup_dir)
+import pet_runtime
+root = Path(opt).resolve()
+pet_runtime.restore(root, Path(backup_dir))
+subprocess.run(pet_runtime.compose(root) + ['up', '-d', '--no-build', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+pet_runtime.verify_restore(root, Path(backup_dir))
 rel = subprocess.run(['sudo', 'docker', 'exec', 'home-caddy', 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile'], cwd=opt, stdin=subprocess.DEVNULL, check=False)
 if rel.returncode != 0:
     subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
@@ -1009,7 +1025,7 @@ def stream_tar_fenced_remote(
     ssh_target: str,
     ssh_opts: list,
     src_dir: str,
-    tar_args: list,
+    tar_args: list | None,
     dst_dir: str,
     *,
     lock_ctx,
@@ -1019,8 +1035,10 @@ def stream_tar_fenced_remote(
     req_b64 = base64.b64encode(
         json.dumps({"dstDir": dst_dir, "lockPath": lock_ctx.lock_path, "lockToken": lock_ctx.token}).encode("utf-8")
     ).decode("ascii")
+    cmd = ([sys.executable, '-B', os.path.join(src_dir, 'scripts', 'pet_runtime.py'), 'archive']
+           if tar_args is None else ['tar', '-C', src_dir, '-cf', '-', *tar_args])
     tar_p = subprocess.Popen(
-        ["tar", "-C", src_dir, *tar_args, "-cf", "-"],
+        cmd,
         stdout=subprocess.PIPE,
     )
     ssh_p = subprocess.Popen(
@@ -1067,9 +1085,9 @@ def sync_and_rollout_remote(
     stream_tar_fenced_remote(
         ssh_target,
         ssh_opts,
-        os.path.join(repo_root, "family-hub"),
-        ["--exclude=node_modules", "--exclude=*.bak*", "."],
-        f"{cand_dir}/family-hub",
+        repo_root,
+        None,  # tracked family-hub and allowlisted pet runtime from the admitted commit
+        cand_dir,
         lock_ctx=lock_ctx,
     )
     stream_tar_fenced_remote(
@@ -1241,6 +1259,8 @@ def run_locked_deploy(args) -> int:
             last_deployed = read_last_deployed_state_remote(args.ssh_target, ssh_opts, state_path)
 
         if isinstance(last_deployed, dict):
+            if not local_test_dir and last_deployed.get('deployState') == 'pending':
+                raise RuntimeError('Previous rollout still pending verification')
             prev_sha = str(last_deployed.get("gitSha") or "").strip().lower()
             if prev_sha and prev_sha != github_sha and is_git_ancestor(repo_root, github_sha, prev_sha):
                 raise RuntimeError(

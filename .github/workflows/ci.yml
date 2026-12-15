@@ -330,25 +330,8 @@ jobs:
           SSH_OPTS_STR="-o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=20"
           OPT_DIR="${DEPLOY_DIR:-/opt/orange-hub}"
           sleep 3
-          # Read deployed feature flags from host .env when runner vars are unset so Gate 6 always enforces deployed state
-          HOST_ENV_JSON="$(ssh $SSH_OPTS_STR "${VM_USER}@${DEPLOY_HOST}" "python3 -B '${OPT_DIR}/scripts/deploy_helpers.py' parse-env '${OPT_DIR}/.env'")"
-          EFF_IMMICH="${ENABLE_IMMICH:-$(printf '%s' "$HOST_ENV_JSON" | python3 -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("ENABLE_IMMICH","false"))')}"
-          EFF_ARTIFACT="${ENABLE_ARTIFACT_HOST:-$(printf '%s' "$HOST_ENV_JSON" | python3 -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("ENABLE_ARTIFACT_HOST","false"))')}"
-          EFF_RELAY="${RELAY_URL:-$(printf '%s' "$HOST_ENV_JSON" | python3 -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("APP_URL",""))')}"
-          EFF_PHOTOS="${PHOTOS_URL:-$(printf '%s' "$HOST_ENV_JSON" | python3 -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("PHOTOS_PUBLIC_URL",""))')}"
-
           GATE6_RC=0
-          (
-            set -euo pipefail
-            RELAY_URL="$EFF_RELAY" \
-            PHOTOS_URL="$EFF_PHOTOS" \
-            ENABLE_IMMICH="$EFF_IMMICH" \
-            ENABLE_ARTIFACT_HOST="$EFF_ARTIFACT" \
-              bash scripts/smoke-test.sh
-            # Run optional host-local private smoke hook if present on the deploy host
-            ssh $SSH_OPTS_STR "${VM_USER}@${DEPLOY_HOST}" \
-              "if [ -x '${OPT_DIR}/scripts/smoke-test-private.sh' ]; then bash '${OPT_DIR}/scripts/smoke-test-private.sh'; fi"
-          ) || GATE6_RC=$?
+          bash scripts/gate6.sh "${VM_USER}@${DEPLOY_HOST}" "$OPT_DIR" $SSH_OPTS_STR || GATE6_RC=$?
 
           if [ "$GATE6_RC" -ne 0 ]; then
             echo "Gate 6 failed — rolling back rollout=${ROLLOUT_ID} under host deploy lock..." >&2

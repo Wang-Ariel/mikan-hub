@@ -6,6 +6,10 @@ import os
 import re
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
+import subprocess
+import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -311,6 +315,72 @@ class DeployHelpersTest(unittest.TestCase):
         self.assertEqual(len(self.apply_mod.EXPECTED_UPSTREAM_SHA256), 12)
         for p, digest in self.apply_mod.EXPECTED_UPSTREAM_SHA256.items():
             self.assertRegex(digest, r"^[0-9a-f]{64}$", f"Invalid SHA-256 length/format for {p}")
+
+
+class PetDeploymentTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pet = load_module('scripts/pet_runtime.py', 'pet_runtime')
+
+    def test_rollout_matrix_and_failure_restore(self):
+        p = self.pet
+        for before in (False, True):
+            for after in (False, True):
+                with self.subTest(before=before, after=after), tempfile.TemporaryDirectory() as td:
+                    root = Path(td).resolve()
+                    cand, backup = root / 'candidate', root / 'backup'
+                    backup.mkdir()
+                    (cand / p.PET).mkdir(parents=True)
+                    for name in (*p.FILES, 'private.onnx'):
+                        (cand / p.PET / name).write_text('new')
+                    (cand / 'family-hub').mkdir()
+                    if before:
+                        (root / p.ACTIVE / p.PET).mkdir(parents=True)
+                        (root / p.ACTIVE / p.PET / 'compose.yml').write_text('old')
+                    if after:
+                        (root / '.pet-review-enabled').write_text('true')
+                    mount = str(root / '.pet-models') + ':false' if before else ''
+                    with mock.patch.object(subprocess, 'check_output', return_value=mount), mock.patch.object(p, 'check_models') as check:
+                        p.prepare(root, cand, backup, 'true')
+                        self.assertEqual(check.call_count, int(after))
+                    p.switch(root, cand, backup)
+                    self.assertEqual('-f' in p.compose(root), after)
+                    self.assertFalse((root / p.ACTIVE / p.PET / 'private.onnx').exists())
+                    if after:
+                        with mock.patch.object(subprocess, 'check_output', return_value='test-family-hub-pet:local'), mock.patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'probe')):
+                            with self.assertRaises(subprocess.CalledProcessError):
+                                p.probe(root)
+                    p.restore(root, backup)
+                    p.restore(root, backup)
+                    self.assertEqual('-f' in p.compose(root), before)
+                    if before:
+                        self.assertEqual((root / p.ACTIVE / p.PET / 'compose.yml').read_text(), 'old')
+                    self.assertEqual((root / '.pet-review-enabled').exists(), after)
+
+    def test_fail_closed_before_switch(self):
+        p = self.pet
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(subprocess, 'check_output', return_value=''):
+            root = Path(td)
+            flag = root / '.pet-review-enabled'
+            for value, enabled in [('yes', 'true'), ('true', 'false'), ('true', 'true')]:
+                flag.write_text(value)
+                with self.assertRaises(ValueError):
+                    p.prepare(root, root / 'candidate', root / 'backup', enabled)
+                self.assertFalse((root / p.ACTIVE).exists())
+            with mock.patch.object(subprocess, 'check_output', return_value='unexpected:true'):
+                with self.assertRaises(ValueError):
+                    p.check_mount(root)
+
+    def test_smoke_allowlist(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'sample'
+            cmd = [sys.executable, '-B', str(Path(REPO_ROOT) / 'scripts/deploy_helpers.py'), 'smoke-env', str(path)]
+            path.write_text('APP_URL=https://hub.example.test\nUNRELATED=ignored\nENABLE_IMMICH=true\n')
+            result = json.loads(subprocess.check_output(cmd))
+            self.assertEqual(set(result), {'APP_URL', 'PHOTOS_PUBLIC_URL', 'ENABLE_IMMICH', 'ENABLE_ARTIFACT_HOST'})
+            self.assertEqual(result['ENABLE_IMMICH'], 'true')
+            path.write_text('APP_URL=https://hub.example.test/?invalid\n')
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
 
 
 if __name__ == "__main__":

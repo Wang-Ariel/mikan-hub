@@ -42,17 +42,29 @@ ROLLOUT_ID="manual-$(date -u +%Y%m%dT%H%M%SZ)-$$-$(printf '%04x%04x' "$RANDOM" "
 echo "=== 1. Running pre-flight CI checks ==="
 bash "${REPO_ROOT}/scripts/ci-local.sh"
 
+git -C "$REPO_ROOT" diff --quiet HEAD -- || { echo 'Clean checkout required' >&2; exit 1; }
+MAIN_SHA="$(git -C "$REPO_ROOT" ls-remote --exit-code origin refs/heads/main | cut -f1)"
+[ "$MAIN_SHA" = "$GIT_SHA" ] || { echo 'Deploy only current origin/main' >&2; exit 1; }
+PREV_SHA="$(ssh -o BatchMode=yes "$HOST" "cd '$DEPLOY_DIR' && python3 -B -c 'import json, pathlib; p=pathlib.Path(\".last-deployed-commit.json\"); print(json.loads(p.read_text())[\"gitSha\"] if p.exists() else \"none\")'")"
+if [ "$PREV_SHA" != none ]; then
+  [[ "$PREV_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 1
+  git -C "$REPO_ROOT" merge-base --is-ancestor "$PREV_SHA" "$GIT_SHA"
+fi
+LOCAL_PY=python3
+if ! python3 -B -c 'import sys; assert sys.version_info.major == 3' >/dev/null 2>&1; then LOCAL_PY=python; fi
+
 echo "=== 2. Staging candidate configs, helpers, patches & family-hub on ${HOST}:${DEPLOY_DIR} (rollout=${ROLLOUT_ID}) ==="
 CAND_DIR="${DEPLOY_DIR}/.deploy-candidate-${ROLLOUT_ID}"
 
 ssh -o BatchMode=yes "${HOST}" "mkdir -p '${CAND_DIR}/scripts' '${CAND_DIR}/caddy/templates' '${CAND_DIR}/immich' '${CAND_DIR}/family-hub' '${CAND_DIR}/patches/pingvin' '${DEPLOY_DIR}/caddy-conf.d' '${DEPLOY_DIR}/caddy-site-addons'"
 tar -C "${REPO_ROOT}" -cf - Caddyfile docker-compose.yml immich/docker-compose.yml caddy/templates scripts/deploy_helpers.py | ssh -o BatchMode=yes "${HOST}" "tar -C '${CAND_DIR}' -xf -"
-tar -C "${REPO_ROOT}/family-hub" --exclude="node_modules" --exclude="*.bak*" -cf - . | ssh -o BatchMode=yes "${HOST}" "tar -C '${CAND_DIR}/family-hub' -xf -"
+"$LOCAL_PY" -B "$REPO_ROOT/scripts/pet_runtime.py" archive | ssh -o BatchMode=yes "$HOST" "tar -C '$CAND_DIR' -xf -"
 tar -C "${REPO_ROOT}/patches/pingvin" --exclude="__pycache__" --exclude="*.pyc" -cf - . | ssh -o BatchMode=yes "${HOST}" "tar -C '${CAND_DIR}/patches/pingvin' -xf -"
 
 echo "=== 3. Locked candidate validation, rollout & structured Caddy verification ==="
+[ "$(git -C "$REPO_ROOT" ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$GIT_SHA" ]
 ssh -o BatchMode=yes "${HOST}" \
-  "DEPLOY_DIR='${DEPLOY_DIR}' CAND_DIR='${CAND_DIR}' RECREATE_CADDY='${RECREATE_CADDY}' GIT_SHA='${GIT_SHA}' ROLLOUT_ID='${ROLLOUT_ID}' bash -s" << 'REMOTE_EOF'
+  "PREV_SHA='$PREV_SHA' DEPLOY_DIR='${DEPLOY_DIR}' CAND_DIR='${CAND_DIR}' RECREATE_CADDY='${RECREATE_CADDY}' GIT_SHA='${GIT_SHA}' ROLLOUT_ID='${ROLLOUT_ID}' bash -s" << 'REMOTE_EOF'
 set -euo pipefail
 
 cleanup_candidate() {
@@ -70,6 +82,15 @@ HELPERS="${CAND_DIR}/scripts/deploy_helpers.py"
 exec 9>>"${LOCK_FILE}"
 flock -x 9
 
+cd "$DEPLOY_DIR"
+python3 -B - "$STATE_FILE" "$PREV_SHA" <<'PYBASE'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+state = json.loads(p.read_text()) if p.exists() else {}
+if state.get('deployState') == 'pending' or state.get('gitSha', 'none') != sys.argv[2]:
+    raise SystemExit('Deployment baseline changed or not yet verified')
+PYBASE
+PET="$CAND_DIR/scripts/pet_runtime.py"
 LOCK_TOKEN="${ROLLOUT_ID}"
 printf '{"pid":%d,"token":"%s","source":"deploy.sh"}\n' "$$" "${LOCK_TOKEN}" > "${OWNER_FILE}.tmp"
 mv -f "${OWNER_FILE}.tmp" "${OWNER_FILE}"
@@ -98,7 +119,8 @@ sudo docker compose --project-directory "${DEPLOY_DIR}" -f "${CAND_DIR}/docker-c
   --entrypoint caddy caddy validate --config /etc/caddy/Caddyfile < /dev/null
 
 # Snapshot COMPLETE known-good configs AND running container image IDs (retained through Gate 6)
-mkdir -p "${BACKUP_DIR}"
+mkdir -m 700 "${BACKUP_DIR}"
+python3 -B "$PET" prepare "$CAND_DIR" "$BACKUP_DIR" "$ENABLE_IMMICH"
 for f in Caddyfile docker-compose.yml; do
   if [ -f "${DEPLOY_DIR}/${f}" ]; then
     cp -a "${DEPLOY_DIR}/${f}" "${BACKUP_DIR}/${f}"
@@ -120,6 +142,8 @@ meta = {
     "pingvinImageId": insp("home-pingvin-share", "{{.Image}}"),
     "pingvinImageTag": insp("home-pingvin-share", "{{.Config.Image}}"),
 }
+if not all(meta.values()):
+    raise SystemExit('Cannot capture all rollback images')
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     json.dump(meta, f, indent=2)
 PYIMG
@@ -137,7 +161,7 @@ restore_snapshot() {
       cp -a "${BACKUP_DIR}/${sub}" "${DEPLOY_DIR}/${sub}"
     fi
   done
-  python3 -B - "${BACKUP_DIR}/prev-images.json" <<'PYRESTORE' || true
+  python3 -B - "${BACKUP_DIR}/prev-images.json" <<'PYRESTORE'
 import json, subprocess, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     meta = json.load(f)
@@ -147,36 +171,42 @@ for id_k, tag_k in (("hubImageId", "hubImageTag"), ("pingvinImageId", "pingvinIm
     if img_id and img_tag:
         subprocess.run(["sudo", "docker", "tag", img_id, img_tag], stdin=subprocess.DEVNULL, check=False)
 PYRESTORE
-  (cd "${DEPLOY_DIR}" && sudo docker compose up -d --no-build pingvin-share family-hub < /dev/null) || true
+  python3 -B "$PET" restore "$BACKUP_DIR"
+  python3 -B "$PET" compose up -d --no-build pingvin-share family-hub < /dev/null
+  python3 -B "$PET" verify-restore "$BACKUP_DIR"
   if [ "${NEED_RECREATE}" = "1" ]; then
-    (cd "${DEPLOY_DIR}" && sudo docker compose up -d --force-recreate --no-deps caddy < /dev/null) || true
+    (cd "${DEPLOY_DIR}" && sudo docker compose up -d --force-recreate --no-deps caddy < /dev/null)
   else
-    sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null 2>/dev/null || true
+    sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null
   fi
   rm -rf "${BACKUP_DIR}" 2>/dev/null || true
 }
 
+# Keep the swap inside the strict subshell. Testing the subshell with || disables errexit.
+set +e
+(
+set -euo pipefail
+python3 -B "$PET" switch "$CAND_DIR" "$BACKUP_DIR"
 # Swap validated candidate into live deployment directory
 cp -f "${CAND_DIR}/Caddyfile" "${DEPLOY_DIR}/Caddyfile"
 cp -f "${CAND_DIR}/docker-compose.yml" "${DEPLOY_DIR}/docker-compose.yml"
 mkdir -p "${DEPLOY_DIR}/immich" "${DEPLOY_DIR}/caddy/templates" "${DEPLOY_DIR}/family-hub" "${DEPLOY_DIR}/patches/pingvin" "${DEPLOY_DIR}/scripts"
 cp -f "${CAND_DIR}/immich/docker-compose.yml" "${DEPLOY_DIR}/immich/docker-compose.yml"
-cp -f "${CAND_DIR}/scripts/deploy_helpers.py" "${DEPLOY_DIR}/scripts/deploy_helpers.py"
+cp -f "${CAND_DIR}/scripts/deploy_helpers.py" "$PET" "${DEPLOY_DIR}/scripts/"
 cp -rf "${CAND_DIR}/caddy/templates/." "${DEPLOY_DIR}/caddy/templates/"
 cp -rf "${CAND_DIR}/family-hub/." "${DEPLOY_DIR}/family-hub/"
 cp -rf "${CAND_DIR}/patches/pingvin/." "${DEPLOY_DIR}/patches/pingvin/"
 
 cd "${DEPLOY_DIR}"
 
-# Run rollout inside an explicit strict-errexit subshell (NEVER `if ! { ... }` which suppresses errexit!)
-ROLLOUT_RC=0
-(
-  set -euo pipefail
-  sudo docker compose build pingvin-share family-hub < /dev/null
+  python3 -B "$PET" compose build pingvin-share family-hub < /dev/null
+  python3 -B "$PET" probe
   if [ "${ENABLE_IMMICH}" = "true" ]; then
-    sudo docker compose run -T --rm --no-deps family-hub node server.js --check-immich-bindings --dry-run < /dev/null
+    DRY="$(python3 -B "$PET" compose run -T --rm --no-deps family-hub node server.js --check-immich-bindings --dry-run < /dev/null 2>/dev/null)"
+    if [ -d .pet-runtime ]; then grep -Fq '(0 pending migration)' <<< "$DRY"; fi
   fi
-  sudo docker compose up -d pingvin-share family-hub < /dev/null
+  python3 -B "$PET" compose up -d --no-build pingvin-share family-hub < /dev/null
+  python3 -B "$PET" verify
 
   if [ "${NEED_RECREATE}" = "1" ]; then
     sudo docker compose up -d --force-recreate --no-deps caddy < /dev/null
@@ -200,7 +230,9 @@ ROLLOUT_RC=0
   fi
 
   printf '%s' "${CADDY_LIVE_CFG}" | python3 -B "${DEPLOY_DIR}/scripts/deploy_helpers.py" verify-routes "${DEPLOY_DIR}" -
-) || ROLLOUT_RC=$?
+)
+ROLLOUT_RC=$?
+set -e
 
 if [ "${ROLLOUT_RC}" -ne 0 ]; then
   restore_snapshot
@@ -248,34 +280,8 @@ REMOTE_EOF
 
 echo "=== 4. Running Gate 6 post-deploy live smoke test (rollout=${ROLLOUT_ID}) ==="
 sleep 3
-LOCAL_PY=""
-for cand in python3 python; do
-  if command -v "$cand" >/dev/null 2>&1 && "$cand" -B -c "import sys; assert sys.version_info[0] == 3" >/dev/null 2>&1; then
-    LOCAL_PY="$cand"
-    break
-  fi
-done
-if [ -z "$LOCAL_PY" ]; then
-  echo "ERROR: Local Python 3 is required to parse host env JSON" >&2
-  exit 1
-fi
-HOST_ENV_JSON="$(ssh -o BatchMode=yes "${HOST}" "python3 -B '${DEPLOY_DIR}/scripts/deploy_helpers.py' parse-env '${DEPLOY_DIR}/.env'")"
-RELAY_URL="${RELAY_URL:-$(printf '%s' "$HOST_ENV_JSON" | "$LOCAL_PY" -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("APP_URL",""))')}"
-PHOTOS_URL="${PHOTOS_URL:-$(printf '%s' "$HOST_ENV_JSON" | "$LOCAL_PY" -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("PHOTOS_PUBLIC_URL",""))')}"
-ENABLE_IMMICH="${ENABLE_IMMICH:-$(printf '%s' "$HOST_ENV_JSON" | "$LOCAL_PY" -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("ENABLE_IMMICH","false"))')}"
-ENABLE_ARTIFACT_HOST="${ENABLE_ARTIFACT_HOST:-$(printf '%s' "$HOST_ENV_JSON" | "$LOCAL_PY" -B -c 'import json,sys; print(json.loads(sys.stdin.read()).get("ENABLE_ARTIFACT_HOST","false"))')}"
-
 GATE6_RC=0
-(
-  set -euo pipefail
-  RELAY_URL="${RELAY_URL}" \
-  PHOTOS_URL="${PHOTOS_URL}" \
-  ENABLE_IMMICH="${ENABLE_IMMICH}" \
-  ENABLE_ARTIFACT_HOST="${ENABLE_ARTIFACT_HOST}" \
-    bash "${REPO_ROOT}/scripts/smoke-test.sh"
-  ssh -o BatchMode=yes "${HOST}" \
-    "if [ -x '${DEPLOY_DIR}/scripts/smoke-test-private.sh' ]; then bash '${DEPLOY_DIR}/scripts/smoke-test-private.sh'; fi"
-) || GATE6_RC=$?
+bash "${REPO_ROOT}/scripts/gate6.sh" "$HOST" "$DEPLOY_DIR" -o BatchMode=yes || GATE6_RC=$?
 
 if [ "${GATE6_RC}" -ne 0 ]; then
   echo "=== Gate 6 FAILED — executing locked rollback for rollout=${ROLLOUT_ID} ===" >&2
@@ -288,7 +294,7 @@ BACKUP_DIR="${DEPLOY_DIR}/.deploy-rollback-${ROLLOUT_ID}"
 exec 9>>"${LOCK_FILE}"
 flock -x 9
 
-CUR_RID="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rolloutId",""))' "${STATE_FILE}" 2>/dev/null || true)"
+CUR_RID="$(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("rolloutId","") if d.get("deployState")=="pending" else "")' "${STATE_FILE}" 2>/dev/null || true)"
 if [ "${CUR_RID}" != "${ROLLOUT_ID}" ]; then
   echo "ERROR: Refusing Gate 6 rollback: active rollout (${CUR_RID}) != ${ROLLOUT_ID}" >&2
   exit 1
@@ -308,7 +314,7 @@ for sub in immich caddy family-hub patches scripts; do
     cp -a "${BACKUP_DIR}/${sub}" "${DEPLOY_DIR}/${sub}"
   fi
 done
-python3 -B - "${BACKUP_DIR}/prev-images.json" <<'PYRESTORE' || true
+python3 -B - "${BACKUP_DIR}/prev-images.json" <<'PYRESTORE'
 import json, subprocess, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     meta = json.load(f)
@@ -319,7 +325,10 @@ for id_k, tag_k in (("hubImageId", "hubImageTag"), ("pingvinImageId", "pingvinIm
         subprocess.run(["sudo", "docker", "tag", img_id, img_tag], stdin=subprocess.DEVNULL, check=False)
 PYRESTORE
 cd "${DEPLOY_DIR}"
-sudo docker compose up -d --no-build pingvin-share family-hub < /dev/null
+PET="$BACKUP_DIR/pet_runtime.py"
+python3 -B "$PET" restore "$BACKUP_DIR"
+python3 -B "$PET" compose up -d --no-build pingvin-share family-hub < /dev/null
+python3 -B "$PET" verify-restore "$BACKUP_DIR"
 sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null || sudo docker compose up -d --force-recreate --no-deps caddy < /dev/null
 python3 -B - "${STATE_FILE}" <<'PYSTATE'
 import json, os, sys

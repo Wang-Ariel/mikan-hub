@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -89,6 +90,9 @@ def classify(rows, features):
 
 
 def main():
+    if hasattr(os, 'nice') and os.nice(0) < 10:
+        os.nice(10 - os.nice(0))
+    os.umask(0o077)
     models, cache = map(Path, sys.argv[1:])
     encoder = Encoder(models, cache)
     rows, features = [], []

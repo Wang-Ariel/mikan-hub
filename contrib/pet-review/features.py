@@ -62,7 +62,7 @@ class Encoder:
         if self.sessions is None:
             import onnxruntime as ort
             opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 4
+            opts.intra_op_num_threads = 1
             opts.inter_op_num_threads = 1
             self.sessions = [ort.InferenceSession(str(p), sess_options=opts,
                              providers=['CPUExecutionProvider']) for p in self.paths]

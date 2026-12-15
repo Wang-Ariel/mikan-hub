@@ -1,8 +1,10 @@
 # Merge after the root docker-compose.yml, from a checkout that includes contrib/.
 services:
   family-hub:
+    image: ${COMPOSE_PROJECT_NAME}-family-hub-pet:local
+    pull_policy: never
     build:
-      context: .
+      context: ${PET_BUILD_CONTEXT:-.}
       dockerfile: contrib/pet-review/Dockerfile
     volumes:
       - type: bind

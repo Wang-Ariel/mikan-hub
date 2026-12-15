@@ -540,6 +540,9 @@ def _cli() -> int:
     p_env.add_argument("env_file")
     p_env.add_argument("--key", default="")
 
+    p_smoke = sub.add_parser("smoke-env")
+    p_smoke.add_argument("env_file")
+
     p_frag = sub.add_parser("check-fragments")
     p_frag.add_argument("deploy_dir")
 
@@ -558,6 +561,18 @@ def _cli() -> int:
 
     args = parser.parse_args()
     try:
+        if args.cmd == "smoke-env":
+            em = parse_compose_env_file(args.env_file)
+            flags = {key: em.get(key, 'false').lower() for key in ('ENABLE_IMMICH', 'ENABLE_ARTIFACT_HOST')}
+            if any(v not in ('true', 'false') for v in flags.values()):
+                raise ValueError('Invalid Gate 6 flag')
+            for key in ('APP_URL', 'PHOTOS_PUBLIC_URL'):
+                url = em.get(key, '')
+                if url and not re.fullmatch(r'https://[a-zA-Z0-9.-]+(?::[0-9]+)?/?', url):
+                    raise ValueError('Gate 6 requires plain HTTPS origins')
+                flags[key] = url
+            sys.stdout.write(json.dumps(flags))
+            return 0
         if args.cmd == "parse-env":
             em = parse_compose_env_file(args.env_file)
             if args.key:
