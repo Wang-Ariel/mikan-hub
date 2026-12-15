@@ -4091,6 +4091,10 @@ body.lightbox-open {
   font-size: 12px;
   font-weight: 600;
 }
+.subject-shared { display: grid; gap: 8px; border: 1px solid var(--border); border-radius: 14px; padding: 12px; background: var(--bg-accent); }
+.subject-shared strong { display: flex; align-items: center; gap: 7px; font-size: 14px; }
+.subject-shared-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; font-size: 13px; }
+.subject-shared-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subject-names {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -4764,6 +4768,26 @@ body.lightbox-open {
   color: var(--primary, #ea580c);
 }
 
+/* 家人共享的人物名称：区别于自己已保存的名字，点击后由本人确认保存。 */
+.photo-person-name-btn.is-shared-name {
+  color: var(--text);
+  font-style: italic;
+}
+
+.photo-person-avatar-btn.is-static,
+.photo-person-name-btn.is-static {
+  cursor: default;
+}
+
+.photo-person-avatar-btn.is-static:hover {
+  border-color: var(--border, #e7e5e4);
+  transform: none;
+}
+
+.photo-person-name-btn.is-static:hover {
+  color: var(--text-secondary);
+}
+
 .photo-places-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
@@ -5356,6 +5380,14 @@ body.lightbox-open .scroll-top-btn {
   font-size: 12px;
   color: var(--text-secondary);
   margin-top: 2px;
+}
+
+.photo-rec-card-hint {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .photo-rec-thumbs {

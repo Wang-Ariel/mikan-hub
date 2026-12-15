@@ -22,6 +22,7 @@ const DEFAULT_ROOT = path.resolve(__dirname, "..");
 const DIRECT_UI_FILES = new Set([
   "tests/e2e-layout.mjs",
   "tests/fixture-server.mjs",
+  "tests/shared-family-ui.mjs",
   "tests/ui-static-guard.mjs",
   "tests/package.json",
   "tests/package-lock.json",

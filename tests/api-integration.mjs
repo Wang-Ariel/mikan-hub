@@ -11246,6 +11246,13 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
           res.end(JSON.stringify({ error: "no_handler" }));
           return;
         }
+        // 这些单账号用例没有共享给本人的相册；/api/albums?shared=true 统一返回空列表，
+        // 让各用例对「扫描次数」的计数仍只统计自有相册列表请求。
+        if (urlObj.pathname === "/api/albums" && req.method === "GET" && urlObj.searchParams.get("shared") === "true") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("[]");
+          return;
+        }
         activeHandler(req, res, urlObj, body);
       });
     });
@@ -11819,6 +11826,13 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         if (!activeHandler) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "no_handler" }));
+          return;
+        }
+        // 这些单账号用例没有共享给本人的相册；/api/albums?shared=true 统一返回空列表，
+        // 让各用例对「扫描次数」的计数仍只统计自有相册列表请求。
+        if (urlObj.pathname === "/api/albums" && req.method === "GET" && urlObj.searchParams.get("shared") === "true") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("[]");
           return;
         }
         activeHandler(req, res, urlObj, body);

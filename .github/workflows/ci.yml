@@ -144,6 +144,7 @@ jobs:
         run: |
           python3 -B test_deploy_helpers.py
           node album-review.mjs
+          node shared-family.mjs
 
       - name: Gate 3 — Backend API Integration Tests
         working-directory: tests
@@ -163,7 +164,9 @@ jobs:
           E2E_UI_FAST: "0"
           PHOTOS_GRID_SCREENSHOT: ${{ runner.temp }}/photos-mobile-grid.png
           PHOTOS_LIGHTBOX_SCREENSHOT: ${{ runner.temp }}/photos-mobile-lightbox.png
-        run: node e2e-layout.mjs --full
+        run: |
+          node e2e-layout.mjs --full
+          node shared-family-ui.mjs
 
       - name: Gate 4 — Skipped (+0s, no UI/E2E files changed)
         if: needs.detect-changes.outputs.ui_changed == 'false'

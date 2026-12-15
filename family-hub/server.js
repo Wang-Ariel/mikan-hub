@@ -38,6 +38,7 @@ const fs = require("fs");
 const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
 const albumReview = require("./album-review");
+const familyShare = require("./family-share");
 
 const PORT = parseInt(process.env.PORT || "3100", 10);
 const PDFJS_LEGACY_DIR = path.dirname(require.resolve("pdfjs-dist/legacy/build/pdf.min.mjs"));
@@ -3993,6 +3994,8 @@ function normalizeTimelineBucket(bucketKey, raw, offset, maxItems, expectedOwner
       thumbhash: typeof rec.thumbhash === "string" ? rec.thumbhash : null,
       city: typeof rec.city === "string" && rec.city ? rec.city : null,
       country: typeof rec.country === "string" && rec.country ? rec.country : null,
+      // 行程匹配按坐标距离判断，需保留 Immich 时间线返回的经纬度（无坐标时省略）。
+      ...(Number.isFinite(rec.latitude) && Number.isFinite(rec.longitude) ? { latitude: rec.latitude, longitude: rec.longitude } : {}),
       filename,
       thumbUrl: `/api/family/photos/assets/${id}/thumbnail${trashedQuery}`,
       viewUrl: `/api/family/photos/assets/${id}/view?type=${typeParam}${trashedSuffix}`,
@@ -4032,6 +4035,8 @@ function normalizeTimelineBucket(bucketKey, raw, offset, maxItems, expectedOwner
         thumbhash: Array.isArray(raw.thumbhash) ? raw.thumbhash[i] : null,
         city: Array.isArray(raw.city) ? raw.city[i] : null,
         country: Array.isArray(raw.country) ? raw.country[i] : null,
+        latitude: Array.isArray(raw.latitude) ? raw.latitude[i] : null,
+        longitude: Array.isArray(raw.longitude) ? raw.longitude[i] : null,
         originalFileName: Array.isArray(raw.originalFileName) ? raw.originalFileName[i] : null,
       });
       if (!keepGoing) break;
@@ -7439,6 +7444,17 @@ app.post("/api/family/photos/albums/:albumId/assets", asyncHandler(async (req, r
   const batchRes = await addAssetsToImmichAlbumBatched(albumId, ids, row.api_key);
   if (batchRes.allFailed) {
     const status = batchRes.errorStatus || 502;
+    // 共享相册的查看者（非编辑者）无权加入：给出明确提示，前端保留建议卡片而不是误报成功。
+    if ((status === 400 || status === 403) && /access|permission|forbidden/i.test(batchRes.errorMessage || "")) {
+      return res.status(403).json({
+        statusCode: 403,
+        error: "album_add_forbidden",
+        failedCount: batchRes.failedCount,
+        failedIds: batchRes.failedIds,
+        total: ids.length,
+        message: "没有向该共享相册添加照片的权限，请让相册所有者开启编辑权限",
+      });
+    }
     const errCode = status === 502 ? "immich_unreachable" : "immich_album_add_failed";
     return res.status(status).json({
       statusCode: status,
@@ -8622,8 +8638,11 @@ function findConfirmedStableBoundaryDay(activeDays, oldestScannedBucket) {
   return null;
 }
 
-async function fetchAlbumAssetIdSet(albumId, apiKey) {
+async function fetchAlbumAssetIdSet(albumId, apiKey, opts) {
   const ids = new Set();
+  // 可选：同时收集每张照片的日期/地点/所有者，供共享相册匹配与家庭宠物识别使用（不额外请求）。
+  const rows = opts && opts.rows ? new Map() : null;
+  const profile = opts && opts.profile ? familyShare.emptyProfile() : null;
   const bucketsRes = await fetchImmichJsonWithRetry(
     `${IMMICH_INTERNAL_URL}/api/timeline/buckets?albumId=${encodeURIComponent(albumId)}&order=desc`,
     apiKey,
@@ -8666,6 +8685,12 @@ async function fetchAlbumAssetIdSet(albumId, apiKey) {
     } else if (Array.isArray(bData.id)) {
       for (const aid of bData.id) ids.add(aid.trim());
     }
+    if (rows || profile) {
+      for (const row of familyShare.bucketRows(bData)) {
+        if (rows) rows.set(row.id, row);
+        if (profile) familyShare.addToProfile(profile, row);
+      }
+    }
   }
 
   return {
@@ -8673,6 +8698,8 @@ async function fetchAlbumAssetIdSet(albumId, apiKey) {
     complete: failedCount === 0 && !truncated,
     failedCount,
     truncated,
+    ...(rows ? { rows } : {}),
+    ...(profile ? { profile } : {}),
   };
 }
 
@@ -8788,6 +8815,43 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
     .filter((a) => parseAlbumOwnership(a, expectedOwner).isOwned)
     .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 
+  // 家庭共享：别人共享给我的相册同样是候选。只用我自己的密钥读取，Immich 只返回我是成员的相册，
+  // 他人未共享的私有相册不会出现在这里。读取失败时按不完整处理，绝不在去重不全时给出建议。
+  const sharedListRes = await fetchImmichJsonWithRetry(`${IMMICH_INTERNAL_URL}/api/albums?shared=true`, apiKey, {
+    timeoutMs: 15000,
+    retries: PHOTO_REC_ALBUM_FETCH_RETRIES,
+    validate: isValidImmichAlbumList,
+  });
+  if (!sharedListRes.ok) {
+    return {
+      addToExisting: [],
+      createNew: [],
+      autoAdded: [],
+      rules: {},
+      complete: false,
+      incompleteReason: "album_list_invalid",
+      failedAlbumIndexCount: 1,
+      generatedAt: Date.now(),
+    };
+  }
+  const ownedIdSet = new Set(ownedAlbums.map((a) => String(a.id)));
+  // 本次结果所基于的共享范围；读取缓存时与当前范围比对，撤销共享后立即作废。
+  const sharedFingerprint = familyShare.sharedScopeFingerprint(sharedListRes.data, expectedOwner, extractStrictAlbumOwnerId);
+  const sharedAlbums = [];
+  const albumAccess = new Map();
+  for (const a of ownedAlbums) albumAccess.set(String(a.id), { owned: true, canAdd: true, ownerName: "" });
+  for (const a of sharedListRes.data) {
+    const albId = String(a.id);
+    if (ownedIdSet.has(albId) || albumAccess.has(albId)) continue;
+    const own = parseAlbumOwnership(a, expectedOwner);
+    if (own.isOwned || !own.isMember) continue;
+    sharedAlbums.push(a);
+    albumAccess.set(albId, { owned: false, canAdd: own.role === "editor", ownerName: own.ownerName || "家庭成员" });
+  }
+  const candidateAlbums = ownedAlbums
+    .concat(sharedAlbums.filter((a) => albumAccess.get(String(a.id)).canAdd))
+    .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+
   const allAlbumedIds = new Set();
   const allVisualExistingIds = new Set();
   const addToExisting = [];
@@ -8801,12 +8865,27 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
   let hasVisualAutoAddActive = false;
   const activeModes = new Map();
   const managedAlbums = new Set(albumReview.pairs(hubDb, expectedOwner).flatMap(p => p.albums));
-  for (let i = 0; i < ownedAlbums.length; i++) {
-    const alb = ownedAlbums[i];
+  // 共享相册若被其所有者设为身份整理相册，同样交给身份整理（家庭宠物识别），不走普通推荐。
+  // 只按本人可见的共享相册 ID 投影查询，不加载他人完整设置，未共享相册的 ID 不会进入此集合。
+  const sharedByOwner = new Map();
+  for (const a of sharedAlbums) {
+    const owner = extractStrictAlbumOwnerId(a);
+    if (!owner) continue;
+    if (!sharedByOwner.has(owner)) sharedByOwner.set(owner, []);
+    sharedByOwner.get(owner).push(String(a.id));
+  }
+  for (const [owner, ids] of sharedByOwner) {
+    for (const id of albumReview.managedAmong(hubDb, owner, ids)) managedAlbums.add(id);
+  }
+  for (let i = 0; i < candidateAlbums.length; i++) {
+    const alb = candidateAlbums[i];
     const albId = String(alb.id);
     // Unconfigured albums (no saved row in photo_album_smart_rules) stay in manual-recommendation mode
     // so existing albums are never silently batch-mutated before the user saves a smart rule.
-    const rule = rulesMap.get(albId) || { matchMode: "auto", keywords: "", autoAdd: false, maxVisualItems: 48, updatedAt: null };
+    const owned = albumAccess.get(albId).owned;
+    const storedRule = rulesMap.get(albId) || { matchMode: "auto", keywords: "", autoAdd: false, maxVisualItems: 48, updatedAt: null };
+    // 自动加入只作用于自己的相册；共享相册的每次加入都需要成员确认。
+    const rule = owned ? storedRule : { ...storedRule, autoAdd: false };
     rulesOut[albId] = rule;
     if (managedAlbums.has(albId)) continue;
     if (i < PHOTO_REC_MAX_ACTIVE_ALBUMS && rule.matchMode !== "off" && Number(alb.assetCount || 0) > 0) {
@@ -8824,8 +8903,10 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
           : rule.matchMode === "visual"
           ? "visual"
           : spanDays <= 21 && alb.startDate && alb.endDate
-          ? "date_range"
+          ? owned ? "date_range" : "trip"
           : "visual";
+      // 共享的短期相册只由下方结合地点的行程匹配处理，避免仅凭日期把家中照片推进他人的旅行相册。
+      if (effMode === "trip") continue;
       activeModes.set(albId, effMode);
       if (rule.autoAdd) {
         hasAnyAutoAddActive = true;
@@ -8838,16 +8919,18 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
     return { addToExisting: [], createNew: [], autoAdded: [], rules: rulesOut, complete: true, generatedAt: Date.now() };
   }
 
+  const indexAlbums = ownedAlbums.concat(sharedAlbums);
   const albumIndexResults = await mapWithConcurrency(
-    ownedAlbums,
+    indexAlbums,
     PHOTO_REC_ALBUM_FETCH_CONCURRENCY,
     async (alb) => {
       if (Number(alb.assetCount || 0) === 0) {
-        return { ids: new Set(), complete: true, failedCount: 0, truncated: false };
+        return { ids: new Set(), complete: true, failedCount: 0, truncated: false, profile: familyShare.emptyProfile() };
       }
-      return fetchAlbumAssetIdSet(String(alb.id), apiKey);
+      return fetchAlbumAssetIdSet(String(alb.id), apiKey, { profile: !onlyAutoAdd });
     }
   );
+  const albumIndexById = new Map(indexAlbums.map((alb, i) => [String(alb.id), albumIndexResults[i]]));
 
   let allAlbumedComplete = true;
   let failedAlbumIndexCount = 0;
@@ -8884,11 +8967,12 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
   }
   const verificationBudget = { ms: PHOTO_REC_VERIFY_BUDGET_MS, incomplete: false };
   const albumEntries = [];
-  for (let i = 0; i < ownedAlbums.length; i++) {
-    const alb = ownedAlbums[i];
+  for (let i = 0; i < candidateAlbums.length; i++) {
+    const alb = candidateAlbums[i];
     const albId = String(alb.id);
     const rule = rulesOut[albId];
-    const existingIds = (albumIndexResults[i] && albumIndexResults[i].ids) || new Set();
+    const indexRes = albumIndexById.get(albId);
+    const existingIds = (indexRes && indexRes.ids) || new Set();
 
     if (i >= PHOTO_REC_MAX_ACTIVE_ALBUMS) continue;
     const effectiveMode = activeModes.get(albId);
@@ -9198,11 +9282,14 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
     const capped = totalCount > MAX_ALBUM_WRITE_ASSET_IDS;
     const cappedItems = capped ? filtered.slice(0, MAX_ALBUM_WRITE_ASSET_IDS) : filtered;
     const filteredAssetIds = cappedItems.map((x) => x.id);
+    const access = albumAccess.get(albId);
     addToExisting.push({
       albumId: albId,
       albumName: alb.albumName || "未命名相册",
       reason,
       effectiveMode,
+      isOwned: access.owned,
+      ...(access.owned ? {} : { shared: true, ownerName: access.ownerName }),
       rule,
       count: filteredAssetIds.length,
       ...(capped ? { capped: true, totalCount } : {}),
@@ -9398,7 +9485,69 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
         ? rawFinalClusters.filter((c) => c.startDate >= earlyStoppedStableBoundary)
         : rawFinalClusters;
 
+      // 行程聚类 → 已有相册：候选为自己的相册与共享给我的相册（不含身份整理相册），
+      // 只读取我能看到的相册画像；他人未共享的相册从未被读取，不可能成为匹配目标。
+      const tripAlbums = [];
+      for (const alb of indexAlbums) {
+        const albId = String(alb.id);
+        const idx = albumIndexById.get(albId);
+        const access = albumAccess.get(albId);
+        if (managedAlbums.has(albId) || !idx || !idx.profile || !access) continue;
+        if ((rulesMap.get(albId) || {}).matchMode === "off") continue;
+        tripAlbums.push({
+          id: albId, name: alb.albumName || "未命名相册", startDate: alb.startDate || "", endDate: alb.endDate || "",
+          isOwned: access.owned, canAdd: access.canAdd, ownerName: access.ownerName, profile: idx.profile,
+        });
+      }
+      const matchedClusters = new Set();
       for (const c of finalClusters) {
+        const match = familyShare.matchTripCluster(c, tripAlbums);
+        if (!match) continue;
+        const target = match.album;
+        if (!target.canAdd) {
+          c.existingAlbum = { id: target.id, name: target.name, ownerName: target.ownerName, canAdd: false };
+          continue;
+        }
+        matchedClusters.add(c);
+        const fresh = c.items.filter((it) => !dismissals.existingAsset.has(`${target.id}:${it.id}`));
+        // 成员已忽略过这批照片对该相册的建议：不再改推「新建相册」。
+        if (fresh.length === 0) continue;
+        fresh.sort((a, b) => String(b.fileCreatedAt || "").localeCompare(String(a.fileCreatedAt || "")));
+        const rangeLabel = formatShortDateRange(c.startDate, c.endDate);
+        const reason = match.dateOnly
+          ? `日期与相册重合（${rangeLabel}）`
+          : `同一行程（${rangeLabel}${match.place ? ` · ${match.place}` : ""}）`;
+        const prev = addToExisting.find((x) => x.albumId === target.id);
+        if (prev) {
+          const seen = new Set(prev.assetIds);
+          const extra = fresh.filter((it) => !seen.has(it.id));
+          prev.assetIds = prev.assetIds.concat(extra.map((x) => x.id)).slice(0, MAX_ALBUM_WRITE_ASSET_IDS);
+          prev.count = prev.assetIds.length;
+          prev.items = (prev.items || []).concat(extra).slice(0, 200);
+          continue;
+        }
+        const capped = fresh.length > MAX_ALBUM_WRITE_ASSET_IDS;
+        const cappedItems = capped ? fresh.slice(0, MAX_ALBUM_WRITE_ASSET_IDS) : fresh;
+        addToExisting.push({
+          albumId: target.id,
+          albumName: target.name,
+          reason,
+          effectiveMode: "trip",
+          source: "trip",
+          clusterKey: c.clusterKey,
+          isOwned: target.isOwned,
+          ...(target.isOwned ? {} : { shared: true, ownerName: target.ownerName }),
+          rule: rulesOut[target.id] || { matchMode: "auto", keywords: "", autoAdd: false, maxVisualItems: 48, updatedAt: null },
+          count: cappedItems.length,
+          ...(capped ? { capped: true, totalCount: fresh.length } : {}),
+          assetIds: cappedItems.map((x) => x.id),
+          previews: cappedItems.slice(0, 4),
+          items: cappedItems.slice(0, 200),
+        });
+      }
+
+      for (const c of finalClusters) {
+        if (matchedClusters.has(c)) continue;
         // Sort items newest first for display and enforce unified 3,000-photo group cap
         c.items.sort((a, b) => String(b.fileCreatedAt || "").localeCompare(String(a.fileCreatedAt || "")));
         const totalCount = c.items.length;
@@ -9418,6 +9567,7 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
           assetIds,
           previews: cappedItems.slice(0, 4),
           items: cappedItems.slice(0, 300),
+          ...(c.existingAlbum ? { existingAlbum: c.existingAlbum } : {}),
         });
       }
       createNew.sort((a, b) => b.endDate.localeCompare(a.endDate));
@@ -9447,8 +9597,19 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
       bucketsScanned,
       timelineFailedBuckets,
     },
+    sharedFingerprint,
     generatedAt: Date.now(),
   };
+}
+
+// 当前共享范围指纹（本人密钥读取）；读取失败返回 null，调用方按「范围未知」处理而不复用缓存。
+async function currentSharedFingerprint(row) {
+  const res = await fetchImmichJsonWithRetry(`${IMMICH_INTERNAL_URL}/api/albums?shared=true`, row.api_key, {
+    timeoutMs: 15000,
+    retries: 1,
+    validate: isValidImmichAlbumList,
+  });
+  return res.ok ? familyShare.sharedScopeFingerprint(res.data, String(row.immich_user_id || "").trim(), extractStrictAlbumOwnerId) : null;
 }
 
 const PHOTO_REC_MAX_RETRY_AGE_MS = 5 * 60 * 1000;
@@ -9575,12 +9736,31 @@ app.get("/api/family/photos/recommendations", asyncHandler(async (req, res) => {
   const rawRetrySince = req.query && req.query.retrySince != null ? Number(req.query.retrySince) : NaN;
   const retrySince = Number.isFinite(rawRetrySince) && rawRetrySince > 0 ? rawRetrySince : 0;
   try {
-    const data = await getOrComputePhotoRecommendations(user.id, row, {
+    // 共享相册被撤销或权限变化后，旧缓存可能仍含已撤销的相册：范围不一致（或无法确认）时不复用缓存。
+    const fpBefore = await currentSharedFingerprint(row);
+    const cachedRec = photoRecCache.get(String(user.id));
+    if (cachedRec && (!fpBefore || (cachedRec.data && cachedRec.data.sharedFingerprint !== fpBefore))) {
+      invalidatePhotoRecCache(user.id);
+    }
+    let data = await getOrComputePhotoRecommendations(user.id, row, {
       onlyAutoAdd: false,
       forceRefresh,
       retryAgeMs,
       retrySince,
     });
+    // 返回前无条件按实时共享范围核验：计算期间撤销共享时，不能返回含已撤销相册的结果。
+    if (data && data.complete !== false) {
+      const fpLive = await currentSharedFingerprint(row);
+      if (!fpLive || data.sharedFingerprint !== fpLive) {
+        invalidatePhotoRecCache(user.id);
+        data = await getOrComputePhotoRecommendations(user.id, row, { onlyAutoAdd: false, forceRefresh: true });
+        const fpAfter = await currentSharedFingerprint(row);
+        if (data && data.complete !== false && (!fpAfter || data.sharedFingerprint !== fpAfter)) {
+          invalidatePhotoRecCache(user.id);
+          return res.status(503).json({ statusCode: 503, error: "shared_scope_changed", message: "共享范围正在变化，请稍后重试" });
+        }
+      }
+    }
     if (data && data.complete === false) {
       return res.status(502).json({
         statusCode: 502,
@@ -9591,7 +9771,8 @@ app.get("/api/family/photos/recommendations", asyncHandler(async (req, res) => {
       });
     }
     const managedAlbums = albumReview.pairs(hubDb, row.immich_user_id).flatMap(p => p.albums);
-    return res.json({ ready: true, ...data, managedAlbums,
+    const { sharedFingerprint: _scope, ...payload } = data;
+    return res.json({ ready: true, ...payload, managedAlbums,
       addToExisting: data.addToExisting.filter(x => !managedAlbums.includes(x.albumId)) });
   } catch (err) {
     return res.status(502).json({ statusCode: 502, error: "immich_rec_failed", message: `生成整理建议失败：${err.message}` });
@@ -9609,6 +9790,24 @@ albumReview.install(app, {
     invalidateUserPhotosReadCache(uid, { allUsersAlbums: true });
     const aliases = hubDb.prepare('SELECT pingvin_user_id FROM immich_backup_keys WHERE immich_user_id=?').all(owner);
     for (const a of aliases) if (a.pingvin_user_id && a.pingvin_user_id !== uid) invalidatePhotoRecCache(a.pingvin_user_id);
+    // 共享出去的相册可能因此进入或退出家庭成员的身份整理，成员的整理建议一并刷新。
+    for (const other of [...photoRecCache.keys()]) if (other !== String(uid)) invalidatePhotoRecCache(other);
+  },
+});
+
+// 共享人物：只读其他成员的人物名称，并只保留出现在共享给当前成员的照片中的那部分。
+familyShare.installSharedPeople(app, {
+  auth: getAuthUser, binding: getUserImmichKeyRow, snapshot: captureImmichBindingSnapshot,
+  verify: verifyImmichBindingSnapshot, uuid: UUID_RE, ownerOf: extractStrictAlbumOwnerId,
+  albumIds: fetchAlbumAssetIdSet,
+  get: (route, key) => fetchImmichJson(IMMICH_INTERNAL_URL + route, key, null, 15000),
+  request: (route, key, opts) => fetchImmichNoRedirect(IMMICH_INTERNAL_URL + route, key, opts),
+  // 仅限已绑定家庭账号的 Immich 用户；遗留、未认领的密钥不参与。
+  keyFor: (immichUserId) => {
+    const found = hubDb
+      .prepare("SELECT api_key FROM immich_backup_keys WHERE immich_user_id = ? AND pingvin_user_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1")
+      .get(String(immichUserId || ""));
+    return found && found.api_key ? found.api_key : null;
   },
 });
 

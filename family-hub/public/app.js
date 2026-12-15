@@ -1439,6 +1439,9 @@
     // Phase 2: AI Search, People, Places, Memories, Partner Sharing
     photoPeople: [],
     photoPeopleLoaded: false,
+    // 家人共享的人物名称：仅来自共享给本人的照片，按账号隔离，只用于展示与一键保存。
+    photoSharedPeople: null, // { owner, identities, mapping }
+    photoSharedPeopleGen: 0,
     photoPeopleManageMode: false,
     photoPeopleSelectedIds: [],
     photoPersonMergeModal: null, // { sourcePerson, candidates, loading, busy }
@@ -2517,6 +2520,7 @@
       // B-03: Reset ALL Explore, Search, People, Recommendations, Duplicates & Partner presentation state
       state.photoPeople = [];
       state.photoPeopleLoaded = false;
+      state.photoSharedPeople = null;
       state.photoPeopleManageMode = false;
       state.photoPeopleSelectedIds = [];
       state.photoPersonMergeModal = null;
@@ -9834,6 +9838,7 @@
     // Explore, people, places, memories, search, recommendations, duplicates, partners
     state.photoPeople = [];
     state.photoPeopleLoaded = false;
+    state.photoSharedPeople = null;
     state.photoPeopleManageMode = false;
     state.photoPeopleSelectedIds = [];
     state.photoPersonMergeModal = null;
@@ -11271,6 +11276,7 @@
     const recsPromise = !skipRecs && typeof loadPhotoRecommendations === "function"
       ? loadPhotoRecommendations(Boolean(force))
       : null;
+    if (!silentRevalidate && typeof loadPhotoSharedPeople === "function") loadPhotoSharedPeople(Boolean(force));
     if (typeof loadPhotoDuplicates === "function") loadPhotoDuplicates(Boolean(force));
     let anyChanged = false;
     const sigFn = typeof swrDataSignature === "function" ? swrDataSignature : (x) => JSON.stringify(x);
@@ -12305,7 +12311,10 @@
         : `${o.takenBefore} 之前`;
       state.photoSearchTitle = `按日期筛选 · ${rangeLabel}`;
     } else if (o.person) {
-      state.photoSearchTitle = o.person.name ? `人物 · ${o.person.name}` : "未命名人物";
+      // 人物簇只要经共享照片对应到名字，整簇都显示该名字（仅展示，未写入 Immich）。
+      const sharedMap = typeof getPhotoSharedPeople === "function" ? getPhotoSharedPeople().mapping : {};
+      const sharedLabel = !o.person.name && sharedMap[o.person.id] && typeof sharedMap[o.person.id].name === "string" ? sharedMap[o.person.id].name : "";
+      state.photoSearchTitle = o.person.name ? `人物 · ${o.person.name}` : sharedLabel ? `人物 · ${sharedLabel}（共享）` : "未命名人物";
     } else if (o.city) {
       state.photoSearchTitle = `地点 · ${o.city}`;
     } else {
@@ -12405,14 +12414,58 @@
     }
   }
 
-  async function renamePhotoPerson(personId, currentName) {
+  // 共享人物只读加载：失败时静默保留「待命名」，切换账号或重新绑定后丢弃迟到的结果。
+  // 请求代次：只采用最新一次请求的结果，迟到的旧响应不能覆盖更新的（例如撤权后为空的）结果。
+  // 读取失败或共享范围变化时清空旧的共享名称，宁可显示「待命名」也不保留可能已撤销的名字。
+  async function loadPhotoSharedPeople(force) {
+    const accountKey = () => (typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "");
+    const owner = accountKey();
+    const bindEpoch = typeof photoBindingEpoch === "number" ? photoBindingEpoch : 0;
+    const gen = (state.photoSharedPeopleGen = (Number(state.photoSharedPeopleGen) || 0) + 1);
+    const stillCurrent = () =>
+      gen === state.photoSharedPeopleGen &&
+      accountKey() === owner &&
+      !(typeof photoBindingEpoch === "number" && photoBindingEpoch !== bindEpoch) &&
+      !(typeof signOutInProgress === "boolean" && signOutInProgress);
+    const repaint = () => {
+      if (state.tab === "photos" && state.photoSubTab === "explore") render();
+    };
+    let data = null;
+    let ok = false;
+    try {
+      const res = await apiFetch(`/api/family/photos/people/shared${force ? "?refresh=1" : ""}`, { timeoutMs: 60000 });
+      data = await res.json().catch(() => null);
+      ok = res.ok;
+    } catch (_e) {
+      ok = false;
+    }
+    if (!stillCurrent()) return;
+    if (!ok || !data || !Array.isArray(data.identities) || !data.mapping || typeof data.mapping !== "object") {
+      if (state.photoSharedPeople) {
+        state.photoSharedPeople = null;
+        repaint();
+      }
+      return;
+    }
+    state.photoSharedPeople = { owner, identities: data.identities.slice(0, 60), mapping: data.mapping };
+    repaint();
+  }
+
+  function getPhotoSharedPeople() {
+    const shared = state.photoSharedPeople;
+    const owner = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
+    return shared && shared.owner === owner ? shared : { identities: [], mapping: {} };
+  }
+
+  async function renamePhotoPerson(personId, currentName, sharedName) {
     const bindEpoch = photoBindingEpoch;
     const personObj = (state.photoPeople || []).find((x) => x.id === personId) || (state.photoSearchPerson && state.photoSearchPerson.id === personId ? state.photoSearchPerson : null);
+    const suggested = !currentName && sharedName ? sharedName : "";
     const next = await showPromptDialog({
-      title: currentName ? "修改人物姓名" : "为人物命名",
-      message: "留空并保存可清除已设置的姓名",
+      title: suggested ? "保存共享名称" : currentName ? "修改人物姓名" : "为人物命名",
+      message: suggested ? "名称来自家人共享给你的照片，保存后写入你自己的人物，可随时修改或清除" : "留空并保存可清除已设置的姓名",
       placeholder: "输入 TA 的名字或昵称…",
-      defaultValue: currentName || "",
+      defaultValue: currentName || suggested,
       confirmLabel: "保存",
       avatarUrl: personObj && personObj.thumbUrl ? personObj.thumbUrl : `/api/family/photos/people/${encodeURIComponent(personId)}/thumbnail`,
     });
@@ -13216,7 +13269,7 @@
       const overrides = {};
       if (parsed.overrides && typeof parsed.overrides === "object") {
         for (const [ticket, val] of Object.entries(parsed.overrides)) {
-          if (val === "keep" || (kind === "pets" && val === "neither")) overrides[ticket] = val;
+          if (val === "keep" || ((kind === "pets" || kind === "family") && val === "neither")) overrides[ticket] = val;
         }
       }
       let pendingCommit = null;
@@ -13235,7 +13288,7 @@
             d &&
             typeof d.ticket === "string" &&
             typeof d.action === "string" &&
-            ["add", "move", "unlink", "keep", ...(kind === "pets" ? ["neither"] : [])].includes(d.action)
+            ["add", "move", "unlink", "keep", ...(kind === "pets" || kind === "family" ? ["neither"] : [])].includes(d.action)
         );
         if (cleanDecisions.length === parsed.pendingCommit.decisions.length) {
           pendingCommit = {
@@ -13321,7 +13374,7 @@
     if (!fromHistory) { popOverlayHistory("subject-review"); render(); }
   }
 
-  function openSubjectReview(kind) {
+  function openSubjectReview(kind, source) {
     if (!state.subjectReview) pushOverlayHistory("subject-review");
     else clearTimeout(state.subjectReview.timer);
     const owner = getCurrentAccountKey();
@@ -13347,6 +13400,9 @@
       draft: null,
       albums: [],
       people: [],
+      // 家人共享的宠物相册：source 为共享相册所有者；只含共享给本人的那一本或两本。
+      source: source || "",
+      shared: [],
     };
     state.subjectReview = m;
     loadSubjectReview(m, true);
@@ -13381,14 +13437,26 @@
         const data = await subjectRequest("");
         if (!active()) return;
         if (!Array.isArray(data.albums) || !Array.isArray(data.pairs)) throw new Error("无法读取相册");
-        m.albums = data.albums;
-        m.ready = m.kind === "people" || data.petReady === true;
-        m.pair = data.pairs.find((p) => p.kind === m.kind) || null;
-        m.edit = !m.pair;
-        m.draft = {
-          albums: m.pair ? m.pair.albums.slice() : ["", ""],
-          people: m.pair ? m.pair.people.slice() : ["", ""],
-        };
+        m.shared = Array.isArray(data.shared)
+          ? data.shared.filter((p) => p && p.source && Array.isArray(p.albums) && p.albums.length >= 1 && p.albums.length <= 2)
+          : [];
+        if (m.kind === "family") {
+          m.pair = m.shared.find((p) => p.source === m.source) || null;
+          if (!m.pair) throw new Error("家人共享的宠物相册已不可用");
+          m.albums = m.pair.albums;
+          m.ready = data.petReady === true && m.pair.albums.some((a) => a.canAdd);
+          m.edit = false;
+          m.draft = { albums: m.pair.albums.map((a) => a.id), people: [] };
+        } else {
+          m.albums = data.albums;
+          m.ready = m.kind === "people" || data.petReady === true;
+          m.pair = data.pairs.find((p) => p.kind === m.kind) || null;
+          m.edit = !m.pair;
+          m.draft = {
+            albums: m.pair ? m.pair.albums.slice() : ["", ""],
+            people: m.pair ? m.pair.people.slice() : ["", ""],
+          };
+        }
         if (m.kind === "people") {
           const res = await apiFetch("/api/family/photos/people");
           const body = await res.json();
@@ -13530,6 +13598,7 @@
     if (!subjectCurrent(m) || m.busy || m.loading) return;
     const isSave = op === "save" || op === "disable";
     const body = { rev: m.pair ? m.pair.rev : null };
+    if (m.kind === "family" && m.pair) body.source = m.pair.source;
     let prompt = "";
     if (op === "save") {
       if (
@@ -13602,7 +13671,7 @@
     if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) return;
     const decisions = batch.items.map((x) => {
       if (mode === "keep-all") return { ticket: x.ticket, action: "keep" };
-      if (mode === "neither-all" && m.kind === "pets") return { ticket: x.ticket, action: "neither" };
+      if (mode === "neither-all" && m.kind !== "people") return { ticket: x.ticket, action: "neither" };
       const override = m.overrides && m.overrides[x.ticket];
       return { ticket: x.ticket, action: override || x.action };
     });
@@ -13619,7 +13688,7 @@
     let prompt = "";
     if (applyCount === 0) {
       if (neitherCount > 0 && keepCount === 0) {
-        prompt = `确认本批 ${neitherCount} 张均不属于这两只宠物？仅用于识别学习，不会移出相册。`;
+        prompt = `确认本批 ${neitherCount} 张均不属于${m.kind === "family" && m.pair && m.pair.albums.length === 1 ? "这只" : "这两只"}宠物？仅用于识别学习，不会移出相册。`;
       } else {
         prompt = `确认本批 ${decisions.length} 张保留现状，不再提示？${neitherCount > 0 ? `其中 ${neitherCount} 张将标记为「都不是」。` : ""}`;
       }
@@ -13764,7 +13833,7 @@
   function renderSubjectPreview(m, batch, disabled) {
     const item = batch && batch.items.find((x) => x.ticket === m.preview);
     if (!item) return "";
-    const pets = m.kind === "pets";
+    const pets = m.kind !== "people";
     const curState = (m.overrides && m.overrides[item.ticket]) || "apply";
     const applyLabel = item.action === "move" ? "确认移动" : item.action === "unlink" ? "确认移出" : "确认加入";
     return `<div class="subject-viewer-wrap">
@@ -13799,7 +13868,7 @@
 
   function renderSubjectBatchFooter(m, status, batch, disabled) {
     if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) return "";
-    const pets = m.kind === "pets";
+    const pets = m.kind !== "people";
     const totalBatches = Number.isInteger(status.totalBatches) ? status.totalBatches : 1;
     const { checkedCount } = computeSubjectBatchCounts(m, batch);
     if (checkedCount > 0) {
@@ -13919,8 +13988,17 @@
     if (!subjectCurrent(m)) return "";
     const s = m.status || {};
     const disabled = m.busy || m.loading ? "disabled" : "";
-    const pets = m.kind === "pets";
+    const pets = m.kind !== "people";
+    const family = m.kind === "family";
     const activeBatch = resolveActiveSubjectBatch(s);
+    const sharedHtml = m.kind === "pets" && m.shared.length
+      ? `<div class="subject-shared"><strong>${icon("users", 15)}<span>家人共享的宠物相册</span></strong>
+      ${m.shared.map((p) => `<div class="subject-shared-row"><span>${esc(p.albums.map((a) => a.name).join(" · "))}</span><button type="button" class="btn btn-secondary btn-sm" data-action="subject-family" data-source="${esc(p.source)}" ${disabled}><span>识别加入</span></button></div>`).join("")}
+      <p class="subject-note">用家人已共享的相册识别你拍到的同一只宠物，建议加入这些相册，无需新建。</p></div>`
+      : "";
+    const familyWarning = family && m.pair && !m.pair.albums.some((a) => a.canAdd)
+      ? "需要相册所有者开启编辑权限后才能加入。"
+      : "宠物模型未就绪，未退回旧推荐。";
     const select = (kind, i, options) => `<select aria-label="${kind === "albums" ? "相册" : "人物"}${i + 1}" class="form-input" data-subject-field="${kind}" data-slot="${i}" ${disabled}>
       <option value="">选择${kind === "albums" ? "相册" : "人物"}</option>
       ${options.map((o) => `<option value="${esc(o.id)}" ${m.draft[kind][i] === o.id ? "selected" : ""}>${esc(o.name)}${o.shared ? "（共享）" : ""}</option>`).join("")}</select>`;
@@ -13931,7 +14009,7 @@
     } else if (m.loading) {
       body = `<div class="photo-state-box" role="status"><div class="spinner"></div>正在读取整理建议…</div>`;
     } else if (m.edit) {
-      body = `
+      body = `${sharedHtml}
         <p class="subject-note">${pets ? "选择两本各含一只猫的相册作为参考。" : "将两位已命名人物分别对应到各自相册。"}</p>
         ${!m.ready ? `<p class="subject-warning">宠物模型未就绪，请先配置本机识别服务。</p>` : ""}
         ${m.albums.length < 2 ? `<p class="subject-note">需要至少两本自己创建的相册。</p>` : ""}
@@ -13944,6 +14022,7 @@
     } else {
       const counts = s.counts || { add: 0, fix: 0 };
       const summary = m.pair.albums
+        .map((a) => (family ? a.id : a))
         .map((id, i) => {
           const person = pets ? null : m.people.find((p) => p.id === m.pair.people[i]);
           return (person ? `${person.name} → ` : "") + subjectName(m, id);
@@ -13952,27 +14031,29 @@
       const notices = `${m.notice ? `<div role="status" class="subject-success">${esc(m.notice)}</div>` : ""}${m.warning ? `<div role="alert" class="subject-warning">${esc(m.warning)}</div>` : ""}`;
 
       if (s.state !== "ready") {
-        body = `<div class="photo-rec-card subject-idle-card">
+        body = `${sharedHtml}<div class="photo-rec-card subject-idle-card">
           <div class="subject-names" title="${esc(summary)}">${esc(summary)}</div>
+          ${family ? `<p class="subject-note">${m.pair.albums.length === 1 ? "家人只共享了这一本宠物相册，只建议把你拍到的同一只宠物加入它，逐张确认。" : "家人共享的宠物相册。只建议加入你自己的照片，逐张确认。"}</p>` : ""}
           ${notices}
-          ${!m.ready ? `<div class="subject-warning">宠物模型未就绪，未退回旧推荐。</div>` : ""}
+          ${!m.ready ? `<div class="subject-warning">${familyWarning}</div>` : ""}
           ${s.state === "error" ? `<div class="subject-warning" role="alert">${esc(s.message)}</div>` : ""}
           <div class="action-grid-2">
             <button type="button" class="btn btn-primary btn-sm" data-action="subject-scan" ${disabled || !m.ready ? "disabled" : ""}>${icon("refresh", 14)}<span>${s.state === "idle" ? "开始扫描" : "重新扫描"}</span></button>
-            <button type="button" class="btn btn-secondary btn-sm" data-action="subject-edit" ${disabled}>${icon("settings", 14)}<span>更改设置</span></button>
+            ${family ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-close" ${disabled}><span>关闭</span></button>` : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-edit" ${disabled}>${icon("settings", 14)}<span>更改设置</span></button>`}
           </div>
         </div>`;
       } else {
         const otherView = m.view === "fix" ? "add" : "fix";
         const otherCount = counts[otherView] || 0;
-        body = `<div class="action-grid-2 subject-tabs">${["add", "fix"]
+        // 家庭共享宠物只有「加入」建议，不显示纠错页签。
+        body = `${family ? "" : `<div class="action-grid-2 subject-tabs">${["add", "fix"]
           .map(
             (v, i) =>
               `<button type="button" class="btn btn-sm ${m.view === v ? "btn-primary" : "btn-ghost"}" data-action="subject-view" data-view="${v}" aria-pressed="${m.view === v}" ${disabled}><span>${i ? "智能纠错" : "智能补充"} · ${counts[v] || 0}</span></button>`
           )
-          .join("")}</div>
+          .join("")}</div>`}
           ${notices}
-          ${!m.ready ? `<div class="subject-warning">宠物模型未就绪，未退回旧推荐。</div>` : ""}
+          ${!m.ready ? `<div class="subject-warning">${familyWarning}</div>` : ""}
           ${s.skipped ? `<div class="subject-warning">${s.skipped} 张缺少人脸位置，未参与推荐。</div>` : ""}
           ${
             !activeBatch
@@ -13990,9 +14071,9 @@
     const modalId = `subject-${m.kind}-${m.view}-${activeBatch ? activeBatch.id : "empty"}-${m.preview ? "preview" : "grid"}`;
     return `<div class="modal-backdrop" data-action="subject-backdrop"><div class="modal-card subject-dialog" data-modal-id="${esc(modalId)}" role="dialog" aria-modal="true" aria-label="身份整理">
       <div class="modal-header">
-        <h2 class="modal-title">${pets ? "宠物" : "人物"}相册整理</h2>
+        <h2 class="modal-title">${family ? "家庭宠物相册" : pets ? "宠物相册整理" : "人物相册整理"}</h2>
         <div class="subject-header-actions">
-          ${showHeaderTools ? `<button type="button" class="btn btn-ghost btn-icon" data-action="subject-scan" aria-label="重新扫描" title="重新扫描" ${disabled || !m.ready ? "disabled" : ""}>${icon("refresh", 16)}</button><button type="button" class="btn btn-ghost btn-icon" data-action="subject-edit" aria-label="更改设置" title="更改设置" ${disabled}>${icon("settings", 16)}</button>` : ""}
+          ${showHeaderTools ? `<button type="button" class="btn btn-ghost btn-icon" data-action="subject-scan" aria-label="重新扫描" title="重新扫描" ${disabled || !m.ready ? "disabled" : ""}>${icon("refresh", 16)}</button>${family ? "" : `<button type="button" class="btn btn-ghost btn-icon" data-action="subject-edit" aria-label="更改设置" title="更改设置" ${disabled}>${icon("settings", 16)}</button>`}` : ""}
           <button type="button" class="btn btn-ghost btn-icon" data-action="subject-close" aria-label="关闭" title="关闭">${icon("x", 18)}</button>
         </div>
       </div>
@@ -14093,7 +14174,8 @@
                      .map((r) => {
                        const hasPending = Boolean(r.pendingAlbumId && Array.isArray(r.pendingFailedIds) && r.pendingFailedIds.length > 0);
                        const badgeCount = hasPending ? r.pendingFailedIds.length : (getPhotoRecAssetIds(r).length || r.count);
-                       const primaryLabel = hasPending ? `重试补加 (${r.pendingFailedIds.length})` : "全部加入";
+                       const primaryLabel = hasPending ? `重试补加 (${r.pendingFailedIds.length})` : r.source === "trip" ? "加入已有相册" : "全部加入";
+                       const sharedNote = r.shared ? ` · ${r.ownerName || "家人"}共享的相册` : "";
                        const primaryBusyLabel = hasPending ? "补加中…" : "加入中…";
                        return `
                        <article class="photo-rec-card" data-rec-album="${esc(r.albumId)}">
@@ -14103,14 +14185,14 @@
                                <span>加入「${esc(r.albumName)}」</span>
                                <span class="badge badge-family">+${badgeCount} 张${hasPending ? "待补" : ""}</span>
                              </div>
-                             <div class="photo-rec-card-sub">${esc(r.reason)}</div>
+                             <div class="photo-rec-card-sub">${esc(r.reason + sharedNote)}</div>
                              ${
                                hasPending
                                  ? `<div class="photo-rec-partial-hint" role="status" style="font-size:12px;color:var(--danger,#d93025);margin-top:4px">${esc(`已加入 ${Number(r.pendingAddedTotal || 0)} 张，剩余 ${r.pendingFailedIds.length} 张失败`)}</div>`
                                  : ""
                              }
                            </div>
-                           <button type="button" class="btn btn-ghost btn-icon" data-action="photo-open-smart-rule" data-album-id="${esc(r.albumId)}" data-album-name="${esc(r.albumName)}" title="配置智能规则" aria-label="配置智能规则">${icon("sliders", 15)}</button>
+                           ${r.isOwned === false ? "" : `<button type="button" class="btn btn-ghost btn-icon" data-action="photo-open-smart-rule" data-album-id="${esc(r.albumId)}" data-album-name="${esc(r.albumName)}" title="配置智能规则" aria-label="配置智能规则">${icon("sliders", 15)}</button>`}
                          </div>
                          <div class="photo-rec-thumbs">
                            ${(r.previews || [])
@@ -14152,6 +14234,11 @@
                                <span class="badge badge-private">${badgeCount} 张${hasPending ? "待补" : "未整理"}</span>
                              </div>
                              <div class="photo-rec-card-sub">集中拍摄于 ${esc(c.startDate)} ~ ${esc(c.endDate)}</div>
+                             ${
+                               c.existingAlbum && c.existingAlbum.name
+                                 ? `<div class="photo-rec-card-sub photo-rec-card-hint">已有${esc(c.existingAlbum.ownerName || "家人")}共享的「${esc(c.existingAlbum.name)}」，你只能查看，可请对方开启编辑权限后加入</div>`
+                                 : ""
+                             }
                              ${
                                hasPending
                                  ? `<div class="photo-rec-partial-hint" role="status" style="font-size:12px;color:var(--danger,#d93025);margin-top:4px">${esc(`已建相册并加入 ${Number(c.pendingAddedTotal || 0)} 张，剩余 ${c.pendingFailedIds.length} 张失败`)}</div>`
@@ -14275,6 +14362,7 @@
     }
 
     const people = state.photoPeople || [];
+    const sharedPeople = typeof getPhotoSharedPeople === "function" ? getPhotoSharedPeople() : { identities: [], mapping: {} };
     const places = state.photoPlaces || [];
     const memories = state.photoMemories || [];
 
@@ -14327,14 +14415,16 @@
                     .slice(0, 60)
                     .map((p) => {
                       const sel = state.photoPeopleManageMode && state.photoPeopleSelectedIds.includes(p.id);
+                      const mapped = sharedPeople.mapping[p.id];
+                      const sharedName = !p.name && !p.isHidden && mapped && typeof mapped.name === "string" ? mapped.name : "";
                       return `
                       <div class="photo-person-card ${p.isHidden ? "is-hidden-person" : ""}">
                         <button type="button" class="photo-person-avatar-btn ${sel ? "is-selected" : ""}" data-action="photo-open-person" data-person-id="${esc(p.id)}">
                           <img src="${esc(withMediaRevUrl(p.thumbUrl))}" alt="${esc(p.name || "未命名人物")}" loading="lazy" decoding="async" />
                           ${state.photoPeopleManageMode ? `<span class="photo-select-check ${sel ? "checked" : ""}" aria-hidden="true">${sel ? icon("check", 11) : ""}</span>` : ""}
                         </button>
-                        <button type="button" class="photo-person-name-btn" data-action="photo-rename-person" data-person-id="${esc(p.id)}" data-person-name="${esc(p.name || "")}" title="点击命名或修改">
-                          <span>${esc(p.name || (p.isHidden ? "已隐藏" : "待命名"))}</span>
+                        <button type="button" class="photo-person-name-btn ${sharedName ? "is-shared-name" : ""}" data-action="photo-rename-person" data-person-id="${esc(p.id)}" data-person-name="${esc(p.name || "")}" data-shared-name="${esc(sharedName)}" title="${sharedName ? "来自家人共享的照片，点击保存为自己的人物名称" : "点击命名或修改"}">
+                          <span>${esc(p.name || sharedName || (p.isHidden ? "已隐藏" : "待命名"))}</span>
                         </button>
                       </div>`;
                     })
@@ -14342,6 +14432,27 @@
                 </div>`
           }
         </div>
+
+        ${
+          sharedPeople.identities.length > 0
+            ? `<div>
+                <div class="photo-gallery-head">
+                  <span class="photo-gallery-count" style="display:inline-flex;align-items:center;gap:5px">${icon("users", 14)}<span>家人共享的人物 (${sharedPeople.identities.length})</span></span>
+                </div>
+                <div class="photo-people-grid">
+                  ${sharedPeople.identities
+                    .map(
+                      (x) => `
+                      <div class="photo-person-card" title="${esc(`${x.name} · ${Number(x.count) || 0} 张共享照片`)}">
+                        <span class="photo-person-avatar-btn is-static"><img src="${esc(x.thumbUrl)}" alt="${esc(x.name)}" loading="lazy" decoding="async" /></span>
+                        <span class="photo-person-name-btn is-static">${esc(x.name)}</span>
+                      </div>`
+                    )
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
 
         ${
           places.length > 0
@@ -19047,7 +19158,10 @@
     } else if (action === "subject-close" || (action === "subject-backdrop" && e.target === el)) {
       closeSubjectReview();
     } else if (action === "subject-retry") {
-      if (state.subjectReview) openSubjectReview(state.subjectReview.kind);
+      if (state.subjectReview) openSubjectReview(state.subjectReview.kind, state.subjectReview.source);
+    } else if (action === "subject-family") {
+      const m = state.subjectReview;
+      if (subjectCurrent(m) && !m.busy && el.dataset.source) openSubjectReview("family", el.dataset.source);
     } else if (action === "subject-edit" || action === "subject-cancel") {
       const m = state.subjectReview;
       if (!subjectCurrent(m) || m.busy) return;
@@ -19118,7 +19232,7 @@
       if (!subjectCurrent(m) || m.busy || m.loading || !id) return;
       const nextState = el.dataset.state;
       if (nextState === "apply") delete m.overrides[id];
-      else if (nextState === "keep" || (nextState === "neither" && m.kind === "pets")) m.overrides[id] = nextState;
+      else if (nextState === "keep" || (nextState === "neither" && m.kind !== "people")) m.overrides[id] = nextState;
       m.pendingCommit = null;
       writeSubjectDraft(m);
       render();
@@ -19520,7 +19634,7 @@
     } else if (action === "photo-rename-person") {
       const pid = el.getAttribute("data-person-id");
       const curName = el.getAttribute("data-person-name") || "";
-      if (pid) renamePhotoPerson(pid, curName);
+      if (pid) renamePhotoPerson(pid, curName, el.getAttribute("data-shared-name") || "");
     } else if (action === "photo-open-place") {
       const city = el.getAttribute("data-city");
       if (city) runPhotoExploreSearch({ city });
