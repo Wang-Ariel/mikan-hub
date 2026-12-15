@@ -10652,6 +10652,194 @@ try {
     console.log("  [PASS] [Cache Phase 1] Unified 0ms SWR (clicks + hash/deep-links + shared albums), R2-B01 no-replay, R2-M01 held-401-body sync unmount, R2-M02 SW invalidation pinning, R2-M04 held album detail guard & SWR-BINDING-SYNC verified");
   }
 
+  // === Scenario 11G: Duplicate Photo Cleanup — Allow Whole-Group Trash (0 Kept), Keep-1 Regression & 390px/1280px Geometry ===
+  {
+    const urlObj = new URL(ctx.baseUrl);
+    // (1) Real-backend 390px Mobile flow: uncheck last kept photo -> 0 kept -> confirm modal -> real POST resolve -> group disappears
+    const bctxDup = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    await bctxDup.addCookies([
+      { name: "access_token", value: ctx.ownerCookie.replace("access_token=", ""), domain: urlObj.hostname, path: "/" },
+    ]);
+    const pageDup = await bctxDup.newPage();
+    const dupErrors = [];
+    pageDup.on("pageerror", (e) => dupErrors.push(e.message));
+    try {
+      await pageDup.goto(`${ctx.baseUrl}/#tab=photos&sub=explore&view=duplicates`, { waitUntil: "networkidle" });
+      await pageDup.waitForSelector(".photo-dup-card");
+      assert.equal(await pageDup.locator(".photo-dup-item.is-kept").count(), 1, "Default duplicate group keeps 1 recommended photo");
+      assert.equal(await pageDup.locator(".photo-dup-item.is-discard").count(), 1, "Default duplicate group marks 1 copy for trash");
+      assert.ok(
+        (await pageDup.textContent('[data-action="photo-dup-resolve-selected"]')).includes("保留已选，删其余（1 张）"),
+        "Default primary button must show keep-selected label"
+      );
+      await maybeSaveGuardScreenshot(pageDup, "dup-default-390.png");
+      await assertCleanMobileLayout(pageDup, "Mobile Duplicates Default (390px)");
+
+      // Uncheck the sole kept photo -> 0 kept MUST be allowed (no '每组至少保留 1 张' block)
+      await pageDup.click('.photo-dup-item.is-kept [data-action="photo-dup-toggle-keep"]');
+      assert.equal(await pageDup.locator(".photo-dup-item.is-kept").count(), 0, "User must be able to uncheck all kept photos (0 kept)");
+      assert.equal(await pageDup.locator(".photo-dup-item.is-discard").count(), 2, "All 2 photos must show discard state when 0 kept");
+      const primaryBtn = pageDup.locator('[data-action="photo-dup-resolve-selected"]');
+      assert.ok((await primaryBtn.getAttribute("class")).includes("btn-danger"), "0-kept primary CTA must switch to danger tint");
+      assert.ok(
+        (await primaryBtn.textContent()).includes("整组移入回收站（2 张）"),
+        "0-kept primary CTA must clearly display '整组移入回收站（2 张）'"
+      );
+      assert.equal(await pageDup.locator('[data-action="photo-dup-trash-all"]').count(), 0, "0-kept card must not duplicate a second trash-all button");
+      assert.equal(await pageDup.locator('[data-action="photo-dup-reset-keep"]').count(), 1, "0-kept card must offer 恢复推荐 button");
+      await maybeSaveGuardScreenshot(pageDup, "dup-zero-keep-390.png");
+      await assertCleanMobileLayout(pageDup, "Mobile Duplicates Zero-Keep (390px)");
+
+      // Reset to recommendation then uncheck again
+      await pageDup.click('[data-action="photo-dup-reset-keep"]');
+      assert.equal(await pageDup.locator(".photo-dup-item.is-kept").count(), 1, "恢复推荐 must restore 1 kept photo");
+      await pageDup.click('.photo-dup-item.is-kept [data-action="photo-dup-toggle-keep"]');
+      assert.equal(await pageDup.locator(".photo-dup-item.is-kept").count(), 0);
+
+      // Click 整组移入回收站（2 张）-> confirm dialog with recoverable trash semantics
+      await primaryBtn.click();
+      await pageDup.waitForSelector("#fh-dialog-ok");
+      const dlgText = await pageDup.textContent(".fh-dialog-card");
+      assert.ok(dlgText.includes("整组移入回收站（2 张）"), "Confirm dialog must display exact whole-group trash count");
+      assert.ok(dlgText.includes("30 天回收站") && dlgText.includes("恢复"), "Confirm dialog must clarify recoverable 30-day trash semantics");
+      await maybeSaveGuardScreenshot(pageDup, "dup-confirm-390.png");
+      await assertCleanMobileLayout(pageDup, "Mobile Duplicates Delete-All Confirm Modal (390px)");
+
+      // Cancel keeps card untouched
+      await pageDup.click("#fh-dialog-cancel");
+      assert.equal(await pageDup.locator(".photo-dup-card").count(), 1, "Canceling confirm dialog must leave duplicate card intact");
+
+      // Confirm -> real backend resolve -> force:false upstream -> card disappears immediately
+      const beforeDelCount = ctx.mockImmich.deleteRequests.length;
+      await primaryBtn.click();
+      await pageDup.waitForSelector("#fh-dialog-ok");
+      const resolveRespP = pageDup.waitForResponse(
+        (r) => r.url().includes("/api/family/photos/duplicates/") && r.url().endsWith("/resolve") && r.request().method() === "POST"
+      );
+      await pageDup.click("#fh-dialog-ok");
+      const resolveResp = await resolveRespP;
+      assert.equal(resolveResp.status(), 200, "Real backend whole-group trash resolve must succeed with 200");
+      const resolveJson = await resolveResp.json();
+      assert.equal(resolveJson.trashedCount, 2);
+      assert.equal(ctx.mockImmich.deleteRequests.length, beforeDelCount + 1);
+      assert.equal(ctx.mockImmich.deleteRequests.at(-1).body.force, false, "Upstream Immich delete MUST use force:false (recoverable trash)");
+      assert.equal(ctx.mockImmich.deleteRequests.at(-1).body.ids.length, 2);
+
+      await pageDup.waitForFunction(() => document.querySelectorAll(".photo-dup-card").length === 0, { timeout: 5000 });
+      assert.ok(
+        (await pageDup.textContent(".photo-album-detail-sub")).includes("所有重复照片均已处理"),
+        "Header subtitle must update cleanly once last duplicate group is cleared"
+      );
+      assert.equal(await pageDup.locator(".photo-state-box").count(), 1, "Empty state must appear with zero zombie cards");
+      assert.deepEqual(dupErrors, [], `Unexpected JS errors in real-backend duplicates E2E: ${dupErrors.join("; ")}`);
+    } finally {
+      await bctxDup.close();
+    }
+
+    // (2) Multi-group 390px flow: keep-1 regression on Group 1 + 1-tap 整组全删 on Group 2 + group counter sync
+    const bctxDupMulti = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    await bctxDupMulti.addCookies([
+      { name: "access_token", value: ctx.ownerCookie.replace("access_token=", ""), domain: urlObj.hostname, path: "/" },
+    ]);
+    const pageDupM = await bctxDupMulti.newPage();
+    const multiErrors = [];
+    pageDupM.on("pageerror", (e) => multiErrors.push(e.message));
+    const postedPayloads = [];
+    try {
+      const grp1Id = "88888888-8888-4888-8888-888888888801";
+      const grp2Id = "88888888-8888-4888-8888-888888888802";
+      const thumbUrl = `/api/family/photos/assets/${ctx.mockImmich.ownerAssets[0].id}/thumbnail`;
+      await pageDupM.route("**/api/family/photos/duplicates", async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            ready: true,
+            totalGroups: 2,
+            totalSavingsBytes: 5100000,
+            groups: [
+              {
+                duplicateId: grp1Id,
+                recommendedKeepId: "11111111-1111-4111-8111-111111111101",
+                potentialSavingsBytes: 1100000,
+                assets: [
+                  { id: "11111111-1111-4111-8111-111111111101", thumbUrl, filename: "img_hd.jpg", width: 4000, height: 3000, fileSize: 5200000, type: "IMAGE" },
+                  { id: "11111111-1111-4111-8111-111111111102", thumbUrl, filename: "img_sd.jpg", width: 1600, height: 1200, fileSize: 1100000, type: "IMAGE" },
+                ],
+              },
+              {
+                duplicateId: grp2Id,
+                recommendedKeepId: "11111111-1111-4111-8111-111111111103",
+                potentialSavingsBytes: 4000000,
+                assets: [
+                  { id: "11111111-1111-4111-8111-111111111103", thumbUrl, filename: "blur_1.jpg", width: 3000, height: 2000, fileSize: 2200000, type: "IMAGE" },
+                  { id: "11111111-1111-4111-8111-111111111104", thumbUrl, filename: "blur_2.jpg", width: 3000, height: 2000, fileSize: 2100000, type: "IMAGE" },
+                  { id: "11111111-1111-4111-8111-111111111105", thumbUrl, filename: "blur_3.jpg", width: 2400, height: 1600, fileSize: 1900000, type: "IMAGE" },
+                ],
+              },
+            ],
+          }),
+        });
+      });
+      await pageDupM.route("**/api/family/photos/duplicates/*/resolve", async (route) => {
+        const body = route.request().postDataJSON();
+        postedPayloads.push({ url: route.request().url(), body });
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true, action: body.action, trashedCount: (body.trashIds || []).length }),
+        });
+      });
+
+      await pageDupM.goto(`${ctx.baseUrl}/#tab=photos&sub=explore&view=duplicates`, { waitUntil: "networkidle" });
+      await pageDupM.waitForSelector(`.photo-dup-card[data-dup-id="${grp1Id}"]`);
+      assert.equal(await pageDupM.locator(".photo-dup-card").count(), 2);
+      assert.ok((await pageDupM.textContent(".photo-album-detail-sub")).includes("共 2 组"));
+
+      // Group 1: normal keep-1 regression
+      await pageDupM.click(`.photo-dup-card[data-dup-id="${grp1Id}"] [data-action="photo-dup-resolve-selected"]`);
+      await pageDupM.waitForFunction((id) => !document.querySelector(`.photo-dup-card[data-dup-id="${id}"]`), grp1Id, { timeout: 5000 });
+      assert.equal(await pageDupM.locator(".photo-dup-card").count(), 1);
+      assert.ok((await pageDupM.textContent(".photo-album-detail-sub")).includes("共 1 组"), "Group count must decrement to 共 1 组");
+      assert.equal(postedPayloads[0].body.action, "keep_selected");
+      assert.deepEqual(postedPayloads[0].body.keepIds, ["11111111-1111-4111-8111-111111111101"]);
+      assert.deepEqual(postedPayloads[0].body.trashIds, ["11111111-1111-4111-8111-111111111102"]);
+
+      // Group 2: direct 1-tap 整组全删 (3 photos -> 0 kept)
+      await pageDupM.click(`.photo-dup-card[data-dup-id="${grp2Id}"] [data-action="photo-dup-trash-all"]`);
+      await pageDupM.waitForSelector("#fh-dialog-ok");
+      assert.ok((await pageDupM.textContent("#fh-dialog-ok")).includes("整组移入回收站（3 张）"));
+      await pageDupM.click("#fh-dialog-ok");
+      await pageDupM.waitForFunction(() => document.querySelectorAll(".photo-dup-card").length === 0, { timeout: 5000 });
+      assert.equal(postedPayloads[1].body.action, "trash_all");
+      assert.deepEqual(postedPayloads[1].body.keepIds, []);
+      assert.equal(postedPayloads[1].body.trashIds.length, 3);
+      assert.ok((await pageDupM.textContent(".photo-album-detail-sub")).includes("所有重复照片均已处理"));
+      assert.deepEqual(multiErrors, [], `Unexpected JS errors in multi-group duplicates E2E: ${multiErrors.join("; ")}`);
+    } finally {
+      await bctxDupMulti.close();
+    }
+
+    // (3) Desktop 1280x800 layout sanity check on duplicates view
+    const bctxDupDesk = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    await bctxDupDesk.addCookies([
+      { name: "access_token", value: ctx.ownerCookie.replace("access_token=", ""), domain: urlObj.hostname, path: "/" },
+    ]);
+    const pageDupDesk = await bctxDupDesk.newPage();
+    try {
+      await pageDupDesk.goto(`${ctx.baseUrl}/#tab=photos&sub=explore&view=duplicates`, { waitUntil: "networkidle" });
+      await pageDupDesk.waitForSelector(".photo-dup-card");
+      await maybeSaveGuardScreenshot(pageDupDesk, "dup-desktop-1280.png");
+      const overflowDesk = await pageDupDesk.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+      assert.equal(overflowDesk, false, "Desktop 1280x800 duplicates view must have zero horizontal overflow");
+    } finally {
+      await bctxDupDesk.close();
+    }
+
+    console.log("  [PASS] [Duplicates Delete-All] 390px 0-keep uncheck, confirm dialog, 1-tap 整组全删, keep-1 regression, counter sync & 1280px layout verified");
+  }
+
   // === Scenario 12: Universal 390px + Desktop Geometric Health, Extreme Long-Name & Cold Back State Matrix ===
   await runUniversalUiGuardrailsSuite();
 

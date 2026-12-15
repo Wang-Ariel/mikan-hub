@@ -22838,6 +22838,189 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
     }
   });
 
+  await test("[Photos Duplicates Delete-All] 0-keep whole-group trash, regression, dedup/already-trashed resilience, and negative ownership/ID guards", async () => {
+    const ownerJson = { Cookie: ctx.ownerCookie, "Content-Type": "application/json" };
+    const restrictedJson = { Cookie: ctx.restrictedCookie, "Content-Type": "application/json" };
+
+    const dupData = await (
+      await fetch(`${ctx.baseUrl}/api/family/photos/duplicates`, { headers: { Cookie: ctx.ownerCookie } })
+    ).json();
+    assert.equal(dupData.totalGroups, 1);
+    const grp = dupData.groups[0];
+    const dupId = grp.duplicateId;
+    const a0 = grp.assets[0].id;
+    const a2 = grp.assets[1].id;
+    const a3Trashed = ctx.mockImmich.ownerAssets[3].id; // isTrashed: true in fixture group
+    const unrelatedOwnedActive = ctx.mockImmich.ownerAssets[1].id; // owned active, NOT in duplicate group
+    const foreignDupId = "88888888-8888-4888-8888-888888888889";
+    const missingDupId = "77777777-7777-4777-8777-777777777700";
+    const goneAssetId = "99999999-9999-4999-8999-999999999999";
+
+    // 1. Regression: keep 1, trash rest (force: false enforced)
+    const before1 = ctx.mockImmich.deleteRequests.length;
+    const keepOneRes = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${dupId}/resolve`, {
+      method: "POST",
+      headers: ownerJson,
+      body: JSON.stringify({ action: "keep_selected", keepIds: [a0], trashIds: [a2] }),
+    });
+    assert.equal(keepOneRes.status, 200);
+    const keepOneBody = await keepOneRes.json();
+    assert.equal(keepOneBody.ok, true);
+    assert.equal(keepOneBody.trashedCount, 1);
+    assert.deepEqual(keepOneBody.trashedIds, [a2]);
+    assert.equal(ctx.mockImmich.deleteRequests.length, before1 + 1);
+    assert.deepEqual(ctx.mockImmich.deleteRequests.at(-1).body, { ids: [a2], force: false });
+
+    // 2. Whole-group trash (0 kept) via keep_selected with keepIds: [] — must ignore caller force:true!
+    const before2 = ctx.mockImmich.deleteRequests.length;
+    const keepZeroRes = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${dupId}/resolve`, {
+      method: "POST",
+      headers: ownerJson,
+      body: JSON.stringify({ action: "keep_selected", keepIds: [], trashIds: [a0, a2], force: true }),
+    });
+    assert.equal(keepZeroRes.status, 200);
+    const keepZeroBody = await keepZeroRes.json();
+    assert.equal(keepZeroBody.ok, true);
+    assert.equal(keepZeroBody.trashedCount, 2);
+    assert.deepEqual(keepZeroBody.trashedIds, [a0, a2]);
+    assert.equal(ctx.mockImmich.deleteRequests.length, before2 + 1);
+    assert.deepEqual(
+      ctx.mockImmich.deleteRequests.at(-1).body,
+      { ids: [a0, a2], force: false },
+      "Whole-group resolve MUST always move to recoverable trash (force: false), never permanent delete"
+    );
+
+    // 3. Whole-group trash via explicit trash_all (both explicit trashIds and omitted trashIds)
+    const before3 = ctx.mockImmich.deleteRequests.length;
+    const trashAllExplicit = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${dupId}/resolve`, {
+      method: "POST",
+      headers: ownerJson,
+      body: JSON.stringify({ action: "trash_all", trashIds: [a0, a2], force: true }),
+    });
+    assert.equal(trashAllExplicit.status, 200);
+    assert.equal((await trashAllExplicit.json()).trashedCount, 2);
+    assert.deepEqual(ctx.mockImmich.deleteRequests.at(-1).body, { ids: [a0, a2], force: false });
+    assert.equal(ctx.mockImmich.deleteRequests.length, before3 + 1);
+
+    const trashAllAuto = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${dupId}/resolve`, {
+      method: "POST",
+      headers: ownerJson,
+      body: JSON.stringify({ action: "trash_all" }),
+    });
+    assert.equal(trashAllAuto.status, 200);
+    assert.equal((await trashAllAuto.json()).trashedCount, 2);
+    assert.deepEqual(ctx.mockImmich.deleteRequests.at(-1).body, { ids: [a0, a2], force: false });
+
+    // 4. Duplicate IDs + already-trashed + already-deleted resilience (no errors/crashes)
+    const before4 = ctx.mockImmich.deleteRequests.length;
+    const dedupRes = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${dupId}/resolve`, {
+      method: "POST",
+      headers: ownerJson,
+      body: JSON.stringify({ action: "trash_all", trashIds: [a0, a0, a2, a2, a3Trashed, goneAssetId] }),
+    });
+    assert.equal(dedupRes.status, 200);
+    const dedupBody = await dedupRes.json();
+    assert.equal(dedupBody.trashedCount, 2);
+    assert.equal(dedupBody.alreadyTrashedCount, 2);
+    assert.equal(ctx.mockImmich.deleteRequests.length, before4 + 1);
+    assert.deepEqual(ctx.mockImmich.deleteRequests.at(-1).body, { ids: [a0, a2], force: false });
+
+    // Only already-trashed owned asset while active photos still exist in group -> 200 idempotent, MUST NOT delete assets OR clear duplicate group marker!
+    const countDupClears = (id) => ctx.mockImmich.requestLog.filter((r) => r.path === `/api/duplicates/${id}`).length;
+    const beforeAlreadyOnly = ctx.mockImmich.deleteRequests.length;
+    const beforeAlreadyClears = countDupClears(dupId);
+    const alreadyOnlyRes = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${dupId}/resolve`, {
+      method: "POST",
+      headers: ownerJson,
+      body: JSON.stringify({ action: "trash_all", trashIds: [a3Trashed] }),
+    });
+    assert.equal(alreadyOnlyRes.status, 200);
+    const alreadyOnlyBody = await alreadyOnlyRes.json();
+    assert.equal(alreadyOnlyBody.trashedCount, 0);
+    assert.equal(alreadyOnlyBody.alreadyTrashedCount, 1);
+    assert.equal(ctx.mockImmich.deleteRequests.length, beforeAlreadyOnly);
+    assert.equal(
+      countDupClears(dupId),
+      beforeAlreadyClears,
+      "trash_all with only already-trashed ID MUST NOT clear duplicate group marker while active photos remain"
+    );
+
+    // Partial explicit trash_all missing an active member -> trashes only specified active ID, MUST NOT clear duplicate group marker!
+    const beforePartialAll = ctx.mockImmich.deleteRequests.length;
+    const beforePartialClears = countDupClears(dupId);
+    const partialAllRes = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${dupId}/resolve`, {
+      method: "POST",
+      headers: ownerJson,
+      body: JSON.stringify({ action: "trash_all", trashIds: [a0] }),
+    });
+    assert.equal(partialAllRes.status, 200);
+    assert.equal((await partialAllRes.json()).trashedCount, 1);
+    assert.equal(ctx.mockImmich.deleteRequests.length, beforePartialAll + 1);
+    assert.equal(
+      countDupClears(dupId),
+      beforePartialClears,
+      "Partial trash_all leaving active photos in group MUST NOT clear duplicate group marker"
+    );
+
+    // 5. Negative: empty list & invalid IDs rejected with 400 before upstream delete
+    const beforeNeg = ctx.mockImmich.deleteRequests.length;
+    const beforeForeignClears = countDupClears(foreignDupId);
+    for (const badBody of [
+      { action: "keep_selected", keepIds: [], trashIds: [] },
+      { action: "trash_all", trashIds: [] },
+      { action: "keep_selected", keepIds: [], trashIds: [a0, "not-a-uuid"] },
+      { action: "keep_selected", keepIds: ["not-a-uuid"], trashIds: [a0] },
+      { action: "trash_all", trashIds: "not-an-array" },
+    ]) {
+      const r = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${dupId}/resolve`, {
+        method: "POST",
+        headers: ownerJson,
+        body: JSON.stringify(badBody),
+      });
+      assert.equal(r.status, 400, `Expected 400 for invalid body ${JSON.stringify(badBody)}`);
+    }
+
+    // 6. Negative: privilege escalation / foreign group / foreign shared asset / out-of-group active asset / missing group
+    const foreignGrpRes = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${foreignDupId}/resolve`, {
+      method: "POST",
+      headers: ownerJson,
+      body: JSON.stringify({ action: "trash_all", trashIds: [a0, a2] }),
+    });
+    assert.equal(foreignGrpRes.status, 403, "Foreign-owned duplicate group MUST be rejected with 403");
+    assert.equal((await foreignGrpRes.json()).error, "asset_not_owned");
+    assert.equal(countDupClears(foreignDupId), beforeForeignClears, "Foreign group rejection MUST NOT clear its duplicate marker");
+
+    const restrictedStealRes = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${dupId}/resolve`, {
+      method: "POST",
+      headers: restrictedJson,
+      body: JSON.stringify({ action: "trash_all", trashIds: [SPECIAL_ASSETS.SHARED_NON_OWNED_IMAGE] }),
+    });
+    assert.equal(restrictedStealRes.status, 403, "Restricted user MUST NOT trash owner's shared asset via duplicate resolve");
+    assert.equal((await restrictedStealRes.json()).error, "asset_not_owned");
+
+    const outOfGroupRes = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${dupId}/resolve`, {
+      method: "POST",
+      headers: ownerJson,
+      body: JSON.stringify({ action: "trash_all", trashIds: [a0, unrelatedOwnedActive] }),
+    });
+    assert.equal(outOfGroupRes.status, 400, "Active owned asset outside duplicate group MUST be rejected with 400");
+    assert.equal((await outOfGroupRes.json()).error, "asset_not_in_group");
+
+    const missingGrpRes = await fetch(`${ctx.baseUrl}/api/family/photos/duplicates/${missingDupId}/resolve`, {
+      method: "POST",
+      headers: ownerJson,
+      body: JSON.stringify({ action: "trash_all", trashIds: [a0] }),
+    });
+    assert.equal(missingGrpRes.status, 404, "Active asset on non-existent duplicate group MUST be rejected with 404");
+    assert.equal((await missingGrpRes.json()).error, "duplicate_group_not_found");
+
+    assert.equal(
+      ctx.mockImmich.deleteRequests.length,
+      beforeNeg,
+      "NONE of the negative/unauthorized duplicate resolve calls may forward DELETE /api/assets upstream"
+    );
+  });
+
   console.log("ALL Gate 3 API integration tests passed!\n");
 } finally {
   await ctx.stop();

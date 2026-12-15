@@ -9967,71 +9967,229 @@ app.get("/api/family/photos/duplicates", asyncHandler(async (req, res) => {
 
 app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(async (req, res) => {
   res.set("Cache-Control", "private, no-store");
+  res.set("Vary", "Cookie");
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
   const row = getUserImmichKeyRow(user);
-  if (!row) return res.status(400).json({ statusCode: 400, error: "immich_not_linked", message: "当前账号尚未绑定云相册" });
+  if (!row || !row.api_key) return res.status(400).json({ statusCode: 400, error: "immich_not_linked", message: "当前账号尚未绑定云相册" });
   const duplicateId = String(req.params.duplicateId || "").trim();
   if (!UUID_RE.test(duplicateId)) return res.status(400).json({ statusCode: 400, error: "invalid_duplicate_id", message: "无效的重复组 ID" });
 
-  const action = String((req.body && req.body.action) || "").trim();
-  if (action !== "keep_all" && action !== "keep_selected") {
+  const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+  const action = String(body.action || "").trim();
+  if (action !== "keep_all" && action !== "keep_selected" && action !== "trash_all") {
     return res.status(400).json({ statusCode: 400, error: "invalid_action", message: "无效的处理方式" });
   }
 
   try {
     let trashedCount = 0;
     let trashedIds = [];
-    if (action === "keep_selected") {
-      const keepSet = new Set(
-        (req.body && Array.isArray(req.body.keepIds) ? req.body.keepIds : [])
-          .map((x) => String(x || "").trim())
-          .filter((x) => UUID_RE.test(x))
-      );
-      const trashIds = [
-        ...new Set(
-          (req.body && Array.isArray(req.body.trashIds) ? req.body.trashIds : [])
-            .map((x) => String(x || "").trim())
-            .filter((x) => UUID_RE.test(x) && !keepSet.has(x))
-        ),
-      ].slice(0, 100);
-      if (trashIds.length === 0) {
-        return res.status(400).json({ statusCode: 400, error: "empty_trash_ids", message: "请至少取消勾选一张要删除的重复图" });
+    let alreadyTrashedCount = 0;
+    let shouldClearGroupMarker = true;
+
+    if (action === "keep_selected" || action === "trash_all") {
+      const expectedOwner = String(row.immich_user_id || "").trim();
+      if (!expectedOwner) {
+        return res.status(403).json({ statusCode: 403, error: "asset_not_owned", message: "无法确认当前云相册账号身份" });
       }
-      const delRes = await fetchImmichNoRedirect(`${IMMICH_INTERNAL_URL}/api/assets`, row.api_key, {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: trashIds, force: false }),
-        timeoutMs: 20000,
-      });
-      if (!delRes.ok && delRes.status !== 204) {
-        const b = await delRes.json().catch(() => ({}));
-        return res.status(502).json({ statusCode: 502, error: "immich_dup_trash_failed", message: b.message || `移入回收站失败 (${delRes.status})` });
+
+      const keepSet = new Set();
+      if (action === "keep_selected" && body.keepIds !== undefined && body.keepIds !== null) {
+        if (!Array.isArray(body.keepIds)) {
+          return res.status(400).json({ statusCode: 400, error: "invalid_asset_id", message: "无效的保留照片列表" });
+        }
+        for (const rawId of body.keepIds) {
+          const id = String(rawId || "").trim();
+          if (!UUID_RE.test(id)) {
+            return res.status(400).json({ statusCode: 400, error: "invalid_asset_id", message: "包含无效的照片 ID" });
+          }
+          keepSet.add(id);
+        }
       }
-      trashedCount = trashIds.length;
-      trashedIds = trashIds;
-      // B-02: Advance mediaRev & evict owned asset cache immediately once trash commits upstream
-      invalidateUserPhotosReadCache(user.id, {
-        allUsersAlbums: true,
-        mediaChanged: true,
-        immichUserId: row.immich_user_id,
-        assetIds: trashedIds,
-      });
+
+      const hasExplicitTrashIds = body.trashIds !== undefined && body.trashIds !== null;
+      let candidateTrashIds = [];
+      if (hasExplicitTrashIds) {
+        if (!Array.isArray(body.trashIds)) {
+          return res.status(400).json({ statusCode: 400, error: "invalid_asset_id", message: "无效的待删照片列表" });
+        }
+        const seenTrash = new Set();
+        for (const rawId of body.trashIds) {
+          const id = String(rawId || "").trim();
+          if (!UUID_RE.test(id)) {
+            return res.status(400).json({ statusCode: 400, error: "invalid_asset_id", message: "包含无效的照片 ID" });
+          }
+          if (!keepSet.has(id) && !seenTrash.has(id)) {
+            seenTrash.add(id);
+            candidateTrashIds.push(id);
+          }
+        }
+        if (candidateTrashIds.length === 0) {
+          return res.status(400).json({ statusCode: 400, error: "empty_trash_ids", message: "请选择至少一张要移入回收站的照片" });
+        }
+        if (candidateTrashIds.length > 100) {
+          return res.status(400).json({ statusCode: 400, error: "too_many_ids", message: "单组最多一次移入回收站 100 张照片" });
+        }
+      } else if (action === "keep_selected") {
+        return res.status(400).json({ statusCode: 400, error: "empty_trash_ids", message: "请选择至少一张要移入回收站的照片" });
+      }
+
+      // Verify duplicate group & strict asset ownership against upstream Immich before trashing
+      const rawGroups = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/duplicates`, row.api_key, undefined, 20000, 16 * 1024 * 1024);
+      const groupList = Array.isArray(rawGroups) ? rawGroups : [];
+      const group = groupList.find((g) => g && String(g.duplicateId || "").trim() === duplicateId) || null;
+
+      const toTrashIds = [];
+      const inspectOutsideGroupAsset = async (assetId) => {
+        try {
+          const meta = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/assets/${assetId}`, row.api_key, undefined, 10000);
+          if (!meta || typeof meta !== "object") return { status: "upstream_error" };
+          const actualOwner = typeof meta.ownerId === "string" ? meta.ownerId.trim() : "";
+          if (!actualOwner || actualOwner !== expectedOwner) return { status: "forbidden" };
+          if (meta.isTrashed === true) return { status: "already_trashed" };
+          return { status: "active_owned" };
+        } catch (assetErr) {
+          if (assetErr && assetErr.code === "IMMICH_NOT_FOUND") return { status: "already_deleted" };
+          if (assetErr && assetErr.code === "IMMICH_AUTH") return { status: "forbidden" };
+          throw assetErr;
+        }
+      };
+
+      if (group && Array.isArray(group.assets)) {
+        const ownedActiveIds = new Set();
+        const ownedTrashedIds = new Set();
+        const foreignIds = new Set();
+        for (const a of group.assets) {
+          if (!a || !a.id) continue;
+          const aid = String(a.id).trim();
+          if (!UUID_RE.test(aid)) continue;
+          const aOwner = String(a.ownerId || "").trim();
+          if (aOwner !== expectedOwner) {
+            foreignIds.add(aid);
+          } else if (a.isTrashed === true) {
+            ownedTrashedIds.add(aid);
+          } else {
+            ownedActiveIds.add(aid);
+          }
+        }
+        if (ownedActiveIds.size === 0 && ownedTrashedIds.size === 0 && foreignIds.size > 0) {
+          return res.status(403).json({ statusCode: 403, error: "asset_not_owned", message: "仅可清理本人云相册中的重复照片" });
+        }
+
+        if (action === "trash_all" && !hasExplicitTrashIds) {
+          if (ownedActiveIds.size > 100) {
+            return res.status(400).json({
+              statusCode: 400,
+              error: "too_many_ids",
+              max: 100,
+              message: `单组最多一次移入回收站 100 张照片（当前 ${ownedActiveIds.size} 张）`,
+            });
+          }
+          candidateTrashIds = [...ownedActiveIds];
+          if (candidateTrashIds.length === 0) {
+            alreadyTrashedCount = ownedTrashedIds.size;
+          }
+        }
+
+        for (const id of candidateTrashIds) {
+          if (ownedActiveIds.has(id)) {
+            toTrashIds.push(id);
+          } else if (ownedTrashedIds.has(id)) {
+            alreadyTrashedCount++;
+          } else if (foreignIds.has(id)) {
+            return res.status(403).json({ statusCode: 403, error: "asset_not_owned", message: "包含无权删除的他人照片" });
+          } else {
+            const inspected = await inspectOutsideGroupAsset(id);
+            if (inspected.status === "forbidden") {
+              return res.status(403).json({ statusCode: 403, error: "asset_not_owned", message: "包含无权删除的他人照片" });
+            }
+            if (inspected.status === "already_trashed" || inspected.status === "already_deleted") {
+              alreadyTrashedCount++;
+            } else if (inspected.status === "active_owned") {
+              return res.status(400).json({ statusCode: 400, error: "asset_not_in_group", message: "照片不属于当前重复组，请刷新后重试" });
+            } else {
+              return res.status(502).json({ statusCode: 502, error: "immich_upstream_error", message: "校验照片归属失败" });
+            }
+          }
+        }
+
+        const toTrashSet = new Set(toTrashIds);
+        const remainingActiveIds = [...ownedActiveIds].filter((id) => !toTrashSet.has(id));
+        if (action === "trash_all") {
+          // Only clear the duplicate group marker once zero active owned photos remain in the group
+          if (remainingActiveIds.length > 0) {
+            shouldClearGroupMarker = false;
+          }
+        } else if (remainingActiveIds.length >= 2) {
+          // For keep_selected, only clear marker if all remaining active photos were explicitly kept
+          const allRemainingKept = remainingActiveIds.every((id) => keepSet.has(id));
+          if (!allRemainingKept) {
+            shouldClearGroupMarker = false;
+          }
+        }
+      } else {
+        shouldClearGroupMarker = false;
+        for (const id of candidateTrashIds) {
+          const inspected = await inspectOutsideGroupAsset(id);
+          if (inspected.status === "forbidden") {
+            return res.status(403).json({ statusCode: 403, error: "asset_not_owned", message: "包含无权删除的他人照片" });
+          }
+          if (inspected.status === "already_trashed" || inspected.status === "already_deleted") {
+            alreadyTrashedCount++;
+          } else if (inspected.status === "active_owned") {
+            return res.status(404).json({ statusCode: 404, error: "duplicate_group_not_found", message: "该重复组已失效或已处理，请刷新列表" });
+          } else {
+            return res.status(502).json({ statusCode: 502, error: "immich_upstream_error", message: "校验照片归属失败" });
+          }
+        }
+      }
+
+      if (toTrashIds.length > 0) {
+        // Always move to recoverable Immich trash (force: false); never bypass trash for permanent delete
+        const delRes = await fetchImmichNoRedirect(`${IMMICH_INTERNAL_URL}/api/assets`, row.api_key, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: toTrashIds, force: false }),
+          timeoutMs: 20000,
+        });
+        if (!delRes.ok && delRes.status !== 204) {
+          const b = await delRes.json().catch(() => ({}));
+          return res.status(502).json({ statusCode: 502, error: "immich_dup_trash_failed", message: b.message || `移入回收站失败 (${delRes.status})` });
+        }
+        trashedCount = toTrashIds.length;
+        trashedIds = toTrashIds;
+        // B-02: Advance mediaRev & evict owned asset cache immediately once trash commits upstream
+        invalidateUserPhotosReadCache(user.id, {
+          allUsersAlbums: true,
+          mediaChanged: true,
+          immichUserId: row.immich_user_id,
+          assetIds: trashedIds,
+        });
+      }
     }
 
-    // Remove the duplicate group marker (best-effort if trashing already cleared a 2-photo group)
-    const clearRes = await fetchImmichNoRedirect(`${IMMICH_INTERNAL_URL}/api/duplicates/${duplicateId}`, row.api_key, {
-      method: "DELETE",
-      timeoutMs: 15000,
-    }).catch(() => null);
-    if (action === "keep_all" && (!clearRes || (!clearRes.ok && clearRes.status !== 204 && clearRes.status !== 404))) {
-      return res.status(502).json({ statusCode: 502, error: "immich_dup_clear_failed", message: "标记保留失败" });
+    // Remove the duplicate group marker (best-effort if trashing already cleared the group)
+    if (shouldClearGroupMarker) {
+      const clearRes = await fetchImmichNoRedirect(`${IMMICH_INTERNAL_URL}/api/duplicates/${duplicateId}`, row.api_key, {
+        method: "DELETE",
+        timeoutMs: 15000,
+      }).catch(() => null);
+      if (action === "keep_all" && (!clearRes || (!clearRes.ok && clearRes.status !== 204 && clearRes.status !== 404))) {
+        return res.status(502).json({ statusCode: 502, error: "immich_dup_clear_failed", message: "标记保留失败" });
+      }
     }
 
     if (trashedCount === 0) {
       invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true });
     }
-    return res.json({ ok: true, action, trashedCount, mediaRev: getUserMediaRev(user) });
+    return res.json({
+      ok: true,
+      action,
+      trashedCount,
+      trashedIds,
+      alreadyTrashedCount,
+      mediaRev: getUserMediaRev(user),
+    });
   } catch (err) {
     return res.status(502).json({ statusCode: 502, error: "immich_unreachable", message: `处理重复照片失败：${err.message}` });
   }
