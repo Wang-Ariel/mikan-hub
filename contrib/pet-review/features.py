@@ -80,7 +80,7 @@ class Encoder:
         return dict(features=z / norms, prob=prob, screen=screen, multiple=multiple,
                     fingerprint=np.uint64(dhash(im)))
 
-    def get(self, path, key):
+    def get(self, path, key, *, decoded=None):
         target = self.cache / (key + '.npz')
         if target.is_file():
             try:
@@ -91,7 +91,7 @@ class Encoder:
                         return rec
             except (OSError, KeyError, ValueError, EOFError):
                 pass
-        rec = self.extract(image(path))
+        rec = self.extract(decoded if decoded is not None else image(path))
         with NamedTemporaryFile(dir=self.cache, delete=False) as tmp:
             np.savez(tmp, **rec)
         os.replace(tmp.name, target)

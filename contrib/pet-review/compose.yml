@@ -1,0 +1,13 @@
+# Merge after the root docker-compose.yml, from a checkout that includes contrib/.
+services:
+  family-hub:
+    build:
+      context: .
+      dockerfile: contrib/pet-review/Dockerfile
+    volumes:
+      - type: bind
+        source: ${PET_MODEL_PATH:?Set PET_MODEL_PATH to a private model directory}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false

@@ -773,6 +773,7 @@
     state.photoShareLinkModal = null;
     state.photoAlbumMembersOpen = false;
     state.photoPersonMergeModal = null;
+    state.subjectReview = null;
     state.photoSmartRuleModal = null;
     state.photoQrUrlModal = null;
 
@@ -1467,6 +1468,7 @@
     photoRecPreviewKey: null, // Deterministic key for active recommendation preview ("existing:<albumId>" | "new:<clusterKey>")
     photoRecPreviewStale: false,
     photoProcessedRecKeys: [], // Keys of recommendation batches already processed in this session so they never reappear on Back
+    subjectReview: null,
     photoSmartRuleModal: null, // { albumId, albumName, matchMode, keywords, autoAdd, busy }
     notifConfig: null,
     notifInbox: [],
@@ -2259,7 +2261,8 @@
       }
       return;
     }
-    if (pathname.startsWith("/api/family/photos/recommendations")) {
+    if (pathname.startsWith("/api/family/photos/recommendations") ||
+        (pathname.startsWith("/api/family/photos/album-review/") && !pathname.endsWith("/scan") && !pathname.endsWith("/stop"))) {
       invalidateSwrScopes(["photos:explore", "photos:albums"]);
     }
   }
@@ -2491,6 +2494,7 @@
       state.photoAlbumMembersOpen = false;
       state.photoQrUrlModal = null;
       state.photoSmartRuleModal = null;
+      state.subjectReview = null;
       // B-03: Reset ALL Explore, Search, People, Recommendations, Duplicates & Partner presentation state
       state.photoPeople = [];
       state.photoPeopleLoaded = false;
@@ -5184,6 +5188,11 @@
     }
     if (state.qrItem) {
       closeQrModal();
+      return true;
+    }
+    if (state.subjectReview) {
+      if (state.subjectReview.preview) {state.subjectReview.preview = null; render();}
+      else closeSubjectReview();
       return true;
     }
     if (state.photoPersonMergeModal) {
@@ -9803,6 +9812,7 @@
     state.photoRecTargetAlbum = null;
     state.photoRecPreviewKey = null;
     state.photoRecPreviewStale = false;
+    state.subjectReview = null;
     state.photoSmartRuleModal = null;
 
     if (typeof syncPhotoLightbox === "function") {
@@ -11569,6 +11579,7 @@
           state.photoRecs.loaded = false;
           state.photoRecs.error = null;
         } else {
+          state.photoRecs.managedAlbums = Array.isArray(data.managedAlbums) ? data.managedAlbums : [];
           const processedSet = new Set(Array.isArray(state.photoProcessedRecKeys) ? state.photoProcessedRecKeys : []);
           const mergePendingFn =
             typeof mergePhotoRecListWithPending === "function"
@@ -11922,6 +11933,7 @@
       const data = await res.json().catch(() => ({}));
       if (photoBindingEpoch !== bindEpoch) return;
       if (res.ok && data.rule && state.photoSmartRuleModal && state.photoSmartRuleModal.albumId === albumId) {
+        state.photoSmartRuleModal.managed = Boolean(data.managed);
         state.photoSmartRuleModal.matchMode = data.rule.matchMode || "auto";
         state.photoSmartRuleModal.keywords = data.rule.keywords || "";
         state.photoSmartRuleModal.autoAdd = Boolean(data.rule.autoAdd);
@@ -12900,10 +12912,199 @@
     `;
   }
 
+  // 身份整理：仅在用户主动打开面板后访问服务；离开、换号或重新绑定时忽略迟到的响应。
+  function subjectCurrent(m) {
+    return !!m && state.subjectReview === m && m.owner === getCurrentAccountKey() &&
+      m.binding === photoBindingEpoch && !signOutInProgress && isPhotoExploreVisible();
+  }
+
+  function closeSubjectReview(fromHistory) {
+    const m = state.subjectReview;
+    if (!m) return;
+    clearTimeout(m.timer);
+    state.subjectReview = null;
+    if (!fromHistory) { popOverlayHistory("subject-review"); render(); }
+  }
+
+  function openSubjectReview(kind) {
+    if (!state.subjectReview) pushOverlayHistory("subject-review");
+    else clearTimeout(state.subjectReview.timer);
+    const m = {kind, owner:getCurrentAccountKey(), binding:photoBindingEpoch, view:"add", offset:0,
+      loading:true, busy:false, error:"", pair:null, status:null, draft:null, albums:[], people:[]};
+    state.subjectReview = m;
+    loadSubjectReview(m, true);
+  }
+
+  async function subjectRequest(path, method, body) {
+    const r = await apiFetch(`/api/family/photos/album-review${path}`, {
+      method:method || "GET", headers:{"Content-Type":"application/json"},
+      body:body ? JSON.stringify(body) : undefined, timeoutMs:90000,
+    });
+    const result = await r.json();
+    if (!r.ok || !result || typeof result !== "object") throw new Error(result && result.message || "整理请求失败");
+    return result;
+  }
+
+  async function loadSubjectReview(m, setup) {
+    if (!subjectCurrent(m)) return;
+    clearTimeout(m.timer);
+    const seq = m.seq = (m.seq || 0) + 1;
+    const active = () => subjectCurrent(m) && seq === m.seq;
+    m.error = "";
+    m.loading = !m.status || m.status.state !== "scanning";
+    if (m.loading) render();
+    try {
+      if (setup) {
+        const data = await subjectRequest("");
+        if (!active()) return;
+        if (!Array.isArray(data.albums) || !Array.isArray(data.pairs)) throw new Error("无法读取相册");
+        m.albums = data.albums;
+        m.ready = m.kind === "people" || data.petReady === true;
+        m.pair = data.pairs.find(p => p.kind === m.kind) || null;
+        m.edit = !m.pair;
+        m.draft = {albums:m.pair ? m.pair.albums.slice() : ["", ""],people:m.pair ? m.pair.people.slice() : ["", ""]};
+        if (m.kind === "people") {
+          const res = await apiFetch("/api/family/photos/people");
+          const body = await res.json();
+          if (!active()) return;
+          if (!res.ok || !Array.isArray(body.people)) throw new Error("人物列表加载失败");
+          m.people = body.people.filter(p => p.name && !p.isHidden);
+        }
+      }
+      if (!m.pair) { m.status = {state:"idle"}; return; }
+      const status = await subjectRequest(`/${m.kind}/status?view=${m.view}&offset=${m.offset}`);
+      if (!active()) return;
+      if (!["idle", "scanning", "ready", "error"].includes(status.state) ||
+          (status.state === "ready" && (!Array.isArray(status.items) || !status.counts || !status.albums))) {
+        throw new Error("未能确认扫描结果");
+      }
+      m.status = status;
+      m.offset = status.offset || 0;
+      if (status.state === "scanning") m.timer = setTimeout(() => loadSubjectReview(m, false), 3000);
+    } catch (e) {
+      if (active()) m.error = e.message || "加载失败";
+    } finally {
+      if (active()) { m.busy = false; m.loading = false; render(); }
+    }
+  }
+
+  function subjectName(m,id) {
+    const a = ((m.status && m.status.albums) || m.albums).find(x => x.id === id);
+    return a ? a.name : "相册不可用";
+  }
+
+  async function subjectAction(m, op, item, choice) {
+    if (!subjectCurrent(m) || m.busy || m.loading) return;
+    const isSave = op === "save" || op === "disable";
+    const body = {rev:m.pair ? m.pair.rev : null};
+    let prompt = "";
+    if (op === "save") {
+      if ([m.draft.albums, ...(m.kind === "people" ? [m.draft.people] : [])].some(ids => !ids[0] || !ids[1] || ids[0] === ids[1])) {
+        showToast("请选择两个不同的相册和对应身份"); return;
+      }
+      Object.assign(body,m.draft);
+      prompt = "选中的两本相册只提供建议，暂停原推荐和自动加入。更换相册后，移出的相册恢复之前的智能规则。不会移动照片。";
+    } else if (op === "disable") {
+      body.disable = true;
+      prompt = "停用身份整理后，将恢复这两本相册之前的智能规则，包括原先开启的自动加入。";
+    } else if (op === "decide") {
+      if (!item) return;
+      body.ticket = item.ticket;
+      body.action = choice || item.action;
+      const to = subjectName(m,item.to), from = subjectName(m,item.from);
+      if (choice === "keep") prompt = "保留现有归属，不再提示此条。不会将这张图作为负样本。";
+      else if (choice === "neither") prompt = "确认照片不属于这两只宠物？仅用于后续识别学习，不会移出相册。";
+      else {
+        prompt = item.action === "move" ? `先加入「${to}」，确认后从「${from}」移出。` :
+          item.action === "unlink" ? `已在「${to}」，仅从「${from}」移出。` : `将这张照片加入「${to}」。`;
+        prompt += "不会删除原件。";
+        if (m.status.albums.some(a => a.shared && (a.id === item.to || a.id === item.from))) prompt += "涉及共享相册，成员可见内容会改变。";
+      }
+    }
+    if (prompt) {
+      const ok = await showConfirmDialog({title:op === "decide" ? "确认本张处理" : "确认设置",message:prompt,confirmLabel:"确认",danger:!!(item && item.from && !choice)});
+      if (!ok || !subjectCurrent(m) || m.busy) return;
+    }
+    clearTimeout(m.timer);m.seq++;m.busy = true;m.error = "";m.notice = "";render();
+    try {
+      const res = await subjectRequest(`/${m.kind}${isSave ? "" : "/"+op}`,isSave ? "PUT" : "POST",body);
+      if (!subjectCurrent(m)) return;
+      if (!res.ok) throw new Error("操作未确认，请刷新核对");
+      if (op === "decide" || isSave) {
+        state.photoRecs.loaded = false;
+        if (isSave) {
+          const affected = new Set(m.draft.albums);
+          state.photoRecs.addToExisting = (state.photoRecs.addToExisting || []).filter(x => !affected.has(x.albumId));
+          for (const albumId of affected) clearPhotoRecPendingRetry("existing", albumId);
+        }
+        m.notice = isSave ? "整理设置已更新" : choice ? "已记录反馈" : "已更新相册归属";
+      }
+      if (isSave || op === "scan") { m.offset = 0; m.view = "add"; }
+      await loadSubjectReview(m,isSave);
+    } catch (e) {
+      if (subjectCurrent(m)) { m.error = e.message || "操作未确认，请刷新核对";m.busy = false;render(); }
+    }
+  }
+
+  function renderSubjectCard(m,x,disabled) {
+    const pets = m.kind === "pets";
+    return `<article class="subject-item">
+      <div class="subject-info"><button class="subject-thumb" data-action="subject-preview" data-id="${esc(x.id)}" aria-label="查看大图" title="查看大图"><img src="/api/family/photos/assets/${esc(x.id)}/thumbnail" alt="候选照片" loading="lazy"></button>
+      <div><strong>${x.from ? `当前：${esc(subjectName(m,x.from))}` : "建议加入"}</strong><p>${x.inTarget ? "保留在" : "目标："}${esc(subjectName(m,x.to))}</p><small>${x.inTarget ? "已在两册，仅移出上方相册" : pets ? "宠物身份匹配" : "人物分组匹配"}</small></div></div>
+      <div class="${pets ? "action-grid-3" : "action-grid-2"}">
+        <button class="btn btn-primary btn-sm" data-action="subject-confirm" data-id="${esc(x.ticket)}" ${disabled}><span>${x.inTarget ? "移出原册" : x.from ? "移动照片" : "加入相册"}</span></button>
+        <button class="btn btn-secondary btn-sm" data-action="subject-keep" data-id="${esc(x.ticket)}" ${disabled}><span>保留现状</span></button>
+        ${pets ? `<button class="btn btn-ghost btn-sm" data-action="subject-neither" data-id="${esc(x.ticket)}" ${disabled}><span>都不是</span></button>` : ""}
+      </div></article>`;
+  }
+
+  function renderSubjectReview() {
+    const m = state.subjectReview;
+    if (!subjectCurrent(m)) return "";
+    const s = m.status || {}, disabled = m.busy || m.loading ? "disabled" : "";
+    const pets = m.kind === "pets";
+    const select = (kind,i,options) => `<select aria-label="${kind === "albums" ? "相册" : "人物"}${i+1}" class="form-input" data-subject-field="${kind}" data-slot="${i}" ${disabled}>
+      <option value="">选择${kind === "albums" ? "相册" : "人物"}</option>
+      ${options.map(o=>`<option value="${esc(o.id)}" ${m.draft[kind][i] === o.id ? "selected" : ""}>${esc(o.name)}${o.shared ? "（共享）" : ""}</option>`).join("")}</select>`;
+    let body = "";
+    if (m.error) body = `<div class="photo-state-box" role="alert"><p>${esc(m.error)}</p><button type="button" class="btn btn-secondary" data-action="subject-retry">重新加载</button></div>`;
+    else if (m.loading) body = `<div class="photo-state-box" role="status"><div class="spinner"></div>正在读取整理建议…</div>`;
+    else if (m.edit) body = `
+      <p class="subject-note">${pets ? "选择两本各含一只猫的相册，作为本机识别的参考。每只建议有至少 15 天的清晰照片。" : "将两位已命名人物分别对应到自己的相册。合影可补入多册，不据此移出。"}</p>
+      ${!m.ready ? `<p class="subject-warning">宠物模型未就绪。请先配置本机识别服务，配置完成后再启用。</p>` : ""}
+      ${m.albums.length<2 ? `<p class="subject-note">需要至少两本自己创建的相册。</p>` : ""}
+      ${!pets && m.people.length<2 ? `<p class="subject-note">请先在「探索」中为至少两位人物命名。</p>` : ""}
+      ${[0,1].map(i=>`<div class="subject-field"><strong>${pets ? "宠物相册" : "人物与相册"} ${i+1}</strong>${pets ? "" : select("people",i,m.people)}${select("albums",i,m.albums)}</div>`).join("")}
+      <div class="action-grid-2"><button class="btn btn-secondary" data-action="subject-cancel" ${disabled}><span>取消</span></button><button class="btn btn-primary" data-action="subject-save" ${disabled || !m.ready || m.albums.length<2 || (!pets && m.people.length<2) ? "disabled" : ""}><span>保存设置</span></button></div>
+      ${m.pair ? `<button class="btn btn-ghost btn-sm" data-action="subject-disable" ${disabled}>停用整理</button>` : ""}`;
+    else if (s.state === "scanning") body = `<div class="photo-state-box" role="status"><div class="spinner"></div><strong>${s.total ? `已检查 ${s.processed} / ${s.total} 张` : "正在核对相册索引…"}</strong><p>关闭窗口后仍会继续，不会自动改动照片。</p><button class="btn btn-secondary btn-sm" data-action="subject-stop" ${disabled}>停止扫描</button></div>`;
+    else {
+      const items = s.items || [],counts=s.counts||{};
+      const summary = m.pair.albums.map((id,i) => {
+        const person = pets ? null : m.people.find(p=>p.id===m.pair.people[i]);
+        return (person ? `${person.name} → ` : "") + subjectName(m,id);
+      }).join(" · ");
+      body = `<div class="subject-note"><strong class="subject-names" title="${esc(summary)}">${esc(summary)}</strong>仅建议，逐张确认。移出相册不会删除原件。</div>
+        ${m.notice ? `<small role="status" class="subject-success">${esc(m.notice)}</small>` : ""}
+        <div class="action-grid-2"><button class="btn btn-secondary btn-sm" data-action="subject-edit" ${disabled}>${icon("settings",14)}<span>更改设置</span></button><button class="btn btn-primary btn-sm" data-action="subject-scan" ${disabled || !m.ready ? "disabled" : ""}>${icon("refresh",14)}<span>${s.state === "idle" ? "开始扫描" : "重新扫描"}</span></button></div>
+        ${!m.ready ? `<div class="subject-warning">宠物模型未就绪，未退回旧推荐。</div>` : ""}
+        ${s.state === "error" ? `<div class="subject-warning" role="alert">${esc(s.message)}</div>` : ""}`;
+      if (s.state === "ready") body += `<div class="action-grid-2 subject-tabs">${["add","fix"].map((v,i)=>`<button class="btn btn-sm ${m.view===v ? "btn-primary" : "btn-ghost"}" data-action="subject-view" data-view="${v}" aria-pressed="${m.view===v}" ${disabled}><span>${i ? "智能纠错" : "智能补充"} · ${counts[v]}</span></button>`).join("")}</div>
+        ${s.skipped ? `<div class="subject-warning">${s.skipped} 张缺少人脸位置，未参与推荐。</div>` : ""}
+        ${!items.length ? `<p class="subject-note">${s.skipped && s.skipped===s.total ? "无法核验人物位置，请检查人物元数据权限。" : m.view==="fix" ? "本次没有需要纠错的照片" : "本次没有需要补充的照片"}</p>` : items.map(x=>renderSubjectCard(m,x,disabled)).join("")}
+        ${s.more || m.offset ? `<div class="action-grid-2"><button class="btn btn-secondary" data-action="subject-prev" ${disabled || !m.offset ? "disabled" : ""}>上一页</button><button class="btn btn-secondary" data-action="subject-next" ${disabled || !s.more ? "disabled" : ""}>下一页</button></div>` : ""}`;
+    }
+    return `<div class="modal-backdrop" data-action="subject-backdrop"><div class="modal-card narrow subject-dialog" data-modal-id="subject-${m.kind}-${m.view}-${m.offset}" role="dialog" aria-modal="true" aria-label="身份整理">
+      <div class="modal-header"><h2 class="modal-title">${pets ? "宠物" : "人物"}相册整理</h2><button class="btn btn-ghost btn-icon" data-action="subject-close" aria-label="关闭" title="关闭">${icon("x",18)}</button></div>
+      <div class="modal-body">${m.preview ? `<button class="subject-viewer" data-action="subject-preview-back" aria-label="返回建议"><img src="/api/family/photos/assets/${esc(m.preview)}/view?type=image" alt="待复核照片"><span>返回建议</span></button>` : body}</div>
+      ${m.busy ? `<div class="subject-busy" role="status"><span class="btn-spinner"></span> 正在处理…</div>` : ""}</div></div>`;
+  }
+
   function renderPhotoRecommendationsBlock() {
     const recs = state.photoRecs || { addToExisting: [], createNew: [], autoAdded: [], pendingRetryByKey: {}, loaded: false, loading: false };
     const dup = state.photoDuplicates || { groups: [], totalGroups: 0, totalSavingsBytes: 0, loaded: false, loading: false };
-    const existing = mergePhotoRecListWithPending(recs.addToExisting || [], "existing");
+    const existing = mergePhotoRecListWithPending(recs.addToExisting || [], "existing")
+      .filter(r => !(recs.managedAlbums || []).includes(r.albumId));
     const createNew = mergePhotoRecListWithPending(recs.createNew || [], "new");
     const autoAdded = recs.autoAdded || [];
     const dupGroups = dup.groups || [];
@@ -13179,6 +13380,14 @@
     return `
       <section class="photo-gallery" style="display:flex;flex-direction:column;gap:16px">
         <div>${searchBarHtml}</div>
+        <section class="subject-entry">
+          <strong>${icon("sparkles",16)}智能补充与纠错</strong>
+          <p>找出漏收和可能放错的照片，由你确认。</p>
+          <div class="action-grid-2">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="subject-open" data-kind="pets">${icon("image",15)}<span>宠物相册</span></button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="subject-open" data-kind="people">${icon("users",15)}<span>人物相册</span></button>
+          </div>
+        </section>
         ${renderPhotoRecommendationsBlock()}
 
         <div>
@@ -16874,12 +17083,13 @@
             ${
               m.loading
                 ? `<div class="photo-state-box" style="padding:18px"><div class="spinner"></div></div>`
+                : m.managed ? `<p class="subject-note">此相册由「探索 → 智能补充与纠错」管理，仅在确认后调整归属。原智能规则已暂停。</p>`
                 : `<div class="form-field">
                      <label class="form-label" for="photo-sr-mode">自动匹配方式</label>
                      <select class="form-input" id="photo-sr-mode">
                        <option value="auto" ${m.matchMode === "auto" ? "selected" : ""}>智能自动（旅拍按行程日期 / 长期相册按以图搜图）</option>
                        <option value="date_range" ${m.matchMode === "date_range" ? "selected" : ""}>同行程日期匹配（适合跨设备导入旅游照片）</option>
-                       <option value="visual" ${m.matchMode === "visual" ? "selected" : ""}>以图搜图 + 语义关键词（适合宠物 / 主题相册）</option>
+                       <option value="visual" ${m.matchMode === "visual" ? "selected" : ""}>以图搜图 + 语义关键词（适合主题相册）</option>
                        <option value="off" ${m.matchMode === "off" ? "selected" : ""}>关闭此相册的智能推荐</option>
                      </select>
                    </div>
@@ -17480,6 +17690,7 @@
           renderPhotoAlbumMembersModal() +
           renderPhotoPersonMergeModal() +
           renderPhotoSmartRuleModal() +
+          renderSubjectReview() +
           renderPhotoQrUrlModal() +
           renderQrModal() +
           renderScannerModal() +
@@ -17820,6 +18031,36 @@
       }
     } else if (action === "photo-explore-refresh") {
       loadPhotoExploreData(true);
+    } else if (action === "subject-open") {
+      openSubjectReview(el.dataset.kind);
+    } else if (action === "subject-close" || (action === "subject-backdrop" && e.target === el)) {
+      closeSubjectReview();
+    } else if (action === "subject-retry") {
+      if (state.subjectReview) openSubjectReview(state.subjectReview.kind);
+    } else if (action === "subject-edit" || action === "subject-cancel") {
+      const m = state.subjectReview;
+      if (!subjectCurrent(m) || m.busy) return;
+      if (action === "subject-cancel" && !m.pair) closeSubjectReview();
+      else {
+        m.edit = action === "subject-edit";
+        if (m.pair) m.draft = {albums:m.pair.albums.slice(),people:m.pair.people.slice()};
+        render();
+      }
+    } else if (action === "subject-save" || action === "subject-disable" || action === "subject-scan" || action === "subject-stop") {
+      subjectAction(state.subjectReview,action.slice(8));
+    } else if (action === "subject-view" || action === "subject-next" || action === "subject-prev") {
+      const m = state.subjectReview;
+      if (!subjectCurrent(m) || m.busy || m.loading) return;
+      m.notice = "";
+      if (action === "subject-view") {m.view=el.dataset.view;m.offset=0;}
+      else m.offset=Math.max(0,m.offset+(action === "subject-next" ? 48 : -48));
+      loadSubjectReview(m,false);
+    } else if (action === "subject-preview" || action === "subject-preview-back") {
+      const m=state.subjectReview;
+      if (subjectCurrent(m)) {m.preview=action === "subject-preview" ? id : null;render();}
+    } else if (action === "subject-confirm" || action === "subject-keep" || action === "subject-neither") {
+      const m = state.subjectReview;
+      if (subjectCurrent(m)) subjectAction(m,"decide",m.status.items.find(x=>x.ticket===id),action === "subject-confirm" ? null : action.slice(8));
     } else if (action === "photo-recs-refresh") {
       if ((state.photoRecs && state.photoRecs.loading) || (state.photoDuplicates && state.photoDuplicates.loading)) {
         return;
@@ -19151,6 +19392,11 @@
   });
 
   document.addEventListener("change", (e) => {
+    const field = e.target.dataset && e.target.dataset.subjectField;
+    if ((field === "albums" || field === "people") && subjectCurrent(state.subjectReview)) {
+      state.subjectReview.draft[field][Number(e.target.dataset.slot)] = e.target.value;
+      return;
+    }
     const catEl = e.target.closest("[data-action='set-cat']");
     if (catEl) {
       const id = catEl.getAttribute("data-id");
@@ -19422,6 +19668,13 @@
         state.photoLightboxInfoLoading = false;
         popOverlayStackEntry();
         lightboxClosed = true;
+        continue;
+      }
+
+      if (top === "subject-review" && state.subjectReview) {
+        closeSubjectReview(true);
+        popOverlayStackEntry();
+        uiChanged = true;
         continue;
       }
 
