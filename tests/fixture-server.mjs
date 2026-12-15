@@ -144,6 +144,45 @@ async function startMockImmichServer() {
   const UPLOAD_ONLY_KEY = "ci-upload-only-no-user-read-key-4444444444";
   const BINDABLE_KEY = "ci-bindable-immich-key-6666666666";
   const keysWithoutUserRead = new Set([UPLOAD_ONLY_KEY]);
+  let systemConfigAdminAllowed = true;
+  let systemConfigPutMode = "normal"; // "normal" | "deny-403" | "commit-then-500"
+  let jobsGetStatusOverride = 0; // 0 = normal, e.g. 500 = upstream failure
+  let jobsGetBodyOverride = null; // optional custom JSON object on 200 GET /api/jobs
+  let jobPutStatusOverride = 0; // 0 = normal, e.g. 500 = accepted-but-failed response
+  let mockSystemConfig = {
+    oauth: {
+      enabled: true,
+      issuerUrl: "https://idp.example.com/.well-known/openid-configuration",
+      clientId: "ci-mock-oauth-client-id",
+      clientSecret: "ci-mock-oauth-client-secret",
+      scope: "openid email profile",
+    },
+    smtp: {
+      enabled: true,
+      from: "noreply@example.com",
+      transport: {
+        host: "smtp.example.com",
+        port: 587,
+        username: "smtp-user",
+        password: "ci-mock-smtp-password",
+      },
+    },
+    passwordLogin: { enabled: true },
+    storageTemplate: { enabled: true, template: "{{y}}/{{MM}}/{{filename}}" },
+    machineLearning: {
+      enabled: true,
+      urls: ["http://immich-machine-learning:3003"],
+      clip: { enabled: true, modelName: "ViT-B-32__openai" },
+      facialRecognition: { enabled: true, modelName: "buffalo_l", maxDistance: 0.5, minFaces: 3, minScore: 0.7 },
+      duplicateDetection: { enabled: true, maxDistance: 0.01 },
+    },
+  };
+  const systemConfigPutHistory = [];
+  const duplicateJobCommands = [];
+  let mockDuplicateQueueState = {
+    jobCounts: { active: 0, waiting: 0, delayed: 0, completed: 12, failed: 0, paused: 0 },
+    queueStatus: { isActive: false, isPaused: false },
+  };
 
   const redirectTrapHits = [];
   const redirectTrapServer = http.createServer((req, res) => {
@@ -693,6 +732,101 @@ async function startMockImmichServer() {
     if (/^\/api\/duplicates\/[^/]+$/.test(urlObj.pathname) && req.method === "DELETE") {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    if (urlObj.pathname === "/api/system-config" && req.method === "GET") {
+      if (!systemConfigAdminAllowed || apiKey !== OWNER_KEY) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "Forbidden: missing systemConfig.read", statusCode: 403 }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(mockSystemConfig));
+      return;
+    }
+    if (urlObj.pathname === "/api/system-config" && req.method === "PUT") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        if (!systemConfigAdminAllowed || systemConfigPutMode === "deny-403" || apiKey !== OWNER_KEY) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Forbidden: missing systemConfig.update", statusCode: 403 }));
+          return;
+        }
+        let parsed = null;
+        try {
+          parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Invalid JSON" }));
+          return;
+        }
+        systemConfigPutHistory.push(structuredClone(parsed));
+        mockSystemConfig = structuredClone(parsed);
+        if (systemConfigPutMode === "commit-then-500") {
+          systemConfigPutMode = "normal";
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Simulated post-commit failure" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(mockSystemConfig));
+      });
+      return;
+    }
+    if (urlObj.pathname === "/api/jobs" && req.method === "GET") {
+      if (!systemConfigAdminAllowed || apiKey !== OWNER_KEY) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "Forbidden: missing job.read", statusCode: 403 }));
+        return;
+      }
+      if (jobsGetStatusOverride > 0) {
+        res.writeHead(jobsGetStatusOverride, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "Simulated jobs status failure" }));
+        return;
+      }
+      if (jobsGetBodyOverride !== null) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(jobsGetBodyOverride));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          duplicateDetection: mockDuplicateQueueState,
+          smartSearch: {
+            jobCounts: { active: 0, waiting: 0, delayed: 0, completed: 40, failed: 0, paused: 0 },
+            queueStatus: { isActive: false, isPaused: false },
+          },
+        })
+      );
+      return;
+    }
+    if (urlObj.pathname === "/api/jobs/duplicateDetection" && req.method === "PUT") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        if (!systemConfigAdminAllowed || apiKey !== OWNER_KEY) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Forbidden: missing job.create", statusCode: 403 }));
+          return;
+        }
+        let parsed = {};
+        try {
+          parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        } catch {}
+        duplicateJobCommands.push(structuredClone(parsed));
+        if (jobPutStatusOverride > 0) {
+          const code = jobPutStatusOverride;
+          jobPutStatusOverride = 0;
+          res.writeHead(code, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Simulated uncertain job command failure" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(mockDuplicateQueueState));
+      });
       return;
     }
 
@@ -1645,6 +1779,32 @@ async function startMockImmichServer() {
       } else {
         alb.albumUsers = alb.albumUsers.filter((u) => !(u && u.user && u.user.id === memberId));
       }
+    },
+    getSystemConfig() {
+      return structuredClone(mockSystemConfig);
+    },
+    setSystemConfig(next) {
+      mockSystemConfig = structuredClone(next);
+    },
+    systemConfigPutHistory,
+    duplicateJobCommands,
+    setDuplicateQueueState(next) {
+      mockDuplicateQueueState = structuredClone(next);
+    },
+    setSystemConfigAdminAllowed(allowed) {
+      systemConfigAdminAllowed = Boolean(allowed);
+    },
+    setSystemConfigPutMode(mode) {
+      systemConfigPutMode = mode || "normal";
+    },
+    setJobsGetStatusOverride(code) {
+      jobsGetStatusOverride = Number(code || 0);
+    },
+    setJobsGetBodyOverride(body) {
+      jobsGetBodyOverride = body === undefined ? null : body;
+    },
+    setJobPutStatusOverride(code) {
+      jobPutStatusOverride = Number(code || 0);
     },
     close() {
       return Promise.all([

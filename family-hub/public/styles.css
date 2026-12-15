@@ -5808,6 +5808,106 @@ body.lightbox-open .scroll-top-btn {
   font-variant-numeric: tabular-nums;
 }
 
+/* === Admin Duplicate Detection Threshold Card (Cloud Photos Settings) === */
+.photo-dup-threshold-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dup-threshold-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dup-threshold-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 700;
+  min-width: 0;
+}
+
+.dup-threshold-val-badge {
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.dup-threshold-presets > .dup-threshold-preset-btn {
+  padding: 6px 6px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 10px;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.dup-threshold-presets > .dup-threshold-preset-btn.is-active {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+.dup-threshold-custom-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.dup-threshold-input {
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  min-height: 38px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dup-threshold-save-btn {
+  min-height: 38px;
+  padding: 0 14px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dup-threshold-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.dup-threshold-status {
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--bg, #faf8f4);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.dup-threshold-status.is-ok {
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.dup-threshold-status.is-warn {
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.dup-threshold-status.is-err {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
 
 
 
