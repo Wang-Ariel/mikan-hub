@@ -510,7 +510,7 @@ async function startMockImmichServer() {
           assetCount: Array.isArray(parsed.assetIds) ? parsed.assetIds.length : 0,
           ownerId: keyOwnerId,
           shared: false,
-          albumUsers: [],
+          albumUsers: [{ user: { id: keyOwnerId, name: keyOwnerId }, role: "owner" }],
         };
         mockAlbums.push(created);
         res.writeHead(201, { "Content-Type": "application/json" });

@@ -6657,12 +6657,18 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
   if (filterAssetId && !UUID_RE.test(filterAssetId)) {
     return res.status(400).json({ statusCode: 400, error: "invalid_asset_id", message: "无效的照片 ID" });
   }
+  const writableQ = getOptionalScalarQuery(req.query, "writable");
+  if (!writableQ.ok) {
+    return res.status(400).json({ statusCode: 400, error: "invalid_query", message: "无效的查询参数" });
+  }
+  const onlyWritable = writableQ.present && (writableQ.value.trim() === "1" || writableQ.value.trim().toLowerCase() === "true");
   const bypass = parseRefreshBypassQuery(req, res);
   if (bypass === null) return;
 
   const mapAlbumItem = (a, expectedOwner) => {
     const thumbId = a.albumThumbnailAssetId && UUID_RE.test(String(a.albumThumbnailAssetId)) ? String(a.albumThumbnailAssetId) : "";
     const own = parseAlbumOwnership(a, expectedOwner);
+    const canAddAssets = Boolean(own.isOwned || (own.isMember && own.role === "editor"));
     return {
       id: a.id,
       albumName: a.albumName || "未命名相册",
@@ -6671,9 +6677,12 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
       shared: own.shared,
       isOwned: own.isOwned,
       role: own.role,
+      canAddAssets,
       ownerId: own.ownerId,
       ownerName: own.ownerName,
       memberCount: own.members.length,
+      startDate: typeof a.startDate === "string" ? a.startDate : "",
+      endDate: typeof a.endDate === "string" ? a.endDate : "",
       updatedAt: a.updatedAt || a.createdAt || "",
       thumbUrl: thumbId ? `/api/family/photos/assets/${thumbId}/thumbnail?albumId=${encodeURIComponent(a.id)}` : null,
     };
@@ -6832,12 +6841,13 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
     }
     for (const rawShared of sharedList) {
       if (!rawShared || !rawShared.id || byId.has(rawShared.id)) continue;
-      const mapped = mapAlbumItem(rawShared, sharedOwner);
-      if (!mapped.isOwned) {
-        byId.set(mapped.id, mapped);
+      const sharedOwn = parseAlbumOwnership(rawShared, sharedOwner);
+      if (!sharedOwn.isOwned && sharedOwn.isMember) {
+        byId.set(rawShared.id, mapAlbumItem(rawShared, sharedOwner));
       }
     }
-    const albums = Array.from(byId.values()).sort((x, y) => String(y.updatedAt || "").localeCompare(String(x.updatedAt || "")));
+    const allAlbums = Array.from(byId.values()).sort((x, y) => String(y.updatedAt || "").localeCompare(String(x.updatedAt || "")));
+    const albums = onlyWritable ? allAlbums.filter((a) => Boolean(a && a.canAddAssets)) : allAlbums;
     const degraded = Boolean(ownedOut.payload.degraded || sharedFailed);
     const mergedPayload = degraded
       ? {
@@ -7415,6 +7425,59 @@ app.delete("/api/family/photos/albums/:albumId", asyncHandler(async (req, res) =
   }
 }));
 
+async function verifyAlbumWritePermission(albumId, row) {
+  const expectedOwner = String((row && row.immich_user_id) || "").trim();
+  if (!expectedOwner) {
+    return { ok: false, status: 403, error: "album_add_forbidden", message: "无权向该相册添加照片" };
+  }
+  try {
+    const r = await fetchImmichNoRedirect(
+      `${IMMICH_INTERNAL_URL}/api/albums/${encodeURIComponent(albumId)}?withoutAssets=true`,
+      row.api_key,
+      { method: "GET", timeoutMs: 15000 }
+    );
+    if (r.status === 404) {
+      return { ok: false, status: 404, error: "album_not_found", message: "相册不存在" };
+    }
+    if (r.status === 401 || r.status === 403) {
+      return { ok: false, status: 403, error: "album_add_forbidden", message: "无权向该相册添加照片" };
+    }
+    if (r.status === 400) {
+      const b = await r.json().catch(() => ({}));
+      const msg = String((b && b.message) || "").toLowerCase();
+      if (msg.includes("not found") || msg.includes("no album") || msg.includes("access") || msg.includes("permission")) {
+        return { ok: false, status: 403, error: "album_add_forbidden", message: "无权向该相册添加照片" };
+      }
+      return { ok: false, status: 400, error: "immich_album_add_failed", message: (b && b.message) || "相册校验失败" };
+    }
+    if (!r.ok) {
+      return { ok: false, status: 502, error: "immich_album_failed", message: `校验相册权限失败 (${r.status})` };
+    }
+    const album = await r.json().catch(() => null);
+    if (!album || typeof album !== "object" || Array.isArray(album)) {
+      return { ok: false, status: 502, error: "immich_album_failed", message: "相册权限信息异常" };
+    }
+    const own = parseAlbumOwnership(album, expectedOwner);
+    const canWrite = Boolean(own.isOwned || (own.isMember && own.role === "editor"));
+    if (!canWrite) {
+      return {
+        ok: false,
+        status: 403,
+        error: "album_add_forbidden",
+        message: own.isMember
+          ? "没有向该共享相册添加照片的权限，请让相册所有者开启编辑权限"
+          : "无权向该相册添加照片（仅支持自有相册或有添加权限的共享相册）",
+      };
+    }
+    return { ok: true, album, own };
+  } catch (err) {
+    if (err && err.code === "IMMICH_REDIRECT") {
+      return { ok: false, status: 502, error: "immich_redirect_blocked", message: "云相册响应异常" };
+    }
+    return { ok: false, status: 502, error: "immich_unreachable", message: `校验相册权限失败：${err.message}` };
+  }
+}
+
 app.post("/api/family/photos/albums/:albumId/assets", asyncHandler(async (req, res) => {
   res.set("Cache-Control", "private, no-store");
   const user = getAuthUser(req);
@@ -7441,6 +7504,25 @@ app.post("/api/family/photos/albums/:albumId/assets", asyncHandler(async (req, r
   }
   const ids = parsedIds.ids;
   if (ids.length === 0) return res.status(400).json({ statusCode: 400, error: "invalid_ids", message: "请选择照片" });
+  const rawDismissClusterKey = req.body && req.body.dismissClusterKey !== undefined ? req.body.dismissClusterKey : "";
+  const dismissClusterKey = typeof rawDismissClusterKey === "string" ? rawDismissClusterKey.trim() : "";
+  if (
+    req.body &&
+    req.body.dismissClusterKey !== undefined &&
+    req.body.dismissClusterKey !== null &&
+    req.body.dismissClusterKey !== "" &&
+    (typeof req.body.dismissClusterKey !== "string" || !/^\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2}$/.test(dismissClusterKey))
+  ) {
+    return res.status(400).json({ statusCode: 400, error: "invalid_cluster_key", message: "无效的日期分组标识" });
+  }
+  const perm = await verifyAlbumWritePermission(albumId, row);
+  if (!perm.ok) {
+    return res.status(perm.status).json({
+      statusCode: perm.status,
+      error: perm.error,
+      message: perm.message,
+    });
+  }
   const batchRes = await addAssetsToImmichAlbumBatched(albumId, ids, row.api_key);
   if (batchRes.allFailed) {
     const status = batchRes.errorStatus || 502;
@@ -7465,6 +7547,18 @@ app.post("/api/family/photos/albums/:albumId/assets", asyncHandler(async (req, r
       message: batchRes.errorMessage || "加入相册失败",
     });
   }
+  if (!perm.own.isOwned) {
+    const failedSet = new Set(Array.isArray(batchRes.failedIds) ? batchRes.failedIds : []);
+    const succeededIds = ids.filter((id) => !failedSet.has(id));
+    if (succeededIds.length > 0) {
+      recordSharedOrganizedAssets(user.id, row.immich_user_id, succeededIds);
+    }
+  }
+  if (dismissClusterKey && batchRes.failedCount === 0) {
+    hubDb
+      .prepare("INSERT OR REPLACE INTO photo_rec_dismissals (user_id, rec_type, rec_key, created_at) VALUES (?, ?, ?, ?)")
+      .run(String(user.id), "new_cluster", dismissClusterKey, Date.now());
+  }
   invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true });
   if (batchRes.failedCount > 0) {
     return res.status(207).json({
@@ -7485,6 +7579,7 @@ app.post("/api/family/photos/albums/:albumId/assets", asyncHandler(async (req, r
     duplicates: batchRes.duplicates,
     failedCount: 0,
     total: ids.length,
+    ...(dismissClusterKey ? { dismissedClusterKey: dismissClusterKey } : {}),
   });
 }));
 
@@ -7509,6 +7604,7 @@ app.delete("/api/family/photos/albums/:albumId/assets", asyncHandler(async (req,
     const b = await r.json().catch(() => ({}));
     if (!r.ok) return res.status(r.status).json({ statusCode: r.status, error: "immich_album_remove_failed", message: b.message || "移出相册失败" });
     recordExistingAssetDismissals(user.id, row.immich_user_id, albumId, ids);
+    clearSharedOrganizedAssets(user.id, row.immich_user_id, ids);
     invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true });
     return res.json({ ok: true, count: ids.length });
   } catch (err) {
@@ -8277,11 +8373,50 @@ function getUserDismissalSets(userId, immichUserId) {
         .all(uid);
   const existingAsset = new Set();
   const newCluster = new Set();
+  const sharedOrganized = new Set();
   for (const r of rows) {
     if (r.rec_type === "existing_asset") existingAsset.add(r.rec_key);
     else if (r.rec_type === "new_cluster") newCluster.add(r.rec_key);
+    else if (r.rec_type === "shared_organized") sharedOrganized.add(r.rec_key);
   }
-  return { existingAsset, newCluster };
+  return { existingAsset, newCluster, sharedOrganized };
+}
+
+function recordSharedOrganizedAssets(userId, immichUserId, assetIds) {
+  if (!Array.isArray(assetIds) || assetIds.length === 0) return 0;
+  const now = Date.now();
+  const uid = String(userId);
+  const imKey = immichUserId && String(immichUserId).trim() ? `immich:${String(immichUserId).trim()}` : "";
+  const stmt = hubDb.prepare(
+    "INSERT OR REPLACE INTO photo_rec_dismissals (user_id, rec_type, rec_key, created_at) VALUES (?, ?, ?, ?)"
+  );
+  let count = 0;
+  for (const aid of assetIds) {
+    const clean = String(aid || "").trim();
+    if (!UUID_RE.test(clean)) continue;
+    stmt.run(uid, "shared_organized", clean, now);
+    if (imKey) stmt.run(imKey, "shared_organized", clean, now);
+    count++;
+  }
+  return count;
+}
+
+function clearSharedOrganizedAssets(userId, immichUserId, assetIds) {
+  if (!Array.isArray(assetIds) || assetIds.length === 0) return 0;
+  const uid = String(userId);
+  const imKey = immichUserId && String(immichUserId).trim() ? `immich:${String(immichUserId).trim()}` : "";
+  const stmt = imKey
+    ? hubDb.prepare("DELETE FROM photo_rec_dismissals WHERE user_id IN (?, ?) AND rec_type = 'shared_organized' AND rec_key = ?")
+    : hubDb.prepare("DELETE FROM photo_rec_dismissals WHERE user_id = ? AND rec_type = 'shared_organized' AND rec_key = ?");
+  let count = 0;
+  for (const aid of assetIds) {
+    const clean = String(aid || "").trim();
+    if (!UUID_RE.test(clean)) continue;
+    if (imKey) stmt.run(uid, imKey, clean);
+    else stmt.run(uid, clean);
+    count++;
+  }
+  return count;
 }
 
 function recordExistingAssetDismissals(userId, immichUserId, albumId, assetIds) {
@@ -8942,6 +9077,9 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
     if (res && res.ids) {
       for (const id of res.ids) allAlbumedIds.add(id);
     }
+  }
+  for (const id of dismissals.sharedOrganized) {
+    allAlbumedIds.add(id);
   }
 
   // Fail-Closed: Never publish/cache dedup-dependent recommendations or execute autoAdd when allAlbumedIds is incomplete

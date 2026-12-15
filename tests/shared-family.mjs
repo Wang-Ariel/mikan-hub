@@ -205,6 +205,12 @@ const upstream = http.createServer(async (req, res) => {
     else list = list.filter((al) => al.owner === user);
     return send(list.map(albumJson));
   }
+  const albumGetMatch = /^\/api\/albums\/([^/]+)$/.exec(p);
+  if (albumGetMatch && req.method === 'GET') {
+    const al = albums.get(albumGetMatch[1]);
+    if (!al || !canSee(al, user)) return deny(`album:${albumGetMatch[1]}`);
+    return send(albumJson(al));
+  }
   const albumId = url.searchParams.get('albumId');
   if (p === '/api/timeline/buckets') {
     if (albumId) {
