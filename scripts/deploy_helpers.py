@@ -60,6 +60,16 @@ def parse_compose_env_file(path: str) -> dict:
         return parse_compose_env_text(f.read())
 
 
+FEATURE_FLAGS = ('ENABLE_IMMICH', 'ENABLE_ARTIFACT_HOST')
+
+
+def feature_flag(env_map: dict, key: str) -> str:
+    value = (env_map.get(key) or 'false').strip().lower() or 'false'
+    if key not in FEATURE_FLAGS or value not in ('true', 'false'):
+        raise ValueError('Invalid feature flag')
+    return value
+
+
 def check_managed_caddy_fragments(deploy_dir: str, env_map: dict) -> None:
     """Require an exact match between ENABLE_IMMICH / ENABLE_ARTIFACT_HOST and managed fragments.
 
@@ -70,7 +80,7 @@ def check_managed_caddy_fragments(deploy_dir: str, env_map: dict) -> None:
     if not app_domain or not acme_email:
         raise ValueError("Host .env must define non-empty APP_DOMAIN and ACME_EMAIL")
 
-    enable_immich = (env_map.get("ENABLE_IMMICH") or "false").strip().lower() == "true"
+    enable_immich = feature_flag(env_map, 'ENABLE_IMMICH') == 'true'
     photos_domain = (env_map.get("PHOTOS_DOMAIN") or "").strip().lower()
     photos_public_url = (env_map.get("PHOTOS_PUBLIC_URL") or "").strip()
     immich_frag = os.path.join(deploy_dir, "caddy-conf.d", "immich.caddy")
@@ -90,7 +100,7 @@ def check_managed_caddy_fragments(deploy_dir: str, env_map: dict) -> None:
                 "remove it or set ENABLE_IMMICH=true before rollout"
             )
 
-    enable_artifact = (env_map.get("ENABLE_ARTIFACT_HOST") or "false").strip().lower() == "true"
+    enable_artifact = feature_flag(env_map, 'ENABLE_ARTIFACT_HOST') == 'true'
     artifact_frag = os.path.join(deploy_dir, "caddy-site-addons", "artifact-host.caddy")
     if enable_artifact:
         if not os.path.isfile(artifact_frag):
@@ -465,7 +475,7 @@ def verify_caddy_live_routes(live_json_text: str, env_map: dict) -> None:
         raise ValueError("APP_DOMAIN fallback route missing reverse_proxy binding to pingvin-share:3000")
 
     # 3. Immich module verification (both enabled AND disabled states)
-    enable_immich = (env_map.get("ENABLE_IMMICH") or "false").strip().lower() == "true"
+    enable_immich = feature_flag(env_map, 'ENABLE_IMMICH') == 'true'
     photos_domain = (env_map.get("PHOTOS_DOMAIN") or "").strip().lower()
     if enable_immich:
         if not photos_domain:
@@ -479,7 +489,7 @@ def verify_caddy_live_routes(live_json_text: str, env_map: dict) -> None:
                 raise ValueError("ENABLE_IMMICH=false but live Caddy config still binds immich-server:2283")
 
     # 4. Artifact Host module verification (both /a/* and /api/artifact-host/* precedence)
-    enable_artifact = (env_map.get("ENABLE_ARTIFACT_HOST") or "false").strip().lower() == "true"
+    enable_artifact = feature_flag(env_map, 'ENABLE_ARTIFACT_HOST') == 'true'
     art_up = (env_map.get("ARTIFACT_HOST_UPSTREAM") or "artifact-host:4100").strip() or "artifact-host:4100"
     for art_path in ("/a/sample-slug/", "/api/artifact-host/health"):
         r_art = _find_first_matching_route(leaves, app_domain, art_path)
@@ -540,6 +550,12 @@ def _cli() -> int:
     p_env.add_argument("env_file")
     p_env.add_argument("--key", default="")
 
+    p_flag = sub.add_parser('feature-flag')
+    p_flag.add_argument('env_file')
+    p_flag.add_argument('key', choices=FEATURE_FLAGS)
+    p_smoke = sub.add_parser("smoke-env")
+    p_smoke.add_argument("env_file")
+
     p_frag = sub.add_parser("check-fragments")
     p_frag.add_argument("deploy_dir")
 
@@ -558,6 +574,19 @@ def _cli() -> int:
 
     args = parser.parse_args()
     try:
+        if args.cmd == 'feature-flag':
+            sys.stdout.write(feature_flag(parse_compose_env_file(args.env_file), args.key))
+            return 0
+        if args.cmd == "smoke-env":
+            em = parse_compose_env_file(args.env_file)
+            flags = {key: feature_flag(em, key) for key in FEATURE_FLAGS}
+            for key in ('APP_URL', 'PHOTOS_PUBLIC_URL'):
+                url = em.get(key, '')
+                if url and not re.fullmatch(r'https://[a-zA-Z0-9.-]+(?::[0-9]+)?/?', url):
+                    raise ValueError('Gate 6 requires plain HTTPS origins')
+                flags[key] = url
+            sys.stdout.write(json.dumps(flags))
+            return 0
         if args.cmd == "parse-env":
             em = parse_compose_env_file(args.env_file)
             if args.key:

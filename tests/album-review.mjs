@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { startFixtureServer } from './fixture-server.mjs';
 import review from '../family-hub/album-review.js';
 
@@ -29,12 +32,14 @@ const upstream=http.createServer(async (req,res)=>{
   if (path==='/api/people') return send({people:[{id:pa,name:'一'},{id:pb,name:'二'}]});
   if (path==='/api/albums') {
     const filter=url.searchParams.get('assetId');
-    return send([...albums].filter(([,ids])=>!filter||ids.has(filter)).map(([id,ids])=>({id,albumUsers:[{role:'owner',user:identity}],albumName:id===a?'甲':'乙',assetCount:ids.size+(degraded?1:0),shared:id===a})));
+    const owner = req.headers['x-api-key']===ctx?.mockImmich?.restrictedKey ? {id:'immich-u-2'} : identity;
+    return send([...albums].filter(([,ids])=>!filter||ids.has(filter)).map(([id,ids])=>({id,albumUsers:[{role:'owner',user:owner}],albumName:id===a?'甲':'乙',assetCount:ids.size+(degraded?1:0),shared:id===a})));
   }
   if (path==='/api/timeline/buckets') return send(url.searchParams.has('albumId')?[{timeBucket:'2025-01-01'}]:[]);
   if (path==='/api/timeline/bucket') return send({id:[...albums.get(url.searchParams.get('albumId'))]});
   if (path==='/api/search/metadata') {
     if (hold) await new Promise(r=>{release=r;});
+    if (!data.personIds) return send({assets:{items:[],nextPage:null}});
     const ids=data.personIds[0]===pa?photos:[pair];
     return send({assets:{items:ids.map(asset),nextPage:null}});
   }
@@ -49,8 +54,9 @@ const upstream=http.createServer(async (req,res)=>{
 });
 await new Promise(r=>upstream.listen(0,'127.0.0.1',r));
 let ctx;
+const petDir=fs.mkdtempSync(path.join(os.tmpdir(),'review-test-'));
 try {
-  ctx=await startFixtureServer({env:{IMMICH_INTERNAL_URL:`http://127.0.0.1:${upstream.address().port}`,PET_REVIEW_DIR:'',PET_MODEL_DIR:''}});
+  ctx=await startFixtureServer({env:{IMMICH_INTERNAL_URL:`http://127.0.0.1:${upstream.address().port}`,PET_REVIEW_DIR:petDir,PET_MODEL_DIR:petDir}});
   const api=async(path='',body,method='GET',cookie=ctx.ownerCookie)=>{
     const r=await fetch(ctx.baseUrl+'/api/family/photos/album-review'+path,{method,headers:{Cookie:cookie,'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
     const data=await r.json();return {code:r.status,...data};
@@ -110,7 +116,31 @@ try {
   assert.ok(release);hold=false;await request('stop',{rev});release();assert.equal((await status()).state,'idle');
   assert.equal((await put({rev,disable:true})).code,200);
   assert.equal((await (await fetch(ruleUrl,options)).json()).managed,false);
-  console.log('PASS 设置隔离、补充、纠错、保留现状、重复归属、合影、小脸、过期建议、失败不移出和停止扫描');
+  // Hold the first scan in the mock index, before model inference. No real weights or worker.
+  fs.writeFileSync(path.join(petDir,'worker.py'),'');
+  for (const model of ['dinov2-small','yolov10n']) {
+    const dir=path.join(petDir,model,'onnx');
+    fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,'model.onnx'),'');
+  }
+  const ownerSetup=await put(config,'pets');
+  const otherSetup=await api('/pets',config,'PUT',ctx.restrictedCookie);
+  assert.equal(ownerSetup.code,200);assert.equal(otherSetup.code,200,JSON.stringify(otherSetup));
+  const petScan=(setup,cookie)=>api('/pets/scan',{rev:setup.pair.rev},'POST',cookie);
+  const petStop=(setup,cookie)=>api('/pets/stop',{rev:setup.pair.rev},'POST',cookie);
+  const before=writes.length;
+  release=null;hold=true;
+  assert.equal((await petScan(ownerSetup)).code,200);
+  for(let i=0;i<100 && !release;i++) await new Promise(r=>setTimeout(r,20));
+  assert.ok(release);
+  assert.equal((await petScan(ownerSetup)).code,200); // same job coalesces
+  assert.equal((await petScan(otherSetup,ctx.restrictedCookie)).code,429);
+  assert.equal((await petStop(ownerSetup)).code,200);
+  hold=false;release();
+  assert.equal((await petScan(otherSetup,ctx.restrictedCookie)).code,200);
+  assert.equal((await petStop(otherSetup,ctx.restrictedCookie)).code,200);
+  assert.equal(writes.length,before);
+  console.log('PASS 相册复核、纠错、停止扫描、宠物同账号合并、跨账号 429 及释放');
 } finally {
   if(release)release();if(ctx)await ctx.stop();upstream.closeAllConnections();upstream.close();
+  fs.rmSync(petDir,{recursive:true,force:true});
 }

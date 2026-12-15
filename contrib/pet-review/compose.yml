@@ -1,8 +1,14 @@
 # Merge after the root docker-compose.yml, from a checkout that includes contrib/.
 services:
   family-hub:
+    image: ${COMPOSE_PROJECT_NAME:-orange-hub}-family-hub-pet:local
+    # Shared by Node and its single, lower-priority CPU worker. No extra swap.
+    cpus: '1.0'
+    mem_limit: 2g
+    memswap_limit: 2g
+    pull_policy: never
     build:
-      context: .
+      context: ${PET_BUILD_CONTEXT:-.}
       dockerfile: contrib/pet-review/Dockerfile
     volumes:
       - type: bind

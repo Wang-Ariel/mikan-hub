@@ -274,8 +274,9 @@ function install(app, deps) {
     if (ctx.kind==='pets' && !petReady()) fail('宠物模型未就绪，请先安装本机模型。',503);
     if (locked.has(ctx.owner)) fail('请等待本次操作完成。');
     if (jobFor(ctx)?.state==='scanning') return {ok:true};
-    if ([...jobs.values()].filter(j=>j.state==='scanning').length>=2) fail('已有扫描正在运行，请稍后再试。',429);
-    const job={userId:ctx.user.id,snap:ctx.snap,rev:pair.rev,touched:Date.now(),state:'scanning',processed:0,total:0,skipped:0,items:[]};
+    const active = [...jobs.values()].filter(j=>j.state==='scanning');
+    if (active.length>=2 || (ctx.kind==='pets' && active.some(j=>j.kind==='pets'))) fail('已有扫描正在运行，请稍后再试。',429);
+    const job={kind:ctx.kind,userId:ctx.user.id,snap:ctx.snap,rev:pair.rev,touched:Date.now(),state:'scanning',processed:0,total:0,skipped:0,items:[]};
     jobs.set(ctx.key,job);
     scan(ctx,pair,job).catch(e=>{job.state='error';job.message=e.reviewStatus?e.message:'扫描未完成，请检查云相册及模型服务。';});
     return {ok:true};

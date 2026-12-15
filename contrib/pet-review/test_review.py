@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 
 from features import Encoder, MODELS, cat_crop, digest
-from recognition import folds, make_groups, near_duplicate, predict, temporal
+from recognition import folds, make_groups, near_duplicate, predict, support_threshold, temporal
 from review import apply_feedback, read_rows
 
 
@@ -16,6 +16,18 @@ class OfflineTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_blocked_threshold_matches_dense_with_partial_last_block(self):
+        own = np.random.default_rng(9).normal(size=(263, 24)).astype(np.float32)
+        own /= np.linalg.norm(own, axis=1, keepdims=True)
+        own[128] = own[0]
+        dense = own @ own.T
+        np.fill_diagonal(dense, -1)
+        expected = np.quantile(np.sort(dense, axis=1)[:, -3:].mean(axis=1), .15)
+        for size in (1, 7, 128):
+            self.assertAlmostEqual(support_threshold(own, size), expected, places=6)
+        with self.assertRaises(ValueError):
+            support_threshold(own[:3])
 
     def test_unknown_is_neither_negative_nor_positive(self):
         for label in ['', '未知']:
