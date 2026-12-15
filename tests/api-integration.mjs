@@ -9563,6 +9563,7 @@ with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
     const otherUserRule = await (await fetch(`${ctx.baseUrl}/api/family/photos/albums/${recAlbId}/smart-rule`, { headers: { Cookie: ctx.familyCookie } })).json();
     assert.notEqual(otherUserRule.rule.keywords, "secret-owner-rule", "Smart rules in SQLite must be strictly isolated per user");
     assert.equal(otherUserRule.rule.matchMode, "auto", "Other user must see default smart rule, not owner's rule");
+    assert.equal(otherUserRule.rule.autoAdd, true, "Unconfigured album default smart rule must have autoAdd=true");
 
     assert.equal((await fetch(`${ctx.baseUrl}/api/family/photos/recommendations/dismiss`, { method: "POST", headers: ownerJson, body: JSON.stringify({ type: "unknown_type" }) })).status, 400);
     assert.equal((await fetch(`${ctx.baseUrl}/api/family/photos/recommendations/dismiss`, { method: "POST", headers: ownerJson, body: JSON.stringify({ type: "new_cluster", clusterKey: "<script>alert(1)</script>" }) })).status, 400);
@@ -14524,6 +14525,224 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         "Invalid cursor 'bad-cursor' on sibling B must be treated as failed (never natural exhausted) and block Album A"
       );
     });
+  });
+
+  await test("[Smart Rule Default Auto-Add] default ON for unconfigured GET & omitted PUT, explicit false persisted, off forces false, unconfigured albums stay manual, background sweep respects on/off", async () => {
+    await withCustomSmartRecEnv(
+      { DISABLE_BG_SWEEPER: "0", PHOTO_REC_AUTO_ADD_SWEEP_MS: "50" },
+      async ({ OWNER_ID, mkUuid, mkColumnar, mkSearchAsset, recCtx, ownerHeaders, ownerJsonHeaders, setHandler }) => {
+        const albDefaultOn = mkUuid("66000001", 1);
+        const albExplicitOff = mkUuid("66000001", 2);
+        const albMatchOff = mkUuid("66000001", 3);
+        const albUnconfiguredSibling = mkUuid("66000001", 4);
+        const seedDefaultOn = mkUuid("66000010", 1);
+        const seedExplicitOff = mkUuid("66000010", 2);
+        const seedMatchOff = mkUuid("66000010", 3);
+        const seedUnconfiguredSibling = mkUuid("66000010", 4);
+        const candDefaultOn = mkUuid("66000020", 1);
+        const candExplicitOff = mkUuid("66000020", 2);
+        const candMatchOff = mkUuid("66000020", 3);
+        const candUnconfiguredSibling = mkUuid("66000020", 4);
+
+        const putIdsByAlbum = new Map([
+          [albDefaultOn, []],
+          [albExplicitOff, []],
+          [albMatchOff, []],
+          [albUnconfiguredSibling, []],
+        ]);
+        let defaultOnPutResolve = null;
+
+        setHandler((req, res, urlObj, body) => {
+          if (urlObj.pathname === "/api/albums" && req.method === "GET") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify([
+                {
+                  id: albDefaultOn,
+                  albumName: "风景合集",
+                  assetCount: 1,
+                  shared: false,
+                  albumThumbnailAssetId: seedDefaultOn,
+                  albumUsers: [{ user: { id: OWNER_ID, name: "Owner" }, role: "owner" }],
+                  updatedAt: "2026-12-20T00:00:00.000Z",
+                },
+                {
+                  id: albExplicitOff,
+                  albumName: "露营记录",
+                  assetCount: 1,
+                  shared: false,
+                  albumThumbnailAssetId: seedExplicitOff,
+                  albumUsers: [{ user: { id: OWNER_ID, name: "Owner" }, role: "owner" }],
+                  updatedAt: "2026-12-19T00:00:00.000Z",
+                },
+                {
+                  id: albMatchOff,
+                  albumName: "归档相册",
+                  assetCount: 1,
+                  shared: false,
+                  albumThumbnailAssetId: seedMatchOff,
+                  albumUsers: [{ user: { id: OWNER_ID, name: "Owner" }, role: "owner" }],
+                  updatedAt: "2026-12-18T00:00:00.000Z",
+                },
+                {
+                  id: albUnconfiguredSibling,
+                  albumName: "未配置共享相册",
+                  assetCount: 1,
+                  shared: true,
+                  albumThumbnailAssetId: seedUnconfiguredSibling,
+                  albumUsers: [{ user: { id: OWNER_ID, name: "Owner" }, role: "owner" }],
+                  updatedAt: "2026-12-17T00:00:00.000Z",
+                },
+              ])
+            );
+            return;
+          }
+          if (urlObj.pathname === "/api/timeline/buckets") {
+            const albumId = urlObj.searchParams.get("albumId");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(albumId ? [{ timeBucket: "2026-12-01", count: 1 }] : []));
+            return;
+          }
+          if (urlObj.pathname === "/api/timeline/bucket") {
+            const albumId = urlObj.searchParams.get("albumId");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            if (albumId === albDefaultOn) {
+              res.end(JSON.stringify({ id: [seedDefaultOn, ...putIdsByAlbum.get(albDefaultOn)] }));
+            } else if (albumId === albExplicitOff) {
+              res.end(JSON.stringify({ id: [seedExplicitOff, ...putIdsByAlbum.get(albExplicitOff)] }));
+            } else if (albumId === albMatchOff) {
+              res.end(JSON.stringify({ id: [seedMatchOff, ...putIdsByAlbum.get(albMatchOff)] }));
+            } else if (albumId === albUnconfiguredSibling) {
+              res.end(JSON.stringify({ id: [seedUnconfiguredSibling, ...putIdsByAlbum.get(albUnconfiguredSibling)] }));
+            } else {
+              res.end(JSON.stringify(mkColumnar([])));
+            }
+            return;
+          }
+          if (urlObj.pathname === "/api/search/smart" && req.method === "POST") {
+            const sid = String((body && body.queryAssetId) || "");
+            let items = [];
+            if (sid === seedDefaultOn) items = [mkSearchAsset(candDefaultOn, "2026-12-05T10:00:00.000Z")];
+            else if (sid === seedExplicitOff) items = [mkSearchAsset(candExplicitOff, "2026-12-05T11:00:00.000Z")];
+            else if (sid === seedMatchOff) items = [mkSearchAsset(candMatchOff, "2026-12-05T12:00:00.000Z")];
+            else if (sid === seedUnconfiguredSibling) items = [mkSearchAsset(candUnconfiguredSibling, "2026-12-05T13:00:00.000Z")];
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ assets: { total: items.length, count: items.length, items, nextPage: null } }));
+            return;
+          }
+          const putMatch = urlObj.pathname.match(/^\/api\/albums\/([^/]+)\/assets$/);
+          if (putMatch && req.method === "PUT") {
+            const albId = putMatch[1];
+            const ids = body && Array.isArray(body.ids) ? body.ids : [];
+            if (putIdsByAlbum.has(albId)) putIdsByAlbum.get(albId).push(...ids);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(ids.map((id) => ({ id, success: true }))));
+            if (albId === albDefaultOn && defaultOnPutResolve) {
+              const fn = defaultOnPutResolve;
+              defaultOnPutResolve = null;
+              fn();
+            }
+            return;
+          }
+          res.writeHead(404);
+          res.end("{}");
+        });
+
+        // (1) Unconfigured album GET returns autoAdd=true by default (updatedAt=null)
+        const uncfgGet = await (
+          await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albDefaultOn}/smart-rule`, { headers: ownerHeaders })
+        ).json();
+        assert.equal(uncfgGet.rule.matchMode, "auto");
+        assert.equal(uncfgGet.rule.autoAdd, true, "Unconfigured album GET smart-rule must default autoAdd=true");
+        assert.equal(uncfgGet.rule.updatedAt, null, "Unconfigured album must have updatedAt=null");
+
+        // (2) Unconfigured albums must NOT silently auto-add during Explore scan or background sweep
+        await new Promise((r) => setTimeout(r, 140));
+        const uncfgRecRes = await fetch(`${recCtx.baseUrl}/api/family/photos/recommendations?refresh=1`, { headers: ownerHeaders });
+        assert.equal(uncfgRecRes.status, 200);
+        const uncfgRec = await uncfgRecRes.json();
+        assert.deepEqual(uncfgRec.autoAdded, [], "Unconfigured albums must not silently auto-add before a rule is saved");
+        assert.deepEqual(putIdsByAlbum.get(albDefaultOn), [], "Zero silent PUTs for unconfigured albDefaultOn");
+        assert.deepEqual(putIdsByAlbum.get(albExplicitOff), [], "Zero silent PUTs for unconfigured albExplicitOff");
+        assert.ok(
+          uncfgRec.addToExisting.some((x) => x.albumId === albDefaultOn && x.assetIds.includes(candDefaultOn)),
+          "Unconfigured album must still surface manual suggestions in addToExisting"
+        );
+
+        // (3) Explicit autoAdd=false must persist across re-read and skip BOTH background sweep & full scan
+        const explicitOffPut = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albExplicitOff}/smart-rule`, {
+          method: "PUT",
+          headers: ownerJsonHeaders,
+          body: JSON.stringify({ matchMode: "visual", keywords: "", autoAdd: false }),
+        });
+        assert.equal(explicitOffPut.status, 200);
+        const explicitOffBody = await explicitOffPut.json();
+        assert.equal(explicitOffBody.rule.autoAdd, false, "Explicit autoAdd=false must return autoAdd=false");
+        assert.ok(Number(explicitOffBody.rule.updatedAt) > 0);
+        const explicitOffGet = await (
+          await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albExplicitOff}/smart-rule`, { headers: ownerHeaders })
+        ).json();
+        assert.equal(explicitOffGet.rule.autoAdd, false, "Explicit autoAdd=false must stay false on subsequent GET");
+
+        // (4) matchMode="off" with omitted autoAdd must still force autoAdd=false
+        const matchOffPut = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albMatchOff}/smart-rule`, {
+          method: "PUT",
+          headers: ownerJsonHeaders,
+          body: JSON.stringify({ matchMode: "off" }),
+        });
+        assert.equal(matchOffPut.status, 200);
+        const matchOffBody = await matchOffPut.json();
+        assert.equal(matchOffBody.rule.autoAdd, false, "matchMode='off' with omitted autoAdd must force autoAdd=false");
+        const matchOffGet = await (
+          await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albMatchOff}/smart-rule`, { headers: ownerHeaders })
+        ).json();
+        assert.equal(matchOffGet.rule.autoAdd, false, "matchMode='off' must persist autoAdd=false");
+
+        // (5) PUT with omitted autoAdd defaults to true, persists across GET, and activates background sweep ONLY for that album
+        const defaultOnPutHit = new Promise((r) => { defaultOnPutResolve = r; });
+        const omittedAutoAddPut = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albDefaultOn}/smart-rule`, {
+          method: "PUT",
+          headers: ownerJsonHeaders,
+          body: JSON.stringify({ matchMode: "visual", keywords: "" }),
+        });
+        assert.equal(omittedAutoAddPut.status, 200);
+        const omittedAutoAddBody = await omittedAutoAddPut.json();
+        assert.equal(omittedAutoAddBody.rule.autoAdd, true, "PUT smart-rule with omitted autoAdd must default to true");
+        const defaultOnGet = await (
+          await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albDefaultOn}/smart-rule`, { headers: ownerHeaders })
+        ).json();
+        assert.equal(defaultOnGet.rule.autoAdd, true, "Persisted default-on rule must remain true on subsequent GET");
+
+        await Promise.race([
+          defaultOnPutHit,
+          new Promise((_, rej) => setTimeout(() => rej(new Error("Background sweep did not auto-add albDefaultOn within 3s")), 3000)),
+        ]);
+        await new Promise((r) => setTimeout(r, 120));
+        assert.deepEqual(putIdsByAlbum.get(albDefaultOn), [candDefaultOn], "Background sweep must auto-add into rule-enabled album");
+        assert.deepEqual(putIdsByAlbum.get(albExplicitOff), [], "Background sweep MUST skip album with explicit autoAdd=false");
+        assert.deepEqual(putIdsByAlbum.get(albMatchOff), [], "Background sweep MUST skip album with matchMode='off'");
+        assert.deepEqual(
+          putIdsByAlbum.get(albUnconfiguredSibling),
+          [],
+          "Background sweep MUST NOT silently auto-add into unconfigured sibling shared album under the same user"
+        );
+
+        // Full Explore refresh must ALSO respect explicit autoAdd=false and unconfigured sibling album (manual recommendation only, zero PUTs)
+        const postRecRes = await fetch(`${recCtx.baseUrl}/api/family/photos/recommendations?refresh=1`, { headers: ownerHeaders });
+        assert.equal(postRecRes.status, 200);
+        const postRec = await postRecRes.json();
+        assert.deepEqual(putIdsByAlbum.get(albExplicitOff), [], "Full scan MUST still skip auto-add when autoAdd=false");
+        assert.deepEqual(putIdsByAlbum.get(albUnconfiguredSibling), [], "Full scan MUST still skip auto-add on unconfigured sibling album");
+        assert.ok(
+          postRec.addToExisting.some((x) => x.albumId === albExplicitOff && x.assetIds.includes(candExplicitOff)),
+          "Explicit autoAdd=false album must remain in manual addToExisting suggestions"
+        );
+        assert.ok(
+          postRec.addToExisting.some((x) => x.albumId === albUnconfiguredSibling && x.assetIds.includes(candUnconfiguredSibling)),
+          "Unconfigured sibling album must remain in manual addToExisting suggestions"
+        );
+      }
+    );
   });
 
   await test("[Smart Recommendations R4 / Item 5] POST /albums clientRequestId idempotency (post-timeout 201 replay, in-flight coalescing, 207 continuation & pre-create cleanup)", async () => {

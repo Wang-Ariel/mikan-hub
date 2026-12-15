@@ -496,7 +496,7 @@ function initHubDb() {
       album_id TEXT NOT NULL,
       match_mode TEXT NOT NULL DEFAULT 'auto',
       keywords TEXT NOT NULL DEFAULT '',
-      auto_add INTEGER NOT NULL DEFAULT 0,
+      auto_add INTEGER NOT NULL DEFAULT 1,
       max_visual_items INTEGER NOT NULL DEFAULT 24,
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (user_id, album_id)
@@ -8219,12 +8219,13 @@ function getAlbumSmartRule(userId, albumId) {
     .prepare("SELECT match_mode, keywords, auto_add, max_visual_items, updated_at FROM photo_album_smart_rules WHERE user_id = ? AND album_id = ?")
     .get(String(userId), String(albumId));
   if (!row) {
-    return { matchMode: "auto", keywords: "", autoAdd: false, maxVisualItems: 48, updatedAt: null };
+    return { matchMode: "auto", keywords: "", autoAdd: true, maxVisualItems: 48, updatedAt: null };
   }
+  const matchMode = ["auto", "date_range", "visual", "off"].includes(row.match_mode) ? row.match_mode : "auto";
   return {
-    matchMode: ["auto", "date_range", "visual", "off"].includes(row.match_mode) ? row.match_mode : "auto",
+    matchMode,
     keywords: String(row.keywords || ""),
-    autoAdd: Boolean(row.auto_add),
+    autoAdd: matchMode === "off" ? false : Boolean(row.auto_add),
     maxVisualItems: Math.max(4, Math.min(120, Number(row.max_visual_items) || 48)),
     updatedAt: row.updated_at || null,
   };
@@ -8236,10 +8237,11 @@ function getAllAlbumSmartRules(userId) {
     .all(String(userId));
   const map = new Map();
   for (const r of rows) {
+    const matchMode = ["auto", "date_range", "visual", "off"].includes(r.match_mode) ? r.match_mode : "auto";
     map.set(r.album_id, {
-      matchMode: ["auto", "date_range", "visual", "off"].includes(r.match_mode) ? r.match_mode : "auto",
+      matchMode,
       keywords: String(r.keywords || ""),
-      autoAdd: Boolean(r.auto_add),
+      autoAdd: matchMode === "off" ? false : Boolean(r.auto_add),
       maxVisualItems: Math.max(4, Math.min(120, Number(r.max_visual_items) || 48)),
       updatedAt: r.updated_at || null,
     });
@@ -8802,6 +8804,8 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
   for (let i = 0; i < ownedAlbums.length; i++) {
     const alb = ownedAlbums[i];
     const albId = String(alb.id);
+    // Unconfigured albums (no saved row in photo_album_smart_rules) stay in manual-recommendation mode
+    // so existing albums are never silently batch-mutated before the user saves a smart rule.
     const rule = rulesMap.get(albId) || { matchMode: "auto", keywords: "", autoAdd: false, maxVisualItems: 48, updatedAt: null };
     rulesOut[albId] = rule;
     if (managedAlbums.has(albId)) continue;
@@ -9156,7 +9160,7 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
       const canContinueAutoAdd = () => {
         if (getPhotoRecCacheVersion(userId) !== startVersion) return false;
         const latestRule = getAlbumSmartRule(userId, albId);
-        if (!latestRule || !latestRule.autoAdd || latestRule.matchMode === "off" || albumReview.managed(hubDb, expectedOwner, albId)) return false;
+        if (!latestRule || latestRule.updatedAt == null || !latestRule.autoAdd || latestRule.matchMode === "off" || albumReview.managed(hubDb, expectedOwner, albId)) return false;
         if (
           latestRule.matchMode !== rule.matchMode ||
           latestRule.keywords !== rule.keywords ||
@@ -9634,7 +9638,11 @@ app.put("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req
     return res.status(400).json({ statusCode: 400, error: "invalid_match_mode", message: "无效的匹配模式" });
   }
   const keywords = req.body && typeof req.body.keywords === "string" ? req.body.keywords.trim().slice(0, 120) : "";
-  const autoAdd = Boolean(req.body && req.body.autoAdd === true) && matchMode !== "off";
+  const hasAutoAddField = Boolean(
+    req.body && Object.prototype.hasOwnProperty.call(req.body, "autoAdd") && req.body.autoAdd !== undefined
+  );
+  const requestedAutoAdd = hasAutoAddField ? req.body.autoAdd === true : true;
+  const autoAdd = requestedAutoAdd && matchMode !== "off";
   const maxVisualItems = Math.max(4, Math.min(120, parseInt(String((req.body && req.body.maxVisualItems) || 48), 10) || 48));
   const now = Date.now();
   hubDb
