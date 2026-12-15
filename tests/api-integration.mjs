@@ -22260,6 +22260,365 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
     }
   });
 
+  await test("[Photos Admin Settings] Duplicate threshold RBAC (401/403), validation (400), zero system-config leak, surgical update, queue & cooldown protection", async () => {
+    const endpoint = `${ctx.baseUrl}/api/family/photos/settings/duplicate-threshold`;
+    const ownerJson = { Cookie: ctx.ownerCookie, "Content-Type": "application/json" };
+    const familyJson = { Cookie: ctx.familyCookie, "Content-Type": "application/json" };
+    const restrictedJson = { Cookie: ctx.restrictedCookie, "Content-Type": "application/json" };
+    const sensitiveTokens = [
+      "oauth",
+      "clientSecret",
+      "clientId",
+      "smtp",
+      "password",
+      "issuerUrl",
+      "storageTemplate",
+      "facialRecognition",
+      "ci-mock-oauth-client-secret",
+      "ci-mock-smtp-password",
+    ];
+
+    function assertNoSensitiveLeak(rawText, obj, label) {
+      for (const tok of sensitiveTokens) {
+        assert.ok(!rawText.includes(tok), `[${label}] Response MUST NOT leak sensitive system-config token "${tok}"`);
+      }
+      const allowedKeys = new Set([
+        "enabled",
+        "maxDistance",
+        "min",
+        "max",
+        "presets",
+        "scanning",
+        "cooldownRemainingSec",
+        "changed",
+        "rescanTriggered",
+        "rescanSkippedReason",
+        "message",
+      ]);
+      for (const k of Object.keys(obj)) {
+        assert.ok(allowedKeys.has(k), `[${label}] Unexpected non-whitelisted response key "${k}"`);
+      }
+    }
+
+    const initCfg = ctx.mockImmich.getSystemConfig();
+    ctx.mockImmich.systemConfigPutHistory.length = 0;
+    ctx.mockImmich.duplicateJobCommands.length = 0;
+
+    try {
+      // 1. Unauthenticated -> 401 on GET & PUT
+      assert.equal((await fetch(endpoint)).status, 401, "Unauthenticated GET must return 401");
+      assert.equal(
+        (await fetch(endpoint, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ maxDistance: 0.03 }) })).status,
+        401,
+        "Unauthenticated PUT must return 401"
+      );
+
+      // 2. Non-admin family members (both unbound & Immich-bound) -> 403 on GET & PUT
+      assert.equal((await fetch(endpoint, { headers: { Cookie: ctx.familyCookie } })).status, 403, "Non-admin unbound GET must return 403");
+      assert.equal((await fetch(endpoint, { headers: { Cookie: ctx.restrictedCookie } })).status, 403, "Non-admin Immich-bound GET must return 403");
+      assert.equal(
+        (await fetch(endpoint, { method: "PUT", headers: familyJson, body: JSON.stringify({ maxDistance: 0.03 }) })).status,
+        403,
+        "Non-admin unbound PUT must return 403"
+      );
+      assert.equal(
+        (await fetch(endpoint, { method: "PUT", headers: restrictedJson, body: JSON.stringify({ maxDistance: 0.03 }) })).status,
+        403,
+        "Non-admin Immich-bound PUT must return 403"
+      );
+
+      // Noncanonical SQLite isAdmin values MUST fail closed with 403
+      const pdb = new DatabaseSync(ctx.pingvinDbPath);
+      try {
+        for (const badAdminVal of ["1", "true", 2]) {
+          pdb.prepare("UPDATE User SET isAdmin = ? WHERE id = ?").run(badAdminVal, ctx.restrictedUser.id);
+          assert.equal(
+            (await fetch(endpoint, { headers: { Cookie: ctx.restrictedCookie } })).status,
+            403,
+            `Noncanonical isAdmin=${JSON.stringify(badAdminVal)} GET must return 403`
+          );
+          assert.equal(
+            (await fetch(endpoint, { method: "PUT", headers: restrictedJson, body: JSON.stringify({ maxDistance: 0.03 }) })).status,
+            403,
+            `Noncanonical isAdmin=${JSON.stringify(badAdminVal)} PUT must return 403`
+          );
+        }
+      } finally {
+        pdb.prepare("UPDATE User SET isAdmin = 0 WHERE id = ?").run(ctx.restrictedUser.id);
+        pdb.close();
+      }
+
+      // 3. Strict validation negative cases -> 400 (out-of-range, non-numeric, NaN/Infinity strings, null, bool, missing)
+      const invalidPayloads = [
+        {},
+        { maxDistance: null },
+        { maxDistance: true },
+        { maxDistance: false },
+        { maxDistance: "" },
+        { maxDistance: "0.03" },
+        { maxDistance: "abc" },
+        { maxDistance: "NaN" },
+        { maxDistance: "Infinity" },
+        { maxDistance: [0.03] },
+        { maxDistance: { value: 0.03 } },
+        { maxDistance: 0 },
+        { maxDistance: -0.01 },
+        { maxDistance: 0.0049 },
+        { maxDistance: 0.1001 },
+        { maxDistance: 0.5 },
+        { maxDistance: 1 },
+      ];
+      for (const badBody of invalidPayloads) {
+        const badRes = await fetch(endpoint, {
+          method: "PUT",
+          headers: ownerJson,
+          body: JSON.stringify(badBody),
+        });
+        assert.equal(badRes.status, 400, `Expected 400 for invalid payload ${JSON.stringify(badBody)}, got ${badRes.status}`);
+      }
+      assert.equal(ctx.mockImmich.systemConfigPutHistory.length, 0, "Invalid/unauthorized PUTs must never call Immich PUT /api/system-config");
+      assert.equal(ctx.mockImmich.duplicateJobCommands.length, 0, "Invalid/unauthorized PUTs must never trigger Immich duplicateDetection job");
+
+      // 4. Admin GET returns strict whitelist with zero sensitive system-config leak
+      const getRes = await fetch(endpoint, { headers: { Cookie: ctx.ownerCookie } });
+      assert.equal(getRes.status, 200);
+      const getRaw = await getRes.text();
+      const getData = JSON.parse(getRaw);
+      assertNoSensitiveLeak(getRaw, getData, "GET duplicate-threshold");
+      assert.deepEqual(
+        Object.keys(getData).sort(),
+        ["cooldownRemainingSec", "enabled", "max", "maxDistance", "min", "presets", "scanning"],
+        "GET must return exact whitelisted schema"
+      );
+      assert.equal(getData.enabled, true);
+      assert.equal(getData.maxDistance, 0.01);
+      assert.equal(getData.min, 0.005);
+      assert.equal(getData.max, 0.1);
+      assert.deepEqual(getData.presets, [0.01, 0.03, 0.05]);
+      assert.equal(getData.scanning, false);
+      assert.equal(getData.cooldownRemainingSec, 0);
+
+      // 5. Unchanged value save -> no Immich PUT and no rescan
+      const unchangedRes = await fetch(endpoint, {
+        method: "PUT",
+        headers: ownerJson,
+        body: JSON.stringify({ maxDistance: 0.01 }),
+      });
+      assert.equal(unchangedRes.status, 200);
+      const unchangedRaw = await unchangedRes.text();
+      const unchangedData = JSON.parse(unchangedRaw);
+      assertNoSensitiveLeak(unchangedRaw, unchangedData, "PUT unchanged");
+      assert.equal(unchangedData.changed, false);
+      assert.equal(unchangedData.rescanTriggered, false);
+      assert.equal(unchangedData.rescanSkippedReason, "unchanged");
+      assert.equal(ctx.mockImmich.systemConfigPutHistory.length, 0);
+      assert.equal(ctx.mockImmich.duplicateJobCommands.length, 0);
+
+      // 5B. Read-allowed / Update-denied credentials -> GET 200, PUT 403 and must NOT pollute pending rescan
+      ctx.mockImmich.setSystemConfigPutMode("deny-403");
+      assert.equal((await fetch(endpoint, { headers: { Cookie: ctx.ownerCookie } })).status, 200);
+      const putDeniedRes = await fetch(endpoint, {
+        method: "PUT",
+        headers: ownerJson,
+        body: JSON.stringify({ maxDistance: 0.02 }),
+      });
+      assert.equal(putDeniedRes.status, 403);
+      assert.equal((await putDeniedRes.json()).error, "immich_admin_required");
+      ctx.mockImmich.setSystemConfigPutMode("normal");
+      const afterDeniedUnchanged = await (
+        await fetch(endpoint, { method: "PUT", headers: ownerJson, body: JSON.stringify({ maxDistance: 0.01 }) })
+      ).json();
+      assert.equal(afterDeniedUnchanged.rescanTriggered, false);
+      assert.equal(afterDeniedUnchanged.rescanSkippedReason, "unchanged");
+
+      // 6A. Uncertain config write from a FRESH pending=false state (commit-then-500) MUST retain pending rescan on retry
+      ctx.mockImmich.setDuplicateQueueState({
+        jobCounts: { active: 1, waiting: 3, delayed: 0, completed: 12, failed: 0, paused: 0 },
+        queueStatus: { isActive: true, isPaused: false },
+      });
+      ctx.mockImmich.setSystemConfigPutMode("commit-then-500");
+      const uncertainCfgRes = await fetch(endpoint, {
+        method: "PUT",
+        headers: ownerJson,
+        body: JSON.stringify({ maxDistance: 0.015 }),
+      });
+      assert.equal(uncertainCfgRes.status, 502);
+      assert.equal(ctx.mockImmich.getSystemConfig().machineLearning.duplicateDetection.maxDistance, 0.015);
+      // Retrying the SAME value (changed=false) MUST recognize the pending rescan (already_scanning, NOT unchanged!)
+      const retryAfterUncertain = await (
+        await fetch(endpoint, { method: "PUT", headers: ownerJson, body: JSON.stringify({ maxDistance: 0.015 }) })
+      ).json();
+      assert.equal(retryAfterUncertain.changed, false);
+      assert.equal(retryAfterUncertain.rescanTriggered, false);
+      assert.equal(retryAfterUncertain.rescanSkippedReason, "already_scanning", "Uncertain commit from fresh pending=false must retain pending rescan");
+      assert.equal(ctx.mockImmich.duplicateJobCommands.length, 0);
+
+      // 6B. Queue status unknown (HTTP 500 AND malformed 200 payloads) -> fail-closed: saves config, MUST NOT force-trigger rescan
+      ctx.mockImmich.setJobsGetStatusOverride(500);
+      const unknownQueueRes = await fetch(endpoint, {
+        method: "PUT",
+        headers: ownerJson,
+        body: JSON.stringify({ maxDistance: 0.016 }),
+      });
+      assert.equal(unknownQueueRes.status, 200);
+      const unknownQueueData = JSON.parse(await unknownQueueRes.text());
+      assert.equal(unknownQueueData.maxDistance, 0.016);
+      assert.equal(unknownQueueData.changed, true);
+      assert.equal(unknownQueueData.rescanTriggered, false);
+      assert.equal(unknownQueueData.rescanSkippedReason, "queue_status_unknown");
+      ctx.mockImmich.setJobsGetStatusOverride(0);
+
+      for (const badJobsBody of [
+        { duplicateDetection: { jobCounts: {} } },
+        { duplicateDetection: { jobCounts: { active: -1, waiting: 0 }, queueStatus: { isActive: false } } },
+        { duplicateDetection: { jobCounts: { active: 0, waiting: 0 }, queueStatus: { isActive: "false" } } },
+      ]) {
+        ctx.mockImmich.setJobsGetBodyOverride(badJobsBody);
+        const badJobsPut = await (
+          await fetch(endpoint, { method: "PUT", headers: ownerJson, body: JSON.stringify({ maxDistance: 0.016 }) })
+        ).json();
+        assert.equal(badJobsPut.rescanTriggered, false, `Malformed /api/jobs ${JSON.stringify(badJobsBody)} must fail closed`);
+        assert.equal(badJobsPut.rescanSkippedReason, "queue_status_unknown");
+      }
+      ctx.mockImmich.setJobsGetBodyOverride(null);
+      assert.equal(ctx.mockImmich.duplicateJobCommands.length, 0, "Must NOT force-trigger rescan when /api/jobs status cannot be verified");
+
+      // 6C. Queue active protection: saves config surgically, refuses to spam duplicateDetection queue
+      ctx.mockImmich.setDuplicateQueueState({
+        jobCounts: { active: 1, waiting: 3, delayed: 0, completed: 12, failed: 0, paused: 0 },
+        queueStatus: { isActive: true, isPaused: false },
+      });
+      const scanningGet = await (await fetch(endpoint, { headers: { Cookie: ctx.ownerCookie } })).json();
+      assert.equal(scanningGet.scanning, true, "GET must reflect active duplicateDetection queue");
+
+      const busyPutRes = await fetch(endpoint, {
+        method: "PUT",
+        headers: ownerJson,
+        body: JSON.stringify({ maxDistance: 0.02 }),
+      });
+      assert.equal(busyPutRes.status, 200);
+      const busyPutRaw = await busyPutRes.text();
+      const busyPutData = JSON.parse(busyPutRaw);
+      assertNoSensitiveLeak(busyPutRaw, busyPutData, "PUT while scanning");
+      assert.equal(busyPutData.maxDistance, 0.02);
+      assert.equal(busyPutData.changed, true);
+      assert.equal(busyPutData.scanning, true);
+      assert.equal(busyPutData.rescanTriggered, false);
+      assert.equal(busyPutData.rescanSkippedReason, "already_scanning");
+      assert.equal(ctx.mockImmich.duplicateJobCommands.length, 0, "Must NOT enqueue duplicateDetection while queue is already active");
+      const expectedAfterBusyPut = structuredClone(initCfg);
+      expectedAfterBusyPut.machineLearning.duplicateDetection.maxDistance = 0.02;
+      assert.deepEqual(
+        ctx.mockImmich.systemConfigPutHistory[ctx.mockImmich.systemConfigPutHistory.length - 1],
+        expectedAfterBusyPut,
+        "PUT /api/system-config MUST modify ONLY machineLearning.duplicateDetection.maxDistance and preserve all other fields verbatim"
+      );
+
+      // 7. Queue idle: definitive 4xx job failure releases cooldown; valid trigger activates cooldown
+      ctx.mockImmich.setDuplicateQueueState({
+        jobCounts: { active: 0, waiting: 0, delayed: 0, completed: 20, failed: 0, paused: 0 },
+        queueStatus: { isActive: false, isPaused: false },
+      });
+      ctx.mockImmich.setJobPutStatusOverride(403);
+      const job403Data = await (
+        await fetch(endpoint, { method: "PUT", headers: ownerJson, body: JSON.stringify({ maxDistance: 0.025 }) })
+      ).json();
+      assert.equal(job403Data.rescanTriggered, false);
+      assert.equal(job403Data.rescanSkippedReason, "job_trigger_failed");
+      assert.equal(job403Data.cooldownRemainingSec, 0, "Definitive 4xx job rejection should release cooldown reservation");
+      assert.equal(ctx.mockImmich.duplicateJobCommands.length, 1);
+
+      const triggerRes = await fetch(endpoint, {
+        method: "PUT",
+        headers: ownerJson,
+        body: JSON.stringify({ maxDistance: 0.03 }),
+      });
+      assert.equal(triggerRes.status, 200);
+      const triggerRaw = await triggerRes.text();
+      const triggerData = JSON.parse(triggerRaw);
+      assertNoSensitiveLeak(triggerRaw, triggerData, "PUT trigger rescan");
+      assert.equal(triggerData.maxDistance, 0.03);
+      assert.equal(triggerData.changed, true);
+      assert.equal(triggerData.rescanTriggered, true);
+      assert.equal(triggerData.scanning, true);
+      assert.ok(triggerData.cooldownRemainingSec > 0, "Server-side cooldown must be active after triggering rescan");
+      assert.equal(ctx.mockImmich.duplicateJobCommands.length, 2);
+      assert.deepEqual(ctx.mockImmich.duplicateJobCommands[1], { command: "start", force: true });
+      const expectedAfterTrigger = structuredClone(initCfg);
+      expectedAfterTrigger.machineLearning.duplicateDetection.maxDistance = 0.03;
+      assert.deepEqual(
+        ctx.mockImmich.systemConfigPutHistory[ctx.mockImmich.systemConfigPutHistory.length - 1],
+        expectedAfterTrigger
+      );
+
+      // 8. Immediate second threshold change within cooldown -> saves config, refuses duplicate job trigger
+      const cooldownRes = await fetch(endpoint, {
+        method: "PUT",
+        headers: ownerJson,
+        body: JSON.stringify({ maxDistance: 0.05 }),
+      });
+      assert.equal(cooldownRes.status, 200);
+      const cooldownRaw = await cooldownRes.text();
+      const cooldownData = JSON.parse(cooldownRaw);
+      assertNoSensitiveLeak(cooldownRaw, cooldownData, "PUT during cooldown");
+      assert.equal(cooldownData.maxDistance, 0.05);
+      assert.equal(cooldownData.changed, true);
+      assert.equal(cooldownData.rescanTriggered, false);
+      assert.equal(cooldownData.rescanSkippedReason, "cooldown");
+      assert.ok(cooldownData.cooldownRemainingSec > 0);
+      assert.equal(ctx.mockImmich.duplicateJobCommands.length, 2, "Cooldown must prevent repeated duplicateDetection job enqueue");
+
+      // 9. Exact inclusive boundaries (0.005 and 0.10) succeed
+      const minRes = await fetch(endpoint, { method: "PUT", headers: ownerJson, body: JSON.stringify({ maxDistance: 0.005 }) });
+      assert.equal(minRes.status, 200);
+      assert.equal((await minRes.json()).maxDistance, 0.005);
+      const maxRes = await fetch(endpoint, { method: "PUT", headers: ownerJson, body: JSON.stringify({ maxDistance: 0.1 }) });
+      assert.equal(maxRes.status, 200);
+      assert.equal((await maxRes.json()).maxDistance, 0.1);
+
+      // 10. Upstream Immich key lacking systemConfig admin scope -> 403 immich_admin_required (zero leak)
+      ctx.mockImmich.setSystemConfigAdminAllowed(false);
+      const noScopeGet = await fetch(endpoint, { headers: { Cookie: ctx.ownerCookie } });
+      assert.equal(noScopeGet.status, 403);
+      assert.equal((await noScopeGet.json()).error, "immich_admin_required");
+      const noScopePut = await fetch(endpoint, { method: "PUT", headers: ownerJson, body: JSON.stringify({ maxDistance: 0.03 }) });
+      assert.equal(noScopePut.status, 403);
+      assert.equal((await noScopePut.json()).error, "immich_admin_required");
+      // 11. Uncertain rescan outcome (Immich accepts PUT /api/jobs/duplicateDetection then fails with 500) MUST retain cooldown
+      const uncertainJobCtx = await startFixtureServer();
+      try {
+        const ep2 = `${uncertainJobCtx.baseUrl}/api/family/photos/settings/duplicate-threshold`;
+        const h2 = { Cookie: uncertainJobCtx.ownerCookie, "Content-Type": "application/json" };
+        uncertainJobCtx.mockImmich.setJobPutStatusOverride(500);
+        const failRes = await (await fetch(ep2, { method: "PUT", headers: h2, body: JSON.stringify({ maxDistance: 0.03 }) })).json();
+        assert.equal(failRes.rescanTriggered, false);
+        assert.equal(failRes.rescanSkippedReason, "job_trigger_failed");
+        assert.ok(failRes.cooldownRemainingSec > 0, "Uncertain 500 job trigger MUST retain cooldown reservation");
+        assert.equal(uncertainJobCtx.mockImmich.duplicateJobCommands.length, 1);
+
+        // Immediate retry of same value MUST be blocked by reserved cooldown (never double-enqueues!)
+        const retryRes = await (await fetch(ep2, { method: "PUT", headers: h2, body: JSON.stringify({ maxDistance: 0.03 }) })).json();
+        assert.equal(retryRes.rescanTriggered, false);
+        assert.equal(retryRes.rescanSkippedReason, "cooldown");
+        assert.ok(retryRes.cooldownRemainingSec > 0);
+        assert.equal(uncertainJobCtx.mockImmich.duplicateJobCommands.length, 1, "Reserved cooldown must prevent duplicate job dispatch after uncertain 500");
+      } finally {
+        await uncertainJobCtx.stop();
+      }
+    } finally {
+      ctx.mockImmich.setSystemConfigAdminAllowed(true);
+      ctx.mockImmich.setSystemConfigPutMode("normal");
+      ctx.mockImmich.setJobsGetStatusOverride(0);
+      ctx.mockImmich.setJobsGetBodyOverride(null);
+      ctx.mockImmich.setJobPutStatusOverride(0);
+      ctx.mockImmich.setSystemConfig(initCfg);
+      ctx.mockImmich.setDuplicateQueueState({
+        jobCounts: { active: 0, waiting: 0, delayed: 0, completed: 12, failed: 0, paused: 0 },
+        queueStatus: { isActive: false, isPaused: false },
+      });
+    }
+  });
+
   console.log("ALL Gate 3 API integration tests passed!\n");
 } finally {
   await ctx.stop();

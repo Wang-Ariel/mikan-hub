@@ -1047,6 +1047,128 @@ async function runUniversalUiGuardrailsSuite() {
     }
     console.log("  [PASS] [UI Guard] Desktop 1280x800 key viewports geometric health verified");
   }
+
+  // 5. Admin-only Duplicate Detection Threshold Setting inside Cloud Photos Settings Modal (390px Mobile + Non-Admin Hidden)
+  {
+    const origSysCfg = ctx.mockImmich.getSystemConfig();
+    const restrictedCookieObj = {
+      name: "access_token",
+      value: ctx.restrictedCookie.replace("access_token=", ""),
+      domain: urlObj.hostname,
+      path: "/",
+    };
+    ctx.mockImmich.setSystemConfig(origSysCfg);
+    ctx.mockImmich.setDuplicateQueueState({
+      jobCounts: { active: 0, waiting: 0, delayed: 0, completed: 12, failed: 0, paused: 0 },
+      queueStatus: { isActive: false, isPaused: false },
+    });
+
+    try {
+      // 5A. Admin user (390x844 mobile): renders card, equal-width 3-preset grid, saves preset & custom value with cooldown feedback
+      const adminCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+      await mockAvatars(adminCtx);
+      await adminCtx.addCookies([ownerCookieObj]);
+      const adminPage = await adminCtx.newPage();
+      const adminErrors = [];
+      adminPage.on("pageerror", (e) => adminErrors.push(`pageerror: ${e.message}`));
+      try {
+        await adminPage.goto(`${ctx.baseUrl}/#tab=photos`, { waitUntil: "networkidle" });
+        await adminPage.waitForSelector('[data-action="open-photos-settings"]');
+        await adminPage.click('[data-action="open-photos-settings"]');
+        await adminPage.waitForSelector('[data-modal-id="photos-settings"] [data-admin-section="duplicate-threshold"] #dup-threshold-input');
+
+        await assertGeometricHealth(adminPage, "390px Admin Cloud Photos Settings (Duplicate Threshold)");
+
+        const presetGeom = await adminPage.evaluate(() => {
+          const btns = Array.from(document.querySelectorAll('[data-admin-section="duplicate-threshold"] [data-action="dup-threshold-preset"]'));
+          return btns.map((b) => {
+            const r = b.getBoundingClientRect();
+            return { text: b.textContent.trim(), width: r.width, top: r.top, height: r.height };
+          });
+        });
+        assert.equal(presetGeom.length, 3, "Expected exactly 3 duplicate threshold preset buttons");
+        assert.deepEqual(presetGeom.map((b) => b.text), ["严格 0.01", "均衡 0.03", "宽松 0.05"]);
+        const widths = presetGeom.map((b) => b.width);
+        const tops = presetGeom.map((b) => b.top);
+        assert.ok(Math.max(...widths) - Math.min(...widths) <= 3.5, `Preset buttons must be equal width, got ${JSON.stringify(widths)}`);
+        assert.ok(Math.max(...tops) - Math.min(...tops) <= 2, `Preset buttons must stay on one row, got tops=${JSON.stringify(tops)}`);
+
+        const hintText = await adminPage.locator('[data-admin-section="duplicate-threshold"] .dup-threshold-hint').textContent();
+        assert.ok(hintText && hintText.includes("家庭全局生效，保存后后台重算"), `Expected concise hint copy, got ${JSON.stringify(hintText)}`);
+
+        await maybeSaveGuardScreenshot(adminPage, "photos-settings-admin-390.png");
+
+        // Select preset 0.03 and save
+        await adminPage.click('[data-action="dup-threshold-preset"][data-value="0.03"]');
+        assert.equal(await adminPage.inputValue("#dup-threshold-input"), "0.03");
+        await adminPage.click('[data-action="dup-threshold-save"]');
+        await adminPage.waitForSelector('[data-admin-section="duplicate-threshold"] .dup-threshold-status');
+        const statusAfterPreset = await adminPage.locator('[data-admin-section="duplicate-threshold"] .dup-threshold-status').textContent();
+        assert.ok(statusAfterPreset && statusAfterPreset.includes("已保存"), `Expected save receipt, got ${JSON.stringify(statusAfterPreset)}`);
+        assert.equal(ctx.mockImmich.getSystemConfig().machineLearning.duplicateDetection.maxDistance, 0.03);
+
+        // Custom value 0.025 and immediate save -> persists config and shows cooldown protection notice
+        await adminPage.fill("#dup-threshold-input", "0.025");
+        await adminPage.click('[data-action="dup-threshold-save"]');
+        await adminPage.waitForFunction(() => {
+          const el = document.querySelector('[data-admin-section="duplicate-threshold"] .dup-threshold-status');
+          return el && el.textContent && el.textContent.includes("冷却保护");
+        }, null, { timeout: 6000 });
+        assert.equal(ctx.mockImmich.getSystemConfig().machineLearning.duplicateDetection.maxDistance, 0.025);
+        await assertGeometricHealth(adminPage, "390px Admin Cloud Photos Settings (After Save)");
+        await maybeSaveGuardScreenshot(adminPage, "photos-settings-admin-saved-390.png");
+
+        assert.deepEqual(adminErrors, [], `Unexpected JS errors in Admin Duplicate Threshold E2E: ${adminErrors.join("; ")}`);
+      } finally {
+        await adminCtx.close();
+      }
+
+      // 5B. Non-admin Immich-bound family user (390x844 mobile): card MUST be completely hidden & zero API requests sent
+      const memberCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+      await mockAvatars(memberCtx);
+      await memberCtx.addCookies([restrictedCookieObj]);
+      const memberPage = await memberCtx.newPage();
+      const memberErrors = [];
+      const memberDupSettingReqs = [];
+      memberPage.on("pageerror", (e) => memberErrors.push(`pageerror: ${e.message}`));
+      memberPage.on("request", (req) => {
+        if (req.url().includes("/api/family/photos/settings/duplicate-threshold")) {
+          memberDupSettingReqs.push(`${req.method()} ${req.url()}`);
+        }
+      });
+      try {
+        await memberPage.goto(`${ctx.baseUrl}/#tab=photos`, { waitUntil: "networkidle" });
+        await memberPage.waitForSelector('[data-action="open-photos-settings"]');
+        await memberPage.click('[data-action="open-photos-settings"]');
+        await memberPage.waitForSelector('[data-modal-id="photos-settings"]');
+        await memberPage.waitForTimeout(250);
+
+        await assertGeometricHealth(memberPage, "390px Non-Admin Cloud Photos Settings");
+        assert.equal(
+          await memberPage.locator('[data-admin-section="duplicate-threshold"]').count(),
+          0,
+          "Non-admin MUST NOT see duplicate threshold admin section in Cloud Photos Settings"
+        );
+        assert.equal(
+          await memberPage.locator("#dup-threshold-input").count(),
+          0,
+          "Non-admin MUST NOT see duplicate threshold input in DOM"
+        );
+        assert.deepEqual(
+          memberDupSettingReqs,
+          [],
+          `Non-admin MUST NOT request duplicate-threshold endpoint, got: ${JSON.stringify(memberDupSettingReqs)}`
+        );
+        await maybeSaveGuardScreenshot(memberPage, "photos-settings-nonadmin-390.png");
+        assert.deepEqual(memberErrors, [], `Unexpected JS errors in Non-Admin Duplicate Threshold E2E: ${memberErrors.join("; ")}`);
+      } finally {
+        await memberCtx.close();
+      }
+      console.log("  [PASS] [UI Guard] Admin-only duplicate threshold setting (390px layout, presets, custom save, cooldown receipt & non-admin hidden) verified");
+    } finally {
+      ctx.mockImmich.setSystemConfig(origSysCfg);
+    }
+  }
 }
 
 function makeHardenedNativeChannelScript(appVersion, persistKey) {
