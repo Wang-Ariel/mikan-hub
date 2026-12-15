@@ -770,6 +770,11 @@
     state.photosSettingsOpen = false;
     state.qrItem = null;
     state.photoAlbumPickerIds = null;
+    state.photoAlbumPickerNotice = "";
+    state.photoAlbumPickerContext = null;
+    state.photoAlbumPickerQuery = "";
+    state.photoAlbumPickerBusyAlbumId = "";
+    state.photoAlbumPickerSessionId = 0;
     state.photoShareLinkModal = null;
     state.photoAlbumMembersOpen = false;
     state.photoPersonMergeModal = null;
@@ -1429,6 +1434,10 @@
     photoImmichUsers: [],
     photoAlbumPickerIds: null,
     photoAlbumPickerNotice: "",
+    photoAlbumPickerContext: null,
+    photoAlbumPickerQuery: "",
+    photoAlbumPickerBusyAlbumId: "",
+    photoAlbumPickerSessionId: 0,
     photoAlbumContainingIds: [],
     photoAlbumContainingLoading: false,
     photoAlbumCreateName: "",
@@ -1673,6 +1682,7 @@
   let photoAlbumsGen = 0;
   let photoAlbumDetailGen = 0;
   let photoAlbumPickerGen = 0;
+  let photoAlbumPickerSessionSeq = 0;
   let photoAlbumsLoadingGen = 0;
   let photoAlbumsLoadingNavEpoch = -1;
   let photoExploreLoadingGen = 0;
@@ -2509,9 +2519,15 @@
       state.photoSharedLinksLoading = false;
       state.photoImmichUsers = [];
       state.photoAlbumPickerIds = null;
+      state.photoAlbumPickerNotice = "";
+      state.photoAlbumPickerContext = null;
+      state.photoAlbumPickerQuery = "";
+      state.photoAlbumPickerBusyAlbumId = "";
+      state.photoAlbumPickerSessionId = 0;
       state.photoAlbumContainingIds = [];
       state.photoAlbumContainingLoading = false;
       state.photoAlbumCreateName = "";
+      state.photoAlbumPickerCreateReq = null;
       state.photoShareLinkModal = null;
       state.photoAlbumMembersOpen = false;
       state.photoQrUrlModal = null;
@@ -5275,8 +5291,7 @@
       return true;
     }
     if (state.photoAlbumPickerIds) {
-      state.photoAlbumPickerIds = null;
-      state.photoAlbumCreateName = "";
+      resetPhotoAlbumPickerState();
       render();
       return true;
     }
@@ -9476,18 +9491,128 @@
     }
   }
 
-  function openPhotoAlbumPicker(ids) {
+  function resetPhotoAlbumPickerState() {
+    state.photoAlbumPickerIds = null;
+    state.photoAlbumPickerNotice = "";
+    state.photoAlbumPickerContext = null;
+    state.photoAlbumPickerQuery = "";
+    state.photoAlbumPickerBusyAlbumId = "";
+    state.photoAlbumPickerSessionId = 0;
+    state.photoAlbumContainingIds = [];
+    state.photoAlbumCreateName = "";
+    state.photoAlbumPickerCreateReq = null;
+  }
+
+  function isPhotoAlbumWritable(album) {
+    if (!album || typeof album !== "object") return false;
+    if (typeof album.canAddAssets === "boolean") return album.canAddAssets;
+    return Boolean(album.isOwned || album.role === "editor");
+  }
+
+  function parsePickerDateDayMs(dateStr) {
+    const raw = typeof dateStr === "string" ? dateStr.trim() : "";
+    if (!raw) return NaN;
+    const day = raw.slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return NaN;
+    const ms = Date.parse(`${day}T00:00:00.000Z`);
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+
+  function computePickerAlbumDateDistanceDays(album, ctx) {
+    if (!album || !ctx) return Infinity;
+    const tStartRaw = parsePickerDateDayMs(ctx.startDate || ctx.endDate);
+    const tEndRaw = parsePickerDateDayMs(ctx.endDate || ctx.startDate);
+    if (!Number.isFinite(tStartRaw) || !Number.isFinite(tEndRaw)) return Infinity;
+    const tStart = Math.min(tStartRaw, tEndRaw);
+    const tEnd = Math.max(tStartRaw, tEndRaw);
+    const aStartRaw = parsePickerDateDayMs(album.startDate || album.endDate);
+    const aEndRaw = parsePickerDateDayMs(album.endDate || album.startDate);
+    if (!Number.isFinite(aStartRaw) || !Number.isFinite(aEndRaw)) return Infinity;
+    const aStart = Math.min(aStartRaw, aEndRaw);
+    const aEnd = Math.max(aStartRaw, aEndRaw);
+    if (aStart <= tEnd && aEnd >= tStart) return 0;
+    const gapMs = aEnd < tStart ? tStart - aEnd : aStart - tEnd;
+    return gapMs / (24 * 3600 * 1000);
+  }
+
+  function getSortedWritablePickerAlbums() {
+    const ctx = state.photoAlbumPickerContext || null;
+    const q = String(state.photoAlbumPickerQuery || "").trim().toLowerCase();
+    const writable = (state.photoAlbums || []).filter(isPhotoAlbumWritable);
+    const matched = q
+      ? writable.filter((a) => {
+          const name = String(a.albumName || "").toLowerCase();
+          const desc = String(a.description || "").toLowerCase();
+          const owner = !a.isOwned ? String(a.ownerName || "").toLowerCase() : "";
+          return name.includes(q) || desc.includes(q) || (owner && owner.includes(q));
+        })
+      : writable;
+    return matched
+      .map((a) => {
+        const distDays = computePickerAlbumDateDistanceDays(a, ctx);
+        return {
+          album: a,
+          distDays,
+          isNearRank: Number.isFinite(distDays) && distDays <= 30,
+          isNearBadge: Number.isFinite(distDays) && distDays <= 14,
+        };
+      })
+      .sort((x, y) => {
+        if (x.isNearRank !== y.isNearRank) return x.isNearRank ? -1 : 1;
+        if (x.isNearRank && y.isNearRank && x.distDays !== y.distDays) return x.distDays - y.distDays;
+        const updCmp = String(y.album.updatedAt || "").localeCompare(String(x.album.updatedAt || ""));
+        if (updCmp !== 0) return updCmp;
+        return String(x.album.albumName || "").localeCompare(String(y.album.albumName || ""));
+      });
+  }
+
+  function openPhotoAlbumPicker(ids, opts) {
     if (!ids || !ids.length) return;
+    const ctx = opts && typeof opts === "object" ? Object.assign({}, opts) : null;
+    const nextSessionId = ++photoAlbumPickerSessionSeq;
+    state.photoAlbumPickerSessionId = nextSessionId;
     state.photoAlbumPickerIds = ids.slice();
     state.photoAlbumPickerNotice = "";
+    state.photoAlbumPickerContext = ctx;
+    state.photoAlbumPickerQuery = "";
+    state.photoAlbumPickerBusyAlbumId = "";
     state.photoAlbumCreateName = "";
     state.photoAlbumContainingIds = [];
-    if (ids.length === 1) {
+    state.photoAlbumPickerCreateReq = null;
+    const needSingleCheck = ids.length === 1 && (!ctx || ctx.mode !== "existing-only");
+    if (needSingleCheck) {
       loadPhotoAlbumsList(true, ids[0]);
     } else {
-      loadPhotoAlbumsList(false);
+      loadPhotoAlbumsList(Boolean(state.photoAlbumsLoadFailed));
     }
     render();
+  }
+
+  function openExistingAlbumPickerForCluster(clusterKey) {
+    if (!clusterKey) return;
+    const pending = getPhotoRecPendingRetry("new", clusterKey);
+    if (pending) {
+      createAlbumFromClusterRec(clusterKey);
+      return;
+    }
+    if (isActionBusy(`rec-create:${clusterKey}`) || isActionBusy(`rec-add-existing:${clusterKey}`)) return;
+    const mergedCreateNew = mergePhotoRecListWithPending(state.photoRecs.createNew || [], "new");
+    const rec = mergedCreateNew.find((x) => x.clusterKey === clusterKey);
+    const assetIds = getPhotoRecAssetIds(rec);
+    if (!rec || !assetIds.length) return;
+    openPhotoAlbumPicker(assetIds, {
+      mode: "existing-only",
+      title: "加入已有相册",
+      clusterKey,
+      clusterTitle: rec.title || "",
+      startDate: rec.startDate || "",
+      endDate: rec.endDate || "",
+      totalClusterCount: assetIds.length,
+      allClusterIds: assetIds.slice(),
+      previews: Array.isArray(rec.previews) ? rec.previews.slice() : [],
+      items: Array.isArray(rec.items) ? rec.items.slice() : [],
+      fromRecCard: true,
+    });
   }
 
   async function openPhotoAlbumDetail(albumId, opts) {
@@ -9826,6 +9951,10 @@
     state.photoImmichUsers = [];
     state.photoAlbumPickerIds = null;
     state.photoAlbumPickerNotice = "";
+    state.photoAlbumPickerContext = null;
+    state.photoAlbumPickerQuery = "";
+    state.photoAlbumPickerBusyAlbumId = "";
+    state.photoAlbumPickerSessionId = 0;
     state.photoAlbumContainingIds = [];
     state.photoAlbumContainingLoading = false;
     state.photoAlbumCreateName = "";
@@ -10880,6 +11009,7 @@
       endDate: p.endDate || (base && base.endDate) || "",
       pendingAlbumId: p.albumId,
       pendingAlbumName: p.albumName || p.title || (base && base.title) || "相册",
+      pendingMode: p.mode || "create",
       pendingFailedIds: remIds,
       pendingAddedTotal: Number(p.addedCount || 0),
       assetIds: remIds,
@@ -10955,16 +11085,72 @@
     state.photoSelectedIds = [];
   }
 
+  function pruneOrganizedAssetsFromClusterRec(clusterKey, addedIds, opts) {
+    if (!clusterKey || !Array.isArray(addedIds) || addedIds.length === 0) return 0;
+    const selectAllRemaining = Boolean(opts && opts.selectAllRemaining);
+    const addedSet = new Set(addedIds);
+    const list = Array.isArray(state.photoRecs && state.photoRecs.createNew) ? state.photoRecs.createNew : [];
+    let remainingCount = 0;
+    const nextList = [];
+    for (const item of list) {
+      if (!item || item.clusterKey !== clusterKey) {
+        nextList.push(item);
+        continue;
+      }
+      const nextAssetIds = getPhotoRecAssetIds(item).filter((id) => !addedSet.has(id));
+      const nextItems = (Array.isArray(item.items) ? item.items : []).filter((it) => it && !addedSet.has(it.id));
+      const nextPreviews = (Array.isArray(item.previews) ? item.previews : []).filter((it) => it && !addedSet.has(it.id));
+      remainingCount = nextAssetIds.length > 0 ? nextAssetIds.length : nextItems.length;
+      if (remainingCount > 0) {
+        nextList.push(
+          Object.assign({}, item, {
+            assetIds: nextAssetIds,
+            items: nextItems,
+            previews: nextPreviews.length > 0 ? nextPreviews : nextItems.slice(0, 4),
+            count: remainingCount,
+          })
+        );
+      }
+    }
+    if (state.photoRecs) state.photoRecs.createNew = nextList;
+    const activePreviewKey = buildPhotoRecPreviewKey("new", clusterKey);
+    if (state.photoSearchActive && state.photoRecPreviewKey === activePreviewKey) {
+      state.photoSearchItems = (state.photoSearchItems || []).filter((it) => it && !addedSet.has(it.id));
+      state.photoSearchTotal = state.photoSearchItems.length;
+      if (selectAllRemaining) {
+        state.photoSelectedIds = state.photoSearchItems.map((it) => it.id);
+      } else {
+        const visibleSet = new Set(state.photoSearchItems.map((it) => it.id));
+        state.photoSelectedIds = (state.photoSelectedIds || []).filter((id) => !addedSet.has(id) && visibleSet.has(id));
+      }
+      if (remainingCount === 0) remainingCount = state.photoSearchItems.length;
+    }
+    return remainingCount;
+  }
+
   async function addAssetsToAlbum(albumId, ids, opts) {
     if (!albumId || !ids || !ids.length) return false;
     const bindEpoch = photoBindingEpoch;
     const silentToast = Boolean(opts && opts.silentToast);
     const keepPreviewOpen = Boolean(opts && opts.keepPreviewOpen);
+    const dismissClusterKey = opts && typeof opts.dismissClusterKey === "string" ? opts.dismissClusterKey.trim() : "";
+    const targetAlbumName = opts && typeof opts.targetAlbumName === "string" ? opts.targetAlbumName.trim() : "";
+    const clusterCtx = opts && opts.clusterContext && typeof opts.clusterContext === "object" ? opts.clusterContext : null;
+    const isFullCluster = Boolean(opts && opts.isFullCluster);
+    const expectedPickerSessionId = opts && Number(opts.pickerSessionId) > 0 ? Number(opts.pickerSessionId) : 0;
+    const isSamePickerSession = () =>
+      expectedPickerSessionId > 0 &&
+      state.photoAlbumPickerSessionId === expectedPickerSessionId &&
+      Boolean(state.photoAlbumPickerIds);
+    const hasForeignPickerOpen = () =>
+      Boolean(state.photoAlbumPickerIds) &&
+      (expectedPickerSessionId <= 0 || state.photoAlbumPickerSessionId !== expectedPickerSessionId);
     try {
+      const payload = dismissClusterKey ? { ids, dismissClusterKey } : { ids };
       const res = await apiFetch(`/api/family/photos/albums/${encodeURIComponent(albumId)}/assets`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids }),
+        body: JSON.stringify(payload),
         timeoutMs: PHOTO_ALBUM_WRITE_TIMEOUT_MS,
       });
       const data = await res.json().catch(() => ({}));
@@ -10978,11 +11164,50 @@
           ? data.failedIds.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
           : [];
         const remainingIds = respFailedIds.length > 0 ? respFailedIds : ids.slice();
-        if (state.photoAlbumPickerIds) {
+        if (isSamePickerSession()) {
           state.photoAlbumPickerIds = remainingIds.slice();
           state.photoAlbumPickerNotice = `已加入 ${Number(data.added ?? 0)} 张，${remainingIds.length} 张失败，可重试`;
+          if (state.photoAlbumPickerContext && Array.isArray(state.photoAlbumPickerContext.allClusterIds)) {
+            const remSetForCtx = new Set(remainingIds);
+            const succeededSetForCtx = new Set(ids.filter((id) => !remSetForCtx.has(id)));
+            state.photoAlbumPickerContext.allClusterIds = state.photoAlbumPickerContext.allClusterIds.filter(
+              (id) => !succeededSetForCtx.has(id)
+            );
+            if (Array.isArray(state.photoAlbumPickerContext.items)) {
+              state.photoAlbumPickerContext.items = state.photoAlbumPickerContext.items.filter(
+                (it) => it && !succeededSetForCtx.has(it.id)
+              );
+            }
+          }
         }
-        if (state.photoSelectMode || (Array.isArray(state.photoSelectedIds) && state.photoSelectedIds.length > 0)) {
+        if (clusterCtx && clusterCtx.clusterKey) {
+          const remSet = new Set(remainingIds);
+          const filteredItems = (Array.isArray(clusterCtx.items) ? clusterCtx.items : []).filter((it) => it && remSet.has(it.id));
+          const previewsSnap = Array.isArray(clusterCtx.previews) && clusterCtx.previews.length > 0
+            ? clusterCtx.previews.slice()
+            : filteredItems.slice(0, 4);
+          const prevPending = getPhotoRecPendingRetry("new", clusterCtx.clusterKey);
+          setPhotoRecPendingRetry({
+            recKey: getPhotoRecRetryKey("new", clusterCtx.clusterKey),
+            kind: "new",
+            mode: "existing",
+            dismissOnComplete: isFullCluster,
+            albumId,
+            albumName: targetAlbumName || "相册",
+            clusterKey: clusterCtx.clusterKey,
+            title: clusterCtx.clusterTitle || targetAlbumName || "相册",
+            startDate: clusterCtx.startDate || "",
+            endDate: clusterCtx.endDate || "",
+            failedIds: remainingIds,
+            addedCount: (prevPending ? Number(prevPending.addedCount || 0) : 0) + Number(data.added || 0),
+            totalCount: Number(clusterCtx.totalClusterCount || ids.length),
+            previewIds: previewsSnap.map((p) => p && p.id).filter(Boolean),
+            previews: previewsSnap,
+            items: filteredItems,
+          });
+        }
+        const canMutateSelection = expectedPickerSessionId > 0 ? isSamePickerSession() : !hasForeignPickerOpen();
+        if (canMutateSelection && (state.photoSelectMode || (Array.isArray(state.photoSelectedIds) && state.photoSelectedIds.length > 0))) {
           state.photoSelectMode = true;
           state.photoSelectedIds = remainingIds.slice();
         }
@@ -10991,11 +11216,61 @@
         render();
         return false;
       }
-      state.photoAlbumPickerIds = null;
-      state.photoAlbumPickerNotice = "";
-      state.photoAlbumContainingIds = [];
-      state.photoAlbumCreateName = "";
-      if (!keepPreviewOpen) {
+      const canMutateSuccessPickerUi = expectedPickerSessionId > 0 ? isSamePickerSession() : !hasForeignPickerOpen();
+      if (canMutateSuccessPickerUi) {
+        resetPhotoAlbumPickerState();
+      }
+      const added = Number(data.added ?? ids.length);
+      const dupes = Number(data.duplicates ?? Math.max(0, ids.length - added));
+      const albumLabel = targetAlbumName ? `「${targetAlbumName}」` : "相册";
+      if (clusterCtx && clusterCtx.clusterKey) {
+        const ck = clusterCtx.clusterKey;
+        const recKey = buildPhotoRecPreviewKey("new", ck);
+        if (isFullCluster) {
+          clearPhotoRecPendingRetry("new", ck);
+          if (canMutateSuccessPickerUi && state.photoSearchActive && state.photoRecPreviewKey === recKey) {
+            closeActiveRecPreviewAsProcessed(recKey);
+          } else {
+            markPhotoRecProcessed(recKey);
+          }
+          if (!silentToast) {
+            if (added === 0 && dupes > 0) {
+              showToast(`所选照片已全部在${albumLabel}中`);
+            } else if (dupes > 0) {
+              showToast(`已加入${albumLabel} ${added} 项（${dupes} 项已在相册中）`);
+            } else {
+              showToast(`已加入${albumLabel} (${added} 项)`);
+            }
+          }
+        } else {
+          const remainingCount = pruneOrganizedAssetsFromClusterRec(ck, ids, { selectAllRemaining: canMutateSuccessPickerUi });
+          if (remainingCount === 0) {
+            clearPhotoRecPendingRetry("new", ck);
+            apiFetch("/api/family/photos/recommendations/dismiss", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ type: "new_cluster", clusterKey: ck }),
+            }).catch(() => {});
+            if (canMutateSuccessPickerUi && state.photoSearchActive && state.photoRecPreviewKey === recKey) {
+              closeActiveRecPreviewAsProcessed(recKey);
+            } else {
+              markPhotoRecProcessed(recKey);
+            }
+            if (!silentToast) showToast(`已加入${albumLabel} (${added} 项)`);
+          } else if (!silentToast) {
+            showToast(
+              added === 0 && dupes > 0
+                ? `所选照片已在${albumLabel}中，本组还剩 ${remainingCount} 项未整理`
+                : `已加入${albumLabel} (${added} 项)，本组还剩 ${remainingCount} 项未整理`
+            );
+          }
+        }
+        loadPhotoAlbumsList(true);
+        loadPhotoRecommendations(true);
+        if (!keepPreviewOpen) render();
+        return true;
+      }
+      if (!keepPreviewOpen && canMutateSuccessPickerUi) {
         state.photoSelectMode = false;
         state.photoSelectedIds = [];
         const activeRecKey = typeof getActivePhotoRecPreviewKey === "function" ? getActivePhotoRecPreviewKey() : state.photoRecPreviewKey;
@@ -11011,15 +11286,13 @@
           closeActiveRecPreviewAsProcessed(activeRecKey);
         }
       }
-      const added = Number(data.added ?? ids.length);
-      const dupes = Number(data.duplicates ?? Math.max(0, ids.length - added));
       if (!silentToast) {
         if (added === 0 && dupes > 0) {
-          showToast("所选照片已全部在该相册中");
+          showToast(`所选照片已全部在${albumLabel}中`);
         } else if (dupes > 0) {
-          showToast(`已新增 ${added} 项（${dupes} 项已在相册中）`);
+          showToast(`已新增 ${added} 项到${albumLabel}（${dupes} 项已在相册中）`);
         } else {
-          showToast(`已加入相册 (${added} 项)`);
+          showToast(`已加入${albumLabel} (${added} 项)`);
         }
       }
       loadPhotoAlbumsList(true);
@@ -11980,10 +12253,14 @@
       const retryIds = pending.failedIds.slice();
       setActionBusy(busyKey, true);
       try {
+        const retryPayload =
+          pending.mode === "existing" && pending.dismissOnComplete
+            ? { ids: retryIds, dismissClusterKey: clusterKey }
+            : { ids: retryIds };
         const res = await apiFetch(`/api/family/photos/albums/${encodeURIComponent(pending.albumId)}/assets`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ids: retryIds }),
+          body: JSON.stringify(retryPayload),
           timeoutMs: PHOTO_ALBUM_WRITE_TIMEOUT_MS,
         });
         const data = await res.json().catch(() => ({}));
@@ -12002,6 +12279,8 @@
           setPhotoRecPendingRetry({
             recKey: pending.recKey,
             kind: "new",
+            mode: pending.mode || "create",
+            dismissOnComplete: Boolean(pending.dismissOnComplete),
             albumId: pending.albumId,
             albumName: pending.albumName,
             clusterKey,
@@ -14225,6 +14504,12 @@
                        const badgeCount = hasPending ? c.pendingFailedIds.length : (getPhotoRecAssetIds(c).length || c.count);
                        const primaryLabel = hasPending ? `重试补加 (${c.pendingFailedIds.length})` : "一键建相册";
                        const primaryBusyLabel = hasPending ? "补加中…" : "创建中…";
+                       const cardBusy = isActionBusy(`rec-create:${c.clusterKey}`) || isActionBusy(`rec-add-existing:${c.clusterKey}`);
+                       const partialHintText = hasPending
+                         ? c.pendingMode === "existing"
+                           ? `已加入「${c.pendingAlbumName || "相册"}」${Number(c.pendingAddedTotal || 0)} 张，剩余 ${c.pendingFailedIds.length} 张失败`
+                           : `已建相册并加入 ${Number(c.pendingAddedTotal || 0)} 张，剩余 ${c.pendingFailedIds.length} 张失败`
+                         : "";
                        return `
                        <article class="photo-rec-card" data-rec-cluster="${esc(c.clusterKey)}">
                          <div class="photo-rec-card-head">
@@ -14241,7 +14526,7 @@
                              }
                              ${
                                hasPending
-                                 ? `<div class="photo-rec-partial-hint" role="status" style="font-size:12px;color:var(--danger,#d93025);margin-top:4px">${esc(`已建相册并加入 ${Number(c.pendingAddedTotal || 0)} 张，剩余 ${c.pendingFailedIds.length} 张失败`)}</div>`
+                                 ? `<div class="photo-rec-partial-hint" role="status" style="font-size:12px;color:var(--danger,#d93025);margin-top:4px">${esc(partialHintText)}</div>`
                                  : ""
                              }
                            </div>
@@ -14253,10 +14538,11 @@
                              )
                              .join("")}
                          </div>
-                         <div class="photo-rec-actions">
-                           <button type="button" class="btn btn-primary btn-sm ${isActionBusy(`rec-create:${c.clusterKey}`) ? "is-loading" : ""}" data-action="photo-rec-create-new" data-cluster="${esc(c.clusterKey)}" ${isActionBusy(`rec-create:${c.clusterKey}`) ? "disabled" : ""}>${btnBusyHtml(`rec-create:${c.clusterKey}`, "folderPlus", primaryLabel, primaryBusyLabel, 14)}</button>
-                           <button type="button" class="btn btn-secondary btn-sm" data-action="photo-rec-preview-new" data-cluster="${esc(c.clusterKey)}" ${isActionBusy(`rec-create:${c.clusterKey}`) ? "disabled" : ""}>${icon("eye", 14)}<span>查看</span></button>
-                           <button type="button" class="btn btn-ghost btn-sm" data-action="photo-rec-dismiss-new" data-cluster="${esc(c.clusterKey)}" ${isActionBusy(`rec-create:${c.clusterKey}`) ? "disabled" : ""}>暂不推荐</button>
+                         <div class="photo-rec-actions action-grid-2">
+                           <button type="button" class="btn btn-primary btn-sm ${isActionBusy(`rec-create:${c.clusterKey}`) ? "is-loading" : ""}" data-action="photo-rec-create-new" data-cluster="${esc(c.clusterKey)}" ${cardBusy ? "disabled" : ""}>${btnBusyHtml(`rec-create:${c.clusterKey}`, "folderPlus", primaryLabel, primaryBusyLabel, 14)}</button>
+                           <button type="button" class="btn btn-secondary btn-sm" data-action="photo-rec-add-existing-new" data-cluster="${esc(c.clusterKey)}" ${cardBusy || hasPending ? "disabled" : ""}>${icon("folder", 14)}<span>加入已有</span></button>
+                           <button type="button" class="btn btn-secondary btn-sm" data-action="photo-rec-preview-new" data-cluster="${esc(c.clusterKey)}" ${cardBusy ? "disabled" : ""}>${icon("eye", 14)}<span>查看</span></button>
+                           <button type="button" class="btn btn-ghost btn-sm" data-action="photo-rec-dismiss-new" data-cluster="${esc(c.clusterKey)}" ${cardBusy ? "disabled" : ""}><span>暂不推荐</span></button>
                          </div>
                        </article>`;
                      })
@@ -14320,7 +14606,7 @@
                     ? (() => {
                         const totalCnt = state.photoSearchItems.length;
                         const selCnt = state.photoSelectedIds.length;
-                        return `已选 ${selCnt} / ${totalCnt} 项 · 可在下方统一创建相册或批量处理`;
+                        return `已选 ${selCnt} / ${totalCnt} 项 · 可创建相册或加入已有相册`;
                       })()
                     : `找到 ${state.photoSearchItems.length} 项${state.photoSearchTotal > state.photoSearchItems.length ? ` / 共 ${state.photoSearchTotal} 项` : ""}`
                 }</div>
@@ -14737,8 +15023,9 @@
         }
       : null;
 
+    const isCluster3ColDock = Boolean(!state.photoRecTargetAlbum && activeClusterRec && count > 0);
     const recPrimaryRowHtml = isRecPreview
-      ? `<div class="photo-rec-dock-primary">
+      ? `<div class="photo-rec-dock-primary${isCluster3ColDock ? " is-3col" : ""}">
            ${
              state.photoRecTargetAlbum
                ? count > 0
@@ -14750,6 +15037,7 @@
                : activeClusterRec
                ? count > 0
                  ? `<button type="button" class="btn btn-primary btn-sm ${isActionBusy("rec-create-selected") ? "is-loading" : ""}" data-action="photo-rec-create-selected-cluster" ${isActionBusy("rec-create-selected") ? "disabled" : ""}>${btnBusyHtml("rec-create-selected", "folderPlus", "创建相册", "创建中…", 14)}</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-action="photo-rec-add-selected-existing-cluster" ${isActionBusy("rec-create-selected") || isActionBusy("photo-picker-add") ? "disabled" : ""}>${icon("folder", 14)}<span>加入已有</span></button>
                     <button type="button" class="btn btn-secondary btn-sm ${isActionBusy("rec-dismiss-cluster") ? "is-loading" : ""}" data-action="photo-rec-dismiss-active-cluster" ${isActionBusy("rec-dismiss-cluster") ? "disabled" : ""}>${btnBusyHtml("rec-dismiss-cluster", "x", "暂不推荐", "处理中…", 14)}</button>`
                  : `<button type="button" class="btn btn-secondary btn-sm ${isActionBusy("rec-dismiss-cluster") ? "is-loading" : ""}" style="grid-column:1 / -1" data-action="photo-rec-dismiss-active-cluster" ${isActionBusy("rec-dismiss-cluster") ? "disabled" : ""}>${btnBusyHtml("rec-dismiss-cluster", "x", "暂不推荐此合集", "处理中…", 14)}</button>`
                : ""
@@ -17949,16 +18237,92 @@
     `;
   }
 
+  function renderPhotoPickerListInnerHtml() {
+    const ctx = state.photoAlbumPickerContext || null;
+    const existingOnly = Boolean(ctx && ctx.mode === "existing-only");
+    if ((state.photoAlbumsLoading && !state.photoAlbumsLoaded) || state.photoAlbumContainingLoading) {
+      return `<div class="photo-state-box" style="padding:18px"><div class="spinner"></div></div>`;
+    }
+    if (!state.photoAlbumsLoaded && state.photoAlbumsLoadFailed) {
+      return `<div class="photo-state-box" style="padding:16px;gap:8px">
+        <div class="photo-state-msg">相册列表加载失败</div>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="photo-picker-reload-albums">${icon("refresh", 14)}<span>重新加载</span></button>
+      </div>`;
+    }
+    const allWritable = (state.photoAlbums || []).filter(isPhotoAlbumWritable);
+    if (allWritable.length === 0) {
+      return `<div style="font-size:13px;color:var(--text-secondary);text-align:center;padding:14px">${
+        existingOnly ? "暂无可加入的自有或可编辑共享相册" : "暂无相册，请在上方输入名称新建"
+      }</div>`;
+    }
+    const entries = getSortedWritablePickerAlbums();
+    if (entries.length === 0) {
+      return `<div style="font-size:13px;color:var(--text-secondary);text-align:center;padding:14px">未找到匹配的已有相册</div>`;
+    }
+    const singleId = !existingOnly && state.photoAlbumPickerIds && state.photoAlbumPickerIds.length === 1 ? state.photoAlbumPickerIds[0] : "";
+    const containingSet = new Set(state.photoAlbumContainingIds || []);
+    const pickerBusy = isActionBusy("photo-picker-add") || isActionBusy("photo-picker-create");
+    return `<div class="photo-picker-list">
+      ${entries
+        .map(({ album: a, isNearBadge }) => {
+          const alreadyIn = Boolean(singleId && containingSet.has(a.id));
+          const isRowBusy = pickerBusy && state.photoAlbumPickerBusyAlbumId === a.id;
+          const sharedTag = !a.isOwned ? `<span class="photo-picker-tag is-shared">共享</span>` : "";
+          const nearTag = isNearBadge ? `<span class="photo-picker-tag is-near">时间相近</span>` : "";
+          const metaOwner = !a.isOwned && a.ownerName ? ` · ${a.ownerName}` : "";
+          if (alreadyIn) {
+            return `
+              <div class="photo-picker-row is-in-album">
+                <span class="photo-picker-thumb">${a.thumbUrl ? `<img src="${esc(a.thumbUrl)}" alt="" />` : icon("folder", 18)}</span>
+                <span style="flex:1;min-width:0;text-align:left">
+                  <span class="photo-picker-row-title-line">
+                    <span class="photo-picker-row-name">${esc(a.albumName)}</span>
+                    <span class="badge badge-family" style="font-size:11px;padding:1px 6px;flex-shrink:0">已在此相册</span>
+                  </span>
+                  <span class="photo-picker-row-meta">${a.assetCount} 项${esc(metaOwner)}</span>
+                </span>
+                <button type="button" class="btn btn-ghost btn-sm" data-action="photo-picker-remove" data-album-id="${esc(a.id)}" ${pickerBusy ? "disabled" : ""}>移出</button>
+              </div>`;
+          }
+          return `
+            <button type="button" class="photo-picker-row ${isRowBusy ? "is-loading" : ""}" data-action="photo-picker-choose" data-album-id="${esc(a.id)}" ${pickerBusy ? "disabled" : ""}>
+              <span class="photo-picker-thumb">${a.thumbUrl ? `<img src="${esc(a.thumbUrl)}" alt="" />` : icon("folder", 18)}</span>
+              <span style="flex:1;min-width:0;text-align:left">
+                <span class="photo-picker-row-title-line">
+                  <span class="photo-picker-row-name">${esc(a.albumName)}</span>
+                  ${nearTag}${sharedTag}
+                </span>
+                <span class="photo-picker-row-meta">${a.assetCount} 项${esc(metaOwner)}</span>
+              </span>
+              ${isRowBusy ? `<span class="btn-spinner" aria-hidden="true"></span>` : icon("plus", 16)}
+            </button>`;
+        })
+        .join("")}
+    </div>`;
+  }
+
+  function updatePhotoPickerListOnly() {
+    const wrap = document.getElementById("photo-picker-list-wrap");
+    if (wrap) {
+      wrap.innerHTML = renderPhotoPickerListInnerHtml();
+    }
+    const clrBtn = document.getElementById("photo-picker-clear-btn");
+    if (clrBtn) {
+      clrBtn.hidden = !state.photoAlbumPickerQuery;
+    }
+  }
+
   function renderPhotoAlbumPickerModal() {
     if (!state.photoAlbumPickerIds || !state.photoAlbumPickerIds.length) return "";
-    const editableAlbums = (state.photoAlbums || []).filter((a) => a.isOwned || a.role === "editor");
-    const singleId = state.photoAlbumPickerIds.length === 1 ? state.photoAlbumPickerIds[0] : "";
-    const containingSet = new Set(state.photoAlbumContainingIds || []);
+    const ctx = state.photoAlbumPickerContext || null;
+    const existingOnly = Boolean(ctx && ctx.mode === "existing-only");
+    const headingLabel = (ctx && ctx.title) || (existingOnly ? "加入已有相册" : "加入相册");
+    const pickerBusy = isActionBusy("photo-picker-add") || isActionBusy("photo-picker-create");
     return `
       <div class="modal-backdrop" data-action="close-photo-album-picker-backdrop">
-        <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="加入相册">
+        <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="${esc(headingLabel)}">
           <div class="modal-header">
-            <h2 class="modal-title" style="display:inline-flex;align-items:center;gap:7px">${icon("folderPlus", 17)}<span>加入相册 (${state.photoAlbumPickerIds.length} 项)</span></h2>
+            <h2 class="modal-title" style="display:inline-flex;align-items:center;gap:7px">${icon(existingOnly ? "folder" : "folderPlus", 17)}<span>${esc(headingLabel)} (${state.photoAlbumPickerIds.length} 项)</span></h2>
             <button type="button" class="btn btn-ghost btn-icon" data-action="close-photo-album-picker" aria-label="关闭">${icon("x", 18)}</button>
           </div>
           <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
@@ -17967,46 +18331,22 @@
                 ? `<div class="photo-picker-partial-notice" role="status" style="font-size:12px;color:var(--danger,#d93025)">${esc(state.photoAlbumPickerNotice)}</div>`
                 : ""
             }
-            <div style="display:flex;gap:8px">
-              <input type="text" class="form-input" id="photo-picker-new-name" placeholder="输入名称快速新建相册…" value="${esc(state.photoAlbumCreateName)}" />
-              <button type="button" class="btn btn-primary btn-sm" data-action="photo-picker-create-and-add" style="flex-shrink:0">新建并加入</button>
-            </div>
             ${
-              (state.photoAlbumsLoading && !state.photoAlbumsLoaded) || state.photoAlbumContainingLoading
-                ? `<div class="photo-state-box" style="padding:18px"><div class="spinner"></div></div>`
-                : editableAlbums.length === 0
-                ? `<div style="font-size:13px;color:var(--text-secondary);text-align:center;padding:12px">暂无相册，请在上方输入名称新建</div>`
-                : `<div class="photo-picker-list">
-                    ${editableAlbums
-                      .map((a) => {
-                        const alreadyIn = Boolean(singleId && containingSet.has(a.id));
-                        if (alreadyIn) {
-                          return `
-                            <div class="photo-picker-row is-in-album">
-                              <span class="photo-picker-thumb">${a.thumbUrl ? `<img src="${esc(a.thumbUrl)}" alt="" />` : icon("folder", 18)}</span>
-                              <span style="flex:1;min-width:0;text-align:left">
-                                <span style="display:flex;align-items:center;gap:6px">
-                                  <span style="font-weight:700;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.albumName)}</span>
-                                  <span class="badge badge-family" style="font-size:11px;padding:1px 6px">已在此相册</span>
-                                </span>
-                                <span style="font-size:12px;color:var(--text-secondary)">${a.assetCount} 项</span>
-                              </span>
-                              <button type="button" class="btn btn-ghost btn-sm" data-action="photo-picker-remove" data-album-id="${esc(a.id)}">移出</button>
-                            </div>`;
-                        }
-                        return `
-                          <button type="button" class="photo-picker-row" data-action="photo-picker-choose" data-album-id="${esc(a.id)}">
-                            <span class="photo-picker-thumb">${a.thumbUrl ? `<img src="${esc(a.thumbUrl)}" alt="" />` : icon("folder", 18)}</span>
-                            <span style="flex:1;min-width:0;text-align:left">
-                              <span style="display:block;font-weight:700;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.albumName)}</span>
-                              <span style="font-size:12px;color:var(--text-secondary)">${a.assetCount} 项</span>
-                            </span>
-                            ${icon("plus", 16)}
-                          </button>`;
-                      })
-                      .join("")}
-                  </div>`
+              existingOnly
+                ? ""
+                : `<div style="display:flex;gap:8px">
+                     <input type="text" class="form-input" id="photo-picker-new-name" placeholder="输入名称快速新建相册…" value="${esc(state.photoAlbumCreateName)}" ${pickerBusy ? "disabled" : ""} />
+                     <button type="button" class="btn btn-primary btn-sm" data-action="photo-picker-create-and-add" style="flex-shrink:0" ${pickerBusy ? "disabled" : ""}>新建并加入</button>
+                   </div>`
             }
+            <div class="photo-picker-search-wrap">
+              ${icon("search", 14)}
+              <input type="search" class="photo-picker-search-input" id="photo-picker-search" placeholder="搜索已有相册…" value="${esc(state.photoAlbumPickerQuery || "")}" aria-label="搜索已有相册" />
+              <button type="button" class="btn btn-ghost btn-icon" id="photo-picker-clear-btn" data-action="photo-picker-clear-search" aria-label="清空搜索" ${state.photoAlbumPickerQuery ? "" : "hidden"}>${icon("x", 14)}</button>
+            </div>
+            <div class="photo-picker-list-wrap" id="photo-picker-list-wrap">
+              ${renderPhotoPickerListInnerHtml()}
+            </div>
           </div>
         </div>
       </div>
@@ -18966,6 +19306,28 @@
       });
     }
 
+    const pickerSearchEl = document.getElementById("photo-picker-search");
+    if (pickerSearchEl) {
+      let pickerComposing = false;
+      pickerSearchEl.addEventListener("compositionstart", () => { pickerComposing = true; });
+      pickerSearchEl.addEventListener("compositionend", (e) => {
+        pickerComposing = false;
+        state.photoAlbumPickerQuery = e.target.value;
+        updatePhotoPickerListOnly();
+      });
+      pickerSearchEl.addEventListener("input", (e) => {
+        if (pickerComposing || e.isComposing) return;
+        state.photoAlbumPickerQuery = e.target.value;
+        updatePhotoPickerListOnly();
+      });
+    }
+    const pickerNewNameEl = document.getElementById("photo-picker-new-name");
+    if (pickerNewNameEl) {
+      pickerNewNameEl.addEventListener("input", (e) => {
+        state.photoAlbumCreateName = e.target.value;
+      });
+    }
+
     const unlockForm = document.getElementById("unlock-form");
     if (unlockForm && state.detailItem) {
       unlockForm.addEventListener("submit", (e) => {
@@ -19405,6 +19767,9 @@
     } else if (action === "photo-rec-create-new") {
       const ck = el.getAttribute("data-cluster");
       if (ck) createAlbumFromClusterRec(ck);
+    } else if (action === "photo-rec-add-existing-new") {
+      const ck = el.getAttribute("data-cluster");
+      if (ck) openExistingAlbumPickerForCluster(ck);
     } else if (action === "photo-rec-dismiss-new") {
       const ck = el.getAttribute("data-cluster");
       if (ck) dismissClusterRec(ck);
@@ -19482,6 +19847,30 @@
         } finally {
           setActionBusy("rec-create-selected", false);
         }
+      });
+    } else if (action === "photo-rec-add-selected-existing-cluster") {
+      const activeKey = typeof state.photoRecPreviewKey === "string" && state.photoRecPreviewKey.startsWith("new:") ? state.photoRecPreviewKey : "";
+      const ck = activeKey ? activeKey.slice(4) : "";
+      const ids = state.photoSelectedIds.slice();
+      if (!ck || !ids.length || isActionBusy("photo-picker-add")) return;
+      const mergedNew = mergePhotoRecListWithPending(state.photoRecs.createNew || [], "new");
+      const rec = mergedNew.find((x) => x.clusterKey === ck);
+      const keyParts = ck.split("..");
+      const recIds = rec ? getPhotoRecAssetIds(rec) : [];
+      const previewIds = (state.photoSearchItems || []).map((x) => x && x.id).filter(Boolean);
+      const allClusterIds = recIds.length > 0 ? recIds : previewIds;
+      openPhotoAlbumPicker(ids, {
+        mode: "existing-only",
+        title: "加入已有相册",
+        clusterKey: ck,
+        clusterTitle: (rec && rec.title) || state.photoSearchTitle || "",
+        startDate: (rec && rec.startDate) || keyParts[0] || "",
+        endDate: (rec && rec.endDate) || keyParts[1] || keyParts[0] || "",
+        totalClusterCount: allClusterIds.length,
+        allClusterIds: allClusterIds.slice(),
+        previews: rec && Array.isArray(rec.previews) ? rec.previews.slice() : (state.photoSearchItems || []).slice(0, 4),
+        items: rec && Array.isArray(rec.items) ? rec.items.slice() : (state.photoSearchItems || []).slice(),
+        fromRecCard: false,
       });
     } else if (action === "photo-rec-dismiss-active-cluster") {
       const activeKey = typeof state.photoRecPreviewKey === "string" && state.photoRecPreviewKey.startsWith("new:") ? state.photoRecPreviewKey : "";
@@ -19567,7 +19956,13 @@
       runPhotoExploreSearch({ takenAfter: from, takenBefore: to });
     } else if (action === "photo-explore-all-to-album") {
       const ids = (state.photoSearchItems || []).map((x) => x.id);
-      if (ids.length) openPhotoAlbumPicker(ids);
+      const meta = state.photoExploreFilterMeta || {};
+      if (ids.length) {
+        openPhotoAlbumPicker(ids, {
+          startDate: meta.takenAfter || "",
+          endDate: meta.takenBefore || "",
+        });
+      }
     } else if (action === "photo-toggle-month") {
       const label = el.getAttribute("data-month") || "";
       const monthIds = state.photoItems.filter((it) => formatPhotoMonthLabel(it) === label).map((it) => it.id);
@@ -19883,7 +20278,34 @@
     } else if (action === "photo-trash-empty") {
       emptyPhotoTrash();
     } else if (action === "photo-batch-album") {
-      if (state.photoSelectedIds.length) openPhotoAlbumPicker(state.photoSelectedIds);
+      if (state.photoSelectedIds.length) {
+        const activeKey = typeof state.photoRecPreviewKey === "string" && state.photoRecPreviewKey.startsWith("new:") ? state.photoRecPreviewKey : "";
+        if (activeKey && state.photoSearchActive && !state.photoRecTargetAlbum) {
+          const ck = activeKey.slice(4);
+          const mergedNew = mergePhotoRecListWithPending(state.photoRecs.createNew || [], "new");
+          const rec = mergedNew.find((x) => x.clusterKey === ck);
+          const keyParts = ck.split("..");
+          const recIds = rec ? getPhotoRecAssetIds(rec) : [];
+          const previewIds = (state.photoSearchItems || []).map((x) => x && x.id).filter(Boolean);
+          const allClusterIds = recIds.length > 0 ? recIds : previewIds;
+          openPhotoAlbumPicker(state.photoSelectedIds, {
+            clusterKey: ck,
+            clusterTitle: (rec && rec.title) || state.photoSearchTitle || "",
+            startDate: (rec && rec.startDate) || keyParts[0] || "",
+            endDate: (rec && rec.endDate) || keyParts[1] || keyParts[0] || "",
+            totalClusterCount: allClusterIds.length,
+            allClusterIds: allClusterIds.slice(),
+            previews: rec && Array.isArray(rec.previews) ? rec.previews.slice() : (state.photoSearchItems || []).slice(0, 4),
+            items: rec && Array.isArray(rec.items) ? rec.items.slice() : (state.photoSearchItems || []).slice(),
+          });
+        } else {
+          const meta = state.photoExploreFilterMeta || {};
+          openPhotoAlbumPicker(
+            state.photoSelectedIds,
+            meta.takenAfter || meta.takenBefore ? { startDate: meta.takenAfter || "", endDate: meta.takenBefore || "" } : null
+          );
+        }
+      }
     } else if (action === "photo-batch-remove-album") {
       const ids = state.photoSelectedIds.slice();
       if (!ids.length || isActionBusy("batch:remove-album")) return;
@@ -20041,15 +20463,52 @@
       };
       render();
     } else if (action === "close-photo-album-picker" || (action === "close-photo-album-picker-backdrop" && e.target === el)) {
-      state.photoAlbumPickerIds = null;
-      state.photoAlbumPickerNotice = "";
-      state.photoAlbumContainingIds = [];
-      state.photoAlbumCreateName = "";
-      state.photoAlbumPickerCreateReq = null;
+      resetPhotoAlbumPickerState();
       render();
+    } else if (action === "photo-picker-clear-search") {
+      state.photoAlbumPickerQuery = "";
+      const searchEl = document.getElementById("photo-picker-search");
+      if (searchEl) {
+        searchEl.value = "";
+        searchEl.focus();
+      }
+      updatePhotoPickerListOnly();
+    } else if (action === "photo-picker-reload-albums") {
+      loadPhotoAlbumsList(true);
     } else if (action === "photo-picker-choose") {
       const albumId = el.getAttribute("data-album-id");
-      addAssetsToAlbum(albumId, state.photoAlbumPickerIds);
+      const ids = (state.photoAlbumPickerIds || []).slice();
+      if (!albumId || !ids.length || isActionBusy("photo-picker-add") || isActionBusy("photo-picker-create")) return;
+      const chosenAlbum = (state.photoAlbums || []).find((a) => a && a.id === albumId);
+      const targetAlbumName = (chosenAlbum && chosenAlbum.albumName) || "";
+      const ctx = state.photoAlbumPickerContext ? Object.assign({}, state.photoAlbumPickerContext) : null;
+      let isFullCluster = false;
+      let dismissClusterKey = "";
+      if (ctx && ctx.clusterKey) {
+        const allIds = Array.isArray(ctx.allClusterIds) && ctx.allClusterIds.length > 0 ? ctx.allClusterIds : ids;
+        const chosenSet = new Set(ids);
+        const remaining = allIds.filter((x) => !chosenSet.has(x));
+        isFullCluster = remaining.length === 0;
+        if (isFullCluster) dismissClusterKey = ctx.clusterKey;
+      }
+      const cardBusyKey = ctx && ctx.clusterKey ? `rec-add-existing:${ctx.clusterKey}` : "";
+      const pickerSessionId = Number(state.photoAlbumPickerSessionId || 0);
+      state.photoAlbumPickerBusyAlbumId = albumId;
+      setActionBusy("photo-picker-add", true);
+      if (cardBusyKey) setActionBusy(cardBusyKey, true);
+      addAssetsToAlbum(albumId, ids, {
+        dismissClusterKey,
+        targetAlbumName,
+        clusterContext: ctx,
+        isFullCluster,
+        pickerSessionId,
+      }).finally(() => {
+        if (state.photoAlbumPickerSessionId === pickerSessionId) {
+          state.photoAlbumPickerBusyAlbumId = "";
+        }
+        setActionBusy("photo-picker-add", false);
+        if (cardBusyKey) setActionBusy(cardBusyKey, false);
+      });
     } else if (action === "photo-picker-remove") {
       const albumId = el.getAttribute("data-album-id");
       const assetId = state.photoAlbumPickerIds && state.photoAlbumPickerIds.length === 1 ? state.photoAlbumPickerIds[0] : "";
@@ -20059,8 +20518,13 @@
       const name = ((inp && inp.value) || state.photoAlbumCreateName || "").trim();
       if (!name) { showToast("请输入相册名称"); return; }
       const pickerBusyKey = "photo-picker-create";
-      if (isActionBusy(pickerBusyKey)) return;
+      if (isActionBusy(pickerBusyKey) || isActionBusy("photo-picker-add")) return;
       const bindEpoch = photoBindingEpoch;
+      const createPickerSessionId = Number(state.photoAlbumPickerSessionId || 0);
+      const isSameCreatePicker = () =>
+        createPickerSessionId > 0 &&
+        state.photoAlbumPickerSessionId === createPickerSessionId &&
+        Boolean(state.photoAlbumPickerIds);
       const ids = (state.photoAlbumPickerIds || []).slice();
       const reqSig = `${name}\0${ids.length}:${ids[0] || ""}:${ids[ids.length - 1] || ""}`;
       const existingReq = state.photoAlbumPickerCreateReq;
@@ -20079,42 +20543,44 @@
         const d = await r.json().catch(() => ({}));
         if (photoBindingEpoch !== bindEpoch) return;
         if (!r.ok) {
-          if (r.status >= 400 && r.status < 500) state.photoAlbumPickerCreateReq = null;
+          if (r.status >= 400 && r.status < 500 && isSameCreatePicker()) state.photoAlbumPickerCreateReq = null;
           showToast(d.message || "创建失败");
           return;
         }
-        state.photoAlbumPickerCreateReq = null;
+        if (isSameCreatePicker()) state.photoAlbumPickerCreateReq = null;
         if (r.status === 207 || d.partial || Number(d.failedCount || 0) > 0) {
           const respFailedIds = Array.isArray(d.failedIds)
             ? d.failedIds.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
             : [];
           const remainingIds = respFailedIds.length > 0 ? respFailedIds : ids.slice();
-          state.photoAlbumPickerIds = remainingIds.slice();
-          state.photoAlbumPickerNotice = `已新建并加入 ${Number(d.added ?? 0)} 张，${remainingIds.length} 张失败，可点该相册补加`;
-          state.photoAlbumCreateName = "";
-          state.photoSelectMode = true;
-          state.photoSelectedIds = remainingIds.slice();
+          if (isSameCreatePicker()) {
+            state.photoAlbumPickerIds = remainingIds.slice();
+            state.photoAlbumPickerNotice = `已新建并加入 ${Number(d.added ?? 0)} 张，${remainingIds.length} 张失败，可点该相册补加`;
+            state.photoAlbumCreateName = "";
+            state.photoSelectMode = true;
+            state.photoSelectedIds = remainingIds.slice();
+          }
           showToast(d.message || `已新建「${name}」并加入 ${Number(d.added ?? 0)} 张，${remainingIds.length} 张失败`);
           loadPhotoAlbumsList(true);
           render();
           return;
         }
-        state.photoAlbumPickerIds = null;
-        state.photoAlbumPickerNotice = "";
-        state.photoAlbumCreateName = "";
-        state.photoSelectMode = false;
-        state.photoSelectedIds = [];
-        const activeRecKey = typeof getActivePhotoRecPreviewKey === "function" ? getActivePhotoRecPreviewKey() : state.photoRecPreviewKey;
-        if (activeRecKey) {
-          if (activeRecKey.startsWith("new:")) {
-            const ck = activeRecKey.slice(4);
-            apiFetch("/api/family/photos/recommendations/dismiss", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ type: "new_cluster", clusterKey: ck }),
-            }).catch(() => {});
+        if (isSameCreatePicker()) {
+          resetPhotoAlbumPickerState();
+          state.photoSelectMode = false;
+          state.photoSelectedIds = [];
+          const activeRecKey = typeof getActivePhotoRecPreviewKey === "function" ? getActivePhotoRecPreviewKey() : state.photoRecPreviewKey;
+          if (activeRecKey) {
+            if (activeRecKey.startsWith("new:")) {
+              const ck = activeRecKey.slice(4);
+              apiFetch("/api/family/photos/recommendations/dismiss", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ type: "new_cluster", clusterKey: ck }),
+              }).catch(() => {});
+            }
+            closeActiveRecPreviewAsProcessed(activeRecKey);
           }
-          closeActiveRecPreviewAsProcessed(activeRecKey);
         }
         showToast(`已新建相册「${name}」并加入 ${d.added ?? ids.length} 项`);
         loadPhotoAlbumsList(true);

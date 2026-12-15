@@ -564,10 +564,17 @@ async function runUniversalUiGuardrailsSuite() {
       await assertGeometricHealth(page, "390px Core Smart Organize Recommendations");
       await maybeSaveGuardScreenshot(page, "smart-recs-390.png");
 
+      await page.click('[data-action="photo-rec-add-existing-new"]');
+      await page.waitForSelector("#photo-picker-search");
+      await assertGeometricHealth(page, "390px Core Smart Organize Existing Album Picker Modal");
+      await maybeSaveGuardScreenshot(page, "rec-existing-picker-390.png");
+      await page.click('[data-action="close-photo-album-picker"]');
+      await page.waitForSelector("#photo-picker-search", { state: "detached", timeout: 5000 });
+
       await page.click('[data-action="photo-rec-preview-new"]');
       await page.waitForSelector(".photo-select-bar.is-rec-dock");
       await assertGeometricHealth(page, "390px Core Smart Organize Cluster Dock");
-      await assertDockGeometry(page, "390px Core Smart Organize Cluster Dock", { expectedPrimaryCols: 2, expectedBatchCols: 3 });
+      await assertDockGeometry(page, "390px Core Smart Organize Cluster Dock", { expectedPrimaryCols: 3, expectedBatchCols: 3 });
       await maybeSaveGuardScreenshot(page, "rec-dock-390.png");
 
       // Negative browser self-check: verify assertDockGeometry rejects off-screen AND wrapped 1-column docks
@@ -595,7 +602,7 @@ async function runUniversalUiGuardrailsSuite() {
         const row = document.querySelector(".photo-select-bar.is-rec-dock .photo-rec-dock-primary");
         if (row) row.style.gridTemplateColumns = "";
       });
-      await assertDockGeometry(page, "390px Restored Cluster Dock", { expectedPrimaryCols: 2, expectedBatchCols: 3 });
+      await assertDockGeometry(page, "390px Restored Cluster Dock", { expectedPrimaryCols: 3, expectedBatchCols: 3 });
 
       await page.click('.photo-select-bar [data-action="photo-explore-back"]');
       await page.waitForSelector('[data-action="photo-rec-preview-existing"]');
@@ -799,7 +806,7 @@ async function runUniversalUiGuardrailsSuite() {
       await page.click('[data-action="photo-rec-preview-new"]');
       await page.waitForSelector(".photo-select-bar.is-rec-dock");
       await assertGeometricHealth(page, "390px Long-Name Cluster Preview Dock");
-      await assertDockGeometry(page, "390px Long-Name Cluster Preview Dock", { expectedPrimaryCols: 2, expectedBatchCols: 3 });
+      await assertDockGeometry(page, "390px Long-Name Cluster Preview Dock", { expectedPrimaryCols: 3, expectedBatchCols: 3 });
       await maybeSaveGuardScreenshot(page, "long-name-dock-390.png");
       await page.click('.photo-select-bar [data-action="photo-explore-back"]');
 
@@ -10842,6 +10849,457 @@ try {
 
   // === Scenario 12: Universal 390px + Desktop Geometric Health, Extreme Long-Name & Cold Back State Matrix ===
   await runUniversalUiGuardrailsSuite();
+
+  // === Scenario 13: Smart Organize Suggestion & Date Organize -> Add to Existing Album E2E ===
+  {
+    const s13UrlObj = new URL(ctx.baseUrl);
+    const s13OwnerCookie = {
+      name: "access_token",
+      value: ctx.ownerCookie.replace("access_token=", ""),
+      domain: s13UrlObj.hostname,
+      path: "/",
+    };
+    const S13_THUMB_URI =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const bctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+    await mockAvatars(bctx);
+    await bctx.addCookies([s13OwnerCookie]);
+    const page = await bctx.newPage();
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+
+    const OWN_NEAR_ID = "66666666-6666-4666-8666-666666666601";
+    const OWN_RECENT_FAR_ID = "66666666-6666-4666-8666-666666666602";
+    const SHARED_EDITOR_ID = "66666666-6666-4666-8666-666666666603";
+    const SHARED_VIEWER_ID = "66666666-6666-4666-8666-666666666604";
+    const OTHER_PRIVATE_ID = "66666666-6666-4666-8666-666666666605";
+
+    const cluster1Key = "2023-08-06..2023-08-07";
+    const cluster2Key = "2023-09-10..2023-09-11";
+    const cluster3Key = "2023-10-01..2023-10-02";
+    const cluster4Key = "2023-11-05..2023-11-06";
+    const cluster5Key = "2023-12-01..2023-12-02";
+    const c1Ids = ["77777777-7777-4777-8777-777777777701", "77777777-7777-4777-8777-777777777702"];
+    const c2Ids = ["77777777-7777-4777-8777-777777777711", "77777777-7777-4777-8777-777777777712", "77777777-7777-4777-8777-777777777713"];
+    const c3Ids = ["77777777-7777-4777-8777-777777777731", "77777777-7777-4777-8777-777777777732"];
+    const c4Ids = ["77777777-7777-4777-8777-777777777741", "77777777-7777-4777-8777-777777777742", "77777777-7777-4777-8777-777777777743"];
+    const c5Ids = ["77777777-7777-4777-8777-777777777751", "77777777-7777-4777-8777-777777777752", "77777777-7777-4777-8777-777777777753"];
+    const dateIds = ["77777777-7777-4777-8777-777777777721", "77777777-7777-4777-8777-777777777722"];
+
+    const dismissedClusters = new Set();
+    const organizedIds = new Set();
+    const addRequests = [];
+    let nextAddMode = "ok"; // "ok" | "fail403" | "slow_ok" | "held_207" | "held_200"
+    let releaseSlowAdd = null;
+    let held207Arrived = null;
+    let releaseHeld207 = null;
+    let held200Arrived = null;
+    let releaseHeld200 = null;
+
+    const mkThumbItems = (ids, day) =>
+      ids.map((id, i) => ({
+        id,
+        type: "IMAGE",
+        fileCreatedAt: `${day}T10:0${i}:00.000Z`,
+        thumbUrl: S13_THUMB_URI,
+        viewUrl: S13_THUMB_URI,
+        downloadUrl: S13_THUMB_URI,
+        filename: `demo-${i + 1}.jpg`,
+        isOwner: true,
+      }));
+
+    try {
+      await page.route("**/api/family/photos/albums**", async (route) => {
+        const url = route.request().url();
+        const method = route.request().method();
+        const addMatch = url.match(/\/api\/family\/photos\/albums\/([^/?]+)\/assets/);
+        if (addMatch && method === "POST") {
+          const targetId = decodeURIComponent(addMatch[1]);
+          const body = JSON.parse(route.request().postData() || "{}");
+          addRequests.push({ albumId: targetId, body });
+          if (nextAddMode === "fail403") {
+            nextAddMode = "ok";
+            await route.fulfill({
+              status: 403,
+              contentType: "application/json",
+              body: JSON.stringify({ statusCode: 403, error: "album_add_forbidden", message: "无权向该相册添加照片" }),
+            });
+            return;
+          }
+          if (nextAddMode === "held_207") {
+            nextAddMode = "ok";
+            if (held207Arrived) held207Arrived();
+            await new Promise((resolve) => {
+              releaseHeld207 = resolve;
+            });
+            const reqIds = body.ids || [];
+            await route.fulfill({
+              status: 207,
+              contentType: "application/json",
+              body: JSON.stringify({
+                ok: false,
+                partial: true,
+                added: 1,
+                duplicates: 0,
+                failedCount: Math.max(1, reqIds.length - 1),
+                failedIds: reqIds.slice(1),
+                total: reqIds.length,
+                message: "部分加入失败",
+              }),
+            });
+            return;
+          }
+          if (nextAddMode === "held_200") {
+            nextAddMode = "ok";
+            if (held200Arrived) held200Arrived();
+            await new Promise((resolve) => {
+              releaseHeld200 = resolve;
+            });
+          }
+          if (nextAddMode === "slow_ok") {
+            nextAddMode = "ok";
+            await new Promise((resolve) => {
+              releaseSlowAdd = resolve;
+              setTimeout(resolve, 450);
+            });
+          }
+          for (const id of body.ids || []) organizedIds.add(id);
+          if (body.dismissClusterKey) dismissedClusters.add(body.dismissClusterKey);
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              ok: true,
+              partial: false,
+              added: (body.ids || []).length,
+              duplicates: 0,
+              failedCount: 0,
+              total: (body.ids || []).length,
+            }),
+          });
+          return;
+        }
+        if (method === "GET" && /\/api\/family\/photos\/albums(\?|$)/.test(url)) {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              ready: true,
+              albums: [
+                {
+                  id: OWN_RECENT_FAR_ID,
+                  albumName: "日常随手拍",
+                  assetCount: 40,
+                  shared: false,
+                  isOwned: true,
+                  role: "owner",
+                  canAddAssets: true,
+                  startDate: "2026-01-01T00:00:00.000Z",
+                  endDate: "2026-01-05T00:00:00.000Z",
+                  updatedAt: "2026-10-01T12:00:00.000Z",
+                  thumbUrl: null,
+                },
+                {
+                  id: OWN_NEAR_ID,
+                  albumName: "夏日海岸游记",
+                  assetCount: 18,
+                  shared: false,
+                  isOwned: true,
+                  role: "owner",
+                  canAddAssets: true,
+                  startDate: "2023-08-05T00:00:00.000Z",
+                  endDate: "2023-08-08T00:00:00.000Z",
+                  updatedAt: "2023-08-09T09:00:00.000Z",
+                  thumbUrl: null,
+                },
+                {
+                  id: SHARED_EDITOR_ID,
+                  albumName: "家庭共创旅拍",
+                  assetCount: 12,
+                  shared: true,
+                  isOwned: false,
+                  role: "editor",
+                  canAddAssets: true,
+                  ownerName: "家庭成员A",
+                  startDate: "2023-09-09T00:00:00.000Z",
+                  endDate: "2023-09-12T00:00:00.000Z",
+                  updatedAt: "2025-05-01T08:00:00.000Z",
+                  thumbUrl: null,
+                },
+                {
+                  id: SHARED_VIEWER_ID,
+                  albumName: "只读共享相册-不应出现",
+                  assetCount: 9,
+                  shared: true,
+                  isOwned: false,
+                  role: "viewer",
+                  canAddAssets: false,
+                  ownerName: "家庭成员B",
+                  updatedAt: "2026-10-02T12:00:00.000Z",
+                  thumbUrl: null,
+                },
+                {
+                  id: OTHER_PRIVATE_ID,
+                  albumName: "他人私有相册-不应出现",
+                  assetCount: 7,
+                  shared: false,
+                  isOwned: false,
+                  role: "viewer",
+                  canAddAssets: false,
+                  ownerName: "家庭成员C",
+                  updatedAt: "2026-10-03T12:00:00.000Z",
+                  thumbUrl: null,
+                },
+              ],
+            }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.route("**/api/family/photos/recommendations*", async (route) => {
+        if (route.request().method() === "POST") {
+          const body = JSON.parse(route.request().postData() || "{}");
+          if (body.type === "new_cluster" && body.clusterKey) dismissedClusters.add(body.clusterKey);
+          await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, dismissed: 1 }) });
+          return;
+        }
+        const buildCluster = (clusterKey, title, startDate, endDate, ids) => {
+          if (dismissedClusters.has(clusterKey)) return null;
+          const rem = ids.filter((id) => !organizedIds.has(id));
+          if (!rem.length) return null;
+          const items = mkThumbItems(rem, startDate);
+          return { clusterKey, title, startDate, endDate, count: rem.length, assetIds: rem, previews: items.slice(0, 4), items };
+        };
+        const createNew = [
+          buildCluster(cluster1Key, "2023-08-06 ~ 08-07 旅拍", "2023-08-06", "2023-08-07", c1Ids),
+          buildCluster(cluster2Key, "2023-09-10 ~ 09-11 旅拍", "2023-09-10", "2023-09-11", c2Ids),
+          buildCluster(cluster3Key, "2023-10-01 ~ 10-02 旅拍", "2023-10-01", "2023-10-02", c3Ids),
+          buildCluster(cluster4Key, "2023-11-05 ~ 11-06 旅拍", "2023-11-05", "2023-11-06", c4Ids),
+          buildCluster(cluster5Key, "2023-12-01 ~ 12-02 旅拍", "2023-12-01", "2023-12-02", c5Ids),
+        ].filter(Boolean);
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ready: true, addToExisting: [], createNew, autoAdded: [], rules: {} }),
+        });
+      });
+
+      await page.route("**/api/family/photos/search", async (route) => {
+        const items = mkThumbItems(dateIds, "2023-08-06");
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ items, total: items.length }),
+        });
+      });
+
+      await page.goto(`${ctx.baseUrl}/#tab=photos&sub=explore`, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector(`.photo-rec-card[data-rec-cluster="${cluster1Key}"]`);
+      await assertGeometricHealth(page, "390px Scenario 13 Smart Organize Cards");
+
+      // (1) Open Existing Album Picker from recommendation card -> verify strict writable filtering & date-proximity smart sort
+      await page.click(`.photo-rec-card[data-rec-cluster="${cluster1Key}"] [data-action="photo-rec-add-existing-new"]`);
+      await page.waitForSelector("#photo-picker-search");
+      await page.waitForSelector('[data-action="photo-picker-choose"]');
+      await assertGeometricHealth(page, "390px Scenario 13 Existing Album Picker");
+
+      const visibleAlbumIds = await page.$$eval('[data-action="photo-picker-choose"]', (els) =>
+        els.map((el) => el.getAttribute("data-album-id"))
+      );
+      assert.deepEqual(
+        visibleAlbumIds,
+        [OWN_NEAR_ID, OWN_RECENT_FAR_ID, SHARED_EDITOR_ID],
+        "Picker must list ONLY own U shared-editor albums, sorted by date proximity first then recent updatedAt"
+      );
+      assert.ok(!visibleAlbumIds.includes(SHARED_VIEWER_ID), "Viewer-only shared album must be excluded from picker");
+      assert.ok(!visibleAlbumIds.includes(OTHER_PRIVATE_ID), "Other user private album must be excluded from picker");
+      const firstRowText = (await page.locator('[data-action="photo-picker-choose"]').first().textContent()) || "";
+      assert.ok(firstRowText.includes("夏日海岸游记") && firstRowText.includes("时间相近") && firstRowText.includes("18 项"));
+
+      // (2) Live search retains focus & filters cleanly, then Clear restores full list
+      await page.fill("#photo-picker-search", "共创");
+      const filteredIds = await page.$$eval('[data-action="photo-picker-choose"]', (els) =>
+        els.map((el) => el.getAttribute("data-album-id"))
+      );
+      assert.deepEqual(filteredIds, [SHARED_EDITOR_ID], "Search input must filter matching writable albums");
+      const focusedId = await page.evaluate(() => document.activeElement && document.activeElement.id);
+      assert.equal(focusedId, "photo-picker-search", "Live search must keep focus in #photo-picker-search");
+      await page.click('[data-action="photo-picker-clear-search"]');
+      assert.equal(await page.locator('[data-action="photo-picker-choose"]').count(), 3, "Clear search must restore all writable albums");
+
+      // (3) Negative: 403 error on add MUST NOT dismiss or delete the recommendation card
+      nextAddMode = "fail403";
+      await page.click(`[data-action="photo-picker-choose"][data-album-id="${OWN_NEAR_ID}"]`);
+      await page.waitForTimeout(150);
+      assert.equal(
+        await page.locator(`.photo-rec-card[data-rec-cluster="${cluster1Key}"]`).count(),
+        1,
+        "Failed add must NOT delete the recommendation card"
+      );
+      assert.equal(dismissedClusters.has(cluster1Key), false, "Failed add must NOT dismiss cluster");
+
+      // (4) Duplicate-submit protection: rapid double-click on slow request sends ONLY 1 request, then collapses card & persists on refresh
+      const beforeDoubleCount = addRequests.length;
+      nextAddMode = "slow_ok";
+      const targetBtn = page.locator(`[data-action="photo-picker-choose"][data-album-id="${OWN_NEAR_ID}"]`);
+      await targetBtn.click();
+      await targetBtn.click({ force: true }).catch(() => {});
+      if (releaseSlowAdd) releaseSlowAdd();
+      await page.waitForSelector("#photo-picker-search", { state: "detached", timeout: 5000 });
+      await page.waitForFunction((ck) => !document.querySelector(`.photo-rec-card[data-rec-cluster="${ck}"]`), cluster1Key);
+      assert.equal(addRequests.length - beforeDoubleCount, 1, "Double-click during in-flight add must send strictly ONE POST request");
+      assert.equal(addRequests[addRequests.length - 1].body.dismissClusterKey, cluster1Key, "Full cluster add must send dismissClusterKey");
+
+      // Refresh page -> cluster 1 stays gone ("刷新保态")
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.waitForSelector(`.photo-rec-card[data-rec-cluster="${cluster2Key}"]`);
+      assert.equal(await page.locator(`.photo-rec-card[data-rec-cluster="${cluster1Key}"]`).count(), 0, "Organized cluster must remain dismissed after reload");
+
+      // (5) Partial selection in 「查看」 -> add 2 of 3 photos to shared editor album -> NO dismissClusterKey, 1 photo remains, then add last -> closes & dismisses!
+      await page.click(`.photo-rec-card[data-rec-cluster="${cluster2Key}"] [data-action="photo-rec-preview-new"]`);
+      await page.waitForSelector(".photo-select-bar.is-rec-dock");
+      await assertDockGeometry(page, "390px Scenario 13 Cluster Preview 3-Col Dock", { expectedPrimaryCols: 3, expectedBatchCols: 3 });
+
+      // Uncheck 1 of the 3 photos
+      await page.locator('.photo-month-grid .photo-tile[data-source="explore"]').last().click();
+      const selHeaderText = (await page.textContent(".photo-select-bar-top strong")) || "";
+      assert.ok(selHeaderText.includes("已选 2 / 3"), `Expected 2/3 selected, got: ${selHeaderText}`);
+
+      await page.click('[data-action="photo-rec-add-selected-existing-cluster"]');
+      await page.waitForSelector("#photo-picker-search");
+      await page.waitForSelector('[data-action="photo-picker-choose"]');
+      // For cluster 2 (2023-09-10..09-11), SHARED_EDITOR_ID (2023-09-09..09-12) is date-proximate -> must rank FIRST!
+      const c2Order = await page.$$eval('[data-action="photo-picker-choose"]', (els) =>
+        els.map((el) => el.getAttribute("data-album-id"))
+      );
+      assert.equal(c2Order[0], SHARED_EDITOR_ID, "Date-proximate shared editor album must rank first for cluster 2");
+
+      const beforePartialIdx = addRequests.length;
+      await page.click(`[data-action="photo-picker-choose"][data-album-id="${SHARED_EDITOR_ID}"]`);
+      await page.waitForSelector("#photo-picker-search", { state: "detached", timeout: 5000 });
+      const partialReq = addRequests[beforePartialIdx];
+      assert.equal(partialReq.albumId, SHARED_EDITOR_ID);
+      assert.equal(partialReq.body.ids.length, 2, "Partial add must send ONLY the 2 selected IDs");
+      assert.equal(partialReq.body.dismissClusterKey, undefined, "Partial add must NOT send dismissClusterKey");
+      assert.equal(await page.locator('.photo-month-grid .photo-tile[data-source="explore"]').count(), 1, "Preview must keep only the 1 remaining unselected photo");
+
+      // Now add the final remaining photo -> must send dismissClusterKey & close preview
+      await page.click('[data-action="photo-rec-add-selected-existing-cluster"]');
+      await page.waitForSelector("#photo-picker-search");
+      await page.waitForSelector('[data-action="photo-picker-choose"]');
+      await page.click(`[data-action="photo-picker-choose"][data-album-id="${SHARED_EDITOR_ID}"]`);
+      await page.waitForSelector(".photo-select-bar.is-rec-dock", { state: "detached", timeout: 5000 });
+      assert.equal(addRequests[addRequests.length - 1].body.dismissClusterKey, cluster2Key, "Final remaining photo add must dismiss cluster");
+
+      // (6) Codex P1 regression A + B:
+      //   (6A) Close Cluster 3 picker -> open Cluster 4 preview & select Cluster 4 (NO picker open yet!) -> release Cluster 3's 207 ->
+      //        Cluster 4's photoSelectedIds MUST NOT be overwritten by Cluster 3's failed IDs!
+      const held207PromiseA = new Promise((r) => { held207Arrived = r; });
+      nextAddMode = "held_207";
+      await page.click(`.photo-rec-card[data-rec-cluster="${cluster3Key}"] [data-action="photo-rec-add-existing-new"]`);
+      await page.waitForSelector('[data-action="photo-picker-choose"]');
+      await page.click(`[data-action="photo-picker-choose"][data-album-id="${OWN_NEAR_ID}"]`);
+      await held207PromiseA;
+      await page.click('[data-action="close-photo-album-picker"]');
+      await page.waitForSelector("#photo-picker-search", { state: "detached", timeout: 5000 });
+      // Enter Cluster 4 preview (with all 3 photos selected, picker NOT opened yet)
+      await page.click(`.photo-rec-card[data-rec-cluster="${cluster4Key}"] [data-action="photo-rec-preview-new"]`);
+      await page.waitForSelector(".photo-select-bar.is-rec-dock");
+      // Release Cluster 3's 207 while Cluster 4 preview is open with no picker
+      if (releaseHeld207) releaseHeld207();
+      await page.waitForFunction(() => {
+        const btn = document.querySelector('[data-action="photo-rec-add-selected-existing-cluster"]');
+        return Boolean(btn && !btn.disabled);
+      });
+      const c4SelTextAfterStale207 = (await page.textContent(".photo-select-bar-top strong")) || "";
+      assert.ok(
+        c4SelTextAfterStale207.includes("已选 3 / 3"),
+        `Stale 207 from Cluster 3 must NOT overwrite Cluster 4 preview selection (got: ${c4SelTextAfterStale207})`
+      );
+      await page.click('[data-action="photo-rec-add-selected-existing-cluster"]');
+      await page.waitForSelector('[data-action="photo-picker-choose"]');
+      const pickerTitleAfterStale207 = (await page.textContent(".modal-title")) || "";
+      assert.ok(
+        pickerTitleAfterStale207.includes("(3 项)"),
+        `Cluster 4 picker must hold Cluster 4's 3 items (got: ${pickerTitleAfterStale207})`
+      );
+      assert.equal(await page.locator(".photo-picker-partial-notice").count(), 0, "Stale 207 notice must NOT leak into Cluster 4 picker");
+      await page.click(`[data-action="photo-picker-choose"][data-album-id="${SHARED_EDITOR_ID}"]`);
+      await page.waitForSelector(".photo-select-bar.is-rec-dock", { state: "detached", timeout: 5000 });
+      const c4Req = addRequests[addRequests.length - 1];
+      assert.deepEqual(c4Req.body.ids, c4Ids, "Submitting Cluster 4 MUST send strictly Cluster 4 IDs and ZERO IDs from Cluster 3!");
+      assert.equal(c4Req.body.dismissClusterKey, cluster4Key);
+      assert.equal(
+        await page.locator(`.photo-rec-card[data-rec-cluster="${cluster3Key}"] .photo-rec-partial-hint`).count(),
+        1,
+        "Cluster 3 card must still record its own 207 partial-retry hint cleanly"
+      );
+
+      // (6B) Codex P1 regression (stale 200 after picker closed): submit X -> close picker -> re-select ONLY Y (leaving Z unchecked) ->
+      //      stale 200 arrives -> selection MUST stay strictly [Y] (NEVER auto-select Z!) and next submit sends strictly [Y]!
+      await page.click(`.photo-rec-card[data-rec-cluster="${cluster5Key}"] [data-action="photo-rec-preview-new"]`);
+      await page.waitForSelector(".photo-select-bar.is-rec-dock");
+      // Uncheck Y (index 1) and Z (index 2), leaving ONLY X (index 0) selected
+      await page.locator('.photo-month-grid .photo-tile[data-source="explore"]').nth(1).click();
+      await page.locator('.photo-month-grid .photo-tile[data-source="explore"]').nth(2).click();
+      const held200Promise = new Promise((r) => { held200Arrived = r; });
+      nextAddMode = "held_200";
+      await page.click('[data-action="photo-rec-add-selected-existing-cluster"]');
+      await page.waitForSelector('[data-action="photo-picker-choose"]');
+      await page.click(`[data-action="photo-picker-choose"][data-album-id="${OWN_NEAR_ID}"]`);
+      await held200Promise;
+      // Close picker while X's 200 is in flight, then manually uncheck X & check ONLY Y (leaving Z unchecked!)
+      await page.click('[data-action="close-photo-album-picker"]');
+      await page.waitForSelector("#photo-picker-search", { state: "detached", timeout: 5000 });
+      await page.locator('.photo-month-grid .photo-tile[data-source="explore"]').nth(0).click(); // uncheck X
+      await page.locator('.photo-month-grid .photo-tile[data-source="explore"]').nth(1).click(); // check Y only
+      // Release stale 200 for X
+      if (releaseHeld200) releaseHeld200();
+      await page.waitForFunction(() => {
+        const tiles = document.querySelectorAll('.photo-month-grid .photo-tile[data-source="explore"]');
+        const btn = document.querySelector('[data-action="photo-rec-add-selected-existing-cluster"]');
+        return tiles.length === 2 && Boolean(btn && !btn.disabled);
+      });
+      const c5SelAfterStale200 = (await page.textContent(".photo-select-bar-top strong")) || "";
+      assert.ok(
+        c5SelAfterStale200.includes("已选 1 / 2"),
+        `Stale 200 must NOT expand user's manual selection [Y] to include unchecked Z (got: ${c5SelAfterStale200})`
+      );
+      await page.click('[data-action="photo-rec-add-selected-existing-cluster"]');
+      await page.waitForSelector('[data-action="photo-picker-choose"]');
+      await page.click(`[data-action="photo-picker-choose"][data-album-id="${SHARED_EDITOR_ID}"]`);
+      await page.waitForSelector("#photo-picker-search", { state: "detached", timeout: 5000 });
+      assert.deepEqual(
+        addRequests[addRequests.length - 1].body.ids,
+        [c5Ids[1]],
+        "Submitting after stale 200 MUST send strictly [Y] and NEVER include unchecked Z!"
+      );
+      await page.click('.photo-select-bar [data-action="photo-explore-back"]');
+
+      // (7) Date organize ("按日期整理") -> filter -> 一键加入相册 -> searchable, date-proximity-sorted picker works for existing albums too
+      await page.fill("#photo-date-from", "2023-08-06");
+      await page.fill("#photo-date-to", "2023-08-07");
+      await page.click('[data-action="photo-search-date"]');
+      await page.waitForSelector('[data-action="photo-explore-all-to-album"]');
+      await page.click('[data-action="photo-explore-all-to-album"]');
+      await page.waitForSelector("#photo-picker-search");
+      await page.waitForSelector('[data-action="photo-picker-choose"]');
+      const dateOrder = await page.$$eval('[data-action="photo-picker-choose"]', (els) =>
+        els.map((el) => el.getAttribute("data-album-id"))
+      );
+      assert.equal(dateOrder[0], OWN_NEAR_ID, "Date organize picker must also smart-sort date-proximate existing album first");
+      await page.click(`[data-action="photo-picker-choose"][data-album-id="${OWN_NEAR_ID}"]`);
+      await page.waitForSelector("#photo-picker-search", { state: "detached", timeout: 5000 });
+      assert.deepEqual(addRequests[addRequests.length - 1].body.ids, dateIds, "Date organize must batch-add filtered photos to chosen existing album");
+
+      assert.deepEqual(errors, [], `Unexpected JS errors in Scenario 13: ${errors.join("; ")}`);
+    } finally {
+      await bctx.close();
+    }
+    console.log("  [PASS] [Scenario 13] Smart Organize & Date Organize -> Existing Album Picker (writable filter, date-proximity sort, live search, double-click guard, failure safety, partial add & reload persistence)");
+  }
 
   console.log("ALL Gate 4 Playwright E2E & layout tests passed!\n");
   }

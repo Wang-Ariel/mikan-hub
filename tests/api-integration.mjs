@@ -11830,7 +11830,8 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         }
         // 这些单账号用例没有共享给本人的相册；/api/albums?shared=true 统一返回空列表，
         // 让各用例对「扫描次数」的计数仍只统计自有相册列表请求。
-        if (urlObj.pathname === "/api/albums" && req.method === "GET" && urlObj.searchParams.get("shared") === "true") {
+        const passShared = Boolean(extraEnv && extraEnv.__passSharedAlbums);
+        if (!passShared && urlObj.pathname === "/api/albums" && req.method === "GET" && urlObj.searchParams.get("shared") === "true") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end("[]");
           return;
@@ -11840,8 +11841,10 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
     });
     await new Promise((resolve) => customImmich.listen(0, "127.0.0.1", resolve));
     const customImmichUrl = `http://127.0.0.1:${customImmich.address().port}`;
+    const childEnv = Object.assign({ IMMICH_INTERNAL_URL: customImmichUrl }, extraEnv || {});
+    delete childEnv.__passSharedAlbums;
     const recCtx = await startFixtureServer({
-      env: Object.assign({ IMMICH_INTERNAL_URL: customImmichUrl }, extraEnv || {}),
+      env: childEnv,
     });
     try {
       await fn({
@@ -12140,6 +12143,11 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         if (urlObj.pathname === "/api/albums" && req.method === "POST") {
           res.writeHead(201, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ id: sampleAlbumId, albumName: "NewAlb" }));
+          return;
+        }
+        if (urlObj.pathname === `/api/albums/${sampleAlbumId}` && req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: sampleAlbumId, albumName: "NewAlb", ownerId: OWNER_ID, albumUsers: [{ user: { id: OWNER_ID, name: "Owner" }, role: "owner" }] }));
           return;
         }
         if (urlObj.pathname === `/api/albums/${sampleAlbumId}` && (req.method === "PATCH" || req.method === "DELETE")) {
@@ -12548,7 +12556,7 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
   });
 
   await test("[Smart Recommendations R2 / Major 5] >300-photo single cluster count===assetIds.length parity, batched album create/add & explicit 207 partial-failure reporting", async () => {
-    await withCustomSmartRecEnv({}, async ({ mkUuid, mkColumnar, recCtx, ownerHeaders, ownerJsonHeaders, setHandler }) => {
+    await withCustomSmartRecEnv({}, async ({ OWNER_ID, mkUuid, mkColumnar, recCtx, ownerHeaders, ownerJsonHeaders, setHandler }) => {
       const trip360 = Array.from({ length: 360 }, (_, i) => ({
         id: mkUuid("45000001", i + 1),
         fileCreatedAt: `2026-08-${String((i % 3) + 10).padStart(2, "0")}T10:00:00.000Z`,
@@ -12582,6 +12590,11 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
           postAlbumBatches.push(ids);
           res.writeHead(201, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ id: createdAlbumId, albumName: body.albumName }));
+          return;
+        }
+        if (urlObj.pathname === `/api/albums/${createdAlbumId}` && req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: createdAlbumId, albumName: "Album", ownerId: OWNER_ID, albumUsers: [{ user: { id: OWNER_ID, name: "Owner" }, role: "owner" }] }));
           return;
         }
         if (urlObj.pathname === `/api/albums/${createdAlbumId}/assets` && req.method === "PUT") {
@@ -13794,7 +13807,7 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
   });
 
   await test("[Smart Recommendations R3 / Major 6] strict receipt verification on batch asset add & album creation (non-array 2xx, bad JSON 2xx, sparse receipt, missing album id, batch-1 partial failure)", async () => {
-    await withCustomSmartRecEnv({}, async ({ mkUuid, recCtx, ownerJsonHeaders, setHandler }) => {
+    await withCustomSmartRecEnv({}, async ({ OWNER_ID, mkUuid, recCtx, ownerJsonHeaders, setHandler }) => {
       const albId = mkUuid("56000001", 1);
       const ids3 = [mkUuid("56000010", 1), mkUuid("56000010", 2), mkUuid("56000010", 3)];
       const ids305 = Array.from({ length: 305 }, (_, i) => mkUuid("56000020", i + 1));
@@ -13804,6 +13817,11 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
       let putCalls = 0;
 
       setHandler((req, res, urlObj, body) => {
+        if (urlObj.pathname === `/api/albums/${albId}` && req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: albId, albumName: "TestAlb", ownerId: OWNER_ID, albumUsers: [{ user: { id: OWNER_ID, name: "Owner" }, role: "owner" }] }));
+          return;
+        }
         if (urlObj.pathname === "/api/albums" && req.method === "POST") {
           if (createMode === "missing-id") {
             res.writeHead(201, { "Content-Type": "application/json" });
@@ -14930,7 +14948,7 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
   });
 
   await test("[Smart Recommendations R4 / Item 6] mixed invalid IDs 400, non-UUID created album id 502, allFailed 502 failedIds & clock-skew-immune retryAgeMs", async () => {
-    await withCustomSmartRecEnv({}, async ({ mkUuid, mkColumnar, recCtx, ownerHeaders, ownerJsonHeaders, setHandler }) => {
+    await withCustomSmartRecEnv({}, async ({ OWNER_ID, mkUuid, mkColumnar, recCtx, ownerHeaders, ownerJsonHeaders, setHandler }) => {
       const albId = mkUuid("66000001", 1);
       const validId1 = mkUuid("66000010", 1);
       const validId2 = mkUuid("66000010", 2);
@@ -14954,6 +14972,11 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
           upstreamPostCount++;
           res.writeHead(201, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ id: createReturnsBadUuid ? "not-a-valid-uuid" : albId, albumName: "Test" }));
+          return;
+        }
+        if (urlObj.pathname === `/api/albums/${albId}` && req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: albId, albumName: "Test", ownerId: OWNER_ID, albumUsers: [{ user: { id: OWNER_ID, name: "Owner" }, role: "owner" }] }));
           return;
         }
         if (urlObj.pathname === `/api/albums/${albId}/assets` && req.method === "PUT") {
@@ -23033,6 +23056,328 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
       beforeNeg,
       "NONE of the negative/unauthorized duplicate resolve calls may forward DELETE /api/assets upstream"
     );
+  });
+
+  await test("[Photos][Smart Organize] Add suggestion cluster to existing album: writable listing, owned/shared-editor batch add, strict 403 on viewer/private albums, partial add & refresh persistence", async () => {
+    await withCustomSmartRecEnv({ __passSharedAlbums: true }, async ({ OWNER_ID, mkUuid, mkColumnar, recCtx, ownerHeaders, ownerJsonHeaders, setHandler }) => {
+      const OTHER_USER_ID = "immich-other-user-99";
+      const ownAlbumId = mkUuid("59000001", 1);
+      const sharedEditorAlbumId = mkUuid("59000001", 2);
+      const sharedViewerAlbumId = mkUuid("59000001", 3);
+      const otherPrivateAlbumId = mkUuid("59000001", 4);
+      const leakedNonMemberAlbumId = mkUuid("59000001", 5);
+
+      const clusterAIds = Array.from({ length: 24 }, (_, i) => mkUuid("59000100", i + 1));
+      const clusterBIds = Array.from({ length: 24 }, (_, i) => mkUuid("59000200", i + 1));
+      const clusterCIds = Array.from({ length: 24 }, (_, i) => mkUuid("59000300", i + 1));
+
+      const ownAlbumAssetIds = new Set();
+      const sharedEditorAssetIds = new Set();
+      const putCalls = [];
+      let forceFailNextPut = false;
+      let forcePartialNextPut = false;
+
+      const albumsById = new Map([
+        [
+          ownAlbumId,
+          {
+            id: ownAlbumId,
+            albumName: "海边周末合集",
+            assetCount: 2,
+            shared: false,
+            startDate: "2026-08-05T00:00:00.000Z",
+            endDate: "2026-08-08T00:00:00.000Z",
+            updatedAt: "2026-08-10T10:00:00.000Z",
+            albumUsers: [{ user: { id: OWNER_ID, name: "Owner" }, role: "owner" }],
+          },
+        ],
+        [
+          sharedEditorAlbumId,
+          {
+            id: sharedEditorAlbumId,
+            albumName: "家庭共创相册",
+            assetCount: 5,
+            shared: true,
+            startDate: "2026-05-10T00:00:00.000Z",
+            endDate: "2026-05-12T00:00:00.000Z",
+            updatedAt: "2026-09-01T10:00:00.000Z",
+            albumUsers: [
+              { user: { id: OTHER_USER_ID, name: "Member B" }, role: "owner" },
+              { user: { id: OWNER_ID, name: "Owner" }, role: "editor" },
+            ],
+          },
+        ],
+        [
+          sharedViewerAlbumId,
+          {
+            id: sharedViewerAlbumId,
+            albumName: "只读共享相册",
+            assetCount: 3,
+            shared: true,
+            updatedAt: "2026-09-05T10:00:00.000Z",
+            albumUsers: [
+              { user: { id: OTHER_USER_ID, name: "Member B" }, role: "owner" },
+              { user: { id: OWNER_ID, name: "Owner" }, role: "viewer" },
+            ],
+          },
+        ],
+        [
+          leakedNonMemberAlbumId,
+          {
+            id: leakedNonMemberAlbumId,
+            albumName: "他人未共享私有相册",
+            assetCount: 9,
+            shared: false,
+            updatedAt: "2026-09-06T10:00:00.000Z",
+            albumUsers: [{ user: { id: OTHER_USER_ID, name: "Member B" }, role: "owner" }],
+          },
+        ],
+      ]);
+
+      const mkClusterRows = (ids, day) =>
+        ids.map((id, idx) => ({
+          id,
+          fileCreatedAt: `${day}T10:${String(idx).padStart(2, "0")}:00.000Z`,
+          city: "示例城",
+        }));
+
+      const allTimelineRows = [
+        ...mkClusterRows(clusterAIds, "2026-08-06"),
+        ...mkClusterRows(clusterBIds, "2026-07-11"),
+        ...mkClusterRows(clusterCIds, "2026-06-15"),
+      ];
+
+      setHandler((req, res, urlObj, body) => {
+        if (urlObj.pathname === "/api/albums" && req.method === "GET") {
+          if (urlObj.searchParams.get("shared") === "true") {
+            // Deliberately include a leaked non-member album to prove Family Hub filters it out
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify([
+                albumsById.get(sharedEditorAlbumId),
+                albumsById.get(sharedViewerAlbumId),
+                albumsById.get(leakedNonMemberAlbumId),
+              ])
+            );
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify([albumsById.get(ownAlbumId)]));
+          return;
+        }
+        const getAlbMatch = urlObj.pathname.match(/^\/api\/albums\/([^/]+)$/);
+        if (getAlbMatch && req.method === "GET") {
+          const id = getAlbMatch[1];
+          if (id === otherPrivateAlbumId) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ message: "Not found or no album.read access" }));
+            return;
+          }
+          const alb = albumsById.get(id);
+          if (!alb) {
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ message: "Not found" }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(alb));
+          return;
+        }
+        const putAlbMatch = urlObj.pathname.match(/^\/api\/albums\/([^/]+)\/assets$/);
+        if (putAlbMatch && req.method === "PUT") {
+          const id = putAlbMatch[1];
+          const reqIds = body && Array.isArray(body.ids) ? body.ids : [];
+          putCalls.push({ albumId: id, ids: reqIds.slice() });
+          if (forceFailNextPut) {
+            forceFailNextPut = false;
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ message: "upstream write failed" }));
+            return;
+          }
+          if (forcePartialNextPut) {
+            forcePartialNextPut = false;
+            const receipts = reqIds.map((aid, idx) =>
+              idx < 4 ? { id: aid, success: true } : { id: aid, success: false, error: "failed" }
+            );
+            if (id === ownAlbumId) {
+              for (let i = 0; i < Math.min(4, reqIds.length); i++) ownAlbumAssetIds.add(reqIds[i]);
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(receipts));
+            return;
+          }
+          if (id === ownAlbumId) {
+            for (const aid of reqIds) ownAlbumAssetIds.add(aid);
+          } else if (id === sharedEditorAlbumId) {
+            for (const aid of reqIds) sharedEditorAssetIds.add(aid);
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(reqIds.map((aid) => ({ id: aid, success: true }))));
+          return;
+        }
+        if (urlObj.pathname === "/api/timeline/buckets") {
+          const albId = urlObj.searchParams.get("albumId");
+          if (albId === ownAlbumId) {
+            const arr = Array.from(ownAlbumAssetIds);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(arr.length ? [{ timeBucket: "2026-08-01", count: arr.length }] : []));
+            return;
+          }
+          if (albId === sharedEditorAlbumId) {
+            const arr = Array.from(sharedEditorAssetIds);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(arr.length ? [{ timeBucket: "2026-07-01", count: arr.length }] : []));
+            return;
+          }
+          if (albId) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end("[]");
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              { timeBucket: "2026-08-01", count: clusterAIds.length },
+              { timeBucket: "2026-07-01", count: clusterBIds.length },
+              { timeBucket: "2026-06-01", count: clusterCIds.length },
+            ])
+          );
+          return;
+        }
+        if (urlObj.pathname === "/api/timeline/bucket") {
+          const albId = urlObj.searchParams.get("albumId");
+          if (albId === ownAlbumId) {
+            const rows = Array.from(ownAlbumAssetIds).map((id) => ({ id, fileCreatedAt: "2026-08-06T10:00:00.000Z" }));
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(mkColumnar(rows)));
+            return;
+          }
+          if (albId === sharedEditorAlbumId) {
+            const rows = Array.from(sharedEditorAssetIds).map((id) => ({ id, fileCreatedAt: "2026-07-11T10:00:00.000Z" }));
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(mkColumnar(rows)));
+            return;
+          }
+          if (albId) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(mkColumnar([])));
+            return;
+          }
+          const tb = urlObj.searchParams.get("timeBucket");
+          const prefix = String(tb || "").slice(0, 7);
+          const rows = allTimelineRows.filter((r) => r.fileCreatedAt.startsWith(prefix));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(mkColumnar(rows)));
+          return;
+        }
+        res.writeHead(404);
+        res.end("{}");
+      });
+
+      // 1. GET /api/family/photos/albums excludes leaked non-member album & exposes canAddAssets + startDate/endDate; ?writable=1 returns ONLY own ∪ shared-editor
+      const allAlbRes = await fetch(`${recCtx.baseUrl}/api/family/photos/albums?refresh=1`, { headers: ownerHeaders });
+      assert.equal(allAlbRes.status, 200);
+      const allAlbData = await allAlbRes.json();
+      assert.ok(!allAlbData.albums.some((a) => a.id === leakedNonMemberAlbumId), "Leaked non-member private album must NEVER appear in album list");
+      const ownItem = allAlbData.albums.find((a) => a.id === ownAlbumId);
+      const editorItem = allAlbData.albums.find((a) => a.id === sharedEditorAlbumId);
+      const viewerItem = allAlbData.albums.find((a) => a.id === sharedViewerAlbumId);
+      assert.equal(ownItem.canAddAssets, true);
+      assert.equal(ownItem.startDate, "2026-08-05T00:00:00.000Z");
+      assert.equal(editorItem.canAddAssets, true);
+      assert.equal(viewerItem.canAddAssets, false);
+
+      const writableRes = await fetch(`${recCtx.baseUrl}/api/family/photos/albums?writable=1&refresh=1`, { headers: ownerHeaders });
+      assert.equal(writableRes.status, 200);
+      const writableData = await writableRes.json();
+      assert.deepEqual(
+        writableData.albums.map((a) => a.id).sort(),
+        [ownAlbumId, sharedEditorAlbumId].sort(),
+        "?writable=1 must return strictly own albums U shared editor albums"
+      );
+
+      // 2. Negative: viewer-only shared album & other user's unshared private albums are strictly rejected with HTTP 403 and ZERO upstream PUTs
+      for (const forbiddenId of [sharedViewerAlbumId, otherPrivateAlbumId, leakedNonMemberAlbumId]) {
+        const res403 = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${forbiddenId}/assets`, {
+          method: "POST",
+          headers: ownerJsonHeaders,
+          body: JSON.stringify({ ids: clusterAIds.slice(0, 3), dismissClusterKey: "2026-08-06..2026-08-06" }),
+        });
+        assert.equal(res403.status, 403, `Forbidden album ${forbiddenId} must return HTTP 403`);
+        const body403 = await res403.json();
+        assert.equal(body403.error, "album_add_forbidden");
+      }
+      assert.equal(putCalls.length, 0, "Forbidden album writes must make ZERO upstream PUT /api/albums/:id/assets calls");
+
+      // 3. Negative: invalid dismissClusterKey format rejected with 400 before any upstream call
+      const badKeyRes = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${ownAlbumId}/assets`, {
+        method: "POST",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ ids: clusterAIds.slice(0, 2), dismissClusterKey: "bad-key" }),
+      });
+      assert.equal(badKeyRes.status, 400);
+      assert.equal((await badKeyRes.json()).error, "invalid_cluster_key");
+      assert.equal(putCalls.length, 0);
+
+      // 4. Negative: upstream 500 or 207 partial failure MUST NOT dismiss the recommendation cluster
+      forceFailNextPut = true;
+      const failRes = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${ownAlbumId}/assets`, {
+        method: "POST",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ ids: clusterAIds, dismissClusterKey: "2026-08-06..2026-08-06" }),
+      });
+      assert.equal(failRes.status, 500);
+
+      forcePartialNextPut = true;
+      const partialRes = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${ownAlbumId}/assets`, {
+        method: "POST",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ ids: clusterAIds, dismissClusterKey: "2026-08-06..2026-08-06" }),
+      });
+      assert.equal(partialRes.status, 207);
+      const recAfterFail = await (await fetch(`${recCtx.baseUrl}/api/family/photos/recommendations?refresh=1`, { headers: ownerHeaders })).json();
+      assert.ok(
+        recAfterFail.createNew.some((c) => c.clusterKey === "2026-08-06..2026-08-06"),
+        "Failed or 207-partial add must NOT dismiss cluster recommendation"
+      );
+
+      // 5. Full batch add of Cluster A to owned album with dismissClusterKey -> succeeds & persists across refresh
+      const okOwnRes = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${ownAlbumId}/assets`, {
+        method: "POST",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ ids: clusterAIds, dismissClusterKey: "2026-08-06..2026-08-06" }),
+      });
+      assert.equal(okOwnRes.status, 200);
+      const okOwnBody = await okOwnRes.json();
+      assert.equal(okOwnBody.ok, true);
+      assert.equal(okOwnBody.added, 24);
+      assert.equal(okOwnBody.dismissedClusterKey, "2026-08-06..2026-08-06");
+
+      // 6. Full batch add of Cluster B to shared editor album with dismissClusterKey -> succeeds & persists across refresh
+      const okSharedRes = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${sharedEditorAlbumId}/assets`, {
+        method: "POST",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ ids: clusterBIds, dismissClusterKey: "2026-07-11..2026-07-11" }),
+      });
+      assert.equal(okSharedRes.status, 200);
+      assert.equal((await okSharedRes.json()).added, 24);
+
+      // 7. Partial selection add of Cluster C (6 of 24 photos) to shared editor album WITHOUT dismissClusterKey ->
+      //    added 6 photos are marked shared_organized while remaining 18 stay recommended on refresh!
+      const partialSharedRes = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${sharedEditorAlbumId}/assets`, {
+        method: "POST",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ ids: clusterCIds.slice(0, 6) }),
+      });
+      assert.equal(partialSharedRes.status, 200);
+
+      const recFinal = await (await fetch(`${recCtx.baseUrl}/api/family/photos/recommendations?refresh=1`, { headers: ownerHeaders })).json();
+      assert.ok(!recFinal.createNew.some((c) => c.clusterKey === "2026-08-06..2026-08-06"), "Cluster A added to owned album must stay gone on refresh");
+      assert.ok(!recFinal.createNew.some((c) => c.clusterKey === "2026-07-11..2026-07-11"), "Cluster B added to shared editor album must stay gone on refresh");
+      const remC = recFinal.createNew.find((c) => c.clusterKey === "2026-06-15..2026-06-15");
+      assert.ok(remC, "Partially organized Cluster C with 18 remaining unorganized photos must still appear");
+      assert.equal(remC.count, 18, "Partially organized Cluster C must only contain the 18 remaining unorganized photos");
+    });
   });
 
   console.log("ALL Gate 3 API integration tests passed!\n");
