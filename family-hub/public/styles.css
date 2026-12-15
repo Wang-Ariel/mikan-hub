@@ -5409,6 +5409,25 @@ body.lightbox-open .scroll-top-btn {
   gap: 8px;
 }
 
+.photo-dup-head-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.photo-dup-head-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.photo-dup-head-sub.is-danger {
+  color: #dc2626;
+  font-weight: 600;
+}
+
 .photo-dup-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
@@ -5512,6 +5531,39 @@ body.lightbox-open .scroll-top-btn {
   text-overflow: ellipsis;
   white-space: nowrap;
   margin-top: 2px;
+}
+
+.photo-dup-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.photo-dup-actions-primary {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.photo-dup-actions-primary > .ico {
+  flex-shrink: 0;
+}
+
+.photo-dup-actions-primary > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (min-width: 640px) {
+  .photo-dup-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+  }
 }
 
 /* === Unified 3-Tab Floating Pill Control Bar (YouTube / Google Photos style) === */
