@@ -42,6 +42,23 @@ def assess(truth, pred):
             'abstained': int(np.sum(pred < 0))}
 
 
+def support_threshold(own, block_size=128):
+    """按行分块、原地取前三，避免为所有拍摄组构造和排序完整方阵。"""
+    if len(own) < 4:
+        raise ValueError('至少需要四个拍摄组')
+    means = np.empty(len(own), dtype=own.dtype)
+    for start in range(0, len(own), block_size):
+        ref = own[start:start + block_size] @ own.T
+        row = np.arange(len(ref))
+        ref[row, start + row] = -1
+        ref.partition(-3, axis=1)
+        top = ref[:, -3:]
+        top.sort(axis=1)
+        means[start:start + len(ref)] = top.mean(axis=1)
+        del top, ref
+    return np.quantile(means, .15)
+
+
 def view_scores(vectors, y, groups, train, query):
     # 特征已 L2 归一化。按拍摄组加权，避免一组连拍决定整个类别。
     repeats = Counter(zip(y[train], groups[train]))
@@ -65,9 +82,7 @@ def view_scores(vectors, y, groups, train, query):
     thresholds = []
     for k in (0, 1):
         own = centers[labels == k]
-        ref = own @ own.T
-        np.fill_diagonal(ref, -1)
-        thresholds.append(np.quantile(np.sort(ref, axis=1)[:, -3:].mean(axis=1), .15))
+        thresholds.append(support_threshold(own))
 
     # 候选数量可以远大于训练集。每个视角只拟合一次，分块计算近邻矩阵。
     pred = np.empty(len(query), dtype=int)

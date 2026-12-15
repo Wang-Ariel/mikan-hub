@@ -17,6 +17,7 @@ MODELS = {
 }
 ACTIVE = '.pet-runtime'
 DOCKER = ['sudo', 'docker']
+COMPOSE_ENV = 'PET_MODEL_PATH=./.pet-models\nPET_BUILD_CONTEXT=./.pet-runtime\n'
 
 
 def archive():
@@ -60,11 +61,39 @@ def check_mount(root):
         raise ValueError('Pet runtime mount drift; refusing deployment')
 
 
+def requires_snapshot(root):
+    return (root / ACTIVE).exists() or (root / '.pet-review-enabled').exists()
+
+
+SERVICES = (('family-hub', 'hub'), ('pingvin-share', 'pingvin'))
+
+
+def snapshot_images(root, backup):
+    # A missing service is a legitimate baseline only for a non-pet rollout.
+    # A Docker error is not proof of absence; list first and inspect present services strictly.
+    names = subprocess.check_output(DOCKER + ['ps', '--format', '{{.Names}}'],
+                                    stdin=subprocess.DEVNULL, text=True).splitlines()
+    images = {}
+    for service, prefix in SERVICES:
+        name = 'home-' + service
+        image_id = tag = ''
+        if name in names:
+            info = subprocess.check_output(DOCKER + ['inspect', '-f', '{{.Image}} {{.Config.Image}}', name],
+                                           stdin=subprocess.DEVNULL, text=True)
+            image_id, tag = info.strip().split()
+        images[prefix + 'ImageId'] = image_id
+        images[prefix + 'ImageTag'] = tag
+    if requires_snapshot(root) and not all(images.values()):
+        raise RuntimeError('Cannot capture all rollback images')
+    (backup / 'prev-images.json').write_text(json.dumps(images), encoding='utf-8')
+
+
 def prepare(root, cand, backup, immich):
-    check_mount(root)
     flag = root / '.pet-review-enabled'
     if flag.is_symlink() or (flag.exists() and (not flag.is_file() or flag.read_text().strip() != 'true')):
         raise ValueError('Invalid pet opt-in marker')
+    if requires_snapshot(root) or (root / ACTIVE).is_symlink():
+        check_mount(root)
     if flag.exists():
         if immich != 'true':
             raise ValueError('Pet review requires Immich')
@@ -73,6 +102,7 @@ def prepare(root, cand, backup, immich):
         # classic Docker builders otherwise send the entire private deployment root.
         staged = cand / ACTIVE
         staged.mkdir(mode=0o700)
+        (staged / 'compose.env').write_text(COMPOSE_ENV, encoding='ascii')
         for name in FILES:
             src = cand / PET / name
             if src.is_symlink() or not src.is_file():
@@ -109,21 +139,83 @@ def restore(root, backup):
         (backup / ACTIVE).rename(root / ACTIVE)
 
 
+def previous_images(root, backup):
+    previous = json.loads((backup / 'prev-images.json').read_text(encoding='utf-8'))
+    for _, prefix in SERVICES:
+        image, tag = previous[prefix + 'ImageId'], previous[prefix + 'ImageTag']
+        if bool(image) != bool(tag) or (not image and requires_snapshot(root)):
+            raise RuntimeError('Incomplete rollback snapshot')
+    return previous
+
+
 def verify_restore(root, backup):
-    check_mount(root)
-    previous = json.loads((backup / 'prev-images.json').read_text())
-    for container, key in [('home-family-hub', 'hubImageId'), ('home-pingvin-share', 'pingvinImageId')]:
+    previous = previous_images(root, backup)
+    if requires_snapshot(root):
+        check_mount(root)
+    for service, prefix in SERVICES:
+        expected = previous[prefix + 'ImageId']
+        container = 'home-' + service
+        if not expected:
+            running = subprocess.check_output(DOCKER + ['ps', '--format', '{{.Names}}'],
+                                              stdin=subprocess.DEVNULL, text=True).splitlines()
+            if container in running:
+                raise RuntimeError('Unexpected running service after rollback')
+            continue
         actual = subprocess.check_output(DOCKER + ['inspect', '-f', '{{.Image}}:{{.State.Running}}', container],
                                          stdin=subprocess.DEVNULL, text=True).strip()
-        if actual != previous[key] + ':true':
+        if actual != expected + ':true':
             raise RuntimeError('Rollback image mismatch; keep the snapshot for recovery')
+
+
+def restore_services(root, backup):
+    restore(root, backup)
+    previous = previous_images(root, backup)
+    present, absent = [], []
+    for service, prefix in SERVICES:
+        image = previous[prefix + 'ImageId']
+        if image:
+            subprocess.run(DOCKER + ['tag', image, previous[prefix + 'ImageTag']],
+                           cwd=root, stdin=subprocess.DEVNULL, check=True)
+            present.append(service)
+        else:
+            absent.append(service)
+    cmd = compose(root)
+    if absent:
+        subprocess.run(cmd + ['stop', *absent], cwd=root, stdin=subprocess.DEVNULL, check=True)
+    if present:
+        subprocess.run(cmd + ['up', '-d', '--no-build', '--no-deps', *present],
+                       cwd=root, stdin=subprocess.DEVNULL, check=True)
+    verify_restore(root, backup)
+
+
+def restore_pending(root, rollout_id):
+    # Only after successful service recovery and while holding the matching deploy lock.
+    state = root / '.last-deployed-commit.json'
+    cur = json.loads(state.read_text(encoding='utf-8'))
+    if not rollout_id or cur.get('rolloutId') != rollout_id or cur.get('deployState') != 'pending':
+        raise RuntimeError('Refusing to restore another rollout')
+    previous = cur.get('lastVerified')
+    if isinstance(previous, dict) and previous.get('gitSha'):
+        tmp = state.with_suffix(f'.tmp.{os.getpid()}')
+        with tmp.open('w', encoding='utf-8') as f:
+            json.dump(previous, f, indent=2, sort_keys=True)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, state)
+    else:
+        state.unlink()  # first rollout: the previous baseline was no state file
 
 
 def compose(root):
     if not (root / ACTIVE).is_dir():
         return DOCKER + ['compose']
-    return ['sudo', 'PET_MODEL_PATH=./.pet-models', 'PET_BUILD_CONTEXT=./' + ACTIVE,
-            'docker', 'compose', '-f', 'docker-compose.yml', '-f', str(Path(ACTIVE) / PET / 'compose.yml')]
+    env_file = root / ACTIVE / 'compose.env'
+    if not env_file.is_file():
+        # Compatibility for restoring snapshots created before compose.env existed.
+        env_file.write_text(COMPOSE_ENV, encoding='ascii')
+    return DOCKER + ['compose', '--env-file', '.env', '--env-file', str(env_file),
+                     '-f', 'docker-compose.yml', '-f', str(Path(ACTIVE) / PET / 'compose.yml')]
 
 
 PROBE = '''
@@ -162,6 +254,12 @@ def main(action, *args):
         os.execvp('sudo', compose(root) + list(args))
     if action == 'prepare':
         return prepare(root, Path(args[0]), Path(args[1]), args[2])
+    if action == 'snapshot-images':
+        return snapshot_images(root, Path(args[0]))
+    if action == 'restore-services':
+        return restore_services(root, Path(args[0]))
+    if action == 'restore-pending':
+        return restore_pending(root, args[0])
     if action == 'switch':
         return switch(root, Path(args[0]), Path(args[1]))
     if action == 'restore':

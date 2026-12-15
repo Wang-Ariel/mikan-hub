@@ -96,8 +96,7 @@ printf '{"pid":%d,"token":"%s","source":"deploy.sh"}\n' "$$" "${LOCK_TOKEN}" > "
 mv -f "${OWNER_FILE}.tmp" "${OWNER_FILE}"
 
 # Parse .env using Compose-compatible Python parser (NEVER Bash `source`!)
-ENABLE_IMMICH="$(python3 -B "${HELPERS}" parse-env "${DEPLOY_DIR}/.env" --key ENABLE_IMMICH)"
-ENABLE_IMMICH="${ENABLE_IMMICH:-false}"
+ENABLE_IMMICH="$(python3 -B "${HELPERS}" feature-flag "${DEPLOY_DIR}/.env" ENABLE_IMMICH)"
 
 # Enforce exact flag-to-managed-fragment parity (leaves unrelated private fragments untouched)
 python3 -B "${HELPERS}" check-fragments "${DEPLOY_DIR}"
@@ -131,22 +130,7 @@ for sub in immich caddy family-hub patches scripts; do
     cp -a "${DEPLOY_DIR}/${sub}" "${BACKUP_DIR}/${sub}"
   fi
 done
-python3 -B - "${BACKUP_DIR}/prev-images.json" <<'PYIMG'
-import json, subprocess, sys
-def insp(name, fmt):
-    p = subprocess.run(["sudo", "docker", "inspect", name, "--format", fmt], stdin=subprocess.DEVNULL, capture_output=True, text=True)
-    return p.stdout.strip() if p.returncode == 0 else ""
-meta = {
-    "hubImageId": insp("home-family-hub", "{{.Image}}"),
-    "hubImageTag": insp("home-family-hub", "{{.Config.Image}}"),
-    "pingvinImageId": insp("home-pingvin-share", "{{.Image}}"),
-    "pingvinImageTag": insp("home-pingvin-share", "{{.Config.Image}}"),
-}
-if not all(meta.values()):
-    raise SystemExit('Cannot capture all rollback images')
-with open(sys.argv[1], "w", encoding="utf-8") as f:
-    json.dump(meta, f, indent=2)
-PYIMG
+python3 -B "$PET" snapshot-images "$BACKUP_DIR"
 
 restore_snapshot() {
   echo "ERROR: Rollout ${ROLLOUT_ID} failed — restoring full previous config and container images..." >&2
@@ -161,19 +145,7 @@ restore_snapshot() {
       cp -a "${BACKUP_DIR}/${sub}" "${DEPLOY_DIR}/${sub}"
     fi
   done
-  python3 -B - "${BACKUP_DIR}/prev-images.json" <<'PYRESTORE'
-import json, subprocess, sys
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    meta = json.load(f)
-for id_k, tag_k in (("hubImageId", "hubImageTag"), ("pingvinImageId", "pingvinImageTag")):
-    img_id = (meta.get(id_k) or "").strip()
-    img_tag = (meta.get(tag_k) or "").strip()
-    if img_id and img_tag:
-        subprocess.run(["sudo", "docker", "tag", img_id, img_tag], stdin=subprocess.DEVNULL, check=False)
-PYRESTORE
-  python3 -B "$PET" restore "$BACKUP_DIR"
-  python3 -B "$PET" compose up -d --no-build pingvin-share family-hub < /dev/null
-  python3 -B "$PET" verify-restore "$BACKUP_DIR"
+  python3 -B "$PET" restore-services "$BACKUP_DIR"
   if [ "${NEED_RECREATE}" = "1" ]; then
     (cd "${DEPLOY_DIR}" && sudo docker compose up -d --force-recreate --no-deps caddy < /dev/null)
   else
@@ -230,16 +202,9 @@ cd "${DEPLOY_DIR}"
   fi
 
   printf '%s' "${CADDY_LIVE_CFG}" | python3 -B "${DEPLOY_DIR}/scripts/deploy_helpers.py" verify-routes "${DEPLOY_DIR}" -
-)
-ROLLOUT_RC=$?
-set -e
+  sudo docker ps --format "table {{.Names}}\t{{.Status}}" < /dev/null
 
-if [ "${ROLLOUT_RC}" -ne 0 ]; then
-  restore_snapshot
-  exit "${ROLLOUT_RC}"
-fi
-
-# Record pending state bound to immutable ROLLOUT_ID while preserving lastVerified separately
+# The atomic rename is the last step inside the protected switch, not a separate operation.
 python3 -B - "${STATE_FILE}" "${VERIFIED_FILE}" "${GIT_SHA}" "${ROLLOUT_ID}" "${BACKUP_DIR}" "${NEED_RECREATE}" <<'PYSTATE'
 import datetime, json, os, sys
 state_p, verified_p, sha, rid, backup_dir, need_rec = sys.argv[1:7]
@@ -272,10 +237,17 @@ tmp = f"{state_p}.tmp.{os.getpid()}"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(payload, f, indent=2, sort_keys=True)
     f.write("\n")
+    f.flush()
+    os.fsync(f.fileno())
 os.replace(tmp, state_p)
 PYSTATE
-
-sudo docker ps --format "table {{.Names}}\t{{.Status}}" < /dev/null
+)
+ROLLOUT_RC=$?
+set -e
+if [ "${ROLLOUT_RC}" -ne 0 ]; then
+  restore_snapshot
+  exit "${ROLLOUT_RC}"
+fi
 REMOTE_EOF
 
 echo "=== 4. Running Gate 6 post-deploy live smoke test (rollout=${ROLLOUT_ID}) ==="
@@ -314,34 +286,11 @@ for sub in immich caddy family-hub patches scripts; do
     cp -a "${BACKUP_DIR}/${sub}" "${DEPLOY_DIR}/${sub}"
   fi
 done
-python3 -B - "${BACKUP_DIR}/prev-images.json" <<'PYRESTORE'
-import json, subprocess, sys
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    meta = json.load(f)
-for id_k, tag_k in (("hubImageId", "hubImageTag"), ("pingvinImageId", "pingvinImageTag")):
-    img_id = (meta.get(id_k) or "").strip()
-    img_tag = (meta.get(tag_k) or "").strip()
-    if img_id and img_tag:
-        subprocess.run(["sudo", "docker", "tag", img_id, img_tag], stdin=subprocess.DEVNULL, check=False)
-PYRESTORE
 cd "${DEPLOY_DIR}"
 PET="$BACKUP_DIR/pet_runtime.py"
-python3 -B "$PET" restore "$BACKUP_DIR"
-python3 -B "$PET" compose up -d --no-build pingvin-share family-hub < /dev/null
-python3 -B "$PET" verify-restore "$BACKUP_DIR"
+python3 -B "$PET" restore-services "$BACKUP_DIR"
 sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null || sudo docker compose up -d --force-recreate --no-deps caddy < /dev/null
-python3 -B - "${STATE_FILE}" <<'PYSTATE'
-import json, os, sys
-p = sys.argv[1]
-cur = json.load(open(p, "r", encoding="utf-8"))
-prev = cur.get("lastVerified")
-if isinstance(prev, dict) and prev.get("gitSha"):
-    tmp = f"{p}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(prev, f, indent=2, sort_keys=True)
-        f.write("\n")
-    os.replace(tmp, p)
-PYSTATE
+python3 -B "$PET" restore-pending "$ROLLOUT_ID"
 rm -rf "${BACKUP_DIR}" 2>/dev/null || true
 echo "[ROLLBACK OK] Restored previous verified config and container images." >&2
 REMOTE_RB

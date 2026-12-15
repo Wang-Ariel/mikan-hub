@@ -139,6 +139,12 @@ jobs:
           ANDROID_VERSION_CODE_OVERRIDE: ${{ needs.detect-changes.outputs.version_code_override }}
         run: node static-and-contract.mjs
 
+      - name: Deployment rollback and pet runtime regression tests
+        working-directory: tests
+        run: |
+          python3 -B test_deploy_helpers.py
+          node album-review.mjs
+
       - name: Gate 3 — Backend API Integration Tests
         working-directory: tests
         run: node api-integration.mjs

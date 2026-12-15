@@ -393,7 +393,10 @@ from pathlib import Path
 root = Path(opt).resolve()
 
 host_env = deploy_helpers.parse_compose_env_file(os.path.join(opt, '.env'))
-enable_immich = (host_env.get('ENABLE_IMMICH') or 'false').strip().lower() == 'true'
+enable_immich = deploy_helpers.feature_flag(host_env, 'ENABLE_IMMICH') == 'true'
+pending = d['pending']
+if pending.get('rolloutId') != rollout_id or pending.get('deployState') != 'pending':
+    raise RuntimeError('Mismatched pending deployment')
 
 os.makedirs(os.path.join(opt, 'caddy-conf.d'), exist_ok=True)
 os.makedirs(os.path.join(opt, 'caddy-site-addons'), exist_ok=True)
@@ -445,20 +448,8 @@ for sub in ('immich', 'caddy', 'family-hub', 'patches', 'scripts'):
     if os.path.isdir(src_sub):
         shutil.copytree(src_sub, os.path.join(backup_dir, sub), dirs_exist_ok=True)
 
-def _inspect_fmt(name, fmt):
-    p = subprocess.run(['sudo', 'docker', 'inspect', name, '--format', fmt], cwd=opt, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-    return p.stdout.strip() if p.returncode == 0 else ''
-
-prev_images = {
-    'hubImageId': _inspect_fmt('home-family-hub', '{{.Image}}'),
-    'hubImageTag': _inspect_fmt('home-family-hub', '{{.Config.Image}}'),
-    'pingvinImageId': _inspect_fmt('home-pingvin-share', '{{.Image}}'),
-    'pingvinImageTag': _inspect_fmt('home-pingvin-share', '{{.Config.Image}}'),
-}
-if not all(prev_images.values()):
-    raise RuntimeError('Cannot capture all rollback images')
-with open(os.path.join(backup_dir, 'prev-images.json'), 'w', encoding='utf-8') as pf:
-    json.dump(prev_images, pf, indent=2)
+pet_runtime.snapshot_images(root, Path(backup_dir))
+state_p = root / '.last-deployed-commit.json'
 
 def _rollback():
     for fn in ('Caddyfile', 'docker-compose.yml'):
@@ -472,14 +463,7 @@ def _rollback():
             if os.path.isdir(dst_sub):
                 shutil.rmtree(dst_sub)
             shutil.copytree(bak_sub, dst_sub)
-    for id_k, tag_k in (('hubImageId', 'hubImageTag'), ('pingvinImageId', 'pingvinImageTag')):
-        img_id = (prev_images.get(id_k) or '').strip()
-        img_tag = (prev_images.get(tag_k) or '').strip()
-        if img_id and img_tag:
-            subprocess.run(['sudo', 'docker', 'tag', img_id, img_tag], cwd=opt, stdin=subprocess.DEVNULL, check=False)
-    pet_runtime.restore(root, Path(backup_dir))
-    subprocess.run(pet_runtime.compose(root) + ['up', '-d', '--no-build', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
-    pet_runtime.verify_restore(root, Path(backup_dir))
+    pet_runtime.restore_services(root, Path(backup_dir))
     if need_recreate:
         subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
     else:
@@ -489,6 +473,8 @@ def _rollback():
             stdin=subprocess.DEVNULL,
             check=True,
         )
+    if state_p.exists() and json.loads(state_p.read_text(encoding='utf-8')).get('deployState') == 'pending':
+        pet_runtime.restore_pending(root, rollout_id)
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 def _verify_live_caddy_routes(live_json_text):
@@ -550,7 +536,17 @@ try:
         raise RuntimeError(f'Failed to query running Caddy admin config: {last_err}')
     _verify_live_caddy_routes(live_cfg_text)
     subprocess.run(['sudo', 'docker', 'ps', '--format', 'table {{.Names}}\\t{{.Status}}'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+    # Persist pending inside the host-side rollback boundary, not via a second SSH hop.
+    tmp = state_p.with_suffix(f'.tmp.{os.getpid()}')
+    with tmp.open('w', encoding='utf-8') as f:
+        json.dump(pending, f, indent=2, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    _verify_vm_lock(lp, tok)
+    os.replace(tmp, state_p)
+    _fsync_dir(opt)
 except BaseException:
+    _verify_vm_lock(lp, tok)
     _rollback()
     raise
 finally:
@@ -599,34 +595,17 @@ for sub in ('immich', 'caddy', 'family-hub', 'patches', 'scripts'):
             shutil.rmtree(dst_sub)
         shutil.copytree(bak_sub, dst_sub)
 
-prev_img_p = os.path.join(backup_dir, 'prev-images.json')
-if os.path.isfile(prev_img_p):
-    with open(prev_img_p, 'r', encoding='utf-8') as pf:
-        prev_images = json.load(pf)
-    for id_k, tag_k in (('hubImageId', 'hubImageTag'), ('pingvinImageId', 'pingvinImageTag')):
-        img_id = (prev_images.get(id_k) or '').strip()
-        img_tag = (prev_images.get(tag_k) or '').strip()
-        if img_id and img_tag:
-            subprocess.run(['sudo', 'docker', 'tag', img_id, img_tag], cwd=opt, stdin=subprocess.DEVNULL, check=False)
-
 from pathlib import Path
 sys.path.insert(0, backup_dir)
 import pet_runtime
 root = Path(opt).resolve()
-pet_runtime.restore(root, Path(backup_dir))
-subprocess.run(pet_runtime.compose(root) + ['up', '-d', '--no-build', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
-pet_runtime.verify_restore(root, Path(backup_dir))
+pet_runtime.restore_services(root, Path(backup_dir))
 rel = subprocess.run(['sudo', 'docker', 'exec', 'home-caddy', 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile'], cwd=opt, stdin=subprocess.DEVNULL, check=False)
 if rel.returncode != 0:
     subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
 
-prev_verified = cur.get('lastVerified')
-if isinstance(prev_verified, dict) and prev_verified.get('gitSha'):
-    tmp = f'{state_p}.tmp.{os.getpid()}'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(prev_verified, f, indent=2, sort_keys=True)
-        f.write('\\n')
-    os.replace(tmp, state_p)
+_verify_vm_lock(lp, tok)
+pet_runtime.restore_pending(root, rollout_id)
 shutil.rmtree(backup_dir, ignore_errors=True)
 print(f'[ROLLBACK OK] Restored previous verified state after failed rollout {rollout_id}')
 """
@@ -1061,11 +1040,10 @@ def sync_and_rollout_remote(
     remote_opt_dir: str,
     *,
     lock_ctx,
+    pending: dict,
     recreate_caddy: bool = False,
-    rollout_id: str = "",
 ) -> None:
-    if not rollout_id:
-        rollout_id = f"ci-{uuid.uuid4().hex[:12]}"
+    rollout_id = pending['rolloutId']
     # Stage candidate files into an isolated directory under the host deploy lock BEFORE live swap.
     cand_dir = f"{remote_opt_dir}/.deploy-candidate-{rollout_id}"
     stream_tar_fenced_remote(
@@ -1109,6 +1087,7 @@ def sync_and_rollout_remote(
                 "lockToken": lock_ctx.token,
                 "recreateCaddy": bool(recreate_caddy),
                 "rolloutId": rollout_id,
+                "pending": pending,
             }
         ).encode("utf-8")
     ).decode("ascii")
@@ -1388,59 +1367,45 @@ def run_locked_deploy(args) -> int:
             print(f"[LOCAL-DEPLOY OK] sha={github_sha} live_android_changed={str(need_android_release).lower()}")
             return 0
 
-        sync_and_rollout_remote(
-            repo_root,
-            args.ssh_target,
-            ssh_opts,
-            remote_opt_dir,
-            lock_ctx=lock_ctx,
-            recreate_caddy=bool(args.recreate_caddy),
-            rollout_id=rollout_id,
-        )
-        lock_ctx.assert_locked()
-        write_last_deployed_state_remote(
-            args.ssh_target,
-            ssh_opts,
-            state_path,
-            deployed_payload,
-            lock_path=lock_ctx.lock_path,
-            lock_token=lock_ctx.token,
-        )
-
-        if need_android_release and not args.skip_android_release:
-            lock_ctx.assert_locked()
-            bash_bin = resolve_bash_bin()
-            rel_script = normalize_path_for_bash(os.path.join(repo_root, "scripts", "release-android.sh"))
-            rel_env = dict(os.environ)
-            rel_env["SSH_TARGET"] = args.ssh_target
-            rel_env["SSH_OPTS"] = ssh_opts_str
-            rel_env["DEPLOY_DIR"] = remote_opt_dir
-            rel_env["REMOTE_BUILD_DIR"] = remote_build_dir
-            rel_env["ANDROID_APP_SHARE_ID"] = share_id
-            rel_env["ANDROID_SOURCE_FINGERPRINT"] = live_detect.get("android_fingerprint", "")
-            rel_env["ANDROID_SOURCE_TREE"] = live_detect.get("android_tree", "")
-            rel_env["ANDROID_RELEASE_SCRIPTS_HASH"] = live_detect.get("release_scripts_hash", "")
-            rel_env["ANDROID_SOURCE_GIT_SHA"] = github_sha
-            rel_env["DEPLOY_LOCK_PATH"] = lock_ctx.lock_path
-            rel_env["DEPLOY_LOCK_TOKEN"] = lock_ctx.token
-            subprocess.run([bash_bin, rel_script], check=True, env=rel_env)
-        else:
-            # R3-B1: Even when signing/rebuilding is unnecessary, detect and reconcile any pending finalization journal!
-            reconciled = reconcile_pending_android_journal_remote(
-                repo_root,
-                ssh_target=args.ssh_target,
-                ssh_opts=ssh_opts,
-                remote_build_dir=remote_build_dir,
-                share_id=share_id,
-                pingvin_db=pingvin_db,
-                uploads_dir=pingvin_uploads_dir,
-                lock_ctx=lock_ctx,
+        try:
+            sync_and_rollout_remote(
+                repo_root, args.ssh_target, ssh_opts, remote_opt_dir,
+                lock_ctx=lock_ctx, recreate_caddy=bool(args.recreate_caddy), pending=deployed_payload,
             )
-            if not reconciled:
-                print(
-                    f"Live Android baseline matches checkout under deploy lock (versionCode={cur_ver_code}); "
-                    "skipping redundant Android build & release."
+            lock_ctx.assert_locked()
+            if need_android_release and not args.skip_android_release:
+                bash_bin = resolve_bash_bin()
+                rel_script = normalize_path_for_bash(os.path.join(repo_root, "scripts", "release-android.sh"))
+                rel_env = dict(os.environ)
+                rel_env["SSH_TARGET"] = args.ssh_target
+                rel_env["SSH_OPTS"] = ssh_opts_str
+                rel_env["DEPLOY_DIR"] = remote_opt_dir
+                rel_env["REMOTE_BUILD_DIR"] = remote_build_dir
+                rel_env["ANDROID_APP_SHARE_ID"] = share_id
+                rel_env["ANDROID_SOURCE_FINGERPRINT"] = live_detect.get("android_fingerprint", "")
+                rel_env["ANDROID_SOURCE_TREE"] = live_detect.get("android_tree", "")
+                rel_env["ANDROID_RELEASE_SCRIPTS_HASH"] = live_detect.get("release_scripts_hash", "")
+                rel_env["ANDROID_SOURCE_GIT_SHA"] = github_sha
+                rel_env["DEPLOY_LOCK_PATH"] = lock_ctx.lock_path
+                rel_env["DEPLOY_LOCK_TOKEN"] = lock_ctx.token
+                subprocess.run([bash_bin, rel_script], check=True, env=rel_env)
+            else:
+                # R3-B1: Reconcile pending Android finalization even without a rebuild.
+                reconciled = reconcile_pending_android_journal_remote(
+                    repo_root, ssh_target=args.ssh_target, ssh_opts=ssh_opts,
+                    remote_build_dir=remote_build_dir, share_id=share_id,
+                    pingvin_db=pingvin_db, uploads_dir=pingvin_uploads_dir, lock_ctx=lock_ctx,
                 )
+                if not reconciled:
+                    print(f"Skipping redundant Android build & release (versionCode={cur_ver_code}).")
+        except BaseException:
+            # Gate 6 will not run on a failed step. Never reacquire the lock held here.
+            lock_ctx.assert_locked()
+            active = read_last_deployed_state_remote(args.ssh_target, ssh_opts, state_path) or {}
+            if (active.get('deployState') == 'pending' and active.get('rolloutId') == rollout_id
+                    and active.get('gitSha') == github_sha):
+                rollback_locked(args.ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx)
+            raise
         return 0
 
 
@@ -1551,21 +1516,19 @@ def rollback_deploy_rollout(args) -> int:
     ssh_opts = shlex.split(ssh_opts_str)
     with RemoteSshDeployLock(args.ssh_target, ssh_opts, f"{remote_opt_dir}/.deploy.lock") as lock_ctx:
         lock_ctx.publish_fence()
-        rb_b64 = base64.b64encode(
-            json.dumps(
-                {
-                    "optDir": remote_opt_dir,
-                    "rolloutId": rollout_id,
-                    "lockPath": lock_ctx.lock_path,
-                    "lockToken": lock_ctx.token,
-                }
-            ).encode("utf-8")
-        ).decode("ascii")
-        subprocess.run(
-            [resolve_ssh_bin(), *ssh_opts, args.ssh_target, f"python3 -B -c {shlex.quote(REMOTE_ROLLBACK_ROLLOUT_SCRIPT)} {shlex.quote(rb_b64)}"],
-            check=True,
-        )
+        rollback_locked(args.ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx)
     return 0
+
+
+def rollback_locked(ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx):
+    lock_ctx.assert_locked()
+    payload = {'optDir': remote_opt_dir, 'rolloutId': rollout_id,
+               'lockPath': lock_ctx.lock_path, 'lockToken': lock_ctx.token}
+    rb_b64 = base64.b64encode(json.dumps(payload).encode('utf-8')).decode('ascii')
+    subprocess.run(
+        [resolve_ssh_bin(), *ssh_opts, ssh_target, f"python3 -B -c {shlex.quote(REMOTE_ROLLBACK_ROLLOUT_SCRIPT)} {shlex.quote(rb_b64)}"],
+        check=True,
+    )
 
 
 def main() -> int:
