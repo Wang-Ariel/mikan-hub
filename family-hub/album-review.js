@@ -9,9 +9,18 @@ const path = require('node:path');
 const ROOT = '/api/family/photos/album-review';
 const jobTTL = 6 * 3600 * 1000;
 const maxPhotos = 50000;
-const PAGE = 48;
+const LEGACY_PAGE = 48;
+const DEFAULT_BATCH_SIZE = 24;
+const MAX_BATCH_SIZE = 30;
+const MAX_COMPLETED_REQUESTS = 100;
 const fail = (message, status = 409) => { throw Object.assign(new Error(message), { reviewStatus: status }); };
 const hash = value => createHash('sha256').update(value).digest('hex');
+function clampBatchSize(raw) {
+  if (raw == null || raw === '') return DEFAULT_BATCH_SIZE;
+  const parsed = Number.parseInt(String(raw), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_BATCH_SIZE;
+  return Math.min(MAX_BATCH_SIZE, parsed);
+}
 const petDir = process.env.PET_REVIEW_DIR;
 const models = process.env.PET_MODEL_DIR;
 function petReady() {
@@ -41,11 +50,14 @@ function feedback(db, owner, p) {
 }
 
 // A co-occurrence never implies a wrong album. A duplicate needs only an unlink.
-function plan(matches, albums, present, choices, groupShots = new Set()) {
+function plan(matches, albums, present, choices, groupShots = new Set(), meta = null) {
   const results = [];
   for (const [id, targets] of matches) {
     const choice = choices.get(id);
     if (choice === 'keep' || choice === 'neither') continue;
+    const info = meta?.get?.(id);
+    const date = typeof info?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(info.date) ? info.date : '';
+    const score = Number.isFinite(info?.score) ? Number(info.score) : null;
     for (const target of targets) {
       const other = 1 - target;
       const inTarget = present[target].has(id);
@@ -53,10 +65,120 @@ function plan(matches, albums, present, choices, groupShots = new Set()) {
       const from = targets.length === 1 && !groupShots.has(id) && inOther ? albums[other] : null;
       if (inTarget && !from) continue;
       results.push({ ticket: randomUUID(), id, to: albums[target], from, inTarget, inOther,
-        action: !from ? 'add' : inTarget ? 'unlink' : 'move' });
+        action: !from ? 'add' : inTarget ? 'unlink' : 'move', date, score });
     }
   }
   return results;
+}
+
+const ACTION_ORDER = { add: 0, move: 1, unlink: 2 };
+
+function compareReviewItems(a, b) {
+  const aHasScore = Number.isFinite(a?.score);
+  const bHasScore = Number.isFinite(b?.score);
+  if (aHasScore && bHasScore && a.score !== b.score) return b.score - a.score;
+  if (aHasScore !== bHasScore) return aHasScore ? -1 : 1;
+  const aDate = typeof a?.date === 'string' ? a.date : '';
+  const bDate = typeof b?.date === 'string' ? b.date : '';
+  if (aDate !== bDate) {
+    if (!aDate) return 1;
+    if (!bDate) return -1;
+    return bDate.localeCompare(aDate);
+  }
+  return String(a?.id || '').localeCompare(String(b?.id || ''));
+}
+
+function buildBatches(items, options = {}) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const batchSize = clampBatchSize(options.batchSize);
+  const deferred = options.deferred instanceof Map ? options.deferred : new Map();
+  const albumOrder = Array.isArray(options.albumOrder) ? options.albumOrder : [];
+  const batchMap = options.batchMap instanceof Map ? options.batchMap : null;
+  const seenTickets = new Set();
+  const groups = new Map();
+  for (const item of items) {
+    if (!item || typeof item.ticket !== 'string' || !item.ticket || seenTickets.has(item.ticket)) continue;
+    seenTickets.add(item.ticket);
+    const action = item.action || (!item.from ? 'add' : item.inTarget ? 'unlink' : 'move');
+    const groupKey = `${action}:${item.from || ''}:${item.to || ''}`;
+    let grp = groups.get(groupKey);
+    if (!grp) {
+      grp = { groupKey, action, from: item.from || null, to: item.to, inTarget: !!item.inTarget, seenIds: new Set(), items: [] };
+      groups.set(groupKey, grp);
+    }
+    if (grp.seenIds.has(item.id)) continue;
+    grp.seenIds.add(item.id);
+    grp.items.push(item);
+  }
+  const rankAlbum = id => {
+    const idx = albumOrder.indexOf(id);
+    return idx >= 0 ? idx : albumOrder.length;
+  };
+  const sortedGroups = [...groups.values()].sort((a, b) => {
+    const toDiff = rankAlbum(a.to) - rankAlbum(b.to) || String(a.to || '').localeCompare(String(b.to || ''));
+    if (toDiff !== 0) return toDiff;
+    const actDiff = (ACTION_ORDER[a.action] ?? 9) - (ACTION_ORDER[b.action] ?? 9);
+    if (actDiff !== 0) return actDiff;
+    return String(a.from || '').localeCompare(String(b.from || ''));
+  });
+  const allBatches = [];
+  const pushBatch = (grp, id, chunk) => {
+    const dates = chunk.map(x => x.date).filter(Boolean).sort();
+    const deferOrder = deferred.has(id) ? deferred.get(id) : null;
+    allBatches.push({
+      id,
+      groupKey: grp.groupKey,
+      action: grp.action,
+      to: grp.to,
+      from: grp.from,
+      inTarget: grp.inTarget,
+      count: chunk.length,
+      startDate: dates[0] || '',
+      endDate: dates[dates.length - 1] || '',
+      deferred: deferOrder !== null,
+      _deferOrder: deferOrder,
+      previewIds: chunk.slice(0, 4).map(x => x.id),
+      items: chunk,
+    });
+  };
+  for (const grp of sortedGroups) {
+    grp.items.sort(compareReviewItems);
+    if (batchMap) {
+      const assigned = new Map();
+      const unassigned = [];
+      for (const item of grp.items) {
+        const existingId = batchMap.get(item.ticket);
+        if (existingId) {
+          let bucket = assigned.get(existingId);
+          if (!bucket) { bucket = []; assigned.set(existingId, bucket); }
+          bucket.push(item);
+        } else {
+          unassigned.push(item);
+        }
+      }
+      for (const [id, chunk] of assigned) pushBatch(grp, id, chunk);
+      for (let offset = 0; offset < unassigned.length; offset += batchSize) {
+        const chunk = unassigned.slice(offset, offset + batchSize);
+        const id = hash(`${grp.groupKey}:${chunk[0].ticket}`).slice(0, 12);
+        for (const it of chunk) batchMap.set(it.ticket, id);
+        pushBatch(grp, id, chunk);
+      }
+    } else {
+      for (let offset = 0; offset < grp.items.length; offset += batchSize) {
+        const chunk = grp.items.slice(offset, offset + batchSize);
+        const id = hash(`${grp.groupKey}:${chunk[0].ticket}`).slice(0, 12);
+        pushBatch(grp, id, chunk);
+      }
+    }
+  }
+  const active = allBatches.filter(b => !b.deferred);
+  const skipped = allBatches.filter(b => b.deferred).sort((a, b) => a._deferOrder - b._deferOrder);
+  return [...active, ...skipped].map(({ _deferOrder, ...batch }) => batch);
+}
+
+function summarizeBatch(batch) {
+  const { items, ...summary } = batch;
+  return summary;
 }
 
 function eligibleFace(asset, personId) {
@@ -72,7 +194,7 @@ function eligibleFace(asset, personId) {
 }
 
 // The subprocess never receives an Immich key. It asks for a thumbnail only on a cache miss.
-async function runPetWorker(job, records, thumbnail, cache, check) {
+async function runPetWorker(job, records, thumbnail, cache, check, meta = null) {
   if (!petReady()) fail('宠物模型未就绪，请检查本机模型和运行环境。', 503);
   const child = spawn(process.env.PET_PYTHON || 'python3', ['-B', '-u', path.join(petDir,'worker.py'), models, cache], {
     stdio: ['pipe','pipe','ignore'], windowsHide: true,
@@ -105,7 +227,15 @@ async function runPetWorker(job, records, thumbnail, cache, check) {
     }
     const { matches } = await exchange({finish:true});
     const known = new Set(records.map(x=>x.id));
-    if (!Array.isArray(matches) || matches.some(([id,i])=>!known.has(id) || (i!==0 && i!==1))) fail('模型输出异常',502);
+    if (!Array.isArray(matches) || matches.some(entry => !Array.isArray(entry) || entry.length < 2 || !known.has(entry[0]) || (entry[1]!==0 && entry[1]!==1))) fail('模型输出异常',502);
+    if (meta) {
+      for (const entry of matches) {
+        if (entry.length >= 3 && Number.isFinite(entry[2])) {
+          const info = meta.get(entry[0]);
+          if (info) info.score = Number(entry[2]);
+        }
+      }
+    }
     return new Map(matches.map(([id,i])=>[id,[i]]));
   } finally { delete job.stop; lines.close(); child.stdin.end(); child.kill(); }
 }
@@ -227,12 +357,14 @@ function install(app, deps) {
     const choices=feedback(db(),ctx.owner,pair);
     let matches;
     const groupShots = new Set();
+    const itemMeta = new Map();
     if (ctx.kind==='pets') {
       const images=await search(ctx,{visibility:'timeline'},check);
       for (const [id,item] of await search(ctx,{visibility:'archive'},check)) images.set(id,item);
       if (images.size>maxPhotos) fail('照片数量超出本次扫描上限。',422);
       const records=[];
       for (const [id,item] of images) {
+        itemMeta.set(id, { date: item.date || '' });
         const bits=present.map(s=>s.has(id)),choice=choices.get(id);
         const label=choice==='neither'?2:pair.albums.includes(choice)?pair.albums.indexOf(choice):bits[0]===bits[1]?-1:bits.indexOf(true);
         records.push({...item,label,both:bits[0] && bits[1],confirmed:!!choice && pair.albums.includes(choice)});
@@ -248,7 +380,7 @@ function install(app, deps) {
         }
         return Buffer.concat(chunks).toString('base64');
       };
-      matches=await runPetWorker(job,records,thumbnail,path.join(cacheDir,hash(ctx.owner)),check);
+      matches=await runPetWorker(job,records,thumbnail,path.join(cacheDir,hash(ctx.owner)),check,itemMeta);
     } else {
       const found=[];
       for (const person of pair.people) found.push(await search(ctx,{personIds:[person]},check));
@@ -257,6 +389,8 @@ function install(app, deps) {
       for (const id of ids) {
         check();const asset=await ctx.read(`/api/assets/${id}`);job.processed++;
         if (asset?.id!==id || !isPhoto(asset,ctx)) continue;
+        const metaRow = found[0].get(id) || found[1].get(id);
+        itemMeta.set(id, { date: metaRow?.date || String(asset.fileCreatedAt || asset.localDateTime || '').slice(0, 10) });
         if (!Array.isArray(asset.people) || !asset.people.some(p=>p.faces?.length)) { job.skipped++;continue; }
         const targets=[0,1].filter(i=>found[i].has(id) && eligibleFace(asset,pair.people[i]));
         // A second detection or group membership vetoes removal, even if it was edge-filtered.
@@ -265,7 +399,7 @@ function install(app, deps) {
       }
     }
     check();
-    job.items=plan(matches,pair.albums,present,choices,groupShots);
+    job.items=plan(matches,pair.albums,present,choices,groupShots,itemMeta);
     job.albums=selected;job.state='ready';job.touched=Date.now();
   }
   route('post','/:kind/scan',ctx=>{
@@ -276,26 +410,320 @@ function install(app, deps) {
     if (jobFor(ctx)?.state==='scanning') return {ok:true};
     const active = [...jobs.values()].filter(j=>j.state==='scanning');
     if (active.length>=2 || (ctx.kind==='pets' && active.some(j=>j.kind==='pets'))) fail('已有扫描正在运行，请稍后再试。',429);
-    const job={kind:ctx.kind,userId:ctx.user.id,snap:ctx.snap,rev:pair.rev,touched:Date.now(),state:'scanning',processed:0,total:0,skipped:0,items:[]};
+    const job={id:randomUUID(),kind:ctx.kind,userId:ctx.user.id,snap:ctx.snap,rev:pair.rev,touched:Date.now(),state:'scanning',processed:0,total:0,skipped:0,items:[],deferred:new Map(),batchMaps:new Map(),deferSeq:0,completedRequests:new Map()};
     jobs.set(ctx.key,job);
     scan(ctx,pair,job).catch(e=>{job.state='error';job.message=e.reviewStatus?e.message:'扫描未完成，请检查云相册及模型服务。';});
     return {ok:true};
   });
+  function viewItemsFor(job, view) {
+    const selected = view === 'fix' ? 'fix' : 'add';
+    const additions = job.items.filter(x => !x.from);
+    const fixes = job.items.filter(x => x.from);
+    return { selected, additions, fixes, list: selected === 'fix' ? fixes : additions };
+  }
+  function batchMapFor(job, view, batchSize) {
+    const key = `${view}:${batchSize}`;
+    let map = job.batchMaps.get(key);
+    if (!map) {
+      map = new Map();
+      job.batchMaps.set(key, map);
+    }
+    return map;
+  }
+  function deferredFor(job, view, batchSize) {
+    const key = `${view}:${batchSize}`;
+    let map = job.deferred.get(key);
+    if (!map) {
+      map = new Map();
+      job.deferred.set(key, map);
+    }
+    return map;
+  }
+  function pruneDeferred(deferredMap, batches) {
+    if (!deferredMap) return;
+    const live = new Set(batches.map(b => b.id));
+    for (const id of [...deferredMap.keys()]) if (!live.has(id)) deferredMap.delete(id);
+  }
+  function recordCompletedRequest(job, reqKey, payload) {
+    if (!reqKey) return;
+    job.completedRequests.set(reqKey, payload);
+    if (job.completedRequests.size > MAX_COMPLETED_REQUESTS) {
+      const oldest = job.completedRequests.keys().next().value;
+      if (oldest !== undefined) job.completedRequests.delete(oldest);
+    }
+  }
   route('get','/:kind/status',ctx=>{
     const job=jobFor(ctx);
     if (!job) return {state:'idle'};
-    const {state,processed,total,skipped,message,items}=job;
-    const selected=ctx.req.query.view==='fix'?'fix':'add';
-    const additions=items.filter(x=>!x.from), fixes=items.filter(x=>x.from);
-    const list=selected==='fix'?fixes:additions;
-    const offset=Math.max(0,Math.min(Number.parseInt(ctx.req.query.offset,10)||0,Math.floor(Math.max(0,list.length-1)/PAGE)*PAGE));
-    return {state,processed,total,skipped,message,counts:{add:additions.length,fix:fixes.length},offset,
-      albums:job.albums,items:list.slice(offset,offset+PAGE),more:offset+PAGE<list.length};
+    job.touched=Date.now();
+    const {state,processed,total,skipped,message}=job;
+    const {selected,additions,fixes,list}=viewItemsFor(job,ctx.req.query.view);
+    const batchSize=clampBatchSize(ctx.req.query.batchSize);
+    const offset=Math.max(0,Math.min(Number.parseInt(ctx.req.query.offset,10)||0,Math.floor(Math.max(0,list.length-1)/LEGACY_PAGE)*LEGACY_PAGE));
+    const albumOrder=(job.albums||[]).map(a=>a.id);
+    const deferredMap=deferredFor(job,selected,batchSize);
+    const batches=state==='ready'?buildBatches(list,{batchSize,deferred:deferredMap,albumOrder,batchMap:batchMapFor(job,selected,batchSize)}):[];
+    pruneDeferred(deferredMap,batches);
+    const requestedBatch=typeof ctx.req.query.batch==='string'?ctx.req.query.batch.trim():'';
+    const requestedIdx=requestedBatch?batches.findIndex(b=>b.id===requestedBatch):-1;
+    const batchIndex=requestedIdx>=0?requestedIdx:0;
+    const activeBatch=batches[batchIndex]||null;
+    return {
+      state,jobId:job.id,processed,total,skipped,message,
+      counts:{add:additions.length,fix:fixes.length},
+      offset,batchSize,batchIndex,
+      totalBatches:batches.length,
+      remainingBatches:Math.max(0,batches.length-1),
+      remainingItems:list.length,
+      otherBatchItems:Math.max(0,list.length-(activeBatch?activeBatch.count:0)),
+      albums:job.albums,
+      batches:batches.map(summarizeBatch),
+      activeBatch,
+      items:list.slice(offset,offset+LEGACY_PAGE),
+      more:offset+LEGACY_PAGE<list.length
+    };
   });
   route('post','/:kind/stop',ctx=>{
     const job=jobFor(ctx);
     if (job?.state==='scanning') { jobs.delete(ctx.key); job.stop?.(); }
     return {ok:true};
+  });
+  route('post','/:kind/batch-skip',ctx=>{
+    const job=jobFor(ctx);
+    if (!job || job.state!=='ready' || locked.has(ctx.owner)) fail('当前批次已变化，请刷新。');
+    const body=ctx.req.body||{};
+    const {selected,list}=viewItemsFor(job,body.view);
+    const batchSize=clampBatchSize(body.batchSize);
+    const batchId=typeof body.batchId==='string'?body.batchId.trim():'';
+    if (!batchId) fail('缺少批次标识。',400);
+    const albumOrder=(job.albums||[]).map(a=>a.id);
+    const bMap=batchMapFor(job,selected,batchSize);
+    const deferredMap=deferredFor(job,selected,batchSize);
+    const batches=buildBatches(list,{batchSize,deferred:deferredMap,albumOrder,batchMap:bMap});
+    if (!batches.some(b=>b.id===batchId)) fail('当前批次已变化，请刷新。');
+    job.touched=Date.now();
+    if (batches.length<=1) return {ok:true,nextBatchId:batchId,totalBatches:batches.length,cycled:false};
+    deferredMap.set(batchId,++job.deferSeq);
+    let cycled=false;
+    if (batches.every(b=>deferredMap.has(b.id))) {
+      cycled=true;
+      deferredMap.clear();
+      deferredMap.set(batchId,++job.deferSeq);
+    }
+    const nextBatches=buildBatches(list,{batchSize,deferred:deferredMap,albumOrder,batchMap:bMap});
+    pruneDeferred(deferredMap,nextBatches);
+    return {ok:true,nextBatchId:nextBatches[0]?.id||null,totalBatches:nextBatches.length,cycled};
+  });
+
+  function applyFeedbackAndRemove(ctx, job, pair, item, action) {
+    const choice = action === item.action ? item.to : action;
+    db().prepare('INSERT OR REPLACE INTO subject_feedback(owner,pair,asset,choice) VALUES(?,?,?,?)')
+      .run(ctx.owner, pairKey(pair), item.id, choice);
+    job.items = job.items.filter(x => x.ticket !== item.ticket && (action === item.action || x.id !== item.id));
+    for (const pending of job.items) if (pending.id === item.id && pending.to !== item.to) pending.inOther = true;
+  }
+
+  route('post','/:kind/batch-decide',async ctx=>{
+    const body=ctx.req.body||{};
+    const job=jobFor(ctx), pair=current(ctx);
+    if (!job || job.state!=='ready' || !pair) fail('本批建议已变化，请刷新。');
+    if (locked.has(ctx.owner)) fail('有操作正在处理，请稍后再试。');
+    const reqKey=typeof body.requestId==='string' && body.requestId.trim() ? body.requestId.trim().slice(0,128) : '';
+    if (reqKey && job.completedRequests.has(reqKey)) {
+      return {...job.completedRequests.get(reqKey), idempotent:true};
+    }
+    const rawDecisions=body.decisions;
+    if (!Array.isArray(rawDecisions) || rawDecisions.length===0 || rawDecisions.length>MAX_BATCH_SIZE) {
+      fail(`单批最多处理 ${MAX_BATCH_SIZE} 张照片。`,400);
+    }
+    const seenTickets=new Set();
+    const seenAssets=new Set();
+    const entries=[];
+    for (const d of rawDecisions) {
+      const ticket=typeof d?.ticket==='string'?d.ticket.trim():'';
+      const action=typeof d?.action==='string'?d.action.trim():'';
+      if (!ticket || !action || seenTickets.has(ticket)) fail('批次提交参数无效或包含重复条目。',400);
+      seenTickets.add(ticket);
+      const item=job.items.find(x=>x.ticket===ticket);
+      if (!item) fail('本批建议已变化，请刷新。');
+      if (seenAssets.has(item.id)) fail('同一张照片不能在单批内重复提交。',400);
+      seenAssets.add(item.id);
+      if (![item.action,'keep',...(ctx.kind==='pets'?['neither']:[])].includes(action)) fail('请确认具体操作。',400);
+      entries.push({item,action});
+    }
+    locked.add(ctx.owner);
+    let wrote=false;
+    let ambiguousWrite=false;
+    const failed=[];
+    let applied=0, kept=0, neither=0;
+    const check=()=>{ctx.check();if(jobFor(ctx)!==job)fail('本次扫描已过期。');};
+    const contains=async assetId=>{
+      const list=await ctx.read(`/api/albums?assetId=${assetId}`);
+      if (!Array.isArray(list) || list.some(a=>!valid(a?.id))) fail('无法确认照片归属。',502);
+      return new Set(list.map(a=>a.id));
+    };
+    const validatePair=async()=>{
+      const selected=await ensurePair(ctx,pair);
+      if (selected.some((a,i)=>a.name!==job.albums[i].name || a.shared!==job.albums[i].shared)) fail('相册名称或共享状态已改变，请重新扫描。');
+      check();
+    };
+    const validateAsset=async(item,isApply)=>{
+      const asset=await ctx.read(`/api/assets/${item.id}`);
+      if (asset?.id!==item.id || !isPhoto(asset,ctx)) fail('照片不可用，请重新扫描。');
+      if (ctx.kind==='people' && isApply && (!eligibleFace(asset,pair.people[pair.albums.indexOf(item.to)]) ||
+          (item.from && (asset.people.length!==1 || asset.people[0].faces.length!==1)))) fail('人物分组已变化，请重新扫描。');
+      check();
+    };
+    try {
+      await validatePair();
+      const addGroups=new Map();
+      const moveOrUnlink=[];
+      const feedbackOnly=[];
+      for (const entry of entries) {
+        if (entry.action!==entry.item.action) feedbackOnly.push(entry);
+        else if (!entry.item.from && !entry.item.inTarget) {
+          let list=addGroups.get(entry.item.to);
+          if (!list) { list=[]; addGroups.set(entry.item.to,list); }
+          list.push(entry);
+        } else moveOrUnlink.push(entry);
+      }
+
+      for (const [toAlbum, groupEntries] of addGroups) {
+        const ready=[];
+        for (const entry of groupEntries) {
+          try {
+            await validateAsset(entry.item,true);
+            const was=await contains(entry.item.id);check();
+            const other=pair.albums.find(id=>id!==entry.item.to);
+            if (was.has(entry.item.to)!==entry.item.inTarget || was.has(other)!==entry.item.inOther) fail('照片归属已变化，请重新扫描。');
+            ready.push(entry);
+          } catch(e) {
+            if (!e.reviewStatus) throw e;
+            failed.push({ticket:entry.item.ticket,id:entry.item.id,message:e.message,status:e.reviewStatus});
+          }
+        }
+        if (ready.length>0) {
+          wrote=true;
+          ambiguousWrite=true;
+          const ids=ready.map(e=>e.item.id);
+          const receipt=await add(toAlbum,ids,ctx.row.api_key);
+          check();
+          const failedIds=new Set(Array.isArray(receipt?.failedIds)?receipt.failedIds:[]);
+          const accounted=(Number(receipt?.added)||0)+(Number(receipt?.duplicates)||0)+failedIds.size;
+          const receiptValid=accounted===ids.length && (!receipt?.failedCount || receipt.failedCount===failedIds.size);
+          if (!receiptValid) {
+            fail(receipt?.errorMessage||'加入未确认，请重新扫描。',502);
+          }
+          for (const entry of ready) {
+            if (failedIds.has(entry.item.id)) {
+              failed.push({ticket:entry.item.ticket,id:entry.item.id,message:receipt.errorMessage||'加入未确认，请重试。',status:502});
+              continue;
+            }
+            const after=await contains(entry.item.id);check();
+            if (!after.has(toAlbum)) {
+              fail('变更未完全确认，请重新扫描。',502);
+            }
+            applyFeedbackAndRemove(ctx,job,pair,entry.item,entry.action);
+            applied++;
+          }
+          ambiguousWrite=false;
+        }
+      }
+
+      for (const entry of moveOrUnlink) {
+        const {item,action}=entry;
+        try {
+          await validateAsset(item,true);
+          const was=await contains(item.id);check();
+          const other=pair.albums.find(id=>id!==item.to);
+          if (was.has(item.to)!==item.inTarget || was.has(other)!==item.inOther) fail('照片归属已变化，请重新扫描。');
+        } catch(e) {
+          if (!e.reviewStatus) throw e;
+          failed.push({ticket:item.ticket,id:item.id,message:e.message,status:e.reviewStatus});
+          continue;
+        }
+        if (!item.inTarget) {
+          wrote=true;
+          ambiguousWrite=true;
+          const receipt=await add(item.to,[item.id],ctx.row.api_key);
+          check();
+          const explicitFail = receipt && receipt.allFailed === true && receipt.added === 0 && receipt.duplicates === 0;
+          if (explicitFail) {
+            ambiguousWrite=false;
+            failed.push({ticket:item.ticket,id:item.id,message:'加入未确认，未移出原相册，请重试。',status:502});
+            continue;
+          }
+          if (receipt.failedCount || receipt.added+receipt.duplicates!==1) {
+            fail('加入未确认，未移出原相册，请重新扫描。',502);
+          }
+        }
+        ambiguousWrite=true;
+        await validatePair();
+        await validateAsset(item,true);
+        const now=await contains(item.id);check();
+        if (!now.has(item.to) || !now.has(item.from)) {
+          fail('未确认两册归属，已停止移出，请重新扫描。');
+        }
+        wrote=true;
+        const res=await ctx.send(`/api/albums/${item.from}/assets`,{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[item.id]}),timeoutMs:20000});
+        if (!res.ok) {
+          fail('目标相册已包含照片，移出未确认，请重新扫描。',502);
+        }
+        await res.body?.cancel();
+        const after=await contains(item.id);check();
+        if (!after.has(item.to) || after.has(item.from)) {
+          fail('变更未完全确认，请重新扫描。');
+        }
+        applyFeedbackAndRemove(ctx,job,pair,item,action);
+        applied++;
+        ambiguousWrite=false;
+      }
+
+      for (const entry of feedbackOnly) {
+        try {
+          await validateAsset(entry.item,false);
+          applyFeedbackAndRemove(ctx,job,pair,entry.item,entry.action);
+          if (entry.action==='neither') neither++; else kept++;
+        } catch(e) {
+          if (!e.reviewStatus) throw e;
+          failed.push({ticket:entry.item.ticket,id:entry.item.id,message:e.message,status:e.reviewStatus});
+        }
+      }
+
+      job.touched=Date.now();
+      const succeeded=applied+kept+neither;
+      if (succeeded===0 && failed.length>0) {
+        fail(failed[0].message, failed[0].status || 409);
+      }
+      const counts={add:job.items.filter(x=>!x.from).length,fix:job.items.filter(x=>x.from).length};
+      let retryBatchId=null;
+      if (failed.length>0) {
+        const failedSample=failed[0];
+        const sampleItem=job.items.find(x=>x.ticket===failedSample.ticket);
+        if (sampleItem) {
+          const sampleView=sampleItem.from?'fix':'add';
+          const bSize=clampBatchSize(body.batchSize);
+          const bMap=batchMapFor(job,sampleView,bSize);
+          retryBatchId=bMap.get(sampleItem.ticket) || (typeof body.batchId==='string' && body.batchId.trim() ? body.batchId.trim() : null);
+        }
+      }
+      const payload={
+        ok:true,
+        partial:failed.length>0,
+        applied,kept,neither,
+        retryBatchId,
+        failed:failed.map(({ticket,id,message})=>({ticket,id,message})),
+        counts
+      };
+      recordCompletedRequest(job,reqKey,payload);
+      return payload;
+    } catch(e) {
+      if (ambiguousWrite) { job.state='error';job.items=[];job.message='部分操作可能已生效，请重新扫描核对。'; }
+      throw e;
+    } finally {
+      locked.delete(ctx.owner);
+      if (wrote) invalidate(ctx.user.id,ctx.owner);
+    }
   });
 
   route('post','/:kind/decide',async ctx=>{
@@ -344,11 +772,7 @@ function install(app, deps) {
         if (!after.has(item.to) || (item.from && after.has(item.from))) fail('变更未完全确认，请重新扫描。');
       }
       check();
-      const choice=action===item.action?item.to:action;
-      db().prepare('INSERT OR REPLACE INTO subject_feedback(owner,pair,asset,choice) VALUES(?,?,?,?)')
-        .run(ctx.owner,pairKey(pair),item.id,choice);
-      job.items=job.items.filter(x=>x.ticket!==ticket && (action===item.action || x.id!==item.id));
-      for (const pending of job.items) if (pending.id===item.id && pending.to!==item.to) pending.inOther=true;
+      applyFeedbackAndRemove(ctx,job,pair,item,action);
       return {ok:true};
     } catch(e) {
       if (wrote) { job.state='error';job.items=[];job.message='部分操作可能已生效，请重新扫描核对。'; }
@@ -359,4 +783,4 @@ function install(app, deps) {
     }
   });
 }
-module.exports={install,init,managed,plan,eligibleFace,pairs};
+module.exports={install,init,managed,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};

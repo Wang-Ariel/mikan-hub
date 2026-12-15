@@ -2262,7 +2262,10 @@
       return;
     }
     if (pathname.startsWith("/api/family/photos/recommendations") ||
-        (pathname.startsWith("/api/family/photos/album-review/") && !pathname.endsWith("/scan") && !pathname.endsWith("/stop"))) {
+        (pathname.startsWith("/api/family/photos/album-review/") &&
+          !pathname.endsWith("/scan") &&
+          !pathname.endsWith("/stop") &&
+          !pathname.endsWith("/batch-skip"))) {
       invalidateSwrScopes(["photos:explore", "photos:albums"]);
     }
   }
@@ -12928,6 +12931,121 @@
   }
 
   // 身份整理：仅在用户主动打开面板后访问服务；离开、换号或重新绑定时忽略迟到的响应。
+  const SUBJECT_REVIEW_DRAFT_KEY = "family_hub_subject_review_v1";
+  const SUBJECT_REVIEW_BATCH_SIZE = 24;
+
+  function makeSubjectRequestId() {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+    return `sr-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function readSubjectDraft(owner, kind, expectedJobId) {
+    try {
+      const raw = sessionStorage.getItem(SUBJECT_REVIEW_DRAFT_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return null;
+      if (parsed.owner !== owner || parsed.kind !== kind) return null;
+      if (expectedJobId && parsed.jobId && parsed.jobId !== expectedJobId) return null;
+      const view = parsed.view === "fix" ? "fix" : "add";
+      const batchId = typeof parsed.batchId === "string" ? parsed.batchId : "";
+      const jobId = typeof parsed.jobId === "string" ? parsed.jobId : "";
+      const overrides = {};
+      if (parsed.overrides && typeof parsed.overrides === "object") {
+        for (const [ticket, val] of Object.entries(parsed.overrides)) {
+          if (val === "keep" || (kind === "pets" && val === "neither")) overrides[ticket] = val;
+        }
+      }
+      let pendingCommit = null;
+      if (
+        parsed.pendingCommit &&
+        typeof parsed.pendingCommit === "object" &&
+        typeof parsed.pendingCommit.batchId === "string" &&
+        typeof parsed.pendingCommit.requestId === "string" &&
+        typeof parsed.pendingCommit.decisionsKey === "string" &&
+        Array.isArray(parsed.pendingCommit.decisions) &&
+        parsed.pendingCommit.decisions.length > 0 &&
+        parsed.pendingCommit.decisions.length <= 30
+      ) {
+        const cleanDecisions = parsed.pendingCommit.decisions.filter(
+          (d) =>
+            d &&
+            typeof d.ticket === "string" &&
+            typeof d.action === "string" &&
+            ["add", "move", "unlink", "keep", ...(kind === "pets" ? ["neither"] : [])].includes(d.action)
+        );
+        if (cleanDecisions.length === parsed.pendingCommit.decisions.length) {
+          pendingCommit = {
+            batchId: parsed.pendingCommit.batchId,
+            requestId: parsed.pendingCommit.requestId,
+            decisionsKey: parsed.pendingCommit.decisionsKey,
+            decisions: cleanDecisions,
+          };
+        }
+      }
+      return { view, batchId, jobId, overrides, pendingCommit };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function writeSubjectDraft(m) {
+    if (!m) return;
+    try {
+      sessionStorage.setItem(
+        SUBJECT_REVIEW_DRAFT_KEY,
+        JSON.stringify({
+          owner: m.owner,
+          kind: m.kind,
+          jobId: m.jobId || "",
+          view: m.view === "fix" ? "fix" : "add",
+          batchId: m.batchId || "",
+          overrides: m.overrides || {},
+          pendingCommit: m.pendingCommit || null,
+        })
+      );
+    } catch (_e) {}
+  }
+
+  function clearSubjectDraft(kind) {
+    try {
+      if (!kind) {
+        sessionStorage.removeItem(SUBJECT_REVIEW_DRAFT_KEY);
+        return;
+      }
+      const raw = sessionStorage.getItem(SUBJECT_REVIEW_DRAFT_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.kind === kind) sessionStorage.removeItem(SUBJECT_REVIEW_DRAFT_KEY);
+    } catch (_e) {}
+  }
+
+  function resolveActiveSubjectBatch(status) {
+    if (!status || status.state !== "ready") return null;
+    if (status.activeBatch && Array.isArray(status.activeBatch.items) && status.activeBatch.items.length > 0) {
+      return status.activeBatch;
+    }
+    const items = Array.isArray(status.items) ? status.items : [];
+    if (items.length === 0) return null;
+    const first = items[0];
+    const dates = items.map((x) => (typeof x.date === "string" ? x.date : "")).filter(Boolean).sort();
+    return {
+      id: "fallback",
+      action: first.action || (!first.from ? "add" : first.inTarget ? "unlink" : "move"),
+      to: first.to,
+      from: first.from || null,
+      inTarget: !!first.inTarget,
+      count: items.length,
+      startDate: dates[0] || "",
+      endDate: dates[dates.length - 1] || "",
+      deferred: false,
+      previewIds: items.slice(0, 4).map((x) => x.id),
+      items,
+    };
+  }
+
   function subjectCurrent(m) {
     return !!m && state.subjectReview === m && m.owner === getCurrentAccountKey() &&
       m.binding === photoBindingEpoch && !signOutInProgress && isPhotoExploreVisible();
@@ -12937,6 +13055,7 @@
     const m = state.subjectReview;
     if (!m) return;
     clearTimeout(m.timer);
+    writeSubjectDraft(m);
     state.subjectReview = null;
     if (!fromHistory) { popOverlayHistory("subject-review"); render(); }
   }
@@ -12944,26 +13063,54 @@
   function openSubjectReview(kind) {
     if (!state.subjectReview) pushOverlayHistory("subject-review");
     else clearTimeout(state.subjectReview.timer);
-    const m = {kind, owner:getCurrentAccountKey(), binding:photoBindingEpoch, view:"add", offset:0,
-      loading:true, busy:false, error:"", pair:null, status:null, draft:null, albums:[], people:[]};
+    const owner = getCurrentAccountKey();
+    const saved = readSubjectDraft(owner, kind, "");
+    const m = {
+      kind,
+      owner,
+      binding: photoBindingEpoch,
+      view: saved ? saved.view : "add",
+      batchId: saved ? saved.batchId : "",
+      jobId: saved ? saved.jobId : "",
+      overrides: saved ? saved.overrides : {},
+      pendingCommit: saved ? saved.pendingCommit : null,
+      preserveOverridesOnLoad: false,
+      preview: null,
+      loading: true,
+      busy: false,
+      error: "",
+      notice: "",
+      warning: "",
+      pair: null,
+      status: null,
+      draft: null,
+      albums: [],
+      people: [],
+    };
     state.subjectReview = m;
     loadSubjectReview(m, true);
   }
 
   async function subjectRequest(path, method, body) {
     const r = await apiFetch(`/api/family/photos/album-review${path}`, {
-      method:method || "GET", headers:{"Content-Type":"application/json"},
-      body:body ? JSON.stringify(body) : undefined, timeoutMs:90000,
+      method: method || "GET",
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+      timeoutMs: 90000,
     });
     const result = await r.json();
-    if (!r.ok || !result || typeof result !== "object") throw new Error(result && result.message || "整理请求失败");
+    if (!r.ok || !result || typeof result !== "object") {
+      const err = new Error((result && result.message) || "整理请求失败");
+      err.status = r.status;
+      throw err;
+    }
     return result;
   }
 
   async function loadSubjectReview(m, setup) {
     if (!subjectCurrent(m)) return;
     clearTimeout(m.timer);
-    const seq = m.seq = (m.seq || 0) + 1;
+    const seq = (m.seq = (m.seq || 0) + 1);
     const active = () => subjectCurrent(m) && seq === m.seq;
     m.error = "";
     m.loading = !m.status || m.status.state !== "scanning";
@@ -12975,143 +13122,621 @@
         if (!Array.isArray(data.albums) || !Array.isArray(data.pairs)) throw new Error("无法读取相册");
         m.albums = data.albums;
         m.ready = m.kind === "people" || data.petReady === true;
-        m.pair = data.pairs.find(p => p.kind === m.kind) || null;
+        m.pair = data.pairs.find((p) => p.kind === m.kind) || null;
         m.edit = !m.pair;
-        m.draft = {albums:m.pair ? m.pair.albums.slice() : ["", ""],people:m.pair ? m.pair.people.slice() : ["", ""]};
+        m.draft = {
+          albums: m.pair ? m.pair.albums.slice() : ["", ""],
+          people: m.pair ? m.pair.people.slice() : ["", ""],
+        };
         if (m.kind === "people") {
           const res = await apiFetch("/api/family/photos/people");
           const body = await res.json();
           if (!active()) return;
           if (!res.ok || !Array.isArray(body.people)) throw new Error("人物列表加载失败");
-          m.people = body.people.filter(p => p.name && !p.isHidden);
+          m.people = body.people.filter((p) => p.name && !p.isHidden);
         }
       }
-      if (!m.pair) { m.status = {state:"idle"}; return; }
-      const status = await subjectRequest(`/${m.kind}/status?view=${m.view}&offset=${m.offset}`);
+      if (!m.pair) {
+        m.status = { state: "idle" };
+        clearSubjectDraft(m.kind);
+        return;
+      }
+      const qs = new URLSearchParams({
+        view: m.view === "fix" ? "fix" : "add",
+        batchSize: String(SUBJECT_REVIEW_BATCH_SIZE),
+      });
+      if (m.batchId) qs.set("batch", m.batchId);
+      const status = await subjectRequest(`/${m.kind}/status?${qs.toString()}`);
       if (!active()) return;
-      if (!["idle", "scanning", "ready", "error"].includes(status.state) ||
-          (status.state === "ready" && (!Array.isArray(status.items) || !status.counts || !status.albums))) {
+      if (
+        !["idle", "scanning", "ready", "error"].includes(status.state) ||
+        (status.state === "ready" && (!Array.isArray(status.items) || !status.counts || !status.albums))
+      ) {
         throw new Error("未能确认扫描结果");
       }
       m.status = status;
-      m.offset = status.offset || 0;
+      if (status.state === "ready") {
+        const nextJobId = typeof status.jobId === "string" ? status.jobId : "";
+        if (nextJobId && m.jobId && nextJobId !== m.jobId) {
+          m.overrides = {};
+          m.pendingCommit = null;
+          m.preview = null;
+        }
+        m.jobId = nextJobId;
+        const batch = resolveActiveSubjectBatch(status);
+        const nextBatchId = batch ? batch.id : "";
+        const keepOverrides = m.preserveOverridesOnLoad === true;
+        m.preserveOverridesOnLoad = false;
+        const validTickets = new Set(batch ? batch.items.map((x) => x.ticket) : []);
+
+        if (m.pendingCommit) {
+          const pc = m.pendingCommit;
+          const batchStillExists = Array.isArray(status.batches) && status.batches.some((b) => b.id === pc.batchId);
+          if (pc.batchId === nextBatchId) {
+            let presentCount = 0;
+            for (const d of pc.decisions) if (validTickets.has(d.ticket)) presentCount++;
+            if (presentCount === 0) {
+              m.pendingCommit = null;
+              if (!m.notice) m.notice = "上次提交已完成";
+            } else if (presentCount < pc.decisions.length) {
+              // Server partially committed before response was lost: restore exact keep/neither choices for remaining items.
+              const restored = {};
+              for (const d of pc.decisions) {
+                if (validTickets.has(d.ticket) && (d.action === "keep" || d.action === "neither")) {
+                  restored[d.ticket] = d.action;
+                }
+              }
+              m.overrides = restored;
+              m.pendingCommit = null;
+              if (!m.warning) m.warning = `上次提交已部分生效，剩余 ${presentCount} 张已保留原选择`;
+            } else {
+              // All tickets still present: preserve pendingCommit (for requestId reuse) & restore its overrides.
+              const restored = {};
+              for (const d of pc.decisions) {
+                if (d.action === "keep" || d.action === "neither") restored[d.ticket] = d.action;
+              }
+              m.overrides = restored;
+            }
+          } else if (!batchStillExists) {
+            m.pendingCommit = null;
+            if (!m.notice) m.notice = "上次提交已完成";
+          } else {
+            m.pendingCommit = null;
+          }
+        } else if (nextBatchId !== m.batchId && !keepOverrides) {
+          const saved = nextJobId ? readSubjectDraft(m.owner, m.kind, nextJobId) : null;
+          m.overrides = saved && saved.batchId === nextBatchId ? saved.overrides : {};
+          m.preview = null;
+        }
+        m.batchId = nextBatchId;
+        const pruned = {};
+        for (const [ticket, choice] of Object.entries(m.overrides || {})) {
+          if (validTickets.has(ticket)) pruned[ticket] = choice;
+        }
+        m.overrides = pruned;
+        if (m.preview && !validTickets.has(m.preview)) m.preview = null;
+        writeSubjectDraft(m);
+      } else if (status.state === "idle") {
+        m.batchId = "";
+        m.jobId = "";
+        m.overrides = {};
+        m.pendingCommit = null;
+        m.preserveOverridesOnLoad = false;
+        m.preview = null;
+        clearSubjectDraft(m.kind);
+      }
       if (status.state === "scanning") m.timer = setTimeout(() => loadSubjectReview(m, false), 3000);
     } catch (e) {
       if (active()) m.error = e.message || "加载失败";
     } finally {
-      if (active()) { m.busy = false; m.loading = false; render(); }
+      if (active()) {
+        m.busy = false;
+        m.loading = false;
+        render();
+      }
     }
   }
 
-  function subjectName(m,id) {
-    const a = ((m.status && m.status.albums) || m.albums).find(x => x.id === id);
+  function subjectName(m, id) {
+    const a = ((m.status && m.status.albums) || m.albums).find((x) => x.id === id);
     return a ? a.name : "相册不可用";
   }
 
-  async function subjectAction(m, op, item, choice) {
+  function subjectBatchTitle(m, batch) {
+    const to = subjectName(m, batch.to);
+    const from = batch.from ? subjectName(m, batch.from) : "";
+    if (batch.action === "move") return `移至「${to}」`;
+    if (batch.action === "unlink") return `移出「${from}」`;
+    return `加入「${to}」`;
+  }
+
+  function subjectBatchVerb(batch) {
+    if (batch.action === "move") return "确认移动";
+    if (batch.action === "unlink") return "确认移出";
+    return "确认补充";
+  }
+
+  function subjectBatchDateLabel(batch) {
+    if (!batch || !batch.startDate) return "";
+    if (!batch.endDate || batch.startDate === batch.endDate) return batch.startDate;
+    if (batch.startDate.slice(0, 5) === batch.endDate.slice(0, 5)) {
+      return `${batch.startDate}~${batch.endDate.slice(5)}`;
+    }
+    return `${batch.startDate}~${batch.endDate}`;
+  }
+
+  async function subjectAction(m, op) {
     if (!subjectCurrent(m) || m.busy || m.loading) return;
     const isSave = op === "save" || op === "disable";
-    const body = {rev:m.pair ? m.pair.rev : null};
+    const body = { rev: m.pair ? m.pair.rev : null };
     let prompt = "";
     if (op === "save") {
-      if ([m.draft.albums, ...(m.kind === "people" ? [m.draft.people] : [])].some(ids => !ids[0] || !ids[1] || ids[0] === ids[1])) {
-        showToast("请选择两个不同的相册和对应身份"); return;
+      if (
+        [m.draft.albums, ...(m.kind === "people" ? [m.draft.people] : [])].some(
+          (ids) => !ids[0] || !ids[1] || ids[0] === ids[1]
+        )
+      ) {
+        showToast("请选择两个不同的相册和对应身份");
+        return;
       }
-      Object.assign(body,m.draft);
-      prompt = "选中的两本相册只提供建议，暂停原推荐和自动加入。更换相册后，移出的相册恢复之前的智能规则。不会移动照片。";
+      Object.assign(body, m.draft);
+      prompt =
+        "选中的两本相册仅提供整理建议，暂停原推荐和自动加入。不会移动或删除照片。";
     } else if (op === "disable") {
       body.disable = true;
-      prompt = "停用身份整理后，将恢复这两本相册之前的智能规则，包括原先开启的自动加入。";
-    } else if (op === "decide") {
-      if (!item) return;
-      body.ticket = item.ticket;
-      body.action = choice || item.action;
-      const to = subjectName(m,item.to), from = subjectName(m,item.from);
-      if (choice === "keep") prompt = "保留现有归属，不再提示此条。不会将这张图作为负样本。";
-      else if (choice === "neither") prompt = "确认照片不属于这两只宠物？仅用于后续识别学习，不会移出相册。";
-      else {
-        prompt = item.action === "move" ? `先加入「${to}」，确认后从「${from}」移出。` :
-          item.action === "unlink" ? `已在「${to}」，仅从「${from}」移出。` : `将这张照片加入「${to}」。`;
-        prompt += "不会删除原件。";
-        if (m.status.albums.some(a => a.shared && (a.id === item.to || a.id === item.from))) prompt += "涉及共享相册，成员可见内容会改变。";
-      }
+      prompt = "停用后将恢复这两本相册之前的智能规则。";
     }
     if (prompt) {
-      const ok = await showConfirmDialog({title:op === "decide" ? "确认本张处理" : "确认设置",message:prompt,confirmLabel:"确认",danger:!!(item && item.from && !choice)});
+      const ok = await showConfirmDialog({
+        title: "确认设置",
+        message: prompt,
+        confirmLabel: "确认",
+        danger: op === "disable",
+      });
       if (!ok || !subjectCurrent(m) || m.busy) return;
     }
-    clearTimeout(m.timer);m.seq++;m.busy = true;m.error = "";m.notice = "";render();
+    clearTimeout(m.timer);
+    m.seq++;
+    m.busy = true;
+    m.error = "";
+    m.notice = "";
+    m.warning = "";
+    render();
     try {
-      const res = await subjectRequest(`/${m.kind}${isSave ? "" : "/"+op}`,isSave ? "PUT" : "POST",body);
+      const res = await subjectRequest(`/${m.kind}${isSave ? "" : "/" + op}`, isSave ? "PUT" : "POST", body);
       if (!subjectCurrent(m)) return;
       if (!res.ok) throw new Error("操作未确认，请刷新核对");
-      if (op === "decide" || isSave) {
+      if (isSave) {
         state.photoRecs.loaded = false;
-        if (isSave) {
-          const affected = new Set(m.draft.albums);
-          state.photoRecs.addToExisting = (state.photoRecs.addToExisting || []).filter(x => !affected.has(x.albumId));
-          for (const albumId of affected) clearPhotoRecPendingRetry("existing", albumId);
-        }
-        m.notice = isSave ? "整理设置已更新" : choice ? "已记录反馈" : "已更新相册归属";
+        const affected = new Set(m.draft.albums);
+        state.photoRecs.addToExisting = (state.photoRecs.addToExisting || []).filter(
+          (x) => !affected.has(x.albumId)
+        );
+        for (const albumId of affected) clearPhotoRecPendingRetry("existing", albumId);
+        m.notice = "整理设置已更新";
       }
-      if (isSave || op === "scan") { m.offset = 0; m.view = "add"; }
-      await loadSubjectReview(m,isSave);
+      if (isSave || op === "scan") {
+        m.view = "add";
+        m.batchId = "";
+        m.jobId = "";
+        m.overrides = {};
+        m.pendingCommit = null;
+        m.preserveOverridesOnLoad = false;
+        m.preview = null;
+        clearSubjectDraft(m.kind);
+      }
+      await loadSubjectReview(m, isSave);
     } catch (e) {
-      if (subjectCurrent(m)) { m.error = e.message || "操作未确认，请刷新核对";m.busy = false;render(); }
+      if (subjectCurrent(m)) {
+        m.error = e.message || "操作未确认，请刷新核对";
+        m.busy = false;
+        render();
+      }
     }
   }
 
-  function renderSubjectCard(m,x,disabled) {
+  async function subjectBatchCommit(m, mode) {
+    if (!subjectCurrent(m) || m.busy || m.loading) return;
+    const batch = resolveActiveSubjectBatch(m.status);
+    if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) return;
+    const decisions = batch.items.map((x) => {
+      if (mode === "keep-all") return { ticket: x.ticket, action: "keep" };
+      if (mode === "neither-all" && m.kind === "pets") return { ticket: x.ticket, action: "neither" };
+      const override = m.overrides && m.overrides[x.ticket];
+      return { ticket: x.ticket, action: override || x.action };
+    });
+    let applyCount = 0;
+    let keepCount = 0;
+    let neitherCount = 0;
+    for (const d of decisions) {
+      if (d.action === "keep") keepCount++;
+      else if (d.action === "neither") neitherCount++;
+      else applyCount++;
+    }
+    const to = subjectName(m, batch.to);
+    const from = batch.from ? subjectName(m, batch.from) : "";
+    let prompt = "";
+    if (applyCount === 0) {
+      if (neitherCount > 0 && keepCount === 0) {
+        prompt = `确认本批 ${neitherCount} 张均不属于这两只宠物？仅用于识别学习，不会移出相册。`;
+      } else {
+        prompt = `确认本批 ${decisions.length} 张保留现状，不再提示？${neitherCount > 0 ? `其中 ${neitherCount} 张将标记为「都不是」。` : ""}`;
+      }
+    } else {
+      if (batch.action === "move") {
+        prompt = `将 ${applyCount} 张照片先加入「${to}」，确认后从「${from}」移出。`;
+      } else if (batch.action === "unlink") {
+        prompt = `将 ${applyCount} 张照片从「${from}」移出（均已在「${to}」）。`;
+      } else {
+        prompt = `将 ${applyCount} 张照片加入「${to}」。`;
+      }
+      if (keepCount > 0 || neitherCount > 0) {
+        const parts = [];
+        if (keepCount > 0) parts.push(`${keepCount} 张保留现状`);
+        if (neitherCount > 0) parts.push(`${neitherCount} 张标为都不是`);
+        prompt += `未勾选的 ${parts.join("、")}。`;
+      }
+      prompt += "不会删除原件。";
+      const albums = (m.status && m.status.albums) || m.albums || [];
+      if (albums.some((a) => a.shared && (a.id === batch.to || a.id === batch.from))) {
+        prompt += "涉及共享相册，成员可见内容会改变。";
+      }
+    }
+    const ok = await showConfirmDialog({
+      title: applyCount > 0 ? subjectBatchVerb(batch) : "确认本批反馈",
+      message: prompt,
+      confirmLabel: "确认",
+      danger: !!(applyCount > 0 && batch.from),
+    });
+    if (!ok || !subjectCurrent(m) || m.busy) return;
+    clearTimeout(m.timer);
+    m.seq++;
+    m.busy = true;
+    m.error = "";
+    m.notice = "";
+    m.warning = "";
+    render();
+    const decisionsKey = decisions.map((d) => `${d.ticket}:${d.action}`).sort().join("|");
+    const reusePending =
+      m.pendingCommit &&
+      m.pendingCommit.batchId === batch.id &&
+      m.pendingCommit.decisionsKey === decisionsKey;
+    const requestId = reusePending ? m.pendingCommit.requestId : makeSubjectRequestId();
+    if (mode === "keep-all" || mode === "neither-all") {
+      const synced = {};
+      for (const d of decisions) synced[d.ticket] = d.action;
+      m.overrides = synced;
+    }
+    m.pendingCommit = { batchId: batch.id, requestId, decisionsKey, decisions };
+    writeSubjectDraft(m);
+    try {
+      const res = await subjectRequest(`/${m.kind}/batch-decide`, "POST", {
+        batchId: batch.id,
+        batchSize: SUBJECT_REVIEW_BATCH_SIZE,
+        requestId,
+        decisions,
+      });
+      if (!subjectCurrent(m)) return;
+      if (!res.ok) throw new Error("操作未确认，请刷新核对");
+      m.pendingCommit = null;
+      state.photoRecs.loaded = false;
+      m.preview = null;
+      const doneFeedback = (Number(res.kept) || 0) + (Number(res.neither) || 0);
+      const doneApplied = Number(res.applied) || 0;
+      const failedList = Array.isArray(res.failed) ? res.failed : [];
+      if (res.partial && failedList.length > 0) {
+        const failedSet = new Set(failedList.map((f) => f.ticket));
+        const preserved = {};
+        for (const d of decisions) {
+          if (failedSet.has(d.ticket) && (d.action === "keep" || d.action === "neither")) {
+            preserved[d.ticket] = d.action;
+          }
+        }
+        m.overrides = preserved;
+        m.batchId = res.retryBatchId || batch.id;
+        m.preserveOverridesOnLoad = true;
+        m.warning = `已处理 ${doneApplied + doneFeedback} 张，${failedList.length} 张未完成，已保留在当前批次`;
+      } else {
+        m.overrides = {};
+        m.batchId = "";
+        m.notice =
+          doneApplied > 0
+            ? `已完成 ${doneApplied} 张${doneFeedback > 0 ? `，另忽略 ${doneFeedback} 张` : ""}`
+            : `已记录 ${doneFeedback} 张反馈`;
+      }
+      writeSubjectDraft(m);
+      await loadSubjectReview(m, false);
+    } catch (e) {
+      if (subjectCurrent(m)) {
+        m.warning = e.message || "操作未确认，请刷新核对";
+        if (e.status === 400) {
+          m.pendingCommit = null;
+          m.busy = false;
+          render();
+        } else if (e.status === 409) {
+          m.pendingCommit = null;
+          await loadSubjectReview(m, false);
+        } else {
+          // Network/5xx/unknown outcome: keep pendingCommit so retry reuses requestId for backend idempotency.
+          m.busy = false;
+          render();
+        }
+      }
+    }
+  }
+
+  async function subjectBatchSkip(m) {
+    if (!subjectCurrent(m) || m.busy || m.loading) return;
+    const batch = resolveActiveSubjectBatch(m.status);
+    if (!batch) return;
+    clearTimeout(m.timer);
+    m.seq++;
+    m.busy = true;
+    m.error = "";
+    m.notice = "";
+    m.warning = "";
+    render();
+    try {
+      const res = await subjectRequest(`/${m.kind}/batch-skip`, "POST", {
+        view: m.view,
+        batchId: batch.id,
+        batchSize: SUBJECT_REVIEW_BATCH_SIZE,
+      });
+      if (!subjectCurrent(m)) return;
+      if (!res.ok) throw new Error("切换批次失败");
+      m.overrides = {};
+      m.pendingCommit = null;
+      m.preview = null;
+      m.batchId = res.nextBatchId || "";
+      m.notice = res.cycled ? "已回到队列首批" : "已换下一批";
+      writeSubjectDraft(m);
+      await loadSubjectReview(m, false);
+    } catch (e) {
+      if (subjectCurrent(m)) {
+        m.warning = e.message || "切换批次失败";
+        m.busy = false;
+        render();
+      }
+    }
+  }
+
+  function renderSubjectPreview(m, batch, disabled) {
+    const item = batch && batch.items.find((x) => x.ticket === m.preview);
+    if (!item) return "";
     const pets = m.kind === "pets";
-    return `<article class="subject-item">
-      <div class="subject-info"><button class="subject-thumb" data-action="subject-preview" data-id="${esc(x.id)}" aria-label="查看大图" title="查看大图"><img src="/api/family/photos/assets/${esc(x.id)}/thumbnail" alt="候选照片" loading="lazy"></button>
-      <div><strong>${x.from ? `当前：${esc(subjectName(m,x.from))}` : "建议加入"}</strong><p>${x.inTarget ? "保留在" : "目标："}${esc(subjectName(m,x.to))}</p><small>${x.inTarget ? "已在两册，仅移出上方相册" : pets ? "宠物身份匹配" : "人物分组匹配"}</small></div></div>
-      <div class="${pets ? "action-grid-3" : "action-grid-2"}">
-        <button class="btn btn-primary btn-sm" data-action="subject-confirm" data-id="${esc(x.ticket)}" ${disabled}><span>${x.inTarget ? "移出原册" : x.from ? "移动照片" : "加入相册"}</span></button>
-        <button class="btn btn-secondary btn-sm" data-action="subject-keep" data-id="${esc(x.ticket)}" ${disabled}><span>保留现状</span></button>
-        ${pets ? `<button class="btn btn-ghost btn-sm" data-action="subject-neither" data-id="${esc(x.ticket)}" ${disabled}><span>都不是</span></button>` : ""}
-      </div></article>`;
+    const curState = (m.overrides && m.overrides[item.ticket]) || "apply";
+    const applyLabel = item.action === "move" ? "确认移动" : item.action === "unlink" ? "确认移出" : "确认加入";
+    return `<div class="subject-viewer-wrap">
+      <div class="subject-viewer-head">
+        <button type="button" class="btn btn-ghost btn-sm" data-action="subject-preview-back">${icon("arrowLeft", 15)}<span>返回批次</span></button>
+        ${item.date ? `<span class="subject-viewer-date">${esc(item.date)}</span>` : ""}
+      </div>
+      <div class="subject-viewer-frame">
+        <img src="/api/family/photos/assets/${esc(item.id)}/view?type=image" alt="待复核照片">
+      </div>
+      <div class="${pets ? "action-grid-3" : "action-grid-2"} subject-viewer-actions">
+        <button type="button" class="btn btn-sm ${curState === "apply" ? "btn-primary" : "btn-secondary"}" data-action="subject-item-state" data-id="${esc(item.ticket)}" data-state="apply" aria-pressed="${curState === "apply"}" ${disabled}><span>${applyLabel}</span></button>
+        <button type="button" class="btn btn-sm ${curState === "keep" ? "btn-primary" : "btn-secondary"}" data-action="subject-item-state" data-id="${esc(item.ticket)}" data-state="keep" aria-pressed="${curState === "keep"}" ${disabled}><span>保留现状</span></button>
+        ${pets ? `<button type="button" class="btn btn-sm ${curState === "neither" ? "btn-danger" : "btn-ghost"}" data-action="subject-item-state" data-id="${esc(item.ticket)}" data-state="neither" aria-pressed="${curState === "neither"}" ${disabled}><span>都不是</span></button>` : ""}
+      </div>
+    </div>`;
+  }
+
+  function computeSubjectBatchCounts(m, batch) {
+    const items = (batch && batch.items) || [];
+    let checkedCount = 0;
+    let keepCount = 0;
+    let neitherCount = 0;
+    for (const x of items) {
+      const ov = m.overrides && m.overrides[x.ticket];
+      if (ov === "keep") keepCount++;
+      else if (ov === "neither") neitherCount++;
+      else checkedCount++;
+    }
+    return { total: items.length, checkedCount, keepCount, neitherCount };
+  }
+
+  function renderSubjectBatchFooter(m, status, batch, disabled) {
+    if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) return "";
+    const pets = m.kind === "pets";
+    const totalBatches = Number.isInteger(status.totalBatches) ? status.totalBatches : 1;
+    const { checkedCount } = computeSubjectBatchCounts(m, batch);
+    if (checkedCount > 0) {
+      return `<div class="subject-dialog-footer"><div class="action-grid-2 subject-batch-actions">
+        <button type="button" class="btn btn-primary btn-sm" data-action="subject-batch-apply" ${disabled}>${icon("check", 14)}<span>${subjectBatchVerb(batch)}</span></button>
+        ${
+          totalBatches > 1
+            ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-skip" ${disabled}><span>换下一批</span></button>`
+            : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-keep-all" ${disabled}><span>全部保留</span></button>`
+        }
+      </div></div>`;
+    }
+    if (pets) {
+      const { keepCount, neitherCount } = computeSubjectBatchCounts(m, batch);
+      const primaryLabel = neitherCount > 0 ? "确认反馈" : "全部保留";
+      const secondaryBtn =
+        neitherCount > 0 && keepCount === 0
+          ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-keep-all" ${disabled}><span>全部保留</span></button>`
+          : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-neither-all" ${disabled}><span>全部都不是</span></button>`;
+      return `<div class="subject-dialog-footer"><div class="${totalBatches > 1 ? "action-grid-3" : "action-grid-2"} subject-batch-actions">
+        <button type="button" class="btn btn-primary btn-sm" data-action="subject-batch-apply" ${disabled}><span>${primaryLabel}</span></button>
+        ${secondaryBtn}
+        ${totalBatches > 1 ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-batch-skip" ${disabled}><span>换下一批</span></button>` : ""}
+      </div></div>`;
+    }
+    return `<div class="subject-dialog-footer"><div class="action-grid-2 subject-batch-actions">
+      <button type="button" class="btn btn-primary btn-sm" data-action="subject-batch-apply" ${disabled}><span>全部保留</span></button>
+      ${
+        totalBatches > 1
+          ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-skip" ${disabled}><span>换下一批</span></button>`
+          : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-toggle-all" ${disabled}><span>重新全选</span></button>`
+      }
+    </div></div>`;
+  }
+
+  function renderSubjectBatchCard(m, status, batch, disabled) {
+    const items = batch.items || [];
+    const totalBatches = Number.isInteger(status.totalBatches) ? status.totalBatches : 1;
+    const batchIndex = Number.isInteger(status.batchIndex) ? status.batchIndex : 0;
+    const otherBatchItems = Number.isInteger(status.otherBatchItems)
+      ? status.otherBatchItems
+      : Math.max(0, ((status.counts && status.counts[m.view]) || items.length) - items.length);
+    const { checkedCount, keepCount, neitherCount } = computeSubjectBatchCounts(m, batch);
+    const allChecked = checkedCount === items.length;
+    const dateLabel = subjectBatchDateLabel(batch);
+    const metaParts = [];
+    if (batch.action === "move" && batch.from) metaParts.push(`原在「${subjectName(m, batch.from)}」`);
+    if (batch.action === "unlink") metaParts.push(`保留在「${subjectName(m, batch.to)}」`);
+    if (dateLabel) metaParts.push(dateLabel);
+    if (totalBatches > 1) metaParts.push(`第 ${batchIndex + 1}/${totalBatches} 批 · 另余 ${otherBatchItems} 张`);
+    const badgeClass = batch.action === "add" ? "badge-family" : "badge-private";
+    const badgeText =
+      checkedCount === items.length
+        ? `${batch.action === "add" ? "+" : ""}${items.length} 张`
+        : `${checkedCount}/${items.length} 张`;
+    const statusParts = [`已选 ${checkedCount}/${items.length} 张`];
+    if (keepCount > 0) statusParts.push(`保留 ${keepCount} 张`);
+    if (neitherCount > 0) statusParts.push(`都不是 ${neitherCount} 张`);
+    const titleText = subjectBatchTitle(m, batch);
+
+    const upcoming = Array.isArray(status.batches)
+      ? status.batches.filter((b) => b.id !== batch.id).slice(0, 4)
+      : [];
+
+    return `<article class="photo-rec-card subject-batch-card" data-batch-id="${esc(batch.id)}">
+      <div class="photo-rec-card-head">
+        <div style="min-width:0;flex:1">
+          <div class="photo-rec-card-title">
+            <span class="subject-batch-title-text" title="${esc(titleText)}">${esc(titleText)}</span>
+            <span class="badge ${badgeClass}">${esc(badgeText)}</span>
+          </div>
+          ${metaParts.length ? `<div class="photo-rec-card-sub">${esc(metaParts.join(" · "))}</div>` : ""}
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm subject-toggle-all-btn" data-action="subject-batch-toggle-all" ${disabled}><span>${allChecked ? "全不选" : "全选"}</span></button>
+      </div>
+      <div class="subject-batch-meta">${esc(statusParts.join(" · "))}</div>
+      <div class="subject-batch-grid" role="list" aria-label="本批候选照片">
+        ${items
+          .map((x) => {
+            const ov = m.overrides && m.overrides[x.ticket];
+            const selected = !ov;
+            const stateTag = ov === "neither" ? "都不是" : ov === "keep" ? "保留" : "";
+            return `<div class="subject-batch-tile ${selected ? "is-selected" : "is-excluded"}" role="listitem">
+              <button type="button" class="subject-batch-tile-btn" data-action="subject-toggle" data-id="${esc(x.ticket)}" aria-pressed="${selected}" aria-label="${selected ? "取消勾选" : "重新勾选"}" ${disabled}>
+                <img src="/api/family/photos/assets/${esc(x.id)}/thumbnail" alt="候选照片" loading="lazy" decoding="async">
+                <span class="photo-select-check ${selected ? "checked" : ""}" aria-hidden="true">${selected ? icon("check", 11) : ""}</span>
+                ${stateTag ? `<span class="subject-tile-tag ${ov === "neither" ? "is-danger" : ""}">${stateTag}</span>` : ""}
+              </button>
+              <button type="button" class="subject-batch-zoom" data-action="subject-preview" data-id="${esc(x.ticket)}" aria-label="查看大图" title="查看大图" ${disabled}>${icon("eye", 12)}</button>
+            </div>`;
+          })
+          .join("")}
+      </div>
+    </article>
+    ${
+      upcoming.length > 0
+        ? `<div class="subject-queue">
+             <div class="photo-rec-group-title">待处理批次（另余 ${otherBatchItems} 张）</div>
+             <div class="subject-queue-list">
+               ${upcoming
+                 .map((b) => {
+                   const subDate = subjectBatchDateLabel(b);
+                   return `<button type="button" class="subject-queue-item" data-action="subject-batch-select" data-batch-id="${esc(b.id)}" ${disabled}>
+                     <span class="subject-queue-title">${esc(subjectBatchTitle(m, b))}${subDate ? ` · ${esc(subDate)}` : ""}</span>
+                     <span class="badge ${b.deferred ? "badge-private" : "badge-family"}">${b.count} 张${b.deferred ? " · 已跳过" : ""}</span>
+                   </button>`;
+                 })
+                 .join("")}
+             </div>
+           </div>`
+        : ""
+    }`;
   }
 
   function renderSubjectReview() {
     const m = state.subjectReview;
     if (!subjectCurrent(m)) return "";
-    const s = m.status || {}, disabled = m.busy || m.loading ? "disabled" : "";
+    const s = m.status || {};
+    const disabled = m.busy || m.loading ? "disabled" : "";
     const pets = m.kind === "pets";
-    const select = (kind,i,options) => `<select aria-label="${kind === "albums" ? "相册" : "人物"}${i+1}" class="form-input" data-subject-field="${kind}" data-slot="${i}" ${disabled}>
+    const activeBatch = resolveActiveSubjectBatch(s);
+    const select = (kind, i, options) => `<select aria-label="${kind === "albums" ? "相册" : "人物"}${i + 1}" class="form-input" data-subject-field="${kind}" data-slot="${i}" ${disabled}>
       <option value="">选择${kind === "albums" ? "相册" : "人物"}</option>
-      ${options.map(o=>`<option value="${esc(o.id)}" ${m.draft[kind][i] === o.id ? "selected" : ""}>${esc(o.name)}${o.shared ? "（共享）" : ""}</option>`).join("")}</select>`;
+      ${options.map((o) => `<option value="${esc(o.id)}" ${m.draft[kind][i] === o.id ? "selected" : ""}>${esc(o.name)}${o.shared ? "（共享）" : ""}</option>`).join("")}</select>`;
+
     let body = "";
-    if (m.error) body = `<div class="photo-state-box" role="alert"><p>${esc(m.error)}</p><button type="button" class="btn btn-secondary" data-action="subject-retry">重新加载</button></div>`;
-    else if (m.loading) body = `<div class="photo-state-box" role="status"><div class="spinner"></div>正在读取整理建议…</div>`;
-    else if (m.edit) body = `
-      <p class="subject-note">${pets ? "选择两本各含一只猫的相册，作为本机识别的参考。每只建议有至少 15 天的清晰照片。" : "将两位已命名人物分别对应到自己的相册。合影可补入多册，不据此移出。"}</p>
-      ${!m.ready ? `<p class="subject-warning">宠物模型未就绪。请先配置本机识别服务，配置完成后再启用。</p>` : ""}
-      ${m.albums.length<2 ? `<p class="subject-note">需要至少两本自己创建的相册。</p>` : ""}
-      ${!pets && m.people.length<2 ? `<p class="subject-note">请先在「探索」中为至少两位人物命名。</p>` : ""}
-      ${[0,1].map(i=>`<div class="subject-field"><strong>${pets ? "宠物相册" : "人物与相册"} ${i+1}</strong>${pets ? "" : select("people",i,m.people)}${select("albums",i,m.albums)}</div>`).join("")}
-      <div class="action-grid-2"><button class="btn btn-secondary" data-action="subject-cancel" ${disabled}><span>取消</span></button><button class="btn btn-primary" data-action="subject-save" ${disabled || !m.ready || m.albums.length<2 || (!pets && m.people.length<2) ? "disabled" : ""}><span>保存设置</span></button></div>
-      ${m.pair ? `<button class="btn btn-ghost btn-sm" data-action="subject-disable" ${disabled}>停用整理</button>` : ""}`;
-    else if (s.state === "scanning") body = `<div class="photo-state-box" role="status"><div class="spinner"></div><strong>${s.total ? `已检查 ${s.processed} / ${s.total} 张` : "正在核对相册索引…"}</strong><p>关闭窗口后仍会继续，不会自动改动照片。</p><button class="btn btn-secondary btn-sm" data-action="subject-stop" ${disabled}>停止扫描</button></div>`;
-    else {
-      const items = s.items || [],counts=s.counts||{};
-      const summary = m.pair.albums.map((id,i) => {
-        const person = pets ? null : m.people.find(p=>p.id===m.pair.people[i]);
-        return (person ? `${person.name} → ` : "") + subjectName(m,id);
-      }).join(" · ");
-      body = `<div class="subject-note"><strong class="subject-names" title="${esc(summary)}">${esc(summary)}</strong>仅建议，逐张确认。移出相册不会删除原件。</div>
-        ${m.notice ? `<small role="status" class="subject-success">${esc(m.notice)}</small>` : ""}
-        <div class="action-grid-2"><button class="btn btn-secondary btn-sm" data-action="subject-edit" ${disabled}>${icon("settings",14)}<span>更改设置</span></button><button class="btn btn-primary btn-sm" data-action="subject-scan" ${disabled || !m.ready ? "disabled" : ""}>${icon("refresh",14)}<span>${s.state === "idle" ? "开始扫描" : "重新扫描"}</span></button></div>
-        ${!m.ready ? `<div class="subject-warning">宠物模型未就绪，未退回旧推荐。</div>` : ""}
-        ${s.state === "error" ? `<div class="subject-warning" role="alert">${esc(s.message)}</div>` : ""}`;
-      if (s.state === "ready") body += `<div class="action-grid-2 subject-tabs">${["add","fix"].map((v,i)=>`<button class="btn btn-sm ${m.view===v ? "btn-primary" : "btn-ghost"}" data-action="subject-view" data-view="${v}" aria-pressed="${m.view===v}" ${disabled}><span>${i ? "智能纠错" : "智能补充"} · ${counts[v]}</span></button>`).join("")}</div>
-        ${s.skipped ? `<div class="subject-warning">${s.skipped} 张缺少人脸位置，未参与推荐。</div>` : ""}
-        ${!items.length ? `<p class="subject-note">${s.skipped && s.skipped===s.total ? "无法核验人物位置，请检查人物元数据权限。" : m.view==="fix" ? "本次没有需要纠错的照片" : "本次没有需要补充的照片"}</p>` : items.map(x=>renderSubjectCard(m,x,disabled)).join("")}
-        ${s.more || m.offset ? `<div class="action-grid-2"><button class="btn btn-secondary" data-action="subject-prev" ${disabled || !m.offset ? "disabled" : ""}>上一页</button><button class="btn btn-secondary" data-action="subject-next" ${disabled || !s.more ? "disabled" : ""}>下一页</button></div>` : ""}`;
+    if (m.error) {
+      body = `<div class="photo-state-box" role="alert"><p>${esc(m.error)}</p><button type="button" class="btn btn-secondary" data-action="subject-retry">重新加载</button></div>`;
+    } else if (m.loading) {
+      body = `<div class="photo-state-box" role="status"><div class="spinner"></div>正在读取整理建议…</div>`;
+    } else if (m.edit) {
+      body = `
+        <p class="subject-note">${pets ? "选择两本各含一只猫的相册作为参考。" : "将两位已命名人物分别对应到各自相册。"}</p>
+        ${!m.ready ? `<p class="subject-warning">宠物模型未就绪，请先配置本机识别服务。</p>` : ""}
+        ${m.albums.length < 2 ? `<p class="subject-note">需要至少两本自己创建的相册。</p>` : ""}
+        ${!pets && m.people.length < 2 ? `<p class="subject-note">请先在「探索」中为至少两位人物命名。</p>` : ""}
+        ${[0, 1].map((i) => `<div class="subject-field"><strong>${pets ? "宠物相册" : "人物与相册"} ${i + 1}</strong>${pets ? "" : select("people", i, m.people)}${select("albums", i, m.albums)}</div>`).join("")}
+        <div class="action-grid-2"><button type="button" class="btn btn-secondary" data-action="subject-cancel" ${disabled}><span>取消</span></button><button type="button" class="btn btn-primary" data-action="subject-save" ${disabled || !m.ready || m.albums.length < 2 || (!pets && m.people.length < 2) ? "disabled" : ""}><span>保存设置</span></button></div>
+        ${m.pair ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-disable" ${disabled}><span>停用整理</span></button>` : ""}`;
+    } else if (s.state === "scanning") {
+      body = `<div class="photo-state-box" role="status"><div class="spinner"></div><strong>${s.total ? `已检查 ${s.processed} / ${s.total} 张` : "正在核对相册索引…"}</strong><p>关闭窗口后仍会继续，不会自动改动照片。</p><button type="button" class="btn btn-secondary btn-sm" data-action="subject-stop" ${disabled}><span>停止扫描</span></button></div>`;
+    } else {
+      const counts = s.counts || { add: 0, fix: 0 };
+      const summary = m.pair.albums
+        .map((id, i) => {
+          const person = pets ? null : m.people.find((p) => p.id === m.pair.people[i]);
+          return (person ? `${person.name} → ` : "") + subjectName(m, id);
+        })
+        .join(" · ");
+      const notices = `${m.notice ? `<div role="status" class="subject-success">${esc(m.notice)}</div>` : ""}${m.warning ? `<div role="alert" class="subject-warning">${esc(m.warning)}</div>` : ""}`;
+
+      if (s.state !== "ready") {
+        body = `<div class="photo-rec-card subject-idle-card">
+          <div class="subject-names" title="${esc(summary)}">${esc(summary)}</div>
+          ${notices}
+          ${!m.ready ? `<div class="subject-warning">宠物模型未就绪，未退回旧推荐。</div>` : ""}
+          ${s.state === "error" ? `<div class="subject-warning" role="alert">${esc(s.message)}</div>` : ""}
+          <div class="action-grid-2">
+            <button type="button" class="btn btn-primary btn-sm" data-action="subject-scan" ${disabled || !m.ready ? "disabled" : ""}>${icon("refresh", 14)}<span>${s.state === "idle" ? "开始扫描" : "重新扫描"}</span></button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="subject-edit" ${disabled}>${icon("settings", 14)}<span>更改设置</span></button>
+          </div>
+        </div>`;
+      } else {
+        const otherView = m.view === "fix" ? "add" : "fix";
+        const otherCount = counts[otherView] || 0;
+        body = `<div class="action-grid-2 subject-tabs">${["add", "fix"]
+          .map(
+            (v, i) =>
+              `<button type="button" class="btn btn-sm ${m.view === v ? "btn-primary" : "btn-ghost"}" data-action="subject-view" data-view="${v}" aria-pressed="${m.view === v}" ${disabled}><span>${i ? "智能纠错" : "智能补充"} · ${counts[v] || 0}</span></button>`
+          )
+          .join("")}</div>
+          ${notices}
+          ${!m.ready ? `<div class="subject-warning">宠物模型未就绪，未退回旧推荐。</div>` : ""}
+          ${s.skipped ? `<div class="subject-warning">${s.skipped} 张缺少人脸位置，未参与推荐。</div>` : ""}
+          ${
+            !activeBatch
+              ? `<div class="photo-state-box subject-empty-box">
+                   <p>${s.skipped && s.skipped === s.total ? "无法核验人物位置，请检查人物元数据权限。" : m.view === "fix" ? "本次没有需要纠错的照片" : "本次没有需要补充的照片"}</p>
+                   ${otherCount > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-view" data-view="${otherView}" ${disabled}><span>查看${otherView === "fix" ? "智能纠错" : "智能补充"} · ${otherCount}</span></button>` : ""}
+                 </div>`
+              : renderSubjectBatchCard(m, s, activeBatch, disabled)
+          }`;
+      }
     }
-    return `<div class="modal-backdrop" data-action="subject-backdrop"><div class="modal-card narrow subject-dialog" data-modal-id="subject-${m.kind}-${m.view}-${m.offset}" role="dialog" aria-modal="true" aria-label="身份整理">
-      <div class="modal-header"><h2 class="modal-title">${pets ? "宠物" : "人物"}相册整理</h2><button class="btn btn-ghost btn-icon" data-action="subject-close" aria-label="关闭" title="关闭">${icon("x",18)}</button></div>
-      <div class="modal-body">${m.preview ? `<button class="subject-viewer" data-action="subject-preview-back" aria-label="返回建议"><img src="/api/family/photos/assets/${esc(m.preview)}/view?type=image" alt="待复核照片"><span>返回建议</span></button>` : body}</div>
+
+    const showHeaderTools = !m.loading && !m.error && !m.edit && s.state === "ready";
+    const showStickyFooter = showHeaderTools && !m.preview && activeBatch;
+    const modalId = `subject-${m.kind}-${m.view}-${activeBatch ? activeBatch.id : "empty"}-${m.preview ? "preview" : "grid"}`;
+    return `<div class="modal-backdrop" data-action="subject-backdrop"><div class="modal-card subject-dialog" data-modal-id="${esc(modalId)}" role="dialog" aria-modal="true" aria-label="身份整理">
+      <div class="modal-header">
+        <h2 class="modal-title">${pets ? "宠物" : "人物"}相册整理</h2>
+        <div class="subject-header-actions">
+          ${showHeaderTools ? `<button type="button" class="btn btn-ghost btn-icon" data-action="subject-scan" aria-label="重新扫描" title="重新扫描" ${disabled || !m.ready ? "disabled" : ""}>${icon("refresh", 16)}</button><button type="button" class="btn btn-ghost btn-icon" data-action="subject-edit" aria-label="更改设置" title="更改设置" ${disabled}>${icon("settings", 16)}</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-icon" data-action="subject-close" aria-label="关闭" title="关闭">${icon("x", 18)}</button>
+        </div>
+      </div>
+      <div class="modal-body">${m.preview && activeBatch ? renderSubjectPreview(m, activeBatch, disabled) : body}</div>
+      ${showStickyFooter ? renderSubjectBatchFooter(m, s, activeBatch, disabled) : ""}
       ${m.busy ? `<div class="subject-busy" role="status"><span class="btn-spinner"></span> 正在处理…</div>` : ""}</div></div>`;
   }
 
@@ -13395,13 +14020,16 @@
     return `
       <section class="photo-gallery" style="display:flex;flex-direction:column;gap:16px">
         <div>${searchBarHtml}</div>
-        <section class="subject-entry">
-          <strong>${icon("sparkles",16)}智能补充与纠错</strong>
-          <p>找出漏收和可能放错的照片，由你确认。</p>
-          <div class="action-grid-2">
-            <button type="button" class="btn btn-secondary btn-sm" data-action="subject-open" data-kind="pets">${icon("image",15)}<span>宠物相册</span></button>
-            <button type="button" class="btn btn-secondary btn-sm" data-action="subject-open" data-kind="people">${icon("users",15)}<span>人物相册</span></button>
+        <section class="subject-entry-section">
+          <div class="photo-gallery-head" style="margin-bottom:0">
+            <span class="photo-gallery-count" style="display:inline-flex;align-items:center;gap:5px">${icon("sparkles", 14)}<span>智能补充与纠错</span></span>
           </div>
+          <article class="photo-rec-card subject-entry">
+            <div class="action-grid-2">
+              <button type="button" class="btn btn-secondary btn-sm" data-action="subject-open" data-kind="pets">${icon("image", 15)}<span>宠物相册</span></button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="subject-open" data-kind="people">${icon("users", 15)}<span>人物相册</span></button>
+            </div>
+          </article>
         </section>
         ${renderPhotoRecommendationsBlock()}
 
@@ -18063,24 +18691,82 @@
       if (action === "subject-cancel" && !m.pair) closeSubjectReview();
       else {
         m.edit = action === "subject-edit";
-        if (m.pair) m.draft = {albums:m.pair.albums.slice(),people:m.pair.people.slice()};
+        m.preview = null;
+        if (m.pair) m.draft = { albums: m.pair.albums.slice(), people: m.pair.people.slice() };
         render();
       }
     } else if (action === "subject-save" || action === "subject-disable" || action === "subject-scan" || action === "subject-stop") {
-      subjectAction(state.subjectReview,action.slice(8));
-    } else if (action === "subject-view" || action === "subject-next" || action === "subject-prev") {
+      subjectAction(state.subjectReview, action.slice(8));
+    } else if (action === "subject-view") {
       const m = state.subjectReview;
       if (!subjectCurrent(m) || m.busy || m.loading) return;
       m.notice = "";
-      if (action === "subject-view") {m.view=el.dataset.view;m.offset=0;}
-      else m.offset=Math.max(0,m.offset+(action === "subject-next" ? 48 : -48));
-      loadSubjectReview(m,false);
-    } else if (action === "subject-preview" || action === "subject-preview-back") {
-      const m=state.subjectReview;
-      if (subjectCurrent(m)) {m.preview=action === "subject-preview" ? id : null;render();}
-    } else if (action === "subject-confirm" || action === "subject-keep" || action === "subject-neither") {
+      m.warning = "";
+      m.view = el.dataset.view === "fix" ? "fix" : "add";
+      m.batchId = "";
+      m.overrides = {};
+      m.pendingCommit = null;
+      m.preview = null;
+      writeSubjectDraft(m);
+      loadSubjectReview(m, false);
+    } else if (action === "subject-batch-select") {
       const m = state.subjectReview;
-      if (subjectCurrent(m)) subjectAction(m,"decide",m.status.items.find(x=>x.ticket===id),action === "subject-confirm" ? null : action.slice(8));
+      if (!subjectCurrent(m) || m.busy || m.loading) return;
+      m.notice = "";
+      m.warning = "";
+      m.batchId = el.dataset.batchId || "";
+      m.overrides = {};
+      m.pendingCommit = null;
+      m.preview = null;
+      writeSubjectDraft(m);
+      loadSubjectReview(m, false);
+    } else if (action === "subject-toggle") {
+      const m = state.subjectReview;
+      if (!subjectCurrent(m) || m.busy || m.loading) return;
+      if (!id) return;
+      if (m.overrides[id]) delete m.overrides[id];
+      else m.overrides[id] = "keep";
+      m.pendingCommit = null;
+      writeSubjectDraft(m);
+      render();
+    } else if (action === "subject-batch-toggle-all") {
+      const m = state.subjectReview;
+      const batch = subjectCurrent(m) && resolveActiveSubjectBatch(m.status);
+      if (!batch || m.busy || m.loading) return;
+      const allChecked = batch.items.every((x) => !m.overrides[x.ticket]);
+      if (allChecked) {
+        const next = {};
+        for (const x of batch.items) next[x.ticket] = "keep";
+        m.overrides = next;
+      } else {
+        m.overrides = {};
+      }
+      m.pendingCommit = null;
+      writeSubjectDraft(m);
+      render();
+    } else if (action === "subject-preview" || action === "subject-preview-back") {
+      const m = state.subjectReview;
+      if (subjectCurrent(m)) {
+        m.preview = action === "subject-preview" ? id : null;
+        render();
+      }
+    } else if (action === "subject-item-state") {
+      const m = state.subjectReview;
+      if (!subjectCurrent(m) || m.busy || m.loading || !id) return;
+      const nextState = el.dataset.state;
+      if (nextState === "apply") delete m.overrides[id];
+      else if (nextState === "keep" || (nextState === "neither" && m.kind === "pets")) m.overrides[id] = nextState;
+      m.pendingCommit = null;
+      writeSubjectDraft(m);
+      render();
+    } else if (action === "subject-batch-apply") {
+      subjectBatchCommit(state.subjectReview, "apply");
+    } else if (action === "subject-batch-keep-all") {
+      subjectBatchCommit(state.subjectReview, "keep-all");
+    } else if (action === "subject-batch-neither-all") {
+      subjectBatchCommit(state.subjectReview, "neither-all");
+    } else if (action === "subject-batch-skip") {
+      subjectBatchSkip(state.subjectReview);
     } else if (action === "photo-recs-refresh") {
       if ((state.photoRecs && state.photoRecs.loading) || (state.photoDuplicates && state.photoDuplicates.loading)) {
         return;
