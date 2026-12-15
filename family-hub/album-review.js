@@ -241,6 +241,8 @@ async function runPetWorker(job, records, thumbnail, cache, check, meta = null, 
       if (!reply.ok) fail('宠物特征提取未完成',502);
       job.processed++;
     }
+    // 发布结果前再核验一次当前可见范围（家人路径）；变化时任务已被作废并停止。
+    if (job.verify) await job.verify();
     // 单目标（家人只共享了一本）只接受第 0 类。
     const { matches } = await exchange(single ? {finish:true,single:true} : {finish:true});
     const known = new Set(records.map(x=>x.id));
@@ -492,7 +494,13 @@ function install(app, deps) {
     if (family) {
       // 开始前核实所选家人相册仍共享给本人且至少一本可编辑；不可见时不创建任务。
       scope={source:typeof body.source==='string'?body.source:'', rev:typeof body.rev==='string'?body.rev:''};
-      selected=await ensureFamily(ctx,scope);
+      try {
+        selected=await ensureFamily(ctx,scope);
+      } catch (e) {
+        // 已不可见：同时核验并作废本人现有的家人扫描任务（停止识别进程），不留下 scanning 僵尸态。
+        if (e.reviewStatus===403) await familyLive(ctx,jobFor(ctx)).catch(()=>{});
+        throw e;
+      }
       scope.albums=selected.map(a=>a.id);
       pair=scope;
     } else if (!pair || pair.rev!==body.rev) fail('请先设置要整理的相册。');

@@ -98,6 +98,7 @@ const violations = [];
 const thumbRequests = [];
 const ownerAssetReads = [];
 const ownerCalls = []; // 主账号密钥发出的全部请求（用于审计共享人物只读取白名单内的照片）
+let memberTimelineHook = null; // 成员整理建议计算到一半（读取时间线）时触发，用于模拟计算期间撤销共享
 let thumbHold = null; // { arrived, release } —— 让扫描停在读取缩略图处，模拟扫描中途撤销共享
 function addAsset(ownerId, day, extra = {}) {
   const id = ids();
@@ -211,6 +212,7 @@ const upstream = http.createServer(async (req, res) => {
       if (!al || !canSee(al, user)) return deny(`buckets:${albumId}`);
       return send(bucketsOf([...al.assets].map((id) => assets.get(id))));
     }
+    if (user === MEMBER && memberTimelineHook) { const hook = memberTimelineHook; memberTimelineHook = null; hook(); }
     return send(bucketsOf([...assets.values()].filter((a) => a.ownerId === user)));
   }
   if (p === '/api/timeline/bucket') {
@@ -339,6 +341,12 @@ try {
   const restoredRec = await member('/api/family/photos/recommendations');
   assert.ok(restoredRec.json.addToExisting.some((x) => x.albumId === SHARED_TRIP), '恢复共享后重新可用');
   ok('撤权即时失效：推荐缓存按当前共享范围核验，撤销后不返回已撤销的共享相册');
+  memberTimelineHook = () => albums.get(SHARED_TRIP).members.delete(MEMBER);
+  const midRec = await member('/api/family/photos/recommendations?refresh=1');
+  assert.equal(midRec.status, 200, midRec.text);
+  assert.ok(!midRec.text.includes(SHARED_TRIP), '计算期间撤销共享：返回前按实时范围重算，不含已撤销相册');
+  albums.get(SHARED_TRIP).members.set(MEMBER, 'editor');
+  ok('撤权即时失效：计算期间撤销共享时，返回前无条件核验实时共享范围');
 
   const viewCard = rec.json.createNew.find((c) => c.startDate === '2026-07-10');
   assert.deepEqual(viewCard && viewCard.existingAlbum, { id: SHARED_VIEW, name: 'Shared View Only', ownerName: 'Account A', canAdd: false });
@@ -487,6 +495,42 @@ try {
   assert.equal((await review(member, '/family/scan', { rev: mv.json.shared[0].rev, source: OWNER })).status, 200);
   status = await waitReady();
   ok('撤权即时失效：扫描中撤销共享会停止识别进程并废弃任务，恢复后重新扫描');
+  // 无人查询状态时：扫描自身在发布结果前核验范围；重新发起扫描遇到 403 也会作废旧任务，不留 scanning 僵尸态
+  {
+    let arrived2;
+    const arrived2P = new Promise((res) => { arrived2 = res; });
+    let release2;
+    thumbHold = { arrived: arrived2, wait: new Promise((res) => { release2 = res; }) };
+    mv = await review(member, '');
+    const rev2 = mv.json.shared[0].rev;
+    assert.equal((await review(member, '/family/scan', { rev: rev2, source: OWNER })).status, 200);
+    await arrived2P;
+    albums.get(PET_A).members.delete(MEMBER);
+    const rescan = await review(member, '/family/scan', { rev: rev2, source: OWNER });
+    assert.equal(rescan.status, 403, rescan.text);
+    thumbHold = null;
+    release2();
+    await new Promise((r) => setTimeout(r, 200));
+    albums.get(PET_A).members.set(MEMBER, 'editor');
+    assert.equal((await review(member, '/family/status')).json.state, 'idle', '重新扫描遇到 403 时旧任务已作废（恢复共享后也不会复活）');
+    let arrived3;
+    const arrived3P = new Promise((res) => { arrived3 = res; });
+    let release3;
+    thumbHold = { arrived: arrived3, wait: new Promise((res) => { release3 = res; }) };
+    assert.equal((await review(member, '/family/scan', { rev: rev2, source: OWNER })).status, 200);
+    await arrived3P;
+    albums.get(PET_A).members.delete(MEMBER);
+    thumbHold = null;
+    release3();
+    await new Promise((r) => setTimeout(r, 400));
+    albums.get(PET_A).members.set(MEMBER, 'editor');
+    const after3 = await review(member, '/family/status');
+    assert.ok(['idle', 'error'].includes(after3.json.state) && !(after3.json.items || []).length, '扫描自身在发布结果前核验，撤销期间不产出建议');
+    mv = await review(member, '');
+    assert.equal((await review(member, '/family/scan', { rev: mv.json.shared[0].rev, source: OWNER })).status, 200);
+    status = await waitReady();
+  }
+  ok('撤权即时失效：重新扫描 403 与发布前核验都会作废旧任务，不留 scanning 僵尸态');
 
   // 批次卡片（PR #4）：同一批内加入 / 保留现状 / 都不是
   const batch = status.json.activeBatch;

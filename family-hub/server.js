@@ -9748,13 +9748,17 @@ app.get("/api/family/photos/recommendations", asyncHandler(async (req, res) => {
       retryAgeMs,
       retrySince,
     });
-    if (data && data.complete !== false && fpBefore && data.sharedFingerprint && data.sharedFingerprint !== fpBefore) {
-      // 计算期间共享范围发生变化：按最新范围重算一次，仍不一致则请前端重试。
-      invalidatePhotoRecCache(user.id);
-      data = await getOrComputePhotoRecommendations(user.id, row, { onlyAutoAdd: false, forceRefresh: true });
-      const fpAfter = await currentSharedFingerprint(row);
-      if (data && data.complete !== false && data.sharedFingerprint !== fpAfter) {
-        return res.status(503).json({ statusCode: 503, error: "shared_scope_changed", message: "共享范围正在变化，请稍后重试" });
+    // 返回前无条件按实时共享范围核验：计算期间撤销共享时，不能返回含已撤销相册的结果。
+    if (data && data.complete !== false) {
+      const fpLive = await currentSharedFingerprint(row);
+      if (!fpLive || data.sharedFingerprint !== fpLive) {
+        invalidatePhotoRecCache(user.id);
+        data = await getOrComputePhotoRecommendations(user.id, row, { onlyAutoAdd: false, forceRefresh: true });
+        const fpAfter = await currentSharedFingerprint(row);
+        if (data && data.complete !== false && (!fpAfter || data.sharedFingerprint !== fpAfter)) {
+          invalidatePhotoRecCache(user.id);
+          return res.status(503).json({ statusCode: 503, error: "shared_scope_changed", message: "共享范围正在变化，请稍后重试" });
+        }
       }
     }
     if (data && data.complete === false) {
