@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { normalizePathForBash, resolveBashBinary } from "./bash-helper.mjs";
 import { runAndroidNotificationDeepLinkChecks } from "./android-notification-deeplink.mjs";
 import { runUiStaticGuard } from "./ui-static-guard.mjs";
+import { runBootRetryHardReloadChecks } from "./boot-retry-hard-reload.mjs";
 import { detectUiChanges, isServerJsHtmlOrAssetDiff } from "../scripts/detect-ui-changes.mjs";
 import { scanRepo } from "../scripts/privacy-guard.mjs";
 
@@ -39,6 +40,8 @@ step("UI static semantic guard (undefined symbols + bidirectional data-action cl
   const budgetMs = Number(process.env.UI_STATIC_GUARD_BUDGET_MS || 5000);
   assert.ok(res.elapsedMs < budgetMs, `UI static semantic guard exceeded ${budgetMs}ms budget: ${res.elapsedMs}ms`);
 });
+
+await runBootRetryHardReloadChecks();
 
 step("Gate 4 UI/E2E path-based tiering detector & ci-local lane guardrails", () => {
   // 1. Direct overrides: pure ops skip (+0s), UI/E2E & tests/package.json & non-ASCII UI paths trigger

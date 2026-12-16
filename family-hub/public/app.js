@@ -1340,6 +1340,7 @@
   const state = {
     booted: false,
     bootError: "",
+    bootReloadCooldown: false,
     me: null,
     tab: "store",
     storeItems: [],
@@ -5629,7 +5630,75 @@
   let initialLocationDeepLinkConsumed = false;
   let initialLocationDeepLink = null;
 
+  const BOOT_HARD_RELOAD_GUARD_KEY = "family_hub_boot_reload_v1";
+  const BOOT_HARD_RELOAD_COOLDOWN_MS = 25000;
+  let bootHardReloadAt = 0;
+  let bootstrapSeq = 0;
+
+  function bootHardReloadCoolingDown() {
+    let last = bootHardReloadAt;
+    try {
+      last = Math.max(last, Number(window.sessionStorage.getItem(BOOT_HARD_RELOAD_GUARD_KEY)) || 0);
+    } catch (_e) {}
+    const age = Date.now() - last;
+    return last > 0 && age >= 0 && age < BOOT_HARD_RELOAD_COOLDOWN_MS;
+  }
+
+  // A single timestamp represents the one allowed reload, even if storage is blocked.
+  function setBootHardReloadGuard(at) {
+    bootHardReloadAt = at;
+    try {
+      if (at) window.sessionStorage.setItem(BOOT_HARD_RELOAD_GUARD_KEY, String(at));
+      else window.sessionStorage.removeItem(BOOT_HARD_RELOAD_GUARD_KEY);
+    } catch (_e) {}
+  }
+
+  function reloadBootPage() {
+    setBootHardReloadGuard(Date.now());
+    try {
+      window.location.reload();
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function isBootstrapTransportError(err) {
+    const cause = err && err.bootstrapFetchError;
+    if (!cause || err.httpStatus != null || cause.httpStatus != null || cause.status != null) return false;
+    if (cause.name === "TimeoutError" || cause.name === "AbortError") return false;
+    return cause.name === "TypeError" || cause.name === "NetworkError" ||
+      /failed to fetch|networkerror|load failed|network request failed|fetch failed/i.test(cause.message);
+  }
+
+  async function fetchBootstrapMe() {
+    let res;
+    try {
+      res = await fetchWithTimeout("/api/family/me", { credentials: "include" }, null, 15000);
+    } catch (err) {
+      // Only a rejection before headers qualifies, never a body reader or render error.
+      if (!err || err.name === "TimeoutError" || err.name === "AbortError") throw err;
+      const failure = new Error(err.message);
+      failure.bootstrapFetchError = err;
+      throw failure;
+    }
+    if (!res.ok) {
+      if (typeof res.__cleanupSignal === "function") res.__cleanupSignal();
+      const err = new Error(`服务暂不可用 (HTTP ${res.status})`);
+      err.httpStatus = res.status;
+      throw err;
+    }
+    const me = await res.json();
+    if (!me || typeof me !== "object" || typeof me.authenticated !== "boolean") {
+      throw new Error("服务器返回数据格式异常，请重试");
+    }
+    return me;
+  }
+
   async function bootstrap() {
+    const { fromUserRetry } = arguments[0] || {};
+    const seq = ++bootstrapSeq;
+    state.bootReloadCooldown = false;
     state.bootError = "";
     ensureBaseHistoryState();
     bindServiceWorkerNavigationListener();
@@ -5653,35 +5722,25 @@
     initialLocationDeepLinkConsumed = true;
     try {
       await loadNativeAppInfo();
-      let res = await fetchWithTimeout("/api/family/me", { credentials: "include" }, null, 15000);
-      if (!res.ok) {
-        if (typeof res.__cleanupSignal === "function") res.__cleanupSignal();
-        throw new Error(`服务暂不可用 (HTTP ${res.status})`);
-      }
-      let me = await res.json();
-      if (!me || typeof me !== "object" || typeof me.authenticated !== "boolean") {
-        throw new Error("服务器返回数据格式异常，请重试");
-      }
+      if (seq !== bootstrapSeq) return;
+      let me = await fetchBootstrapMe();
+      if (seq !== bootstrapSeq) return;
       if (!me.authenticated) {
         const refreshed = await tryRefreshToken();
+        if (seq !== bootstrapSeq) return;
         if (refreshed) {
-          res = await fetchWithTimeout("/api/family/me", { credentials: "include" }, null, 15000);
-          if (!res.ok) {
-            if (typeof res.__cleanupSignal === "function") res.__cleanupSignal();
-            throw new Error(`服务暂不可用 (HTTP ${res.status})`);
-          }
-          me = await res.json();
-          if (!me || typeof me !== "object" || typeof me.authenticated !== "boolean") {
-            throw new Error("服务器返回数据格式异常，请重试");
-          }
+          me = await fetchBootstrapMe();
+          if (seq !== bootstrapSeq) return;
         }
       }
+      setBootHardReloadGuard(0);
       state.me = me;
       state.booted = true;
       state.bootError = "";
 
       if (!me.authenticated) {
         await clearAllClientCaches("unauthenticated", { resetState: true, clearMe: true, broadcast: true });
+        if (seq !== bootstrapSeq) return;
         pendingNotifRevokeDeviceIds.clear();
         try {
           window.sessionStorage.removeItem(TAB_STORAGE_KEY);
@@ -5690,16 +5749,20 @@
         } catch (_e) {}
         if (pendingBootNavQueue.length > 0) {
           await flushPendingBootNavigations();
+          if (seq !== bootstrapSeq) return;
           await revokeNativePhotoBackup();
+          if (seq !== bootstrapSeq) return;
           if (BOOT.mode === "share" && BOOT.shareId) {
             await loadSingleShare(BOOT.shareId);
           }
-          render();
+          if (seq === bootstrapSeq) render();
           return;
         }
         await revokeNativePhotoBackup();
+        if (seq !== bootstrapSeq) return;
         if (BOOT.mode === "share" && BOOT.shareId) {
           await loadSingleShare(BOOT.shareId);
+          if (seq !== bootstrapSeq) return;
           if (state.shareError && state.shareError.status === 401) {
             stashPendingDeepLink(`/s/${BOOT.shareId}`);
           } else {
@@ -5730,8 +5793,10 @@
       if (prevAuthUserId && currentAuthUserId && prevAuthUserId !== currentAuthUserId) {
         clearPendingDeepLink();
         await clearAllClientCaches("account_switch", { resetState: true, broadcast: false });
+        if (seq !== bootstrapSeq) return;
       }
       await syncSwThumbAuth(currentAuthUserId);
+      if (seq !== bootstrapSeq) return;
       if (currentAuthUserId) {
         broadcastAuthEvent("auth_sync", { userId: currentAuthUserId });
       }
@@ -5745,6 +5810,7 @@
           await flushPendingBootNavigations();
         } else {
           const loadRes = await loadSingleShare(BOOT.shareId);
+          if (seq !== bootstrapSeq) return;
           if ((!loadRes || !loadRes.stale) && state.shareError && !state.shareError.retryable) {
             await fallbackSharePageToHubList(state.shareError);
           }
@@ -5787,6 +5853,7 @@
           }
         }
         await Promise.all(bootNavPromise ? [bootNavPromise, ...bootTasks] : bootTasks);
+        if (seq !== bootstrapSeq) return;
 
         const resumedTarget = consumePendingDeepLink(currentAuthUserId, prevAuthUserId);
         if (handledQueuedBootNav || liveDeepLinkSeq !== bootLiveSeq) {
@@ -5832,6 +5899,7 @@
           }
         }
       }
+      if (seq !== bootstrapSeq) return;
       if (!refreshIntervalStarted) {
         refreshIntervalStarted = true;
         setInterval(() => {
@@ -5843,6 +5911,7 @@
       render();
       await consumeAndroidSharedFiles();
     } catch (err) {
+      if (seq !== bootstrapSeq) return;
       state.booted = true;
       state.bootError = (err && err.name === "TimeoutError")
         ? "连接服务器超时，请检查网络后重试"
@@ -5861,6 +5930,10 @@
             } catch (_e) {}
           }
         }
+      }
+      if (fromUserRetry === true && isBootstrapTransportError(err)) {
+        state.bootReloadCooldown = bootHardReloadCoolingDown();
+        if (!state.bootReloadCooldown && reloadBootPage()) return;
       }
       render();
     }
@@ -17209,13 +17282,20 @@
   }
 
   function renderBootErrorGate() {
+    const retry = `<button type="button" class="btn btn-primary" data-action="retry-bootstrap">${icon("refresh", 15)}<span>重新加载</span></button>`;
+    const actions = state.bootReloadCooldown
+      ? `<div class="action-grid-2">
+          ${retry}
+          <button type="button" class="btn btn-secondary" data-action="hard-reload-page">${icon("refresh", 15)}<span>刷新页面</span></button>
+        </div>`
+      : retry;
     return `
       <div class="center-card-wrap">
         <div class="gate-card">
           <div class="gate-icon locked">${icon("refresh", 30)}</div>
           <h2>加载失败</h2>
           <p>${esc(state.bootError || "无法连接到服务器，请检查网络后重试")}</p>
-          <button type="button" class="btn btn-primary" data-action="retry-bootstrap">${icon("refresh", 15)}<span>重新加载</span></button>
+          ${actions}
         </div>
       </div>
     `;
@@ -20935,7 +21015,9 @@
       if (root) {
         root.innerHTML = `<div class="boot-loader"><div class="spinner"></div><p>正在加载家庭共享空间…</p></div>`;
       }
-      bootstrap();
+      bootstrap({ fromUserRetry: true });
+    } else if (action === "hard-reload-page") {
+      reloadBootPage();
     } else if (action === "retry-hub-lists") {
       loadHubLists().then(() => render());
     } else if (action === "retry-single-share") {
