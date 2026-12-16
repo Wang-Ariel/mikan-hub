@@ -769,6 +769,17 @@ try {
   assert.equal((await review(member, '/family/stop', {}, 'POST')).status, 409, '仅剩 1 个内存任务但有 2 个实时来源时无 source 停止仍返 409');
   ok('多来源省略 source（含单任务过期仅剩另一任务场景）均返回 409，绝不误停其他家人任务');
 
+  // 关键回归：任务过期重启后内存中已无来源 A，所有者撤销 A、成员保持绑定再打开探索 → A 的特征目录必须回收，B 的不受影响
+  const memberFeatureDirB = path.join(memberFeatureRoot, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER2));
+  assert.equal(fs.existsSync(memberFeatureDir), true, '撤销 A 前来源 A 特征目录仍在磁盘');
+  assert.equal(fs.existsSync(memberFeatureDirB), true, '来源 B 特征目录在磁盘');
+  albums.get(PET_A).members.delete(MEMBER);
+  await auto();
+  assert.equal(fs.existsSync(memberFeatureDir), false, '任务过期后再撤销共享（不解绑）必须回收来源 A 特征目录');
+  assert.equal(fs.existsSync(memberFeatureDirB), true, '仍获授权的来源 B 特征目录不受影响');
+  assert.equal((await review(member, `/family/status?source=${OWNER2}`)).json.jobId, s2.json.jobId, '来源 B 任务保持完好');
+  ok('过期重启后仅撤销来源 A（不解绑）：A 特征目录回收、B 特征目录与任务不受影响');
+
   // 模拟「扫描完成 → 全部快照 TTL 过期（内存中已无该用户任务） → 解绑 Immich」：仍必须彻底回收该用户的特征目录
   const snapBFile = path.join(cacheDir, `${reviewMod.jobKey(saved.userId, saved.owner, 'family', OWNER2)}.json`);
   const snapBData = JSON.parse(fs.readFileSync(snapBFile, 'utf8'));

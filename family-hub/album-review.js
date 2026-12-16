@@ -440,6 +440,19 @@ function install(app, deps) {
     pendingUserPurges.delete(userId);
     try { fs.rmSync(userFeatureRoot(userId), { recursive: true, force: true }); } catch {}
   }
+  function pruneUserFeatureDirs(userId, allowedKeys) {
+    if (!userId) return;
+    const root = userFeatureRoot(userId);
+    let entries;
+    try {
+      if (!fs.existsSync(root)) return;
+      entries = fs.readdirSync(root);
+    } catch { return; }
+    for (const name of entries) {
+      if (allowedKeys.has(name)) continue;
+      try { fs.rmSync(path.join(root, name), { recursive: true, force: true }); } catch {}
+    }
+  }
   function discard(job, opts = {}) {
     if (!job || jobs.get(job.key)!==job) return;
     jobs.delete(job.key);
@@ -790,6 +803,12 @@ function install(app, deps) {
         discard(job, { purgeFeatures: true });
       }
     }
+    const allowedFeatureDirs = new Set([
+      ...(configured.some(p => p.kind === 'pets') ? [featureKey(ctx.user.id, ctx.owner, 'pets', currentBinding)] : []),
+      ...editable.map(p => featureKey(ctx.user.id, ctx.owner, 'family', currentBinding, p.source)),
+      ...[...active].filter(j => j.userId === ctx.user.id && j.binding).map(j => featureKey(j.userId, j.owner, j.kind, j.binding, j.source || '')),
+    ]);
+    pruneUserFeatureDirs(ctx.user.id, allowedFeatureDirs);
     for (const p of editable) schedule(lane(ctx,'family',p.source),p,force);
     for (const p of configured) schedule(lane(ctx,p.kind),p,force);
   }
