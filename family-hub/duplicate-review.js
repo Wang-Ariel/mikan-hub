@@ -3,7 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Worker, MessageChannel } = require('node:worker_threads');
-const { atomicWrite, checkThumbnail, digest, loadUntil } = require('./duplicate-worker');
+const { atomicWrite, checkThumbnail, digest, loadUntil, bucketIdentity, WRITE_RESUME_TTL } = require('./duplicate-worker');
 
 const hash = value => digest(JSON.stringify(value));
 const validId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
@@ -23,13 +23,53 @@ function acquireWrite(owner) {
 const unknown = (a, owner) => a?.ownerId === owner && ['IMAGE', 'VIDEO'].includes(a.type) &&
   a.isOffline !== true && a.isDeleted !== true && a.deletedAt === undefined && a.isTrashed === undefined;
 
-const hasRevision = a => [a.checksum, a.updatedAt, a.fileModifiedAt].some(s => typeof s === 'string' && s.trim());
+const possiblyActive = (a, owner) => a?.ownerId === owner && ['IMAGE', 'VIDEO'].includes(a.type) &&
+  a.isOffline !== true && a.isDeleted !== true && a.isTrashed !== true && a.deletedAt == null;
+
+// 不能仅凭文件修改时间或更新时间作为内容版本键，必须具备 Immich 内容 checksum；
+// 缺失可信内容标识时走缩略图 SHA-256 摘要核验，防止复用过期视觉指纹。
+const hasRevision = a => typeof a?.checksum === 'string' && Boolean(a.checksum.trim());
 const thumbnailHash = Symbol('thumbnailHash');
 function memberDigest(a) {
   return hash([a?.id, a?.ownerId, a?.type, a?.isOffline, a?.isDeleted, a?.deletedAt, a?.isTrashed,
     Boolean(a && active(a)), Boolean(a && unknown(a, a.ownerId)), a?.checksum, a?.updatedAt, a?.fileModifiedAt,
     a?.thumbhash, a?.width, a?.height, a?.fileSizeInByte, a?.exifInfo?.exifImageWidth,
     a?.exifInfo?.exifImageHeight, a?.exifInfo?.fileSizeInByte, a?.[thumbnailHash]]);
+}
+
+function crossGroupAssetIds(groups, owner) {
+  const seen = new Map(), shared = new Set();
+  for (const g of groups) {
+    if (!validId(g?.duplicateId) || !Array.isArray(g.assets)) continue;
+    for (const a of g.assets) {
+      if (!a || !validId(a.id) || !possiblyActive(a, owner)) continue;
+      const key = a.id.toLowerCase();
+      const source = hash([g.duplicateId, a.type]);
+      const prev = seen.get(key);
+      if (prev && prev !== source) shared.add(key);
+      else if (!prev) seen.set(key, source);
+    }
+  }
+  return shared;
+}
+
+function hasCrossGroupAmbiguity(raw, owner) {
+  if (!Array.isArray(raw)) return true;
+  const seenGroups = new Set(), seenAssets = new Map();
+  for (const g of raw) {
+    if (!validId(g?.duplicateId) || !Array.isArray(g.assets)) continue;
+    const gid = g.duplicateId.toLowerCase();
+    if (seenGroups.has(gid)) return true;
+    seenGroups.add(gid);
+    for (const a of g.assets) {
+      if (!a || !validId(a.id) || !possiblyActive(a, owner)) continue;
+      const key = a.id.toLowerCase();
+      const prev = seenAssets.get(key);
+      if (prev && prev !== gid) return true;
+      seenAssets.set(key, gid);
+    }
+  }
+  return false;
 }
 
 // 只保留未完成一轮的摘要及核验结果。按绑定和候选版本隔离，列表乱序不重置；
@@ -39,11 +79,13 @@ async function verifyCandidates(groups, owner, binding, target, kind, needs, loo
   if (!Array.isArray(groups)) throw Error('invalid_candidates');
   const scope = hash([kind, owner, binding]);
   const previous = !target && checks.get(scope);
+  const sharedIds = target && kind === 'status' ? crossGroupAssetIds(groups, owner) : new Set();
   const jobs = new Map();
   for (const g of groups) {
     if (!validId(g?.duplicateId) || !Array.isArray(g.assets)) continue;
     const members = g.assets.filter(a => a?.ownerId === owner && validId(a.id) && needs(a) &&
-      (!target || target === g.duplicateId || target === hash([g.duplicateId, a.type])));
+      (!target || target === g.duplicateId || target === hash([g.duplicateId, a.type]) ||
+        (kind === 'status' && sharedIds.has(a.id.toLowerCase()))));
     if (!members.length) continue;
     const version = hash([g.duplicateId, g.assets.map(memberDigest).sort()]);
     for (const a of members) {
@@ -84,7 +126,20 @@ async function verifyCandidates(groups, owner, binding, target, kind, needs, loo
   }
   for (const { key, assets } of jobs.values()) {
     const value = done.get(key)?.value;
-    if (value) for (const a of assets) Object.assign(a, value);
+    if (!value) continue;
+    for (const a of assets) Object.assign(a, value);
+    // 跨组重复资产若已查实为已删除/回收，同步更新各组同资产，防止陈旧组掩盖冲突。
+    const assetKey = assets[0].id.toLowerCase();
+    if (target && kind === 'status' && sharedIds.has(assetKey)) {
+      for (const g of groups) {
+        if (!Array.isArray(g?.assets)) continue;
+        for (const a of g.assets) {
+          if (a?.ownerId === owner && typeof a.id === 'string' && a.id.toLowerCase() === assetKey && a.type === assets[0].type) {
+            Object.assign(a, value);
+          }
+        }
+      }
+    }
   }
   return groups;
 }
@@ -141,7 +196,7 @@ function describe(a) {
   const ratio = width && height ? width / height : 0;
   const type = a.type;
   const revision = hasRevision(a)
-    ? hash([type, a.checksum, a.updatedAt, a.fileModifiedAt, a.thumbhash, width, height, fileSize]) : null;
+    ? hash([type, a.checksum.trim(), a.updatedAt, a.fileModifiedAt, a.thumbhash, width, height, fileSize]) : null;
   const derivative = a.isOriginal === false || a.isEdited === true || a.isResized === true ||
     /(?:^|[_. -])(?:thumb(?:nail)?|copy|small|edited|resized|compressed|preview|副本|压缩|缩略图)(?:[_. -]|$)/i.test(a.originalFileName || '');
   const original = a.isOriginal === true ? 2 : derivative ? 0 : 1;
@@ -155,17 +210,39 @@ function recommend(a, b) {
 
 function candidates(raw, owner, target) {
   if (!Array.isArray(raw)) throw Error('invalid_candidates');
-  const buckets = new Map(), seen = new Map(), deferred = new Set();
+  const buckets = new Map(), seen = new Map(), uncertain = new Map(), deferred = new Set(), seenGroups = new Set();
   for (const g of raw) {
     if (!validId(g?.duplicateId) || !Array.isArray(g.assets)) throw Error('invalid_group');
+    const gid = g.duplicateId.toLowerCase();
+    if (seenGroups.has(gid)) throw Error('ambiguous_membership');
+    seenGroups.add(gid);
     const sources = { IMAGE: hash([g.duplicateId, 'IMAGE']), VIDEO: hash([g.duplicateId, 'VIDEO']) };
     for (const a of g.assets) {
-      if (unknown(a, owner) && (!target || target === sources[a.type])) deferred.add(sources[a.type]);
-      if (!a || a.ownerId !== owner || !active(a)) continue;
+      if (!a || a.ownerId !== owner) continue;
+      const isUnknown = unknown(a, owner);
+      const isActive = active(a);
+      const maybe = !isActive && !isUnknown && possiblyActive(a, owner);
+      if (!isActive && !isUnknown && !maybe) continue;
       if (!validId(a.id)) throw Error('invalid_asset');
       const source = sources[a.type];
-      // 写入复核仍检查全局唯一性，但只为目标组生成描述、排序和计算版本。
       const key = a.id.toLowerCase();
+      if (isUnknown && (!target || target === source)) deferred.add(source);
+      if (isUnknown || maybe) {
+        if (seen.has(key) && seen.get(key) !== source) throw Error('ambiguous_membership');
+        let groupSet = uncertain.get(key);
+        if (!groupSet) { groupSet = new Set(); uncertain.set(key, groupSet); }
+        groupSet.add(source);
+        // 写入复核时，同一资产在多个候选组出现且状态缺失导致归属不明确，严格 fail-closed。
+        if (target && groupSet.size > 1) throw Error('ambiguous_membership');
+        continue;
+      }
+      const uncertainSources = uncertain.get(key);
+      if (uncertainSources) {
+        for (const otherSource of uncertainSources) {
+          if (otherSource !== source) throw Error('ambiguous_membership');
+        }
+      }
+      // 写入复核仍检查全局唯一性，但只为目标组生成描述、排序和计算版本。
       if (seen.has(key)) {
         const previous = buckets.get(source)?.get(a.id);
         if (previous && hash(previous) === hash(describe(a))) continue;
@@ -194,8 +271,11 @@ async function checkedList({ list, owner, lookup, target, binding, legacyRequest
   const matches = g => g?.duplicateId === target || (!legacyRequest &&
     ['IMAGE', 'VIDEO'].some(type => hash([g?.duplicateId, type]) === target));
   const selected = final && target ? groups.filter(matches) : [];
+  const sharedIds = final && target ? crossGroupAssetIds(groups, owner) : new Set();
   const supplement = selected.some(g => g.assets.some(a => unknown(a, owner) ||
-    (legacyRequest && a?.ownerId === owner && active(a) && !hasRevision(a))));
+    (legacyRequest && a?.ownerId === owner && active(a) && !hasRevision(a)))) ||
+    (sharedIds.size > 0 && groups.some(g => Array.isArray(g?.assets) &&
+      g.assets.some(a => unknown(a, owner) && validId(a.id) && sharedIds.has(a.id.toLowerCase()))));
   const proof = g => hash([g.duplicateId, g.assets.map(a => hash([memberDigest(a), a && describe(a)])).sort()]);
   const before = supplement && selected.map(proof);
   await verifyStatuses(groups, owner, lookup, target, binding);
@@ -295,7 +375,7 @@ function compute(dir, buckets, request, writing, binding) {
       if (!done) continue;
       if (done.changed) throw stale();
       if (done.pending) { pendingGroups++; continue; }
-      if (writing) previews.set(bucket.source, done.previews);
+      if (writing) previews.set(bucket.source, done);
       complete.set(bucket.source, done.results);
       missingTime += done.missingTime;
     }
@@ -367,7 +447,7 @@ async function scan(ctx, source) {
     groups.push({ marker, stamp, data: { duplicateId, version, kind, batchIndex, batchCount, assets,
       recommendedKeepId: recommended.id, potentialSavingsBytes } });
   }
-  return { groups, failedGroups, missingTime, pendingGroups, previews: previews.get(source) };
+  return { groups, failedGroups, missingTime, pendingGroups, scanDone: previews.get(source), previews: previews.get(source)?.previews };
 }
 
 // Immich 正常回执为 204；兼容逐项回执时仅统计明确成功的成员。
@@ -394,30 +474,74 @@ async function trash(request, ids) {
 
 const incomplete = () => problem(502, 'review_incomplete', '无法核验缩略图，请稍后重试');
 
+async function clearRecheck(dir, source) {
+  await fs.unlink(path.join(dir, `recheck-${source}.json`)).catch(() => {});
+}
+
 // stamp 已核对整组及其稳定顺序。未携带可靠版本的成员即使在另一批，也可能改变当前分组。
-async function recheckContent(ctx, assets, previews) {
+// 慢速大组超时时持久化写复核续算进度，避免并发限流下每次重试从零重算。
+async function recheckContent(ctx, source, stamp, assets, previews, scanDone) {
   const missing = assets.filter(a => !a.revision);
   if (previews?.length !== missing.length) throw incomplete();
-  const next = await loadUntil(0, missing.length, performance.now() + 180000, async i => {
-    const bytes = await thumbnail(ctx.request, missing[i].id).catch(() => null);
-    if (!bytes) throw incomplete();
-    if (digest(bytes) !== previews[i]) throw stale();
-  });
-  if (next !== missing.length) throw incomplete();
+  if (!missing.length) return;
+  const file = path.join(ctx.dir, `recheck-${source}.json`);
+  const identity = hash(['recheck', ctx.binding, source, stamp, previews]);
+  let start = 0;
+  try {
+    const record = JSON.parse(await fs.readFile(file, 'utf8'));
+    const saved = record?.state;
+    const now = Date.now();
+    if (saved?.identity === identity && record.checksum === digest(JSON.stringify(saved)) &&
+        Number.isSafeInteger(saved.verified) && saved.verified > 0 && saved.verified < missing.length &&
+        Number.isSafeInteger(saved.at) && now - saved.at <= WRITE_RESUME_TTL && now >= saved.at - 60000) {
+      start = saved.verified;
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+  }
+  let next;
+  try {
+    next = await loadUntil(start, missing.length, performance.now() + 180000, async i => {
+      const bytes = await thumbnail(ctx.request, missing[i].id).catch(() => null);
+      if (!bytes) throw incomplete();
+      if (digest(bytes) !== previews[i]) throw stale();
+    });
+  } catch (error) {
+    await clearRecheck(ctx.dir, source);
+    throw error;
+  }
+  if (next < missing.length) {
+    const now = Date.now();
+    const state = { identity, verified: next, at: now };
+    await atomicWrite(file, JSON.stringify({ state, checksum: digest(JSON.stringify(state)) }));
+    if (scanDone) {
+      const writeState = { mode: 'done', identity: bucketIdentity(ctx.dir, source, stamp), done: scanDone, at: now };
+      await atomicWrite(path.join(ctx.dir, `write-${source}.json`),
+        JSON.stringify({ state: writeState, checksum: digest(JSON.stringify(writeState)) }));
+    }
+    throw incomplete();
+  }
+  await clearRecheck(ctx.dir, source);
 }
 
 async function resolve(ctx, id, body) {
   const source = id.split('-')[1];
-  const { groups, failedGroups, previews } = await scan(ctx, source);
+  const { groups, failedGroups, previews, scanDone } = await scan(ctx, source);
   if (failedGroups) throw incomplete();
   const entry = groups.find(g => g.data.duplicateId === id);
-  if (!entry || entry.data.kind !== body.kind || entry.data.version !== body.version) throw stale();
+  if (!entry || entry.data.kind !== body.kind || entry.data.version !== body.version) {
+    await clearRecheck(ctx.dir, source);
+    throw stale();
+  }
   const members = new Set(entry.data.assets.map(a => a.id));
   const keep = selection(body, members);
   // stamp 覆盖同类型整源的成员、版本及分批依据；摘要复核耗时，结束后必须重新确认。
   const [current] = await ctx.list(source, !previews?.length);
-  if (current?.stamp !== entry.stamp) throw stale();
-  await recheckContent(ctx, current.assets, previews);
+  if (current?.stamp !== entry.stamp) {
+    await clearRecheck(ctx.dir, source);
+    throw stale();
+  }
+  await recheckContent(ctx, source, entry.stamp, current.assets, previews, scanDone);
   if (previews.length) {
     const [latest] = await ctx.list(source, true);
     if (latest?.stamp !== entry.stamp) throw stale();
@@ -503,4 +627,4 @@ function install(app, deps) {
     req.params.duplicateId.startsWith('v2-') || req.get('X-Photo-Review') === 'v2' ? handler(req, res, next) : next());
 }
 
-module.exports = { install, candidates, recommend, captureTime, active, unknown, verifyStatuses, verifyLegacyContent, legacyMembers, acquireWrite, trash, checkedList, compute };
+module.exports = { install, candidates, recommend, captureTime, active, unknown, hasRevision, hasCrossGroupAmbiguity, verifyStatuses, verifyLegacyContent, legacyMembers, acquireWrite, trash, checkedList, compute, recheckContent };

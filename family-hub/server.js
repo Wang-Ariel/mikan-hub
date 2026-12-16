@@ -10331,6 +10331,7 @@ app.get("/api/family/photos/duplicates", asyncHandler(async (req, res) => {
     const raw = await legacyDuplicateList(row.api_key, snap);
     if (!verifyImmichBindingSnapshot(user, snap).ok) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
     const list = Array.isArray(raw) ? raw : [];
+    if (duplicateReview.hasCrossGroupAmbiguity(list, expectedOwner)) throw Error("ambiguous_membership");
     const groups = [];
     const session = legacyDuplicateSession(req, snap);
     const stamps = new Map();
@@ -10438,7 +10439,8 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
     };
     const matchesView = groups => {
       const matches = groups.filter(g => g?.duplicateId === duplicateId);
-      return validView() && matches.length === 1 && Array.isArray(matches[0].assets) && stamp(matches[0].assets) === shown;
+      return validView() && !duplicateReview.hasCrossGroupAmbiguity(groups, expectedOwner) &&
+        matches.length === 1 && Array.isArray(matches[0].assets) && stamp(matches[0].assets) === shown;
     };
     const changed = () => res.status(409).json({ statusCode: 409, error: "review_changed",
       ...(trashedCount ? { partial: true, trashedCount, trashedIds, message: "已移入回收站，但分组已变化，请刷新核对" }
@@ -10500,6 +10502,7 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
       // Verify duplicate group & strict asset ownership against upstream Immich before trashing
       const rawGroups = await listCurrent();
       const groupList = Array.isArray(rawGroups) ? rawGroups : [];
+      if (duplicateReview.hasCrossGroupAmbiguity(groupList, expectedOwner)) return changed();
       const group = groupList.find(g => g?.duplicateId === duplicateId) || null;
       if (shown && !matchesView(groupList)) return changed();
 
@@ -10653,7 +10656,7 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
       if (!matches.length) shouldClearGroupMarker = false;
       else {
         const assets = matches[0].assets;
-        if (!validView() || matches.length !== 1 || !Array.isArray(assets) || assets.some(a => a?.ownerId !== expectedOwner)) return changed();
+        if (!validView() || duplicateReview.hasCrossGroupAmbiguity(latest, expectedOwner) || matches.length !== 1 || !Array.isArray(assets) || assets.some(a => a?.ownerId !== expectedOwner)) return changed();
         if (stamp(assets) !== shown) {
           const moved = new Set(trashedIds);
           const retained = a => !moved.has(a.id);

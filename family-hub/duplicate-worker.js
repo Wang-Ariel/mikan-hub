@@ -236,7 +236,11 @@ async function cached(dir, asset, thumbnail) {
   // 缺少可信内容标识时重新取缩略图，绝不按 ID 永久命中。
   let bytes;
   if (!asset.revision) bytes = await thumbnail(asset.id);
-  const signature = digest(JSON.stringify([CACHE_FORMAT, path.basename(dir), asset.id, asset.ratio, asset.revision || digest(bytes)]));
+  const signature = digest(JSON.stringify([
+    CACHE_FORMAT, path.basename(dir), asset.id, asset.ratio,
+    asset.width || 0, asset.height || 0, asset.fileSize || 0,
+    asset.revision || digest(bytes),
+  ]));
   try {
     if ((await fs.stat(file)).size > 24576) throw Error('oversize');
     const { checksum, ...record } = JSON.parse(await fs.readFile(file, 'utf8'));
@@ -297,13 +301,40 @@ function result(source, checksums, { groups, missingTime }) {
 
 // 按时间和比较量双重预算续算。只保留两块像素和全组并查集，跨块的边也参与同一次聚类。
 const TILE = 128;
+const WRITE_RESUME_TTL = 10 * 60 * 1000;
+function bucketIdentity(dir, source, stamp) {
+  return digest(JSON.stringify(['preview-pass', CACHE_FORMAT, TILE, path.basename(dir), source, stamp]));
+}
 async function segmented(dir, { source, assets, stamp, writing }, thumbnail, timeout) {
   const deadline = performance.now() + Math.max(0, timeout - 14000);
   const file = path.join(dir, `pairs-${source}.json`);
-  const identity = digest(JSON.stringify(['preview-pass', CACHE_FORMAT, TILE, path.basename(dir), source, stamp]));
+  const writeFile = path.join(dir, `write-${source}.json`);
+  const identity = bucketIdentity(dir, source, stamp);
   const pending = { pending: true };
   const small = withinPairBudget(assets.length);
   let state;
+  async function clearWrite() {
+    await fs.unlink(writeFile).catch(() => {});
+  }
+  async function readWrite() {
+    try {
+      const record = JSON.parse(await fs.readFile(writeFile, 'utf8'));
+      const saved = record?.state;
+      const now = Date.now();
+      if (saved?.identity === identity && record.checksum === digest(JSON.stringify(saved)) &&
+          Number.isSafeInteger(saved.at) && now - saved.at <= WRITE_RESUME_TTL && now >= saved.at - 60000) {
+        return saved;
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    }
+    return null;
+  }
+  async function saveWrite(saved) {
+    const payload = { ...saved, identity, at: Date.now() };
+    await atomicWrite(writeFile, JSON.stringify({ state: payload, checksum: digest(JSON.stringify(payload)) }));
+    return pending;
+  }
   async function save(complete = false) {
     state.complete = complete;
     await atomicWrite(file, JSON.stringify({ state, checksum: digest(JSON.stringify(state)) }));
@@ -313,6 +344,7 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
     return { identity, row: 0, col: 0, parents: assets.map((_, i) => i), checksums: [], previews: [], verified: 0 };
   }
   async function initialize() {
+    await clearWrite();
     state = initial();
     return save();
   }
@@ -322,16 +354,36 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
   } catch (error) {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
   }
-  // 大组首轮只登记计划；普通组立即计算，仅实际超时才落盘。写请求不能推进展示断点。
+  // 大组首轮只登记计划；普通组立即计算，仅实际超时才落盘。写请求不能推进或污染展示断点，
+  // 写前复核的续算进度单独写入 write-${source}.json，确保并发限流下重试可持续推进。
   const resumed = Boolean(state);
+  const writeResume = writing ? await readWrite() : null;
+  if (writing && writeResume?.mode === 'done' && writeResume.done && Array.isArray(writeResume.done.results)) {
+    await clearWrite();
+    return writeResume.done;
+  }
   if (!state) {
-    if (!small) return initialize();
-    state = initial();
+    if (!small) return writing ? pending : initialize();
+    if (writing && writeResume?.mode === 'compute' &&
+        Array.isArray(writeResume.parents) && writeResume.parents.length === assets.length &&
+        Array.isArray(writeResume.checksums) && Array.isArray(writeResume.previews) &&
+        Number.isSafeInteger(writeResume.row) && writeResume.row >= 0 && writeResume.row <= assets.length &&
+        Number.isSafeInteger(writeResume.col) && writeResume.col >= 0 && writeResume.col <= assets.length) {
+      state = {
+        identity, row: writeResume.row, col: writeResume.col,
+        parents: writeResume.parents, checksums: writeResume.checksums, previews: writeResume.previews, verified: 0,
+      };
+    } else {
+      state = initial();
+    }
   } else if (writing && (state.row < assets.length || (small && !state.complete))) return pending;
 
   // 每次刷新最多一百万对，单块耗时过长前也能落盘。
   let pairs = 0, savedAt = performance.now();
   const { parents, checksums, previews } = state;
+  const saveProgress = () => writing
+    ? saveWrite({ mode: 'compute', row: state.row, col: state.col, parents, checksums, previews })
+    : save();
   // 缺少上游版本时先按成员固定本轮缩略图摘要。跨块重复读取只用相同摘要的指纹，
   // 即使一轮只能下载少于一块，也不会在第一块反复下载。
   const missing = assets.filter(a => !a.revision);
@@ -346,7 +398,7 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
       previews[i] = revision;
       expected.set(asset.id, revision);
     });
-    if (next < missing.length) return save();
+    if (next < missing.length) return saveProgress();
   }
   let changed = false;
   async function reload(id) {
@@ -362,13 +414,17 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
     try {
       if (!await loadFingerprints(dir, tile, reload, deadline)) return null;
     } catch (error) {
-      if (changed) await initialize();
+      if (changed) {
+        if (writing && !resumed) await clearWrite();
+        else await initialize();
+      }
       throw error;
     }
     for (const [i, a] of tile.entries()) {
       const prior = checksums[start + i];
       if (prior && prior !== a.fp.checksum) {
-        await initialize();
+        if (writing && !resumed) await clearWrite();
+        else await initialize();
         throw Error('content_changed');
       }
       checksums[start + i] = a.fp.checksum;
@@ -377,13 +433,13 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
   }
   while (state.row < assets.length) {
     const row = await load(state.row);
-    if (!row) return save();
+    if (!row) return saveProgress();
     while (state.col <= state.row) {
       const diagonal = state.row === state.col;
       const col = diagonal ? row : await load(state.col);
-      if (!col) return save();
+      if (!col) return saveProgress();
       const count = diagonal ? row.length * (row.length - 1) / 2 : row.length * col.length;
-      if (pairs + count > 1_000_000 || performance.now() >= deadline) return save();
+      if (pairs + count > 1_000_000 || performance.now() >= deadline) return saveProgress();
       for (let i = 0; i < row.length; i++) {
         for (let j = 0; j < (diagonal ? i : col.length); j++) {
           compare(parents, state.row + i, state.col + j, row[i].fp, col[j].fp);
@@ -391,24 +447,30 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
       }
       pairs += count;
       state.col += TILE;
-      if (!small && performance.now() - savedAt >= 1000) { await save(); savedAt = performance.now(); }
+      if (!small && performance.now() - savedAt >= 1000) { await saveProgress(); savedAt = performance.now(); }
     }
     state.row += TILE;
     state.col = 0;
   }
   if (pairs && !small) await save();
-  // 跨轮结果必须再核验；写请求始终从零开始，不复用展示核验游标。
+  // 跨轮结果必须再核验；写请求不复用展示核验游标，但超时时持久化独立写复核游标以便续算推进。
   // 未跨轮的普通组已在当前请求中逐个取图，无需在此处重复下载。
   if (resumed && missing.length) {
+    const previewsDigest = digest(JSON.stringify(previews));
+    const writeStart = writing && writeResume?.mode === 'verify' &&
+      writeResume.previewsDigest === previewsDigest &&
+      Number.isSafeInteger(writeResume.verified) &&
+      writeResume.verified >= 0 && writeResume.verified <= missing.length
+      ? writeResume.verified : 0;
     let next;
     try {
-      next = await loadUntil(writing ? 0 : state.verified, missing.length, deadline, i => reload(missing[i].id));
+      next = await loadUntil(writing ? writeStart : state.verified, missing.length, deadline, i => reload(missing[i].id));
     } catch (error) {
       if (changed) await initialize();
       throw error;
     }
     if (next < missing.length) {
-      if (writing) return pending;
+      if (writing) return saveWrite({ mode: 'verify', previewsDigest, verified: next });
       state.verified = next;
       return save();
     }
@@ -418,6 +480,7 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
     state.verified = 0;
     await save(true);
   }
+  if (writing) await clearWrite();
   const done = result(source, checksums, finishPartition(assets, parents));
   // 仅内部写前复核使用，顺序与来源组中无版本成员一致。
   if (writing) done.previews = previews;
@@ -443,4 +506,4 @@ if (!isMainThread && require.main === module) {
   });
 }
 
-module.exports = { coarse, precise, metrics, statistics, fingerprint, partition, atomicWrite, digest, withinPairBudget, checkThumbnail, loadUntil, segmented };
+module.exports = { coarse, precise, metrics, statistics, fingerprint, partition, atomicWrite, digest, withinPairBudget, checkThumbnail, loadUntil, segmented, bucketIdentity, WRITE_RESUME_TTL };
