@@ -188,6 +188,8 @@ function assetJson(a, user) {
     people: a.ownerId === user ? a.people : [] };
 }
 
+let clipMode = 'empty';
+const clipUsers = [];
 const upstream = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
@@ -249,6 +251,18 @@ const upstream = http.createServer(async (req, res) => {
     if (body.visibility === 'timeline') list = list.filter((a) => a.day.startsWith('2026-05'));
     return send({ assets: { items: list.map((a) => assetJson(a, user)), nextPage: null } });
   }
+  if (p === '/api/search/smart' && body.query === 'a photo of a pet cat') {
+    clipUsers.push(user);
+    assert.equal(req.method, 'POST');
+    assert.equal(body.page, 1);
+    if (clipMode === 'timeout') return; // 必须由客户端取消。
+    if (clipMode === 'error') return send({}, 503);
+    if (clipMode === 'invalid') return send({ assets: {} });
+    if (clipMode === 'hit' || clipMode === 'preview-crash') return send({ assets: { nextPage: '2', items: [
+      assetJson(assets.get(petD[0]), user), assetJson(assets.get(memberHome[0]), user),
+      { ...assetJson(assets.get(P2), user), isTrashed: true }, assetJson(assets.get(P4), user),
+    ] } });
+  }
   if (p === '/api/search/smart') return send({ assets: { items: [], nextPage: null } });
   const assetMatch = /^\/api\/assets\/([^/]+)(\/thumbnail)?$/.exec(p);
   if (assetMatch && req.method === 'GET') {
@@ -256,7 +270,7 @@ const upstream = http.createServer(async (req, res) => {
     if (!a || !visibleAsset(a.id, user)) return deny(`asset:${assetMatch[1]}`);
     if (assetMatch[2]) {
       thumbRequests.push(a.id);
-      if (thumbHold) { const h = thumbHold; h.arrived(); await h.wait; }
+      if (thumbHold && (!thumbHold.id || thumbHold.id === a.id)) { const h = thumbHold; h.arrived(); await h.wait; }
       res.writeHead(200, { 'Content-Type': 'image/jpeg' }); return res.end(Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
     }
     if (user === OWNER) ownerAssetReads.push(a.id);
@@ -285,8 +299,14 @@ fs.writeFileSync(path.join(petDir, 'worker.py'), [
   '    os.makedirs(cache_dir, exist_ok=True)',
   "    with open(os.path.join(cache_dir, 'ref.npz'), 'wb') as f: f.write(b'ok')",
   'rows = []',
+  'header = json.loads(input())',
+  "print(json.dumps({'work': list(range(len(header['rows']))), 'incremental': False}), flush=True)",
   'for line in sys.stdin:',
   '    m = json.loads(line)',
+  "    if m.get('preview'):",
+  "        if os.path.isfile(os.path.join(sys.argv[1], 'preview-crash')): sys.exit(1)",
+  "        print(json.dumps({'matches': [[r['id'], 0] for r in rows]}), flush=True)",
+  '        continue',
   "    if m.get('finish'):",
   "        out = [[r['id'], 0 if m.get('single') else int((r.get('date') or '2000-01-02')[8:10]) % 2] for r in rows if r['label'] < 0 and not r.get('both')]",
   "        print(json.dumps({'matches': out}), flush=True)",
@@ -294,7 +314,7 @@ fs.writeFileSync(path.join(petDir, 'worker.py'), [
   "    if 'bytes' in m:",
   "        print(json.dumps({'ok': True}), flush=True)",
   '        continue',
-  '    rows.append(m)',
+  "    rows.append(header['rows'][m['index']])",
   "    print(json.dumps({'need': True}), flush=True)",
   '',
 ].join('\n'));
@@ -474,7 +494,8 @@ try {
   ok('只读成员不会触发扫描，手动扫描也被拒绝');
 
   let unblock;
-  thumbHold = { arrived() {}, wait: new Promise(r => { unblock = r; }) };
+  clipMode = 'hit';
+  thumbHold = { id: P1, arrived() {}, wait: new Promise(r => { unblock = r; }) };
   let starting;
   try {
     const rec = await member('/api/family/photos/recommendations');
@@ -483,6 +504,13 @@ try {
     assert.equal(starting.json.state, 'scanning', '推荐请求非阻塞启动首次扫描');
     await Promise.all([auto(), auto(true), auto(true)]);
     assert.equal((await review(member, '/family/status')).json.jobId, starting.json.jobId, '扫描中并发强刷不重入');
+    for (let i = 0; i < 160 && !thumbRequests.includes(P1); i++) await new Promise(r => setTimeout(r, 25));
+    const partial = (await review(member, '/family/status')).json;
+    assert.equal(partial.state, 'scanning', JSON.stringify({state:partial.state, error:partial.message, processed:partial.processed, thumbs:thumbRequests.length, clip:clipUsers.length}));
+    assert.deepEqual(partial.previewIds, [P4], '只预览已确认的本人候选，不返回共享训练样本');
+    assert.deepEqual(partial.items, [], '未完成比对不发票据');
+    assert.deepEqual(clipUsers, [MEMBER]);
+    assert.deepEqual(thumbRequests.filter(id => [P1, P2, P4, memberHome[0]].includes(id)), [P4, P1]);
   } finally { thumbHold = null; unblock(); }
   let status = await waitReady();
   assert.equal(status.json.jobId, starting.json.jobId);
@@ -496,6 +524,21 @@ try {
   assert.deepEqual(violations, [], '成员密钥从未尝试访问未共享相册');
   ok('单本共享：只以 Pet A 为参考做单目标识别，推荐「加入已有相册 Pet A」；Private Pet B 名称/ID/样本/推荐零泄露');
 
+  for (clipMode of ['error', 'invalid', 'timeout', 'preview-crash']) {
+    if (clipMode === 'preview-crash') fs.writeFileSync(path.join(petDir, 'preview-crash'), '1');
+    const lastCalls = clipUsers.length;
+    const res = await review(member, '/family/scan', { rev: revBefore, source: OWNER, mode: 'full' });
+    assert.equal(res.status, 200);
+    const complete = await waitReady();
+    assert.equal(complete.json.mode, 'full');
+    assert.equal(clipUsers.length, lastCalls + 1);
+    assert.deepEqual(complete.json.items.map(x => x.id).sort(), [P1, P2, P4].sort());
+    status = complete;
+  }
+  clipMode = 'empty';
+  assert.deepEqual(violations, []);
+  assert.equal((await review(member, '/family/scan', { rev: revBefore, source: OWNER, mode: 'invalid' })).status, 400);
+  ok('CLIP 仅重排本人候选，截断不漏图，异常、格式错误、超时和预览崩溃自动回退');
   const beforeReuse = thumbRequests.length;
   const [snapshotName] = fs.readdirSync(cacheDir);
   const snapshotFile = path.join(cacheDir, snapshotName);
@@ -643,12 +686,16 @@ try {
   assert.deepEqual(JSON.parse(fs.readFileSync(snapshotFile, 'utf8')).items, []);
   await ctx.restartHub();
   await auto();
-  assert.equal((await waitReady()).json.jobId, status.json.jobId, '批量加入和忽略后重启不重复扫描');
-  assert.deepEqual((await waitReady()).json.items, []);
+  const recalibrated = await waitReady();
+  assert.notEqual(recalibrated.json.jobId, status.json.jobId, '加入参考相册后自动重新比对');
+  assert.deepEqual(recalibrated.json.items, []);
+  await ctx.restartHub();
+  await auto();
+  assert.equal((await waitReady()).json.jobId, recalibrated.json.jobId, '参考已同步后重启不重复扫描');
   await auto(true);
   const empty = await waitReady();
   assert.deepEqual(empty.json.items, [], '强制重扫也不再返回已处理候选');
-  assert.notEqual(empty.json.jobId, status.json.jobId);
+  assert.notEqual(empty.json.jobId, recalibrated.json.jobId);
   await auto();
   assert.equal((await waitReady()).json.jobId, empty.json.jobId, '完整扫描确认零结果后不空转');
   ok('批次反馈原子落盘、零结果持久化和强刷去重');
@@ -723,7 +770,11 @@ try {
   assert.notEqual(ownRefresh.json.jobId, ownPet.json.jobId);
   assert.deepEqual(ownRefresh.json.items.map(x => x.id), [ownPhoto]);
   assert.equal((await review(member, '/pets/status')).json.state, 'idle');
-  ok('主账号宠物建议自动生成、重启恢复、强刷后仍可见且成员读不到');
+  fs.appendFileSync(path.join(petDir, 'yolov10n', 'onnx', 'model.onnx'), 'v2');
+  assert.equal((await review(owner, '/pets/status')).json.state, 'idle', '模型替换后立即废弃旧快照');
+  await review(owner, '?auto=1');
+  assert.notEqual((await waitReady(owner, 'pets')).json.jobId, ownRefresh.json.jobId);
+  ok('主账号宠物建议自动生成、重启恢复、模型变更失效、强刷后仍可见且成员读不到');
 
   // 多来源省略 source 保护（409 不误停其他来源）与同源两本变一本/整源撤销/解绑的特征清理
   const OWNER2 = 'immich-u-3';

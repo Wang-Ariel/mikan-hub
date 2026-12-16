@@ -10,7 +10,7 @@ import sys
 import numpy as np
 from PIL import Image, ImageOps
 
-from features import Encoder
+from features import Encoder, cache_write
 from recognition import folds, make_groups, near_duplicate, predict, reject_unfamiliar, support_threshold
 
 
@@ -29,24 +29,35 @@ def receive_image():
         return rgb.resize(tuple(max(1, round(d * scale)) for d in rgb.size), Image.Resampling.LANCZOS)
 
 
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def asset_index(row):
+    return 'asset-v1-' + fingerprint([row['id'], row['stamp']])
+
+
 def extract(encoder, row):
     # 先按资产版本查找内容摘要；缺少版本时重读缩略图，不盲信旧缓存。
-    key = hashlib.sha256(json.dumps([row['id'], row['stamp']]).encode()).hexdigest()
-    index = encoder.cache / ('asset-v1-' + key)
-    if row['stamp'] and index.is_file():
-        digest = index.read_text('ascii').strip()
-        if len(digest) == 64 and all(c in '0123456789abcdef' for c in digest):
-            if (encoder.cache / (digest + '.npz')).is_file():
-                return encoder.get(None, digest)
+    index = encoder.cache / asset_index(row)
+    if row['stamp']:
+        try:
+            digest = index.read_text('ascii').strip()
+            if len(digest) == 64 and all(c in '0123456789abcdef' for c in digest):
+                cached = encoder.get(None, digest)
+                if cached is not None:
+                    return cached, digest
+        except (OSError, UnicodeError):
+            pass
     im = receive_image()
     digest = hashlib.sha256(str(im.size).encode() + im.tobytes()).hexdigest()
     result = encoder.get(None, digest, decoded=im)
     if row['stamp']:
-        index.write_text(digest, encoding='ascii')
-    return result
+        cache_write(index, lambda tmp: tmp.write(digest.encode('ascii')))
+    return result, digest
 
 
-def classify(rows, features):
+def classify(rows, features, *, queries_only=False):
     labels = np.array([r['label'] for r in rows])
     known = np.flatnonzero((labels == 0) | (labels == 1))
     if len(known) < 15 or len(set(labels[known])) != 2:
@@ -65,7 +76,7 @@ def classify(rows, features):
     data = y, groups, whole, crop, probs, blocked
     result = np.full(len(rows), -1, dtype=int)
     # 已入册的照片必须是折外预测，绝不能用自己的相册标签证明自己。
-    for tr, te in folds(y, groups, known):
+    for tr, te in (() if queries_only else folds(y, groups, known)):
         tr = tr[days[tr] != '']
         pred, _ = predict(data, tr, te)
         neg = negative[~np.isin(groups[negative], groups[te])]
@@ -140,23 +151,96 @@ def classify_single(rows, features):
     return [[rows[i]['id'], 0] for i in np.flatnonzero(result >= 0)]
 
 
+class Scan:
+    """模型摘要目录内的判定基线；负结果也缓存，不保存照片、明文 ID 或操作票据。"""
+    def __init__(self, encoder, rows, config, single=False, full=False):
+        self.encoder, self.rows, self.single = encoder, rows, single
+        self.path = encoder.cache / 'decisions-v1.json'
+        self.keys = [fingerprint(row) for row in rows]
+        self.refs = [i for i, row in enumerate(rows) if row['label'] >= 0]
+        # 双册重叠项也影响参考范围，但不进入训练集。保留折外纠错的原始顺序。
+        members = [key for key, row in zip(self.keys, rows) if row['label'] >= 0 or row['both']]
+        self.scope = fingerprint([config, single, members])
+        self.pruned = False
+        self.decisions = {}
+        self.features = {}
+        self.digests = {}
+        if not full and self.refs and all(rows[i]['stamp'] for i in self.refs):
+            try:
+                self.decisions = self.restore()
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                pass  # 基线不存在、不完整或损坏：回到完整比对。
+        self.incremental = bool(self.decisions)
+        missing = [i for i, key in enumerate(self.keys) if key not in self.decisions]
+        self.work = sorted(set(missing).union(self.refs)) if missing else []
+
+    def restore(self):
+        data = json.loads(self.path.read_text('ascii'))
+        saved = data['decisions']
+        if not isinstance(saved, dict) or data['check'] != fingerprint([self.scope, saved]):
+            return {}
+        # 一次枚举代替逐张打开索引和解包 npz。特征被清理后仍能自动补算。
+        names = set(os.listdir(self.encoder.cache))
+        hits = {}
+        for i, key in enumerate(self.keys):
+            row = self.rows[i]
+            if row['stamp'] and key in saved:
+                label, digest = saved[key]
+                if (label in (-1, 0, 1) and asset_index(row) in names and digest + '.npz' in names):
+                    hits[key] = [label, digest]
+        if not all(self.keys[i] in hits for i in self.refs):
+            return {}
+        self.pruned = len(saved) != len(hits)
+        return hits
+
+    def load(self, i):
+        self.features[i], self.digests[i] = extract(self.encoder, self.rows[i])
+
+    def predict(self, indices, preview=False):
+        # CLIP 只改变提取顺序，永不改变训练顺序、阈值或最终候选集合。
+        rows = [self.rows[i] for i in indices]
+        features = [self.features[i] for i in indices]
+        if self.single:
+            return classify_single(rows, features)
+        return classify(rows, features, queries_only=preview or self.incremental)
+
+    def finish(self):
+        if self.work or not self.incremental:
+            matches = dict(self.predict(self.work))
+            for i in self.work:
+                key = self.keys[i]
+                if key not in self.decisions:
+                    self.decisions[key] = [matches.get(self.rows[i]['id'], -1), self.digests[i]]
+        if self.work or self.pruned:
+            data = dict(decisions=self.decisions, check=fingerprint([self.scope, self.decisions]))
+            cache_write(self.path, lambda tmp: tmp.write(json.dumps(data).encode('ascii')))
+        return [[row['id'], self.decisions[key][0]] for row, key in zip(self.rows, self.keys)
+                if self.decisions[key][0] >= 0]
+
+
 def main():
     if hasattr(os, 'nice') and os.nice(0) < 10:
         os.nice(10 - os.nice(0))
     os.umask(0o077)
     models, cache = map(Path, sys.argv[1:])
     encoder = Encoder(models, cache)
-    rows, features = [], []
+    scan = Scan(encoder, **json.loads(input()))
+    send(work=scan.work, incremental=scan.incremental)
     for line in sys.stdin:
-        row = json.loads(line)
-        if row.get('finish'):
+        msg = json.loads(line)
+        if msg.get('finish'):
             try:
-                send(matches=(classify_single if row.get('single') else classify)(rows, features))
+                send(matches=scan.finish())
             except ValueError:
                 send(error='training')
             return
-        features.append(extract(encoder, row))
-        rows.append(row)
+        if msg.get('preview'):
+            try:
+                send(matches=scan.predict(sorted(scan.features), preview=True))
+            except Exception:
+                send(matches=[])  # 预览是可选项，完整比对仍须继续。
+            continue
+        scan.load(msg['index'])
         send(ok=True)
 
 

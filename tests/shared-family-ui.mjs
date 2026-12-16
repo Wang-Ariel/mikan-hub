@@ -70,6 +70,7 @@ try {
   const viewer = { source: 'immich-u-7', rev: randomUUID(), albums: [{ id: randomUUID(), name: 'Shared Pet Album', canAdd: false }] };
   let familyScan = null, autoScans = 0, scanning = false, bindingToken = 'bind-1';
   const autoRequests = [];
+  const forceMode = () => autoScans === 1 ? 'full' : 'incremental';
   await page.route('**/api/family/photos/album-review**', (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -87,7 +88,7 @@ try {
       assert.notEqual(source, viewer.source, '不为只读家人创建推荐通道');
       if (source === singleShared.source) return route.fulfill({ json: { state: 'ready', source, jobId: 'empty', scannedAt: Date.now(), counts: { add: 0, fix: 0 }, albums: singleShared.albums, items: [] } });
       assert.equal(source, shared.source);
-      if (scanning) return route.fulfill({ json: { state: 'scanning', source, total: 20, processed: 5 } });
+      if (scanning) return route.fulfill({ json: { state: 'scanning', mode: forceMode(), previewIds: autoScans === 1 ? [asset] : [], source, total: 20, processed: 5 } });
       if (!autoScans && !familyScan) return route.fulfill({ json: { state: 'idle' } });
       const items = [{ id: asset, ticket: 'family-ticket-1', to: petB, from: null, inTarget: false, inOther: false, action: 'add', date: '2026-05-03' }];
       const activeBatch = { id: 'family-batch-1', action: 'add', to: petB, from: null, inTarget: false, count: 1, startDate: '2026-05-03', endDate: '2026-05-03', deferred: false, previewIds: [asset], items };
@@ -117,6 +118,9 @@ try {
   const familyCard = page.locator('.photo-rec-section .subject-batch-card[data-subject-lane="family:add"]');
   await progress.waitFor();
   assert.match(await progress.innerText(), /5 \/ 20/);
+  assert.match(await progress.innerText(), /全库识别中/);
+  assert.equal(await progress.locator('img').count(), 1);
+  assert.equal(await progress.locator('button').count(), 0);
   await geometry('auto-progress');
   scanning = false;
   await familyCard.waitFor();
@@ -129,7 +133,8 @@ try {
   await page.locator('[data-action="photo-recs-refresh"]').first().click();
   await progress.waitFor();
   assert.equal(autoScans, 2);
-  assert.equal(autoRequests.at(-1), true, '刷新建议显式强制重扫');
+  assert.equal(autoRequests.at(-1), true, '刷新建议跳过节流');
+  assert.match(await progress.innerText(), /增量识别中/);
   scanning = false;
   await familyCard.waitFor();
   const tripCard = page.locator(`[data-rec-album="${tripAlbum}"]`);
@@ -170,7 +175,7 @@ try {
   await geometry('pets-shared');
   await page.locator(`[data-action="subject-family-scan"][data-source="${shared.source}"]`).click();
   for (let i = 0; i < 100 && !familyScan; i++) await new Promise((r) => setTimeout(r, 20));
-  assert.deepEqual(familyScan, { rev: shared.rev, source: shared.source });
+  assert.deepEqual(familyScan, { rev: shared.rev, source: shared.source, mode: 'full' });
   await page.locator('[data-action="close-photos-settings"]').click();
   await familyCard.waitFor();
   assert.match(await familyCard.innerText(), /加入「超长/, '批次卡片显示加入的共享相册');

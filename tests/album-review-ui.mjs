@@ -67,7 +67,7 @@ try {
   const completedRequests = new Map();
   let deferSeq = 0;
   let pair = null;
-  let scan = false;
+  let scan = false, scanMode;
   let fail = false;
   let ready = false;
   let decideDelayMs = 0;
@@ -129,6 +129,7 @@ try {
       return send({ ok: true, pair });
     }
     if (url.pathname.endsWith('/scan')) {
+      scanMode = req.postDataJSON().mode;
       scan = true;
       return send({ ok: true });
     }
@@ -455,6 +456,8 @@ try {
   await page.locator('[data-action="subject-scan"][data-kind="pets"]').click();
   await page.waitForFunction(() => !document.querySelector('.subject-settings-card [data-action="subject-setup-open"][disabled]'));
   assert.equal(scan, true, '二级设置的重扫应触发扫描');
+  assert.equal(scanMode, 'full');
+  assert.equal(await page.locator('[data-action="subject-scan"][data-kind="pets"]').innerText(), '全库重扫');
   await checkLayout('settings-long-390');
   await closeSettings();
   await waitTiles('pets:add', 24);
