@@ -782,9 +782,12 @@
     state.photoShareLinkModal = null;
     state.photoAlbumMembersOpen = false;
     state.photoPersonMergeModal = null;
-    state.subjectFeed = null;
-    state.subjectPreview = null;
-    state.subjectSetup = null;
+    if (typeof resetSubjectFeed === "function") resetSubjectFeed();
+    else {
+      state.subjectFeed = null;
+      state.subjectPreview = null;
+      state.subjectSetup = null;
+    }
     state.photoSmartRuleModal = null;
     state.photoAlbumMenuId = "";
     state.photoAlbumTagModal = null;
@@ -2700,9 +2703,13 @@
       state.photoAlbumOrg = null;
       state.photoAlbumMenuId = "";
       state.photoAlbumTagModal = null;
-      state.subjectFeed = null;
-      state.subjectPreview = null;
-      state.subjectSetup = null;
+      if (typeof resetSubjectFeed === "function") resetSubjectFeed();
+      else {
+        state.subjectFeed = null;
+        state.subjectPreview = null;
+        state.subjectSetup = null;
+      }
+      if (typeof clearSubjectDraft === "function") clearSubjectDraft();
       // B-03: Reset ALL Explore, Search, People, Recommendations, Duplicates & Partner presentation state
       state.photoPeople = [];
       state.photoPeopleLoaded = false;
@@ -10294,9 +10301,13 @@
     state.photoRecTargetAlbum = null;
     state.photoRecPreviewKey = null;
     state.photoRecPreviewStale = false;
-    state.subjectFeed = null;
-    state.subjectPreview = null;
-    state.subjectSetup = null;
+    if (typeof resetSubjectFeed === "function") resetSubjectFeed();
+    else {
+      state.subjectFeed = null;
+      state.subjectPreview = null;
+      state.subjectSetup = null;
+    }
+    if (typeof clearSubjectDraft === "function") clearSubjectDraft("", "", getCurrentAccountKey());
     state.photoSmartRuleModal = null;
     state.photoAlbumOrg = null;
     state.photoAlbumMenuId = "";
@@ -11852,7 +11863,7 @@
     const recsPromise = !skipRecs && typeof loadPhotoRecommendations === "function"
       ? loadPhotoRecommendations(Boolean(force))
       : null;
-    if (!skipRecs && typeof loadSubjectFeed === "function") loadSubjectFeed(Boolean(force) && !silentRevalidate);
+    if (!skipRecs && typeof loadSubjectFeed === "function") loadSubjectFeed(false, true);
     if (!silentRevalidate && typeof loadPhotoSharedPeople === "function") loadPhotoSharedPeople(Boolean(force));
     if (typeof loadPhotoDuplicates === "function") loadPhotoDuplicates(Boolean(force));
     let anyChanged = false;
@@ -12407,6 +12418,7 @@
         }
       }
       const res = await apiFetch(`/api/family/photos/recommendations${queryStr}`, {
+        headers: { "X-Subject-Feed": "separate" },
         timeoutMs: typeof PHOTO_REC_FETCH_TIMEOUT_MS === "number" ? PHOTO_REC_FETCH_TIMEOUT_MS : 45000,
       });
       let data = null;
@@ -13990,7 +14002,6 @@
     ["pets", "fix"],
     ["people", "add"],
     ["people", "fix"],
-    ["family", "add"],
   ];
 
   function makeSubjectRequestId() {
@@ -14023,11 +14034,16 @@
     return out;
   }
 
+  function subjectDraftKey(lane) {
+    return JSON.stringify([lane.owner || "", lane.bindingId || "", lane.kind, lane.view, lane.source || ""]);
+  }
+
   function readSubjectDraft(lane, expectedJobId) {
-    const parsed = readSubjectDrafts()[lane.key];
+    const parsed = readSubjectDrafts()[subjectDraftKey(lane)];
     if (!parsed || typeof parsed !== "object") return null;
     if (parsed.owner !== lane.owner) return null;
-    if (lane.kind === "family" && lane.source && parsed.source !== lane.source) return null;
+    if ((parsed.binding || "") !== (lane.bindingId || "")) return null;
+    if ((parsed.source || "") !== (lane.source || "")) return null;
     if (expectedJobId && parsed.jobId && parsed.jobId !== expectedJobId) return null;
     const allowed = ["add", "move", "unlink", "keep", ...(subjectPetLike(lane.kind) ? ["neither"] : [])];
     const batchId = typeof parsed.batchId === "string" ? parsed.batchId : "";
@@ -14084,8 +14100,11 @@
       }
       lane.batchOverrides = batchOverrides;
       const all = readSubjectDrafts();
-      all[lane.key] = {
+      all[subjectDraftKey(lane)] = {
         owner: lane.owner,
+        binding: lane.bindingId || "",
+        kind: lane.kind,
+        view: lane.view,
         source: lane.source || "",
         jobId: lane.jobId || "",
         batchId: lane.batchId || "",
@@ -14097,15 +14116,25 @@
     } catch (_e) {}
   }
 
-  function clearSubjectDraft(kind) {
+  function clearSubjectDraft(kind, source, ownerOverride) {
     try {
-      if (!kind) {
+      if (!kind && !ownerOverride) {
         sessionStorage.removeItem(SUBJECT_REVIEW_DRAFT_KEY);
         return;
       }
+      const targetOwner = ownerOverride !== undefined ? ownerOverride : getCurrentAccountKey();
       const all = readSubjectDrafts();
-      for (const key of Object.keys(all)) if (key.split(":")[0] === kind) delete all[key];
-      sessionStorage.setItem(SUBJECT_REVIEW_DRAFT_KEY, JSON.stringify(all));
+      for (const [key, entry] of Object.entries(all)) {
+        const entryOwner = entry && typeof entry.owner === "string" ? entry.owner : "";
+        const entryKind = entry && typeof entry.kind === "string" ? entry.kind : key.split(":")[0];
+        const entrySource = entry && typeof entry.source === "string" ? entry.source : "";
+        if (targetOwner && entryOwner !== targetOwner) continue;
+        if (kind && entryKind !== kind) continue;
+        if (source && entrySource !== source) continue;
+        delete all[key];
+      }
+      if (Object.keys(all).length === 0) sessionStorage.removeItem(SUBJECT_REVIEW_DRAFT_KEY);
+      else sessionStorage.setItem(SUBJECT_REVIEW_DRAFT_KEY, JSON.stringify(all));
     } catch (_e) {}
   }
 
@@ -14184,14 +14213,17 @@
   function syncSubjectLanes(feed) {
     const setup = feed.setup;
     const next = {};
-    for (const [kind, view] of SUBJECT_LANE_DEFS) {
-      const key = `${kind}:${view}`;
-      const pair = kind === "family" ? null : setup.pairs.find((p) => p.kind === kind) || null;
-      if (kind === "family" ? setup.shared.length === 0 : !pair) continue;
-      const rev = pair ? pair.rev : "family";
+    const shared = setup.shared.filter((p) => p.albums.some((a) => a.canAdd));
+    const defs = SUBJECT_LANE_DEFS.concat(shared.map((p, i) => ["family", "add", p, i]));
+    for (const [kind, view, family, index] of defs) {
+      const key = index ? `family:add:${family.source}` : `${kind}:${view}`;
+      const pair = family || setup.pairs.find((p) => p.kind === kind);
+      if (!pair) continue;
+      const rev = family ? JSON.stringify([setup.binding || "", family.source, family.rev, family.albums.map((a) => a.canAdd)]) : JSON.stringify([setup.binding || "", pair.rev]);
       const prev = feed.lanes[key];
       if (prev && prev.rev === rev) {
         prev.pair = pair;
+        prev.bindingId = setup.binding || "";
         next[key] = prev;
         continue;
       }
@@ -14202,9 +14234,10 @@
         view,
         feed,
         owner: feed.owner,
+        bindingId: setup.binding || "",
         rev,
         pair,
-        source: "",
+        source: family ? family.source : "",
         jobId: "",
         batchId: "",
         overrides: {},
@@ -14234,28 +14267,22 @@
       albums: data.albums,
       pairs: data.pairs.filter((p) => p && (p.kind === "pets" || p.kind === "people") && Array.isArray(p.albums)),
       petReady: data.petReady === true,
+      binding: typeof data.binding === "string" ? data.binding : "",
       shared: Array.isArray(data.shared)
         ? data.shared.filter((p) => p && p.source && Array.isArray(p.albums) && p.albums.length >= 1 && p.albums.length <= 2)
         : [],
     };
   }
 
-  async function loadSubjectFeed(force) {
+  async function loadSubjectFeed(force, auto = false) {
     if (!getCurrentAccountKey() || signOutInProgress) return;
     let feed = state.subjectFeed;
     if (feed && !subjectFeedCurrent(feed)) {
       resetSubjectFeed();
       feed = null;
     }
-    if (feed && !force && (feed.loading || feed.loaded)) {
-      // 回到探索时只续上仍在扫描或尚未取到结果的通道。
-      if (feed.loaded) {
-        for (const lane of Object.values(feed.lanes)) {
-          if (!lane.loading && !lane.busy && (!lane.status || lane.status.state === "scanning")) loadSubjectLane(lane);
-        }
-      }
-      return;
-    }
+    // 每次进入都向服务端确认 TTL 和实时授权；仅「刷新建议」强制重扫。
+    if (feed && feed.loading && !force && (!auto || feed.auto)) return;
     if (!feed) {
       feed = state.subjectFeed = {
         owner: getCurrentAccountKey(),
@@ -14270,9 +14297,16 @@
     }
     const gen = ++feed.gen;
     feed.loading = true;
+    feed.auto = auto;
     feed.error = "";
+    for (const lane of Object.values(feed.lanes)) {
+      if ((lane.kind !== "family" && !(auto && force)) || lane.busy) continue;
+      clearTimeout(lane.timer);
+      lane.seq++;
+      lane.status = null;
+    }
     try {
-      const data = await subjectRequest("");
+      const data = await subjectRequest(auto ? (force ? "?auto=1&force=1" : "?auto=1") : "");
       if (!subjectFeedCurrent(feed) || gen !== feed.gen) return;
       if (!Array.isArray(data.albums) || !Array.isArray(data.pairs)) throw new Error("无法读取相册");
       feed.setup = normalizeSubjectSetup(data);
@@ -14281,7 +14315,10 @@
       for (const lane of Object.values(feed.lanes)) if (!lane.busy) loadSubjectLane(lane);
     } catch (e) {
       // 整理服务暂不可用时推荐流只是不出现这类卡片，不影响其他建议。
-      if (subjectFeedCurrent(feed) && gen === feed.gen) feed.error = e.message || "加载失败";
+      if (subjectFeedCurrent(feed) && gen === feed.gen) {
+        feed.error = e.message || "加载失败";
+        feed.loaded = false;
+      }
     } finally {
       if (subjectFeedCurrent(feed) && gen === feed.gen) {
         feed.loading = false;
@@ -14299,7 +14336,7 @@
     lane.busy = false;
     lane.error = message || "家人共享的宠物相册已不可用";
     if (state.subjectPreview && state.subjectPreview.lane === lane.key) closeSubjectPreview();
-    clearSubjectDraft("family");
+    clearSubjectDraft("family", lane.source);
     showToast(lane.error);
     renderSubjectIfVisible();
     if (!lane.feed.loading) loadSubjectFeed(true);
@@ -14316,6 +14353,7 @@
     let ok = false;
     try {
       const qs = new URLSearchParams({ view: lane.view, batchSize: String(SUBJECT_REVIEW_BATCH_SIZE) });
+      if (lane.source) qs.set("source", lane.source);
       const reqBatch = requestedBatchId !== undefined ? requestedBatchId : lane.batchId;
       if (reqBatch) qs.set("batch", reqBatch);
       const status = await subjectRequest(`/${lane.kind}/status?${qs.toString()}`);
@@ -14328,19 +14366,11 @@
       }
       if (lane.kind === "family") {
         const source = typeof status.source === "string" ? status.source : "";
-        if (status.state !== "idle" && !lane.feed.setup.shared.some((p) => p.source === source)) {
+        if (status.state !== "idle" && source !== lane.source) {
           throw Object.assign(new Error("家人共享的宠物相册已不可用"), { status: 403 });
         }
-        if (source && source !== lane.source) {
-          lane.source = source;
-          const saved = readSubjectDraft(lane, "");
-          lane.batchId = saved ? saved.batchId : "";
-          lane.jobId = saved ? saved.jobId : "";
-          lane.overrides = saved ? saved.overrides : {};
-          lane.batchOverrides = saved ? saved.batchOverrides : {};
-          lane.pendingCommit = saved ? saved.pendingCommit : null;
-        }
       }
+      lane.pollFailures = 0;
       lane.status = status;
       if (status.state === "ready") applySubjectReadyStatus(lane, status);
       else if (status.state === "idle") {
@@ -14353,7 +14383,7 @@
         writeSubjectDraft(lane);
       }
       if (status.state === "scanning" && lane.view === "add" && subjectFeedVisible()) {
-        lane.timer = setTimeout(() => loadSubjectLane(lane), 3000);
+        lane.timer = setTimeout(() => loadSubjectLane(lane), status.queued ? 3000 : 1800);
       }
       // 补充通道扫描结束时一并刷新同类的纠错通道。
       if (wasScanning && status.state !== "scanning" && lane.view === "add") {
@@ -14368,6 +14398,11 @@
           handleFamilyRevoked(lane, e.message);
         } else {
           lane.error = e.message || "加载失败";
+          if (wasScanning && lane.view === "add" && subjectFeedVisible()) {
+            lane.pollFailures = (lane.pollFailures || 0) + 1;
+            if (lane.pollFailures <= 3) lane.timer = setTimeout(() => loadSubjectLane(lane), 2500 * lane.pollFailures);
+            else lane.status = { state: "error", message: "无法读取扫描进度" };
+          }
         }
       }
     } finally {
@@ -14589,6 +14624,7 @@
     writeSubjectDraft(lane);
     try {
       const res = await subjectRequest(`/${lane.kind}/batch-decide`, "POST", {
+        ...(lane.source ? { source: lane.source } : {}),
         batchId: batch.id,
         batchSize: SUBJECT_REVIEW_BATCH_SIZE,
         requestId,
@@ -14663,6 +14699,7 @@
     beginSubjectLaneOp(lane);
     try {
       const res = await subjectRequest(`/${lane.kind}/batch-skip`, "POST", {
+        ...(lane.source ? { source: lane.source } : {}),
         view: lane.view,
         batchId: batch.id,
         batchSize: SUBJECT_REVIEW_BATCH_SIZE,
@@ -14733,7 +14770,7 @@
         <div class="photo-rec-card-head">
           <div style="min-width:0;flex:1">
             <div class="photo-rec-card-title"><span>${esc(label)}相册识别中</span></div>
-            <div class="photo-rec-card-sub">${s.total ? `已检查 ${Number(s.processed) || 0} / ${Number(s.total) || 0} 张` : "正在核对相册索引…"} · 完成后在此逐批确认</div>
+            <div class="photo-rec-card-sub">${s.queued ? "等待扫描…" : s.total ? `已检查 ${Number(s.processed) || 0} / ${Number(s.total) || 0} 张` : "正在核对相册索引…"}</div>
           </div>
           <span class="btn-spinner" aria-hidden="true"></span>
         </div>
@@ -14811,10 +14848,7 @@
   function renderSubjectFeedCards() {
     const feed = state.subjectFeed;
     if (!subjectFeedCurrent(feed) || !feed.loaded) return "";
-    return SUBJECT_LANE_DEFS.map(([kind, view]) => {
-      const lane = feed.lanes[`${kind}:${view}`];
-      return lane ? renderSubjectLaneCard(lane) : "";
-    }).join("");
+    return Object.values(feed.lanes).map(renderSubjectLaneCard).join("");
   }
 
   function openSubjectPreview(lane, ticket) {
@@ -14993,7 +15027,12 @@
     if (!subjectFeedCurrent(feed) || !feed.setup || feed.scanBusy) return;
     const body = {};
     if (kind === "family") {
-      const familyLane = feed.lanes["family:add"];
+      const familyLane = Object.values(feed.lanes).find((lane) => lane.source === source);
+      body.source = source;
+      if (op === "stop" && familyLane) {
+        const activeJobId = (familyLane.status && familyLane.status.jobId) || familyLane.jobId || "";
+        if (activeJobId) body.jobId = activeJobId;
+      }
       if (op === "scan") {
         if (familyLane && familyLane.status && familyLane.status.state === "scanning") return;
         const shared = feed.setup.shared.find((p) => p.source === source);
@@ -15005,6 +15044,10 @@
       const pair = feed.setup.pairs.find((p) => p.kind === kind);
       if (!pair) return;
       body.rev = pair.rev;
+      if (op === "stop") {
+        const activeLane = Object.values(feed.lanes).find((lane) => lane.kind === kind && lane.status && lane.status.jobId);
+        if (activeLane) body.jobId = activeLane.status.jobId;
+      }
     }
     feed.scanBusy = true;
     render();
@@ -15012,9 +15055,9 @@
       const res = await subjectRequest(`/${kind}/${op}`, "POST", body);
       if (!subjectFeedCurrent(feed)) return;
       if (!res.ok) throw new Error("操作未确认，请刷新核对");
-      clearSubjectDraft(kind);
-      for (const lane of Object.values(feed.lanes)) {
-        if (lane.kind !== kind) continue;
+      clearSubjectDraft(kind, source);
+      const affected = Object.values(feed.lanes).filter((lane) => lane.kind === kind && (!source || lane.source === source));
+      for (const lane of affected) {
         lane.batchId = "";
         lane.jobId = "";
         lane.overrides = {};
@@ -15030,7 +15073,7 @@
         }
       }
       showToast(op === "stop" ? "已停止识别" : "已开始识别");
-      for (const lane of Object.values(feed.lanes)) if (lane.kind === kind) loadSubjectLane(lane);
+      for (const lane of affected) loadSubjectLane(lane);
     } catch (e) {
       if (subjectFeedCurrent(feed)) showToast(e.message || "操作未确认，请刷新核对");
     } finally {
@@ -15042,12 +15085,14 @@
   }
 
   function renderSubjectSettingsCard() {
-    if (!isCurrentAccountBackupReady()) return "";
+    const bound = isCurrentAccountBackupReady();
     const feed = state.subjectFeed;
     const loaded = subjectFeedCurrent(feed) && feed.loaded;
     const busy = loaded && feed.scanBusy ? "disabled" : "";
     let rows = "";
-    if (!loaded) {
+    if (!bound) {
+      rows = `<div class="subject-note">家人共享宠物 · 未绑定 Immich</div>`;
+    } else if (!loaded) {
       rows = `<div class="subject-note">${feed && feed.error ? esc(feed.error) : "正在读取…"}</div>`;
     } else {
       const setup = feed.setup;
@@ -15079,21 +15124,28 @@
           <div class="subject-settings-actions">${scanBtn}<button type="button" class="btn btn-secondary btn-sm" data-action="subject-setup-open" data-kind="${kind}" ${busy}><span>${pair ? "设置" : "绑定"}</span></button></div>
         </div>`;
       };
-      const familyLane = feed.lanes["family:add"];
-      const familyStatus = familyLane && familyLane.status;
-      const anyFamilyScanning = !!familyStatus && familyStatus.state === "scanning";
+      const familyLanes = Object.values(feed.lanes).filter((lane) => lane.kind === "family");
+      const anyFamilyScanning = familyLanes.some((lane) => lane.status && lane.status.state === "scanning");
       const familyRows = setup.shared
         .map((p) => {
-          const scanning = anyFamilyScanning && familyLane.source === p.source;
+          const lane = familyLanes.find((l) => l.source === p.source);
+          const s = lane && lane.status;
+          const scanning = s && s.state === "scanning";
           const canAdd = p.albums.some((a) => a.canAdd);
-          const names = p.albums.map((a) => a.name).join(" · ");
+          const names = p.albums.map((a) => canAdd && !a.canAdd ? `${a.name}（仅查看）` : a.name).join(" · ");
+          const failed = (s && s.state === "error") || (lane && lane.error);
+          const stamp = s && s.scannedAt ? new Date(s.scannedAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "";
+          const note = !canAdd ? "仅查看权限，需编辑权限才能加入" : scanning ? (s.queued ? "等待扫描" : "正在识别")
+            : failed ? "扫描失败，可重试" : s && s.state === "ready" ? `已自动同步${stamp ? ` · 上次扫描 ${stamp}` : ""}`
+            : !setup.petReady ? "宠物模型未就绪" : "打开探索后自动同步";
           const familyBtn = scanning
-            ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-stop" data-kind="family" ${busy}><span>停止</span></button>`
-            : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || anyFamilyScanning || !canAdd || !setup.petReady ? "disabled" : ""}><span>识别加入</span></button>`;
+            ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-stop" data-kind="family" data-source="${esc(p.source)}" ${busy}><span>停止</span></button>`
+            : !canAdd ? "" : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || anyFamilyScanning || !setup.petReady ? "disabled" : ""}><span>${failed ? "重试" : "重扫"}</span></button>`;
           return `<div class="subject-settings-row">
             <div class="subject-settings-info">
               <strong>家人共享宠物</strong>
-              <span title="${esc(names)}">${esc(`${names}${scanning ? " · 识别中" : anyFamilyScanning ? " · 等待当前共享识别完成" : !canAdd ? " · 需所有者开启编辑权限" : ""}`)}</span>
+              <span title="${esc(names)}">${esc(names)}</span>
+              <span class="subject-sync-note">${esc(note)}</span>
             </div>
             <div class="subject-settings-actions">${familyBtn}</div>
           </div>`;
@@ -15149,13 +15201,15 @@
     const dupGroups = dup.groups || [];
     const isBusy = Boolean(recs.loading || dup.loading);
     const subjectCards = renderSubjectFeedCards();
+    const feed = state.subjectFeed;
+    const checkingSubjects = subjectFeedCurrent(feed) && (feed.loading || Object.values(feed.lanes).some(lane => lane.loading && !lane.status));
     const reviewEntry = `<button type="button" class="btn btn-secondary btn-sm" data-action="photo-dup-open">${icon("eye", 14)}<span>对比照片</span></button>`;
     // 探索区其他操作可能使在途扫描失效，整理入口不依赖建议列表或扫描成功。
     const reviewSummary = `<article class="photo-dup-summary-card photo-dup-entry">
       <span>${esc(dup.error || dup.warning || (dup.loading ? "正在核对照片…" : "相同与相似照片"))}</span>${reviewEntry}
     </article>`;
 
-    if (recs.loading && !recs.loaded && dupGroups.length === 0 && !subjectCards) {
+    if (((recs.loading && !recs.loaded) || (checkingSubjects && !existing.length && !createNew.length && !autoAdded.length)) && dupGroups.length === 0 && !subjectCards) {
       return `
         <div class="photo-rec-section">
           <div class="photo-gallery-head">
@@ -15228,6 +15282,7 @@
             : ""
         }
 
+        ${subjectCards ? `<div class="photo-rec-list subject-rec-list">${subjectCards}</div>` : ""}
         ${dupBannerHtml}
 
         ${
@@ -15343,8 +15398,6 @@
                </div>`
             : ""
         }
-
-        ${subjectCards ? `<div class="photo-rec-list subject-rec-list">${subjectCards}</div>` : ""}
       </div>
     `;
   }
@@ -21206,7 +21259,7 @@
     } else if (action === "subject-save" || action === "subject-disable") {
       saveSubjectSetup(state.subjectSetup, action === "subject-disable");
     } else if (action === "subject-scan" || action === "subject-stop") {
-      runSubjectScan(el.dataset.kind, action === "subject-stop" ? "stop" : "scan");
+      runSubjectScan(el.dataset.kind, action === "subject-stop" ? "stop" : "scan", el.dataset.source);
     } else if (action === "subject-family-scan") {
       runSubjectScan("family", "scan", el.dataset.source);
     } else if (action === "subject-toggle") {
@@ -21260,7 +21313,7 @@
       const isErrorRetry = Boolean(state.photoRecs && state.photoRecs.error);
       loadPhotoRecommendations(true, { retryFromError: isErrorRetry });
       loadPhotoDuplicates(true);
-      loadSubjectFeed(true);
+      loadSubjectFeed(true, true);
     } else if (action === "photo-dup-open") {
       if (typeof pendingExploreRestore !== "undefined") pendingExploreRestore = null;
       if (typeof photoNavEpoch === "number") photoNavEpoch += 1;

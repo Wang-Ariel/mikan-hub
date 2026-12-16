@@ -79,7 +79,7 @@ function asset(id) {
     fileCreatedAt: photoDates.get(id) || '2026-03-10T08:00:00.000Z',
     people:id===pair?[asPerson(pa),asPerson(pb)]:[asPerson(pa,id===edge?corner:face)]};
 }
-let degraded=false,hold=false,release,failWrite=false,failDelete=false;
+let degraded=false,hold=false,release,failWrite=false,failDelete=false,onWrite=null;
 const failWriteIds = new Set();
 const writes=[];
 const upstream=http.createServer(async (req,res)=>{
@@ -105,6 +105,7 @@ const upstream=http.createServer(async (req,res)=>{
   if (path.startsWith('/api/assets/') && req.method==='GET') return send(asset(path.split('/')[3]));
   if (path.endsWith('/assets') && ['PUT','DELETE'].includes(req.method)) {
     const id=path.split('/')[3];
+    if (onWrite) onWrite(req.method, id, data);
     if (req.method==='DELETE' && failDelete) return send({message:'delete failed'}, 500);
     const reqIds = Array.isArray(data.ids) ? data.ids : [];
     const receipts = [];
@@ -125,6 +126,54 @@ await new Promise(r=>upstream.listen(0,'127.0.0.1',r));
 let ctx;
 const petDir=fs.mkdtempSync(path.join(os.tmpdir(),'review-test-'));
 try {
+  // 隔离到 Hub 用户 + Immich 绑定 + 类型 + 共享来源，同一绑定的别名也不得命中。
+  const dir=path.join(petDir,'store');
+  const sample={userId:'account-1',owner:'library',kind:'pets',binding:'binding-1',id:'scan-1',
+    rev:'revision-1',configFingerprint:'config-1',scannedAt:Date.now(),targets:[a,b],albums:[{id:a,name:'甲',shared:true},{id:b,name:'乙',shared:false}],items:[]};
+  const key=review.jobKey(sample.userId,sample.owner,sample.kind);
+  const cache=review.reviewStore(dir);
+  cache.save({...sample,snap:{privateContext:true}});
+  const restored=review.reviewStore(dir).load();
+  assert.equal(restored.get(key).state,'ready');
+  assert.equal(restored.get(key).snap,undefined);
+  assert.equal(restored.get(key).albums[0].shared,true);
+  assert.equal(restored.get(key).albums[1].shared,false,'私有相册 shared:false 必须在快照往返中完整保留');
+  assert.ok(!restored.has(review.jobKey('account-2',sample.owner,sample.kind)));
+  assert.notEqual(review.jobKey('account-1','library','family','source-a'),review.jobKey('account-1','library','family','source-b'));
+  cache.save({...sample,id:'scan-2'});
+  assert.equal(cache.load().get(key).id,'scan-2');
+  assert.deepEqual(fs.readdirSync(dir),[`${key}.json`]);
+  // 严格白名单字段投影：多余字段不带入内存，非法动作组合被拒绝并清理
+  fs.writeFileSync(path.join(dir,`${key}.json`),JSON.stringify({
+    version:1,status:'ready',...sample,id:'scan-projected',injected:'evil',
+    items:[{ticket:'t1',id:missing,to:a,from:null,inTarget:false,inOther:false,action:'add',date:'2026-05-01',extra:'drop'}],
+  }));
+  const projected=cache.load().get(key);
+  assert.equal(projected.id,'scan-projected');
+  assert.equal(projected.injected,undefined);
+  assert.equal(projected.items[0].extra,undefined);
+  fs.writeFileSync(path.join(dir,`${key}.json`),JSON.stringify({
+    version:1,status:'ready',...sample,id:'scan-bad-item',
+    items:[{ticket:'t2',id:missing,to:a,from:null,inTarget:true,inOther:false,action:'add'}],
+  }));
+  assert.equal(cache.load().size,0,'非法候选组合不得恢复');
+  fs.writeFileSync(path.join(dir,`${key}.json`),'{');
+  assert.equal(cache.load().size,0,'损坏的快照不对外提供');
+  cache.save({...sample,scannedAt:Date.now()-6*3600000});
+  assert.equal(cache.load().size,0);
+  assert.deepEqual(fs.readdirSync(dir),[]);
+  // 非关键缓存目录不可读（例如被文件占用）时降级为空缓存，绝不阻断 Hub 启动
+  const blockedDir=path.join(petDir,'not-a-dir');
+  fs.writeFileSync(blockedDir,'x');
+  assert.equal(review.reviewStore(blockedDir).load().size,0);
+  // 写前严格删盘 removeStrict 遇到无法删除的路径必须 fail-closed（503），不得继续远端写入
+  const stuckKey=review.jobKey('account-stuck','library','pets');
+  const stuckPath=path.join(dir,`${stuckKey}.json`);
+  fs.mkdirSync(stuckPath,{recursive:true});
+  fs.writeFileSync(path.join(stuckPath,'hold'),'x');
+  assert.throws(()=>cache.removeStrict(stuckKey),err=>err.reviewStatus===503,'写前无法撤销旧快照时必须中止写入');
+  fs.rmSync(stuckPath,{recursive:true,force:true});
+
   ctx=await startFixtureServer({env:{IMMICH_INTERNAL_URL:`http://127.0.0.1:${upstream.address().port}`,PET_REVIEW_DIR:petDir,PET_MODEL_DIR:petDir}});
   const api=async(path='',body,method='GET',cookie=ctx.ownerCookie)=>{
     const r=await fetch(ctx.baseUrl+'/api/family/photos/album-review'+path,{method,headers:{Cookie:cookie,'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
@@ -154,27 +203,48 @@ try {
   assert.equal((await api('',null,'GET',ctx.restrictedCookie)).pairs.length,0);
   async function scan() {
     assert.equal((await request('scan',{rev})).code,200);
+    return waitForPeople();
+  }
+  async function waitForPeople() {
     for (let i=0;i<100;i++) {
       const s=await status();if(s.state!=='scanning')return s;
       await new Promise(r=>setTimeout(r,25));
     }
     throw Error('scan timed out');
   }
+  const automatic=await waitForPeople();
+  assert.equal(automatic.state,'ready','普通推荐请求自动触发人物扫描');
+  await ctx.restartHub();
+  const afterRestartStatus=await status();
+  assert.equal(afterRestartStatus.jobId,automatic.jobId,'重启直接恢复主账号人物建议');
+  // 关键回归：重启恢复含私有相册(shared:false)的快照后，不重扫直接提交旧票据必须通过相册元数据核验
+  const restoredKeep=await decide(afterRestartStatus.items[0],'keep');
+  assert.equal(restoredKeep.code,200,'重启后直接提交恢复快照中的旧票据不得因 shared:false 丢失被 409 误拒');
+  await api('?auto=1');
+  assert.equal((await status()).jobId,automatic.jobId);
   degraded=true;assert.equal((await scan()).state,'error');degraded=false;
-  const first=await scan();assert.equal(first.state,'ready',JSON.stringify(first));
-  assert.deepEqual(first.counts,{add:3,fix:4});assert.equal(writes.length,0);
+  await api('?auto=1');
+  const first=await waitForPeople();assert.equal(first.state,'ready',JSON.stringify(first));
+  assert.notEqual(first.jobId,automatic.jobId,'失败后打开探索自动重试');
+  assert.deepEqual(first.counts,{add:2,fix:4});assert.equal(writes.length,0);
   const fix=await status('fix');const byId=id=>fix.items.find(i=>i.id===id);
-  assert.deepEqual(first.items.map(x=>x.id),[missing,pair,pair]);
+  assert.deepEqual(first.items.map(x=>x.id),[pair,pair]);
   assert.ok(first.items.every(x=>!x.from));
   assert.equal((await api('/people/decide',{ticket:byId(wrong).ticket,action:'move'},'POST',ctx.restrictedCookie)).code,409);
   assert.equal((await decide(byId(wrong),'unlink')).code,400);
-  assert.equal((await decide(first.items[0],'keep')).code,200);assert.equal(writes.length,0);
+  const hubCacheDir=path.join(path.dirname(ctx.hubDbPath),'album-review-cache');
+  // 远端写入前先撤销旧磁盘快照，确保写入与本地反馈之间崩溃不会在重启后回魂
+  let snapshotClearedBeforeSingleWrite=false;
+  onWrite=(method)=>{ if (method==='PUT') snapshotClearedBeforeSingleWrite=fs.readdirSync(hubCacheDir).length===0; };
   assert.equal((await decide(byId(wrong))).code,200);
+  onWrite=null;
+  assert.equal(snapshotClearedBeforeSingleWrite,true,'单条远端写入前必须先撤销旧快照');
+  assert.equal(fs.readdirSync(hubCacheDir).length,1,'单条提交完成后回写最新快照');
   assert.deepEqual(writes,[['PUT',a,wrong],['DELETE',b,wrong]]);
   assert.equal((await decide(byId(wrong))).code,409);
   assert.equal((await decide(byId(both))).code,200);
   assert.deepEqual(writes[2],['DELETE',b,both]);assert.ok(albums.get(a).has(both));
-  assert.equal((await decide(first.items[1])).code,200);assert.equal((await decide(first.items[2])).code,200);
+  assert.equal((await decide(first.items[0])).code,200);assert.equal((await decide(first.items[1])).code,200);
   assert.ok(albums.get(a).has(pair) && albums.get(b).has(pair));
   albums.get(b).delete(stale);assert.equal((await decide(byId(stale))).code,409);
   failWrite=true;assert.equal((await decide(byId(fail))).code,502);assert.ok(albums.get(b).has(fail));
@@ -198,7 +268,7 @@ try {
   const petStop=(setup,cookie)=>api('/pets/stop',{rev:setup.pair.rev},'POST',cookie);
   const before=writes.length;
   release=null;hold=true;
-  assert.equal((await petScan(ownerSetup)).code,200);
+  assert.equal((await api('?auto=1&force=1')).code,200);
   for(let i=0;i<100 && !release;i++) await new Promise(r=>setTimeout(r,20));
   assert.ok(release);
   assert.equal((await petScan(ownerSetup)).code,200); // same job coalesces
@@ -309,12 +379,16 @@ try {
   // Partial upstream failure on NON-FIRST batch (Batch 2): item #0 succeeds, item #5 fails -> batchId MUST stay stable!
   const failTarget = b2Items[5];
   failWriteIds.add(failTarget.id);
+  let snapshotClearedBeforeBatchWrite=false;
+  onWrite=(method)=>{ if (method==='PUT' && !snapshotClearedBeforeBatchWrite) snapshotClearedBeforeBatchWrite=fs.readdirSync(hubCacheDir).length===0; };
   const resPartial = await request('batch-decide', {
     batchId: b2Id,
     batchSize: 24,
     requestId: 'req-batch-partial',
     decisions: b2Items.map(it => ({ ticket: it.ticket, action: 'add' })),
   });
+  onWrite=null;
+  assert.equal(snapshotClearedBeforeBatchWrite,true,'批量远端写入前必须先撤销旧快照');
   assert.equal(resPartial.code, 200, JSON.stringify(resPartial));
   assert.equal(resPartial.partial, true);
   assert.equal(resPartial.applied, 23);

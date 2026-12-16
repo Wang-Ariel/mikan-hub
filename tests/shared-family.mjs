@@ -6,11 +6,13 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createRequire } from 'node:module';
 import { startFixtureServer } from './fixture-server.mjs';
 
 const require = createRequire(import.meta.url);
 const share = require('../family-hub/family-share.js');
+const reviewMod = require('../family-hub/album-review.js');
 let passed = 0;
 const ok = (label) => { passed++; console.log(`  [PASS] ${label}`); };
 
@@ -277,7 +279,11 @@ await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
 
 const petDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-family-'));
 fs.writeFileSync(path.join(petDir, 'worker.py'), [
-  'import json, sys',
+  'import json, os, sys',
+  'cache_dir = sys.argv[2] if len(sys.argv) > 2 else ""',
+  'if cache_dir:',
+  '    os.makedirs(cache_dir, exist_ok=True)',
+  "    with open(os.path.join(cache_dir, 'ref.npz'), 'wb') as f: f.write(b'ok')",
   'rows = []',
   'for line in sys.stdin:',
   '    m = json.loads(line)',
@@ -422,10 +428,10 @@ try {
 
   // --- 家庭共享宠物 ---
   const review = (who, route, body, method) => who(`/api/family/photos/album-review${route}`, body, method);
-  const waitReady = async () => {
+  const waitReady = async (who = member, kind = 'family') => {
     let s;
     for (let i = 0; i < 200; i++) {
-      s = await review(member, '/family/status');
+      s = await review(who, `/${kind}/status`);
       if (s.json.state !== 'scanning') break;
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -456,9 +462,30 @@ try {
 
   thumbRequests.length = 0;
   violations.length = 0;
-  const singleScan = await review(member, '/family/scan', { rev: mv.json.shared[0].rev, source: OWNER });
-  assert.equal(singleScan.status, 200, singleScan.text);
+  const auto = (force = false) => review(member, force ? '?auto=1&force=1' : '?auto=1');
+  const cacheDir = path.join(path.dirname(ctx.hubDbPath), 'album-review-cache');
+  const featureBaseDir = path.join(path.dirname(ctx.hubDbPath), 'pet-features');
+  albums.get(PET_A).members.set(MEMBER, 'viewer');
+  assert.equal((await auto(true)).status, 200);
+  assert.equal((await review(member, '/family/status')).json.state, 'idle');
+  assert.equal((await review(member, '/family/scan', { rev: revBefore, source: OWNER })).status, 403);
+  assert.equal(thumbRequests.length, 0);
+  albums.get(PET_A).members.set(MEMBER, 'editor');
+  ok('只读成员不会触发扫描，手动扫描也被拒绝');
+
+  let unblock;
+  thumbHold = { arrived() {}, wait: new Promise(r => { unblock = r; }) };
+  let starting;
+  try {
+    const rec = await member('/api/family/photos/recommendations');
+    assert.equal(rec.status, 200);
+    starting = await review(member, `/family/status?source=${OWNER}`);
+    assert.equal(starting.json.state, 'scanning', '推荐请求非阻塞启动首次扫描');
+    await Promise.all([auto(), auto(true), auto(true)]);
+    assert.equal((await review(member, '/family/status')).json.jobId, starting.json.jobId, '扫描中并发强刷不重入');
+  } finally { thumbHold = null; unblock(); }
   let status = await waitReady();
+  assert.equal(status.json.jobId, starting.json.jobId);
   assertNoPrivate(status.text, '宠物扫描结果（单本共享）');
   assert.deepEqual(status.json.albums.map((a) => a.id), [PET_A]);
   assert.deepEqual(status.json.items.map((x) => [x.id, x.to, x.action]).sort(), [[P1, PET_A, 'add'], [P2, PET_A, 'add'], [P4, PET_A, 'add']].sort());
@@ -469,11 +496,72 @@ try {
   assert.deepEqual(violations, [], '成员密钥从未尝试访问未共享相册');
   ok('单本共享：只以 Pet A 为参考做单目标识别，推荐「加入已有相册 Pet A」；Private Pet B 名称/ID/样本/推荐零泄露');
 
-  // P1：扫描完成后撤销共享 → 旧任务与建议立即作废（不等 6 小时）
+  const beforeReuse = thumbRequests.length;
+  const [snapshotName] = fs.readdirSync(cacheDir);
+  const snapshotFile = path.join(cacheDir, snapshotName);
+  const savedText = fs.readFileSync(snapshotFile, 'utf8');
+  const saved = JSON.parse(savedText);
+  assert.equal(saved.status, 'ready');
+  assert.ok(saved.scannedAt && saved.configFingerprint && saved.userId);
+  assert.deepEqual(saved.scope.albums, [PET_A]);
+  assert.ok(!savedText.includes(memberKey) && !savedText.includes(ownerKey));
+  assertNoPrivate(savedText, '成员扫描快照');
+  await ctx.restartHub();
+  assert.equal((await review(owner, `/family/status?source=${OWNER}`)).json.state, 'idle');
+  assert.equal((await review(owner, '/family/decide', { source: OWNER, ticket: status.json.items[0].ticket, action: 'add' })).status, 409);
+  assert.deepEqual((await waitReady()).json.items, status.json.items);
+  await auto();
+  assert.equal((await waitReady()).json.jobId, status.json.jobId);
+  assert.equal(thumbRequests.length, beforeReuse, '重启后复用非空缓存，不读缩略图');
+  const forced = await member('/api/family/photos/recommendations?force=1');
+  assert.equal(forced.status, 200);
+  const refreshed = await waitReady();
+  assert.notEqual(refreshed.json.jobId, status.json.jobId);
+  assert.ok(thumbRequests.length > beforeReuse);
+  ok('首次自动扫描、并发防重、重启恢复、跨账号隔离和手动刷新');
+
+  fs.writeFileSync(snapshotFile, JSON.stringify({ ...saved, scannedAt: Date.now() - 7 * 3600000 }));
+  await ctx.restartHub();
+  assert.equal(fs.existsSync(snapshotFile), false, '过期快照启动即清理');
+  assert.equal((await review(member, '/family/status')).json.state, 'idle');
+  await auto();
+  const renewed = await waitReady();
+  assert.notEqual(renewed.json.jobId, refreshed.json.jobId);
+  // 私有侧配置变化不得通过成员任务失效泄露给成员（jobId、票据与缩略图读取次数均不变）
+  const thumbsBeforePrivateEdit = thumbRequests.length;
+  const revised = await review(owner, '/pets', { albums: [PET_A, PET_D], rev: setSingle.json.pair.rev }, 'PUT');
+  setSingle.json.pair.rev = revised.json.pair.rev;
+  await auto();
+  status = await waitReady();
+  assert.equal(status.json.jobId, renewed.json.jobId, '所有者只改未共享相册时，成员任务不换代、无私有配置侧信道');
+  assert.equal(thumbRequests.length, thumbsBeforePrivateEdit, '私有侧修改不触发成员重扫');
+  // 篡改磁盘快照中的相册显示名后重启：状态接口必须返回实时授权结果中的真实名称
+  const beforeTamper = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
+  beforeTamper.albums[0].name = 'Tampered Disk Name';
+  fs.writeFileSync(snapshotFile, JSON.stringify(beforeTamper));
+  await ctx.restartHub();
+  const liveAfterRestart = await waitReady();
+  assert.equal(liveAfterRestart.json.albums[0].name, 'Pet A', '状态展示必须以实时授权结果为准');
+  // 可见共享相册名变化才属于成员可见变化：触发指纹失效并自动重扫
+  albums.get(PET_A).name = 'Pet A Renamed';
+  await auto();
+  status = await waitReady();
+  assert.notEqual(status.json.jobId, renewed.json.jobId, '可见共享相册变化后指纹失效并重扫');
+  albums.get(PET_A).name = 'Pet A';
+  await auto();
+  status = await waitReady();
+  ok('TTL 清理、私有配置零侧信道、实时元数据投影与可见变更重扫');
+
+  // P1：扫描完成后撤销共享 → 旧任务、磁盘快照与隔离特征目录立即作废（不等 6 小时）
+  const memberFeatureRoot = path.join(featureBaseDir, reviewMod.featureUserDir(saved.userId));
+  const memberFeatureDir = path.join(memberFeatureRoot, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER, [PET_A]));
+  assert.equal(fs.existsSync(memberFeatureDir), true, '共享扫描应写入按用户、来源、绑定与相册集合隔离的特征目录');
   albums.get(PET_A).members.delete(MEMBER);
   const revokedStatus = await review(member, '/family/status');
   assert.equal(revokedStatus.status, 403, revokedStatus.text);
   assertNoPrivate(revokedStatus.text, '撤销后的状态');
+  assert.equal(fs.existsSync(snapshotFile), false, '撤销共享后磁盘快照立即删除');
+  assert.equal(fs.existsSync(memberFeatureDir), false, '撤销共享后隔离特征目录立即回收');
   assert.equal((await review(member, '/family/status')).json.state, 'idle', '旧任务已删除');
   const staleDecide = await review(member, '/family/decide', { ticket: status.json.items[0].ticket, action: 'add' });
   assert.notEqual(staleDecide.status, 200, '旧建议不能再提交');
@@ -552,6 +640,19 @@ try {
   assert.ok(!albums.get(PET_D).assets.has(P1));
   ok('单本共享确认（批次）：成员照片加入 Pet A 并核实，保留/都不是只记反馈，从不触及 Private Pet B');
 
+  assert.deepEqual(JSON.parse(fs.readFileSync(snapshotFile, 'utf8')).items, []);
+  await ctx.restartHub();
+  await auto();
+  assert.equal((await waitReady()).json.jobId, status.json.jobId, '批量加入和忽略后重启不重复扫描');
+  assert.deepEqual((await waitReady()).json.items, []);
+  await auto(true);
+  const empty = await waitReady();
+  assert.deepEqual(empty.json.items, [], '强制重扫也不再返回已处理候选');
+  assert.notEqual(empty.json.jobId, status.json.jobId);
+  await auto();
+  assert.equal((await waitReady()).json.jobId, empty.json.jobId, '完整扫描确认零结果后不空转');
+  ok('批次反馈原子落盘、零结果持久化和强刷去重');
+
   // 两本都共享时：两本都参与识别并互相区分
   const setAB = await review(owner, '/pets', { albums: [PET_A, PET_B], rev: setSingle.json.pair.rev }, 'PUT');
   assert.equal(setAB.status, 200, setAB.text);
@@ -559,15 +660,14 @@ try {
   assert.equal(mv.json.shared.length, 1);
   assert.deepEqual(mv.json.shared[0].albums.map((a) => a.name).sort(), ['Pet A', 'Pet B']);
   assert.equal((await review(member, '/family', { albums: [PET_A, PET_B] }, 'PUT')).status, 400, '成员不能修改他人的宠物设置');
-  const memberRec = await member('/api/family/photos/recommendations?refresh=1');
+  thumbRequests.length = 0;
+  violations.length = 0;
+  const memberRec = await member('/api/family/photos/recommendations');
   assert.ok(!memberRec.json.addToExisting.some((x) => [PET_A, PET_B].includes(x.albumId)), '共享宠物相册交给身份整理');
   ok('两本均共享：成员可见两本，设置只读，普通推荐不再重复处理');
 
-  thumbRequests.length = 0;
-  violations.length = 0;
-  const scanned = await review(member, '/family/scan', { rev: mv.json.shared[0].rev, source: OWNER });
-  assert.equal(scanned.status, 200, scanned.text);
   status = await waitReady();
+  assert.notEqual(status.json.jobId, empty.json.jobId, '共享集合变化后自动更新');
   assertNoPrivate(status.text, '宠物扫描结果');
   // 服务端按相册 ID 排序两本相册；模拟进程按拍摄日奇偶给出第 0/1 本。
   const [first, second] = [PET_A, PET_B].sort();
@@ -583,12 +683,22 @@ try {
   const decided = await review(member, '/family/decide', { ticket: item.ticket, action: 'add' });
   assert.equal(decided.status, 200, decided.text);
   assert.ok(albums.get(item.to).assets.has(P4));
+  await ctx.restartHub();
+  assert.deepEqual((await waitReady()).json.items.map(x => x.id), [P2], '单张采纳后重启只剩未处理的候选');
   const other = status.json.items.find((x) => x.id === P2);
   albums.get(other.to).members.set(MEMBER, 'viewer');
   const viewOnly = await review(member, '/family/decide', { ticket: other.ticket, action: 'add' });
   assert.equal(viewOnly.status, 403, viewOnly.text);
   assert.ok(!albums.get(other.to).assets.has(P2));
   ok('家庭宠物确认：加入共享宠物相册并核实；权限降为查看后拒绝写入');
+
+  thumbRequests.length = 0;
+  await auto();
+  const mixed = await waitReady();
+  assert.deepEqual(mixed.json.albums.map(a => a.id), [item.to]);
+  assert.ok(!thumbRequests.some(id => (other.to === PET_A ? petA : petB).includes(id)), '只读相册不作为模型参考');
+  assert.ok(mixed.json.items.every(x => x.to === item.to && assets.get(x.id).ownerId === MEMBER));
+  ok('混合权限仅使用可编辑相册的参考照片和本人候选');
 
   // 主账号取消其中一本的共享：成员只剩另一本；两本都取消后整对消失
   albums.get(other.to).members.delete(MEMBER);
@@ -601,6 +711,112 @@ try {
   const gone = await review(member, '/family/scan', { rev: setAB.json.pair.rev, source: OWNER });
   assert.equal(gone.status, 403, '无共享相册时不能扫描');
   ok('撤销共享：按单本即时生效，全部取消后成员看不到、也无法使用');
+
+  const ownPhoto = addAsset(OWNER, '2026-05-10');
+  await review(owner, '?auto=1');
+  const ownPet = await waitReady(owner, 'pets');
+  assert.deepEqual(ownPet.json.items.map(x => x.id), [ownPhoto]);
+  await ctx.restartHub();
+  assert.equal((await waitReady(owner, 'pets')).json.jobId, ownPet.json.jobId);
+  await review(owner, '?auto=1&force=1');
+  const ownRefresh = await waitReady(owner, 'pets');
+  assert.notEqual(ownRefresh.json.jobId, ownPet.json.jobId);
+  assert.deepEqual(ownRefresh.json.items.map(x => x.id), [ownPhoto]);
+  assert.equal((await review(member, '/pets/status')).json.state, 'idle');
+  ok('主账号宠物建议自动生成、重启恢复、强刷后仍可见且成员读不到');
+
+  // 多来源省略 source 保护（409 不误停其他来源）与同源两本变一本/整源撤销/解绑的特征清理
+  const OWNER2 = 'immich-u-3';
+  const PET_F = addAlbum('Pet F', OWNER2, 'editor', days('2026-01-15', 16).map((d) => addAsset(OWNER2, d)));
+  albums.get(PET_A).members.set(MEMBER, 'editor');
+  albums.get(PET_B).members.set(MEMBER, 'editor');
+  {
+    const db = new DatabaseSync(ctx.hubDbPath);
+    db.prepare('INSERT OR REPLACE INTO subject_pairs (owner,kind,rev,settings) VALUES (?,?,?,?)')
+      .run(OWNER2, 'pets', randomUUID(), JSON.stringify({ albums: [PET_F, randomUUID()] }));
+    db.close();
+  }
+  await auto();
+  const s1 = await (async () => {
+    for (let i = 0; i < 200; i++) {
+      const r = await review(member, `/family/status?source=${OWNER}`);
+      if (r.json.state !== 'scanning') return r;
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    throw new Error('owner1 scan timeout');
+  })();
+  const s2 = await (async () => {
+    for (let i = 0; i < 200; i++) {
+      const r = await review(member, `/family/status?source=${OWNER2}`);
+      if (r.json.state !== 'scanning') return r;
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    throw new Error('owner2 scan timeout');
+  })();
+  assert.equal(s1.json.state, 'ready');
+  assert.equal(s2.json.state, 'ready');
+  assert.equal((await review(member, '/family/status')).status, 409, '多来源省略 source 必须拒绝猜测');
+  assert.equal((await review(member, '/family/stop', {}, 'POST')).status, 409, '多来源无 source 停止必须返回 409');
+  assert.equal((await review(member, `/family/status?source=${OWNER}`)).json.jobId, s1.json.jobId, '来源 A 任务未受影响');
+  assert.equal((await review(member, `/family/status?source=${OWNER2}`)).json.jobId, s2.json.jobId, '来源 B 任务未受影响');
+  // 即使来源 A 任务已过期不在内存中，只要实时仍有两个可编辑来源，省略 source 仍必须返回 409 且不误触来源 B
+  const snapAFile = path.join(cacheDir, `${reviewMod.jobKey(saved.userId, saved.owner, 'family', OWNER)}.json`);
+  const snapAData = JSON.parse(fs.readFileSync(snapAFile, 'utf8'));
+  fs.writeFileSync(snapAFile, JSON.stringify({ ...snapAData, scannedAt: Date.now() - 7 * 3600000 }));
+  await ctx.restartHub();
+  assert.equal((await review(member, `/family/status?source=${OWNER}`)).json.state, 'idle', '来源 A 已过期清理');
+  assert.equal((await review(member, `/family/status?source=${OWNER2}`)).json.jobId, s2.json.jobId, '来源 B 仍在内存中');
+  assert.equal((await review(member, '/family/status')).status, 409, '仅剩 1 个内存任务但有 2 个实时来源时仍不得猜测');
+  assert.equal((await review(member, '/family/stop', {}, 'POST')).status, 409, '仅剩 1 个内存任务但有 2 个实时来源时无 source 停止仍返 409');
+  ok('多来源省略 source（含单任务过期仅剩另一任务场景）均返回 409，绝不误停其他家人任务');
+
+  // 关键回归 1：同一来源原共享两本相册，任务过期重启后仅撤销其中一本（PET_B）→ 旧双册特征目录必须删除，保留的 PET_A 仍能重扫出结果，来源 B 不受影响
+  const memberFeatureDirAB = path.join(memberFeatureRoot, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER, [PET_A, PET_B]));
+  const memberFeatureDirB = path.join(memberFeatureRoot, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER2, [PET_F]));
+  assert.equal(fs.existsSync(memberFeatureDirAB), true, '撤销 PET_B 前双册特征目录在磁盘');
+  assert.equal(fs.existsSync(memberFeatureDirB), true, '来源 B 特征目录在磁盘');
+  albums.get(PET_B).members.delete(MEMBER);
+  await auto();
+  const s1AfterPartial = await (async () => {
+    for (let i = 0; i < 200; i++) {
+      const r = await review(member, `/family/status?source=${OWNER}`);
+      if (r.json.state !== 'scanning') return r;
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    throw new Error('owner1 partial rescan timeout');
+  })();
+  assert.equal(s1AfterPartial.json.state, 'ready');
+  assert.deepEqual(s1AfterPartial.json.albums.map((a) => a.id), [PET_A], '保留的 PET_A 仍可正常生成建议');
+  assert.equal(fs.existsSync(memberFeatureDirAB), false, '同源两本变一本后旧双册特征目录必须立即回收');
+  assert.equal(fs.existsSync(memberFeatureDir), true, '保留的 PET_A 使用全新单册特征目录');
+  assert.equal(fs.existsSync(memberFeatureDirB), true, '独立来源 B 特征目录不受影响');
+  assert.equal((await review(member, `/family/status?source=${OWNER2}`)).json.jobId, s2.json.jobId, '来源 B 任务保持完好');
+  ok('过期重启后同源两本变一本：旧双册特征目录回收、保留相册重扫正常、来源 B 不受影响');
+
+  // 关键回归 2：任务过期重启后内存中已无来源 A，所有者撤销整个来源 A（不解绑）再打开探索 → A 的特征目录必须回收，B 的不受影响
+  const snapA2Data = JSON.parse(fs.readFileSync(snapAFile, 'utf8'));
+  fs.writeFileSync(snapAFile, JSON.stringify({ ...snapA2Data, scannedAt: Date.now() - 7 * 3600000 }));
+  await ctx.restartHub();
+  assert.equal(fs.existsSync(memberFeatureDir), true, '撤销 A 前来源 A 特征目录仍在磁盘');
+  albums.get(PET_A).members.delete(MEMBER);
+  await auto();
+  assert.equal(fs.existsSync(memberFeatureDir), false, '任务过期后再撤销整个来源（不解绑）必须回收来源 A 特征目录');
+  assert.equal(fs.existsSync(memberFeatureDirB), true, '仍获授权的来源 B 特征目录不受影响');
+  assert.equal((await review(member, `/family/status?source=${OWNER2}`)).json.jobId, s2.json.jobId, '来源 B 任务保持完好');
+  ok('过期重启后仅撤销来源 A（不解绑）：A 特征目录回收、B 特征目录与任务不受影响');
+
+  // 模拟「扫描完成 → 全部快照 TTL 过期（内存中已无该用户任务） → 解绑 Immich」：仍必须彻底回收该用户的特征目录
+  const snapBFile = path.join(cacheDir, `${reviewMod.jobKey(saved.userId, saved.owner, 'family', OWNER2)}.json`);
+  const snapBData = JSON.parse(fs.readFileSync(snapBFile, 'utf8'));
+  fs.writeFileSync(snapBFile, JSON.stringify({ ...snapBData, scannedAt: Date.now() - 7 * 3600000 }));
+  await ctx.restartHub();
+  assert.equal(fs.existsSync(memberFeatureRoot), true, 'TTL 过期重启后解绑前特征目录尚在磁盘');
+  const unbindRes = await member('/api/family/photos/binding', null, 'DELETE');
+  assert.equal(unbindRes.status, 200, unbindRes.text);
+  const remainingSnapshots = fs.readdirSync(cacheDir).map((f) => JSON.parse(fs.readFileSync(path.join(cacheDir, f), 'utf8')));
+  assert.equal(remainingSnapshots.some((j) => j.userId === saved.userId), false, '解绑后成员磁盘快照必须立即清空');
+  assert.equal(fs.existsSync(memberFeatureRoot), false, '即使任务已过期不在内存，解绑后成员特征根目录仍必须彻底清空');
+  ok('扫描完成 → TTL 过期 → 解绑 Immich 彻底清理持久卷快照与特征根目录');
 
   console.log(`PASS 家庭共享推荐与识别（${passed} 项）`);
 } finally {

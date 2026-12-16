@@ -5159,6 +5159,7 @@ app.put("/api/family/photos/binding", asyncHandler(async (req, res) => {
     }
 
     bumpUserImmichBindingGen(user.id);
+    if (typeof scheduleSubjectReviews?.purgeUser === "function") scheduleSubjectReviews.purgeUser(user.id);
     invalidateUserPhotosReadCache(user.id, {
       allUsersAlbums: true,
       mediaChanged: true,
@@ -5186,6 +5187,7 @@ app.delete("/api/family/photos/binding", asyncHandler(async (req, res) => {
   const existingRow = getUserImmichKeyRow(user);
   const del = hubDb.prepare("DELETE FROM immich_backup_keys WHERE pingvin_user_id = ?").run(user.id);
   bumpUserImmichBindingGen(user.id);
+  if (typeof scheduleSubjectReviews?.purgeUser === "function") scheduleSubjectReviews.purgeUser(user.id);
   invalidateUserPhotosReadCache(user.id, {
     allUsersAlbums: true,
     mediaChanged: true,
@@ -9958,12 +9960,13 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
 }
 
 // 当前共享范围指纹（本人密钥读取）；读取失败返回 null，调用方按「范围未知」处理而不复用缓存。
-async function currentSharedFingerprint(row) {
+async function currentSharedFingerprint(row, onShared) {
   const res = await fetchImmichJsonWithRetry(`${IMMICH_INTERNAL_URL}/api/albums?shared=true`, row.api_key, {
     timeoutMs: 15000,
     retries: 1,
     validate: isValidImmichAlbumList,
   });
+  if (res.ok && onShared) onShared(res.data);
   return res.ok ? familyShare.sharedScopeFingerprint(res.data, String(row.immich_user_id || "").trim(), extractStrictAlbumOwnerId) : null;
 }
 
@@ -10083,7 +10086,7 @@ app.get("/api/family/photos/recommendations", asyncHandler(async (req, res) => {
   if (!user) return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
   const row = getUserImmichKeyRow(user);
   if (!row) return res.json({ addToExisting: [], createNew: [], autoAdded: [], rules: {}, ready: false });
-  const forceRefresh = req.query && String(req.query.refresh || "") === "1";
+  const forceRefresh = req.query.refresh === "1" || req.query.force === "1";
   const hasRetryAgeMs =
     req.query && req.query.retryAgeMs !== undefined && String(req.query.retryAgeMs).trim() !== "";
   const rawRetryAgeMs = hasRetryAgeMs ? Number(req.query.retryAgeMs) : NaN;
@@ -10092,7 +10095,12 @@ app.get("/api/family/photos/recommendations", asyncHandler(async (req, res) => {
   const retrySince = Number.isFinite(rawRetrySince) && rawRetrySince > 0 ? rawRetrySince : 0;
   try {
     // 共享相册被撤销或权限变化后，旧缓存可能仍含已撤销的相册：范围不一致（或无法确认）时不复用缓存。
-    const fpBefore = await currentSharedFingerprint(row);
+    const fpBefore = await currentSharedFingerprint(row, list => {
+      // Web 并行请求独立的身份推荐流，避免被普通建议的长计算阻塞或重复强刷。
+      if (req.get('X-Subject-Feed') === 'separate') return;
+      try { scheduleSubjectReviews(user, row, list, forceRefresh); }
+      catch { console.warn('身份相册自动扫描暂不可用'); }
+    });
     const cachedRec = photoRecCache.get(String(user.id));
     if (cachedRec && (!fpBefore || (cachedRec.data && cachedRec.data.sharedFingerprint !== fpBefore))) {
       invalidatePhotoRecCache(user.id);
@@ -10134,7 +10142,7 @@ app.get("/api/family/photos/recommendations", asyncHandler(async (req, res) => {
   }
 }));
 
-albumReview.install(app, {
+const scheduleSubjectReviews = albumReview.install(app, {
   auth: getAuthUser, binding: getUserImmichKeyRow, snapshot: captureImmichBindingSnapshot,
   verify: verifyImmichBindingSnapshot, db: () => hubDb, uuid: UUID_RE,
   get: (route, key) => fetchImmichJson(IMMICH_INTERNAL_URL + route, key, null, 15000),
