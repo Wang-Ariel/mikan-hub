@@ -1636,7 +1636,7 @@
       menu.style.bottom = "auto";
       menu.style.left = "auto";
       menu.style.right = `${pad}px`;
-      menu.style.maxHeight = `${Math.max(56, safeBottom - safeTop)}px`;
+      menu.style.maxHeight = `${Math.max(0, safeBottom - safeTop)}px`;
       menu.style.overflowY = "auto";
       const originRect = menu.getBoundingClientRect();
       menu.style.top = `${Math.round(safeTop - originRect.top)}px`;
