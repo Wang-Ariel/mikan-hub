@@ -6760,7 +6760,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
               containsFailed = true;
             }
           }
-          const containingAlbumIds = (Array.isArray(containsList) ? containsList : []).map((a) => a && a.id).filter(Boolean);
+          const containingAlbumIds = (Array.isArray(containsList) ? containsList : []).map((a) => strictNonEmptyId(a && a.id)).filter(Boolean);
           const ownHadInvalidEntry = ownList.some((a) => {
             if (!a || typeof a !== "object" || Array.isArray(a) || typeof a.id !== "string" || !a.id || a.id !== a.id.trim()) return true;
             const own = parseAlbumOwnership(a, expectedOwner);

@@ -802,8 +802,14 @@ try {
       ctx.mockImmich.setAlbumsGetHook(null);
     }
 
-    // (v) whitespace-padded upstream album ID -> normalized in response & does NOT prune canonical ID meta
+    // (v) whitespace-padded upstream album ID -> normalized in albums[], containingAlbumIds & does NOT prune canonical ID meta
+    const sampleAssetId = "11111111-1111-4111-8111-111111111101";
     ctx.mockImmich.setAlbumsGetHook(({ urlObj, res, keyOwnerId }) => {
+      if (keyOwnerId === "immich-u-2" && urlObj.searchParams.get("assetId") === sampleAssetId) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ ...familyAlbum, id: ` ${familyAlbum.id} ` }]));
+        return true;
+      }
       if (keyOwnerId === "immich-u-2" && urlObj.searchParams.get("shared") === "true") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
@@ -824,6 +830,13 @@ try {
       assert.equal(r.status, 200);
       const body = await r.json();
       assert.ok(body.albums.some((a) => a.id === familyAlbum.id), "(v) padded upstream album ID normalized in response");
+      const rAsset = await req(ctx.restrictedCookie, "GET", `/api/family/photos/albums?refresh=1&assetId=${sampleAssetId}`);
+      assert.equal(rAsset.status, 200);
+      const bodyAsset = await rAsset.json();
+      assert.ok(
+        bodyAsset.containingAlbumIds.includes(familyAlbum.id) && bodyAsset.albums.some((a) => a.id === familyAlbum.id),
+        "(v) containingAlbumIds normalized to match albums[].id"
+      );
       const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
       assert.equal(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].pinned, true, "(v) pinned preserved on padded album ID");
       assert.deepEqual(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].tags, ["B共享保留"], "(v) tags preserved on padded album ID");
