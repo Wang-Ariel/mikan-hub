@@ -978,29 +978,52 @@ try {
     // 重复 duplicateId 严格 fail-closed
     assert.throws(() => review.candidates([g1, { duplicateId: g1.duplicateId, assets: [asset(112), asset(113)] }], owner), /ambiguous_membership/);
 
-    // 真实 HTTP 端到端负向测试：先正常获取 v2 与 legacy 展示版本，再在写前引入含状态缺失同资产的第二组
+    // 另一组含同 UUID 但缺失 ownerId / 删除状态（或同时缺失 type）时，v2 与旧版同样必须严格 fail-closed
+    const sharedNoOwner = { id: shared.id, type: 'IMAGE' };
+    const sharedNoOwnerNoType = { id: shared.id };
+    const gNoOwner = group([sharedNoOwner, peerB]);
+    const gNoOwnerNoType = group([sharedNoOwnerNoType, peerB]);
+    for (const extraGroup of [gNoOwner, gNoOwnerNoType]) {
+      assert.throws(() => review.candidates([g1, extraGroup], owner), /ambiguous_membership/);
+      assert.throws(() => review.candidates([extraGroup, g1], owner, source1), /ambiguous_membership/);
+      assert.equal(review.hasCrossGroupAmbiguity([g1, extraGroup], owner), true);
+    }
+    {
+      let lookups = 0;
+      const verified = await review.checkedList({
+        list: async () => structuredClone([g1, gNoOwner]),
+        lookup: async () => { lookups++; return { ...shared, isTrashed: false, deletedAt: null }; },
+        target: source1, owner, final: true,
+      });
+      assert(lookups >= 1, '缺失 ownerId 的跨组副本必须触发写前详情核验');
+      assert.throws(() => review.candidates(verified, owner, source1), /ambiguous_membership/);
+    }
+
+    // 真实 HTTP 端到端负向测试：先正常获取 v2 与 legacy 展示版本，再在写前引入含状态/归属缺失同资产的第二组
     raw.splice(0, raw.length, g1);
     const cleanV2 = find(await api(), shared);
     const cleanLegacy = find(await listLegacy(), shared);
     assert(cleanV2 && cleanLegacy);
     const writesBeforeCross = writes.length, markersBeforeCross = markerWrites;
-    raw.splice(0, raw.length, g1, g2);
-    // 情况 1: 详情补查返回缺失状态（失证）-> v2 502, legacy 409, 零写入
-    statusChecks.set(shared.id, () => sharedMissing);
-    assert.equal((await cleanup(cleanV2, [])).status, 502);
-    assert.equal((await api(g1.duplicateId, { ...empty, version: cleanLegacy.version }, ctx.ownerCookie, true)).status, 409);
-    // 情况 2: 详情补查确认有效 -> 跨组双重有效 -> v2 502, legacy 409, 零写入
-    statusChecks.set(shared.id, () => ({ ...shared, isTrashed: false, deletedAt: null }));
-    assert.equal((await cleanup(cleanV2, [])).status, 502);
-    assert.equal((await api(g1.duplicateId, { ...empty, version: cleanLegacy.version }, ctx.ownerCookie, true)).status, 409);
-    // 情况 3: 详情补查确认已回收 -> 目标组原有效视图失真 -> v2 409, legacy 409, 零写入
-    statusChecks.set(shared.id, () => ({ ...shared, isTrashed: true, deletedAt: same.localDateTime }));
-    assert.equal((await cleanup(cleanV2, [])).status, 409);
-    assert.equal((await api(g1.duplicateId, { ...empty, version: cleanLegacy.version }, ctx.ownerCookie, true)).status, 409);
+    for (const conflictGroup of [g2, gNoOwner]) {
+      raw.splice(0, raw.length, g1, conflictGroup);
+      // 情况 1: 详情补查返回缺失状态（失证）-> v2 502, legacy 409, 零写入
+      statusChecks.set(shared.id, () => sharedMissing);
+      assert.equal((await cleanup(cleanV2, [])).status, 502);
+      assert.equal((await api(g1.duplicateId, { ...empty, version: cleanLegacy.version }, ctx.ownerCookie, true)).status, 409);
+      // 情况 2: 详情补查确认有效 -> 跨组双重有效 -> v2 502, legacy 409, 零写入
+      statusChecks.set(shared.id, () => ({ ...shared, isTrashed: false, deletedAt: null }));
+      assert.equal((await cleanup(cleanV2, [])).status, 502);
+      assert.equal((await api(g1.duplicateId, { ...empty, version: cleanLegacy.version }, ctx.ownerCookie, true)).status, 409);
+      // 情况 3: 详情补查确认已回收 -> 目标组原有效视图失真 -> v2 409, legacy 409, 零写入
+      statusChecks.set(shared.id, () => ({ ...shared, isTrashed: true, deletedAt: same.localDateTime }));
+      assert.equal((await cleanup(cleanV2, [])).status, 409);
+      assert.equal((await api(g1.duplicateId, { ...empty, version: cleanLegacy.version }, ctx.ownerCookie, true)).status, 409);
+    }
     statusChecks.delete(shared.id);
     assert.equal(writes.length, writesBeforeCross);
     assert.equal(markerWrites, markersBeforeCross);
-    console.log('[PASS] P1#1 跨组成员归属核验：多组同资产部分状态缺失在单测与双代 HTTP 写前严格 fail-closed 零写入');
+    console.log('[PASS] P1#1 跨组成员归属核验：多组同资产缺失状态或缺失 ownerId/type 在单测与双代 HTTP 写前严格 fail-closed 零写入');
   }
 
   // === P1 #2: 视觉指纹缓存内容版本校验（绝不单独用 fileModifiedAt/updatedAt 作内容版本键） ===
@@ -1035,48 +1058,9 @@ try {
     console.log('[PASS] P1#2 视觉指纹缓存内容版本校验：拒绝单独用 fileModifiedAt/updatedAt，缺失 checksum 时按缩略图 SHA-256 防复用过期指纹');
   }
 
-  // === P2: 慢速大组写前复核不反复超时（复用落盘指纹缓存 & 并发限流下支持写前复核续算推进） ===
+  // === P2: 慢速大组写前复核不反复超时（复用落盘指纹缓存 & 有界并发/安全续算，且绝不跳过已核验前缀篡改检测） ===
   {
-    // 1) 已完成展示的大组（无 checksum）在写前复核遇单次超时，多次重试从续算点推进而非每次从 0 重跑
-    await withClock(async advance => {
-      const slowLarge = group(Array.from({ length: 80 }, () => noRevision(130)));
-      const [bucket] = review.candidates([slowLarge], owner);
-      const order = bucket.assets.map(a => a.id);
-      const writeFile = path.join(dir, `write-${bucket.source}.json`);
-      const fetchFull = async id => images.get(id);
-      // 先完成展示阶段，确保 pairs-${source}.json 已落盘且 complete=true
-      let displayRes = await algorithm.segmented(dir, { ...bucket, writing: false }, fetchFull, 30000);
-      assert(!displayRes.pending);
-      // 模拟写前复核在极小单次预算下分段推进（每次仅能校验约 20 张）
-      const fetched = [];
-      const fetchSlow = async id => {
-        advance(50);
-        fetched.push(id);
-        return images.get(id);
-      };
-      // 先触发一次跨轮落盘的展示完成状态（模拟大组 resumed=true）
-      const pairsFile = path.join(dir, `pairs-${bucket.source}.json`);
-      const stateInit = {
-        identity: algorithm.bucketIdentity(dir, bucket.source, bucket.stamp),
-        row: bucket.assets.length, col: 0,
-        parents: bucket.assets.map(() => 0),
-        checksums: bucket.assets.map(() => digest('cached')),
-        previews: order.map(id => digest(images.get(id))),
-        verified: 0, complete: true,
-      };
-      await algorithm.atomicWrite(pairsFile, JSON.stringify({ state: stateInit, checksum: digest(JSON.stringify(stateInit)) }));
-      let writeRes, rounds = 0;
-      for (; rounds < 10; rounds++) {
-        writeRes = await algorithm.segmented(dir, { ...bucket, writing: true }, fetchSlow, 15000);
-        if (!writeRes.pending) break;
-      }
-      assert(rounds >= 2, '应跨多轮续算完成');
-      assert(!writeRes.pending && writeRes.results.length === 1);
-      assert.deepEqual(fetched, order, '写前复核应续算推进，绝不每次重试从零重复拉取');
-      await assert.rejects(fs.stat(writeFile), /ENOENT/);
-    });
-
-    // 2) 冷缓存普通组（带 checksum）在写前首次超时后，已落盘的增量指纹缓存被有效复用且不污染展示断点
+    // 1) 冷缓存普通组（带 checksum）在写前首次超时后，已落盘的增量指纹缓存被有效复用且不污染展示断点
     await withClock(async advance => {
       const coldVersioned = group(Array.from({ length: 40 }, () => asset(131)));
       const [bucket] = review.candidates([coldVersioned], owner);
@@ -1099,51 +1083,86 @@ try {
       assert.equal(fetched.length, 40, '已落盘的增量指纹缓存应被完全复用，每张仅下载一次');
     });
 
-    // 3) recheckContent 慢速大组超时后支持续算推进，且遇内容变更立即清理断点并拒绝
+    // 2) 慢速无 checksum 大组（64 张、每张 8 秒）：写前 4 路有界并发在单轮 180 秒预算内完成全量实时核验，
+    //    且若某轮超时后已核验前缀的第 0 张被篡改，重试绝不跳过前缀，必须实时拦截 409/content_changed
     await withClock(async advance => {
-      const slowRecheck = group(Array.from({ length: 12 }, () => noRevision(132)));
-      const [bucket] = review.candidates([slowRecheck], owner);
-      const previews = bucket.assets.map(a => digest(images.get(a.id)));
+      const slowUnversioned = group(Array.from({ length: 64 }, () => noRevision(132)));
+      const [bucket] = review.candidates([slowUnversioned], owner);
+      const order = bucket.assets.map(a => a.id);
+      const previews = order.map(id => digest(images.get(id)));
+      const pairsFile = path.join(dir, `pairs-${bucket.source}.json`);
+      const stateInit = {
+        identity: algorithm.bucketIdentity(dir, bucket.source, bucket.stamp),
+        row: bucket.assets.length, col: 0,
+        parents: bucket.assets.map(() => 0),
+        checksums: bucket.assets.map(() => digest('cached')),
+        previews, verified: 0, complete: true,
+      };
+      await algorithm.atomicWrite(pairsFile, JSON.stringify({ state: stateInit, checksum: digest(JSON.stringify(stateInit)) }));
+      let waiting = [], scheduled = false;
+      const tickBatch = () => new Promise(resolve => {
+        waiting.push(resolve);
+        if (!scheduled) {
+          scheduled = true;
+          setImmediate(() => {
+            const batch = waiting;
+            waiting = [];
+            scheduled = false;
+            advance(8000);
+            batch.forEach(fn => fn());
+          });
+        }
+      });
       const fetched = [];
+      const done = await algorithm.segmented(dir, { ...bucket, writing: true }, async id => {
+        fetched.push(id);
+        await tickBatch();
+        return images.get(id);
+      }, 180000);
+      assert(!done.pending && done.results.length === 1);
+      assert.equal(fetched.length, 64, '64 张慢缩略图在 4 路有界并发下单轮完成全量核验');
+
+      // recheckContent 同样使用 4 路有界并发在 180 秒内完成 64 张全量实时校验
+      const recheckSeen = [];
       const fakeCtx = {
         binding: 'recheck-binding', dir,
         async request(route) {
           const id = route.split('/')[3];
-          advance(40000);
-          fetched.push(id);
+          recheckSeen.push(id);
+          await tickBatch();
           return new Response(images.get(id), { status: 200, headers: { 'Content-Type': 'image/png' } });
         },
       };
-      let done = false, attempts = 0;
-      for (; attempts < 6; attempts++) {
-        try {
-          await review.recheckContent(fakeCtx, bucket.source, bucket.stamp, bucket.assets, previews);
-          done = true;
-          break;
-        } catch (err) {
-          assert.equal(err.status, 502);
-        }
-      }
-      assert(done && attempts >= 1);
-      assert.deepEqual(fetched, bucket.assets.map(a => a.id), 'recheckContent 续算推进不得重复从零拉取');
-      await assert.rejects(fs.stat(path.join(dir, `recheck-${bucket.source}.json`)), /ENOENT/);
-      // 续算中途若发现缩略图变更，必须立刻拒绝 409 并清理断点
-      const badPreviews = previews.slice();
-      badPreviews[badPreviews.length - 1] = digest('mutated');
-      let errStatus = 0;
-      for (let tries = 0; tries < 6; tries++) {
-        try {
-          await review.recheckContent(fakeCtx, bucket.source, bucket.stamp, bucket.assets, badPreviews);
-          assert.fail('应拒绝被篡改的缩略图');
-        } catch (err) {
-          errStatus = err.status;
-          if (errStatus !== 502) break;
-        }
-      }
-      assert.equal(errStatus, 409);
-      await assert.rejects(fs.stat(path.join(dir, `recheck-${bucket.source}.json`)), /ENOENT/);
+      await review.recheckContent(fakeCtx, bucket.assets, previews);
+      assert.equal(recheckSeen.length, 64);
+
+      // 负向回归：即使首轮因极窄预算超时，随后第 0 张缩略图被篡改，重试绝不跳过第 0 张
+      const mutated = texture(133);
+      let failAfter = 10;
+      const firstTimedOut = await algorithm.segmented(dir, { ...bucket, writing: true }, async id => {
+        if (--failAfter <= 0) advance(200000);
+        return images.get(id);
+      }, 180000);
+      assert(firstTimedOut.pending);
+      const savedFirst = images.get(order[0]);
+      images.set(order[0], mutated);
+      await assert.rejects(
+        algorithm.segmented(dir, { ...bucket, writing: true }, async id => images.get(id), 180000),
+        /content_changed/
+      );
+      await assert.rejects(
+        review.recheckContent({
+          binding: 'recheck-binding', dir,
+          async request(route) {
+            const id = route.split('/')[3];
+            return new Response(images.get(id), { status: 200, headers: { 'Content-Type': 'image/png' } });
+          },
+        }, bucket.assets, previews),
+        err => err.status === 409
+      );
+      images.set(order[0], savedFirst);
     });
-    console.log('[PASS] P2 慢速大组写前复核复用已落盘增量指纹缓存并支持并发限流下续算推进，绝不反复从零超时');
+    console.log('[PASS] P2 慢速大组写前复核：带 checksum 复用落盘增量缓存安全续算，无 checksum 4 路有界并发全量实时核验且绝不跳过已核验前缀篡改');
   }
 } finally {
   release?.();

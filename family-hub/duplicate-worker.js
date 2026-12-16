@@ -266,7 +266,7 @@ function withinPairBudget(size) {
   return size * (size - 1) / 2 <= 1_000_000 && size * AREA <= 128 * 1024 * 1024;
 }
 
-async function loadUntil(start, end, deadline, task) {
+async function loadUntil(start, end, deadline, task, concurrency = 2) {
   let next = start;
   async function load() {
     try {
@@ -279,7 +279,7 @@ async function loadUntil(start, end, deadline, task) {
       throw error;
     }
   }
-  const loads = await Promise.allSettled([load(), load()]);
+  const loads = await Promise.allSettled(Array.from({ length: Math.max(1, concurrency) }, load));
   const failure = loads.find(r => r.status === 'rejected');
   if (failure) throw failure.reason;
   return next;
@@ -354,14 +354,12 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
   } catch (error) {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
   }
-  // 大组首轮只登记计划；普通组立即计算，仅实际超时才落盘。写请求不能推进或污染展示断点，
-  // 写前复核的续算进度单独写入 write-${source}.json，确保并发限流下重试可持续推进。
+  // 大组首轮只登记计划；普通组立即计算，仅实际超时才落盘。写请求不能推进或污染展示断点。
+  // 仅当全组成员均带可信 checksum（missing.length === 0）时，写前复核才可跨重试续算计算进度；
+  // 无 checksum 成员绝不跨请求跳过任何前缀的实时缩略图校验，防止已核验前缀随后被篡改。
+  const missing = assets.filter(a => !a.revision);
   const resumed = Boolean(state);
-  const writeResume = writing ? await readWrite() : null;
-  if (writing && writeResume?.mode === 'done' && writeResume.done && Array.isArray(writeResume.done.results)) {
-    await clearWrite();
-    return writeResume.done;
-  }
+  const writeResume = writing && !missing.length ? await readWrite() : null;
   if (!state) {
     if (!small) return writing ? pending : initialize();
     if (writing && writeResume?.mode === 'compute' &&
@@ -381,12 +379,15 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
   // 每次刷新最多一百万对，单块耗时过长前也能落盘。
   let pairs = 0, savedAt = performance.now();
   const { parents, checksums, previews } = state;
-  const saveProgress = () => writing
-    ? saveWrite({ mode: 'compute', row: state.row, col: state.col, parents, checksums, previews })
-    : save();
+  const saveProgress = () => {
+    if (!writing) return save();
+    if (!missing.length) {
+      return saveWrite({ mode: 'compute', row: state.row, col: state.col, parents, checksums, previews });
+    }
+    return pending;
+  };
   // 缺少上游版本时先按成员固定本轮缩略图摘要。跨块重复读取只用相同摘要的指纹，
   // 即使一轮只能下载少于一块，也不会在第一块反复下载。
-  const missing = assets.filter(a => !a.revision);
   const expected = new Map();
   for (let i = 0; i < previews.length; i++) expected.set(missing[i].id, previews[i]);
   if (previews.length < missing.length) {
@@ -397,7 +398,7 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
       await cached(dir, { ...asset, revision }, async () => bytes);
       previews[i] = revision;
       expected.set(asset.id, revision);
-    });
+    }, writing ? 4 : 2);
     if (next < missing.length) return saveProgress();
   }
   let changed = false;
@@ -453,24 +454,19 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
     state.col = 0;
   }
   if (pairs && !small) await save();
-  // 跨轮结果必须再核验；写请求不复用展示核验游标，但超时时持久化独立写复核游标以便续算推进。
+  // 跨轮结果必须再核验；写请求始终从 0 实时核验全部无 checksum 成员（提高至 4 路有界并发），
+  // 绝不复用展示核验游标或跳过已核验前缀，确保任何前缀内容变更都能被拦截。
   // 未跨轮的普通组已在当前请求中逐个取图，无需在此处重复下载。
   if (resumed && missing.length) {
-    const previewsDigest = digest(JSON.stringify(previews));
-    const writeStart = writing && writeResume?.mode === 'verify' &&
-      writeResume.previewsDigest === previewsDigest &&
-      Number.isSafeInteger(writeResume.verified) &&
-      writeResume.verified >= 0 && writeResume.verified <= missing.length
-      ? writeResume.verified : 0;
     let next;
     try {
-      next = await loadUntil(writing ? writeStart : state.verified, missing.length, deadline, i => reload(missing[i].id));
+      next = await loadUntil(writing ? 0 : state.verified, missing.length, deadline, i => reload(missing[i].id), writing ? 4 : 2);
     } catch (error) {
       if (changed) await initialize();
       throw error;
     }
     if (next < missing.length) {
-      if (writing) return saveWrite({ mode: 'verify', previewsDigest, verified: next });
+      if (writing) return pending;
       state.verified = next;
       return save();
     }
