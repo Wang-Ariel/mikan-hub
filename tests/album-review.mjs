@@ -240,6 +240,13 @@ try {
   assert.equal(readyAdd.otherBatchItems, 31);
   assert.deepEqual(readyAdd.batches.map(x => x.count), [24, 24, 7]);
   assert.equal(readyAdd.activeBatch.items.length, 24);
+  // 推荐流并行读取同一次扫描的补充/纠错两条通道：jobId 一致、条目互斥
+  const [laneAdd, laneFix] = await Promise.all([api('/people/status?view=add&batchSize=24'), api('/people/status?view=fix&batchSize=24')]);
+  assert.equal(laneAdd.jobId, readyAdd.jobId);
+  assert.equal(laneFix.jobId, readyAdd.jobId);
+  assert.equal(laneFix.counts.fix, readyAdd.counts.fix);
+  assert.ok(laneFix.counts.fix > 0 && laneFix.activeBatch.items.every(x => x.from));
+  assert.ok(laneAdd.activeBatch.items.every(x => !x.from));
   // Legacy 48-item pagination contract remains intact for cached clients
   assert.equal(readyAdd.items.length, 48);
   assert.equal(readyAdd.more, true);
@@ -268,6 +275,10 @@ try {
   const skip2 = await request('batch-skip', { view: 'add', batchId: b2Id });
   assert.equal(skip2.nextBatchId, b3Id);
   assert.equal(skip2.cycled, false);
+  // 补充通道换批不影响同一扫描的纠错通道
+  const fixAfterSkip = await api('/people/status?view=fix');
+  assert.equal(fixAfterSkip.activeBatch.id, laneFix.activeBatch.id);
+  assert.ok(fixAfterSkip.batches.every(x => x.deferred === false));
   // Querying a different batchSize (30) must NOT inherit or prune deferred state (esp. b2Id unique to batchSize=24)
   const size30View = await api('/people/status?view=add&batchSize=30');
   assert.equal(size30View.batchSize, 30);
@@ -430,7 +441,7 @@ try {
   const afterAmbig = await api('/people/status?view=fix');
   assert.equal(afterAmbig.state, 'error', 'Ambiguous write after PUT+failed DELETE must fail closed to error state');
 
-  console.log('PASS 相册复核、纠错、停止扫描、批次切分/48旧分页兼容/稳定批次ID/换批保态/防重提交/部分失败重试及写入异常Fail-Closed');
+  console.log('PASS 相册复核、纠错、补充/纠错双通道同源互不干扰、停止扫描、批次切分/48旧分页兼容/稳定批次ID/换批保态/防重提交/部分失败重试及写入异常Fail-Closed');
 } finally {
   if(release)release();if(ctx)await ctx.stop();upstream.closeAllConnections();upstream.close();
   fs.rmSync(petDir,{recursive:true,force:true});

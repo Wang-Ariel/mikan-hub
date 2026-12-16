@@ -778,7 +778,9 @@
     state.photoShareLinkModal = null;
     state.photoAlbumMembersOpen = false;
     state.photoPersonMergeModal = null;
-    state.subjectReview = null;
+    state.subjectFeed = null;
+    state.subjectPreview = null;
+    state.subjectSetup = null;
     state.photoSmartRuleModal = null;
     state.photoQrUrlModal = null;
 
@@ -1498,7 +1500,9 @@
     photoRecPreviewKey: null, // Deterministic key for active recommendation preview ("existing:<albumId>" | "new:<clusterKey>")
     photoRecPreviewStale: false,
     photoProcessedRecKeys: [], // Keys of recommendation batches already processed in this session so they never reappear on Back
-    subjectReview: null,
+    subjectFeed: null,
+    subjectPreview: null,
+    subjectSetup: null,
     photoSmartRuleModal: null, // { albumId, albumName, matchMode, keywords, autoAdd, busy }
     notifConfig: null,
     notifInbox: [],
@@ -2541,7 +2545,9 @@
       state.photoAlbumMembersOpen = false;
       state.photoQrUrlModal = null;
       state.photoSmartRuleModal = null;
-      state.subjectReview = null;
+      state.subjectFeed = null;
+      state.subjectPreview = null;
+      state.subjectSetup = null;
       // B-03: Reset ALL Explore, Search, People, Recommendations, Duplicates & Partner presentation state
       state.photoPeople = [];
       state.photoPeopleLoaded = false;
@@ -5271,9 +5277,12 @@
       closeQrModal();
       return true;
     }
-    if (state.subjectReview) {
-      if (state.subjectReview.preview) {state.subjectReview.preview = null; render();}
-      else closeSubjectReview();
+    if (state.subjectPreview) {
+      closeSubjectPreview();
+      return true;
+    }
+    if (state.subjectSetup) {
+      closeSubjectSetup();
       return true;
     }
     if (state.photoPersonMergeModal) {
@@ -10092,7 +10101,9 @@
     state.photoRecTargetAlbum = null;
     state.photoRecPreviewKey = null;
     state.photoRecPreviewStale = false;
-    state.subjectReview = null;
+    state.subjectFeed = null;
+    state.subjectPreview = null;
+    state.subjectSetup = null;
     state.photoSmartRuleModal = null;
 
     if (typeof syncPhotoLightbox === "function") {
@@ -11645,6 +11656,7 @@
     const recsPromise = !skipRecs && typeof loadPhotoRecommendations === "function"
       ? loadPhotoRecommendations(Boolean(force))
       : null;
+    if (!skipRecs && typeof loadSubjectFeed === "function") loadSubjectFeed(Boolean(force) && !silentRevalidate);
     if (!silentRevalidate && typeof loadPhotoSharedPeople === "function") loadPhotoSharedPeople(Boolean(force));
     if (typeof loadPhotoDuplicates === "function") loadPhotoDuplicates(Boolean(force));
     let anyChanged = false;
@@ -13683,9 +13695,17 @@
     `;
   }
 
-  // 身份整理：仅在用户主动打开面板后访问服务；离开、换号或重新绑定时忽略迟到的响应。
-  const SUBJECT_REVIEW_DRAFT_KEY = "family_hub_subject_review_v1";
+  // 宠物与人物相册整理：补充/纠错批次卡直接并入「智能整理建议」推荐流；
+  // 绑定、重扫与停用收在「云相册设置」。换号、重新绑定或退出时忽略迟到的响应。
+  const SUBJECT_REVIEW_DRAFT_KEY = "family_hub_subject_review_v2";
   const SUBJECT_REVIEW_BATCH_SIZE = 24;
+  const SUBJECT_LANE_DEFS = [
+    ["pets", "add"],
+    ["pets", "fix"],
+    ["people", "add"],
+    ["people", "fix"],
+    ["family", "add"],
+  ];
 
   function makeSubjectRequestId() {
     if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -13694,71 +13714,73 @@
     return `sr-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   }
 
-  function readSubjectDraft(owner, kind, expectedJobId) {
+  function subjectPetLike(kind) {
+    return kind === "pets" || kind === "family";
+  }
+
+  function readSubjectDrafts() {
     try {
-      const raw = sessionStorage.getItem(SUBJECT_REVIEW_DRAFT_KEY);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return null;
-      if (parsed.owner !== owner || parsed.kind !== kind) return null;
-      if (expectedJobId && parsed.jobId && parsed.jobId !== expectedJobId) return null;
-      const view = parsed.view === "fix" ? "fix" : "add";
-      const batchId = typeof parsed.batchId === "string" ? parsed.batchId : "";
-      const jobId = typeof parsed.jobId === "string" ? parsed.jobId : "";
-      const overrides = {};
-      if (parsed.overrides && typeof parsed.overrides === "object") {
-        for (const [ticket, val] of Object.entries(parsed.overrides)) {
-          if (val === "keep" || ((kind === "pets" || kind === "family") && val === "neither")) overrides[ticket] = val;
-        }
-      }
-      let pendingCommit = null;
-      if (
-        parsed.pendingCommit &&
-        typeof parsed.pendingCommit === "object" &&
-        typeof parsed.pendingCommit.batchId === "string" &&
-        typeof parsed.pendingCommit.requestId === "string" &&
-        typeof parsed.pendingCommit.decisionsKey === "string" &&
-        Array.isArray(parsed.pendingCommit.decisions) &&
-        parsed.pendingCommit.decisions.length > 0 &&
-        parsed.pendingCommit.decisions.length <= 30
-      ) {
-        const cleanDecisions = parsed.pendingCommit.decisions.filter(
-          (d) =>
-            d &&
-            typeof d.ticket === "string" &&
-            typeof d.action === "string" &&
-            ["add", "move", "unlink", "keep", ...(kind === "pets" || kind === "family" ? ["neither"] : [])].includes(d.action)
-        );
-        if (cleanDecisions.length === parsed.pendingCommit.decisions.length) {
-          pendingCommit = {
-            batchId: parsed.pendingCommit.batchId,
-            requestId: parsed.pendingCommit.requestId,
-            decisionsKey: parsed.pendingCommit.decisionsKey,
-            decisions: cleanDecisions,
-          };
-        }
-      }
-      return { view, batchId, jobId, overrides, pendingCommit };
+      const parsed = JSON.parse(sessionStorage.getItem(SUBJECT_REVIEW_DRAFT_KEY) || "{}");
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     } catch (_e) {
-      return null;
+      return {};
     }
   }
 
-  function writeSubjectDraft(m) {
-    if (!m) return;
+  function readSubjectDraft(lane, expectedJobId) {
+    const parsed = readSubjectDrafts()[lane.key];
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.owner !== lane.owner) return null;
+    if (lane.kind === "family" && lane.source && parsed.source !== lane.source) return null;
+    if (expectedJobId && parsed.jobId && parsed.jobId !== expectedJobId) return null;
+    const allowed = ["add", "move", "unlink", "keep", ...(subjectPetLike(lane.kind) ? ["neither"] : [])];
+    const overrides = {};
+    if (parsed.overrides && typeof parsed.overrides === "object") {
+      for (const [ticket, val] of Object.entries(parsed.overrides)) {
+        if (val === "keep" || (subjectPetLike(lane.kind) && val === "neither")) overrides[ticket] = val;
+      }
+    }
+    let pendingCommit = null;
+    const pc = parsed.pendingCommit;
+    if (
+      pc &&
+      typeof pc === "object" &&
+      typeof pc.batchId === "string" &&
+      typeof pc.requestId === "string" &&
+      typeof pc.decisionsKey === "string" &&
+      Array.isArray(pc.decisions) &&
+      pc.decisions.length > 0 &&
+      pc.decisions.length <= 30 &&
+      pc.decisions.every((d) => d && typeof d.ticket === "string" && allowed.includes(d.action))
+    ) {
+      pendingCommit = {
+        batchId: pc.batchId,
+        requestId: pc.requestId,
+        decisionsKey: pc.decisionsKey,
+        decisions: pc.decisions.map((d) => ({ ticket: d.ticket, action: d.action })),
+      };
+    }
+    return {
+      batchId: typeof parsed.batchId === "string" ? parsed.batchId : "",
+      jobId: typeof parsed.jobId === "string" ? parsed.jobId : "",
+      overrides,
+      pendingCommit,
+    };
+  }
+
+  function writeSubjectDraft(lane) {
+    if (!lane) return;
     try {
-      sessionStorage.setItem(
-        SUBJECT_REVIEW_DRAFT_KEY,
-        JSON.stringify({
-          owner: m.owner,
-          kind: m.kind,
-          jobId: m.jobId || "",
-          view: m.view === "fix" ? "fix" : "add",
-          batchId: m.batchId || "",
-          overrides: m.overrides || {},
-          pendingCommit: m.pendingCommit || null,
-        })
-      );
+      const all = readSubjectDrafts();
+      all[lane.key] = {
+        owner: lane.owner,
+        source: lane.source || "",
+        jobId: lane.jobId || "",
+        batchId: lane.batchId || "",
+        overrides: lane.overrides || {},
+        pendingCommit: lane.pendingCommit || null,
+      };
+      sessionStorage.setItem(SUBJECT_REVIEW_DRAFT_KEY, JSON.stringify(all));
     } catch (_e) {}
   }
 
@@ -13768,10 +13790,9 @@
         sessionStorage.removeItem(SUBJECT_REVIEW_DRAFT_KEY);
         return;
       }
-      const raw = sessionStorage.getItem(SUBJECT_REVIEW_DRAFT_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (!parsed || parsed.kind === kind) sessionStorage.removeItem(SUBJECT_REVIEW_DRAFT_KEY);
+      const all = readSubjectDrafts();
+      for (const key of Object.keys(all)) if (key.split(":")[0] === kind) delete all[key];
+      sessionStorage.setItem(SUBJECT_REVIEW_DRAFT_KEY, JSON.stringify(all));
     } catch (_e) {}
   }
 
@@ -13799,54 +13820,6 @@
     };
   }
 
-  function subjectCurrent(m) {
-    return !!m && state.subjectReview === m && m.owner === getCurrentAccountKey() &&
-      m.binding === photoBindingEpoch && !signOutInProgress && isPhotoExploreVisible();
-  }
-
-  function closeSubjectReview(fromHistory) {
-    const m = state.subjectReview;
-    if (!m) return;
-    clearTimeout(m.timer);
-    writeSubjectDraft(m);
-    state.subjectReview = null;
-    if (!fromHistory) { popOverlayHistory("subject-review"); render(); }
-  }
-
-  function openSubjectReview(kind, source) {
-    if (!state.subjectReview) pushOverlayHistory("subject-review");
-    else clearTimeout(state.subjectReview.timer);
-    const owner = getCurrentAccountKey();
-    const saved = readSubjectDraft(owner, kind, "");
-    const m = {
-      kind,
-      owner,
-      binding: photoBindingEpoch,
-      view: saved ? saved.view : "add",
-      batchId: saved ? saved.batchId : "",
-      jobId: saved ? saved.jobId : "",
-      overrides: saved ? saved.overrides : {},
-      pendingCommit: saved ? saved.pendingCommit : null,
-      preserveOverridesOnLoad: false,
-      preview: null,
-      loading: true,
-      busy: false,
-      error: "",
-      notice: "",
-      warning: "",
-      pair: null,
-      status: null,
-      draft: null,
-      albums: [],
-      people: [],
-      // 家人共享的宠物相册：source 为共享相册所有者；只含共享给本人的那一本或两本。
-      source: source || "",
-      shared: [],
-    };
-    state.subjectReview = m;
-    loadSubjectReview(m, true);
-  }
-
   async function subjectRequest(path, method, body) {
     const r = await apiFetch(`/api/family/photos/album-review${path}`, {
       method: method || "GET",
@@ -13863,58 +13836,158 @@
     return result;
   }
 
-  async function loadSubjectReview(m, setup) {
-    if (!subjectCurrent(m)) return;
-    clearTimeout(m.timer);
-    const seq = (m.seq = (m.seq || 0) + 1);
-    const active = () => subjectCurrent(m) && seq === m.seq;
-    m.error = "";
-    m.loading = !m.status || m.status.state !== "scanning";
-    if (m.loading) render();
+  function subjectFeedCurrent(feed) {
+    return !!feed && state.subjectFeed === feed && feed.owner === getCurrentAccountKey() &&
+      feed.binding === photoBindingEpoch && !signOutInProgress;
+  }
+
+  function subjectLaneCurrent(lane) {
+    return !!lane && subjectFeedCurrent(lane.feed) && lane.feed.lanes[lane.key] === lane;
+  }
+
+  function subjectFeedVisible() {
+    return isPhotoExploreVisible() || !!state.photosSettingsOpen;
+  }
+
+  function renderSubjectIfVisible() {
+    if (subjectFeedVisible()) render();
+  }
+
+  function resetSubjectFeed() {
+    const feed = state.subjectFeed;
+    if (feed) for (const lane of Object.values(feed.lanes)) clearTimeout(lane.timer);
+    state.subjectFeed = null;
+    state.subjectPreview = null;
+    state.subjectSetup = null;
+  }
+
+  function getSubjectLane(key) {
+    const feed = state.subjectFeed;
+    const lane = subjectFeedCurrent(feed) && typeof key === "string" ? feed.lanes[key] : null;
+    return lane || null;
+  }
+
+  // 每类相册的补充（add）与纠错（fix）各占一条推荐通道；家人共享宠物只有补充。
+  function syncSubjectLanes(feed) {
+    const setup = feed.setup;
+    const next = {};
+    for (const [kind, view] of SUBJECT_LANE_DEFS) {
+      const key = `${kind}:${view}`;
+      const pair = kind === "family" ? null : setup.pairs.find((p) => p.kind === kind) || null;
+      if (kind === "family" ? setup.shared.length === 0 : !pair) continue;
+      const rev = pair ? pair.rev : "family";
+      const prev = feed.lanes[key];
+      if (prev && prev.rev === rev) {
+        prev.pair = pair;
+        next[key] = prev;
+        continue;
+      }
+      if (prev) clearTimeout(prev.timer);
+      const lane = {
+        key,
+        kind,
+        view,
+        feed,
+        owner: feed.owner,
+        rev,
+        pair,
+        source: "",
+        jobId: "",
+        batchId: "",
+        overrides: {},
+        pendingCommit: null,
+        preserveOverridesOnLoad: false,
+        status: null,
+        loading: false,
+        busy: false,
+        error: "",
+        notice: "",
+        warning: "",
+        timer: 0,
+        seq: 0,
+      };
+      const saved = readSubjectDraft(lane, "");
+      if (saved) Object.assign(lane, saved);
+      next[key] = lane;
+    }
+    for (const [key, lane] of Object.entries(feed.lanes)) if (!next[key]) clearTimeout(lane.timer);
+    feed.lanes = next;
+    if (state.subjectPreview && !next[state.subjectPreview.lane]) state.subjectPreview = null;
+  }
+
+  function normalizeSubjectSetup(data) {
+    return {
+      albums: data.albums,
+      pairs: data.pairs.filter((p) => p && (p.kind === "pets" || p.kind === "people") && Array.isArray(p.albums)),
+      petReady: data.petReady === true,
+      shared: Array.isArray(data.shared)
+        ? data.shared.filter((p) => p && p.source && Array.isArray(p.albums) && p.albums.length >= 1 && p.albums.length <= 2)
+        : [],
+    };
+  }
+
+  async function loadSubjectFeed(force) {
+    if (!getCurrentAccountKey() || signOutInProgress) return;
+    let feed = state.subjectFeed;
+    if (feed && !subjectFeedCurrent(feed)) {
+      resetSubjectFeed();
+      feed = null;
+    }
+    if (feed && !force && (feed.loading || feed.loaded)) {
+      // 回到探索时只续上仍在扫描或尚未取到结果的通道。
+      if (feed.loaded) {
+        for (const lane of Object.values(feed.lanes)) {
+          if (!lane.loading && !lane.busy && (!lane.status || lane.status.state === "scanning")) loadSubjectLane(lane);
+        }
+      }
+      return;
+    }
+    if (!feed) {
+      feed = state.subjectFeed = {
+        owner: getCurrentAccountKey(),
+        binding: photoBindingEpoch,
+        gen: 0,
+        loading: false,
+        loaded: false,
+        error: "",
+        setup: null,
+        lanes: {},
+      };
+    }
+    const gen = ++feed.gen;
+    feed.loading = true;
+    feed.error = "";
     try {
-      if (setup) {
-        const data = await subjectRequest("");
-        if (!active()) return;
-        if (!Array.isArray(data.albums) || !Array.isArray(data.pairs)) throw new Error("无法读取相册");
-        m.shared = Array.isArray(data.shared)
-          ? data.shared.filter((p) => p && p.source && Array.isArray(p.albums) && p.albums.length >= 1 && p.albums.length <= 2)
-          : [];
-        if (m.kind === "family") {
-          m.pair = m.shared.find((p) => p.source === m.source) || null;
-          if (!m.pair) throw new Error("家人共享的宠物相册已不可用");
-          m.albums = m.pair.albums;
-          m.ready = data.petReady === true && m.pair.albums.some((a) => a.canAdd);
-          m.edit = false;
-          m.draft = { albums: m.pair.albums.map((a) => a.id), people: [] };
-        } else {
-          m.albums = data.albums;
-          m.ready = m.kind === "people" || data.petReady === true;
-          m.pair = data.pairs.find((p) => p.kind === m.kind) || null;
-          m.edit = !m.pair;
-          m.draft = {
-            albums: m.pair ? m.pair.albums.slice() : ["", ""],
-            people: m.pair ? m.pair.people.slice() : ["", ""],
-          };
-        }
-        if (m.kind === "people") {
-          const res = await apiFetch("/api/family/photos/people");
-          const body = await res.json();
-          if (!active()) return;
-          if (!res.ok || !Array.isArray(body.people)) throw new Error("人物列表加载失败");
-          m.people = body.people.filter((p) => p.name && !p.isHidden);
-        }
+      const data = await subjectRequest("");
+      if (!subjectFeedCurrent(feed) || gen !== feed.gen) return;
+      if (!Array.isArray(data.albums) || !Array.isArray(data.pairs)) throw new Error("无法读取相册");
+      feed.setup = normalizeSubjectSetup(data);
+      feed.loaded = true;
+      syncSubjectLanes(feed);
+      for (const lane of Object.values(feed.lanes)) if (!lane.busy) loadSubjectLane(lane);
+    } catch (e) {
+      // 整理服务暂不可用时推荐流只是不出现这类卡片，不影响其他建议。
+      if (subjectFeedCurrent(feed) && gen === feed.gen) feed.error = e.message || "加载失败";
+    } finally {
+      if (subjectFeedCurrent(feed) && gen === feed.gen) {
+        feed.loading = false;
+        renderSubjectIfVisible();
       }
-      if (!m.pair) {
-        m.status = { state: "idle" };
-        clearSubjectDraft(m.kind);
-        return;
-      }
-      const qs = new URLSearchParams({
-        view: m.view === "fix" ? "fix" : "add",
-        batchSize: String(SUBJECT_REVIEW_BATCH_SIZE),
-      });
-      if (m.batchId) qs.set("batch", m.batchId);
-      const status = await subjectRequest(`/${m.kind}/status?${qs.toString()}`);
+    }
+  }
+
+  async function loadSubjectLane(lane) {
+    if (!subjectLaneCurrent(lane)) return;
+    clearTimeout(lane.timer);
+    const seq = (lane.seq = (lane.seq || 0) + 1);
+    const active = () => subjectLaneCurrent(lane) && seq === lane.seq;
+    const wasScanning = !!lane.status && lane.status.state === "scanning";
+    lane.error = "";
+    lane.loading = !wasScanning;
+    try {
+      const qs = new URLSearchParams({ view: lane.view, batchSize: String(SUBJECT_REVIEW_BATCH_SIZE) });
+      if (lane.batchId) qs.set("batch", lane.batchId);
+      const status = await subjectRequest(`/${lane.kind}/status?${qs.toString()}`);
       if (!active()) return;
       if (
         !["idle", "scanning", "ready", "error"].includes(status.state) ||
@@ -13922,106 +13995,134 @@
       ) {
         throw new Error("未能确认扫描结果");
       }
-      m.status = status;
-      if (status.state === "ready") {
-        const nextJobId = typeof status.jobId === "string" ? status.jobId : "";
-        if (nextJobId && m.jobId && nextJobId !== m.jobId) {
-          m.overrides = {};
-          m.pendingCommit = null;
-          m.preview = null;
+      if (lane.kind === "family") {
+        const source = typeof status.source === "string" ? status.source : "";
+        if (status.state !== "idle" && !lane.feed.setup.shared.some((p) => p.source === source)) {
+          throw Object.assign(new Error("家人共享的宠物相册已不可用"), { status: 403 });
         }
-        m.jobId = nextJobId;
-        const batch = resolveActiveSubjectBatch(status);
-        const nextBatchId = batch ? batch.id : "";
-        const keepOverrides = m.preserveOverridesOnLoad === true;
-        m.preserveOverridesOnLoad = false;
-        const validTickets = new Set(batch ? batch.items.map((x) => x.ticket) : []);
-
-        if (m.pendingCommit) {
-          const pc = m.pendingCommit;
-          const batchStillExists = Array.isArray(status.batches) && status.batches.some((b) => b.id === pc.batchId);
-          if (pc.batchId === nextBatchId) {
-            let presentCount = 0;
-            for (const d of pc.decisions) if (validTickets.has(d.ticket)) presentCount++;
-            if (presentCount === 0) {
-              m.pendingCommit = null;
-              if (!m.notice) m.notice = "上次提交已完成";
-            } else if (presentCount < pc.decisions.length) {
-              // Server partially committed before response was lost: restore exact keep/neither choices for remaining items.
-              const restored = {};
-              for (const d of pc.decisions) {
-                if (validTickets.has(d.ticket) && (d.action === "keep" || d.action === "neither")) {
-                  restored[d.ticket] = d.action;
-                }
-              }
-              m.overrides = restored;
-              m.pendingCommit = null;
-              if (!m.warning) m.warning = `上次提交已部分生效，剩余 ${presentCount} 张已保留原选择`;
-            } else {
-              // All tickets still present: preserve pendingCommit (for requestId reuse) & restore its overrides.
-              const restored = {};
-              for (const d of pc.decisions) {
-                if (d.action === "keep" || d.action === "neither") restored[d.ticket] = d.action;
-              }
-              m.overrides = restored;
-            }
-          } else if (!batchStillExists) {
-            m.pendingCommit = null;
-            if (!m.notice) m.notice = "上次提交已完成";
-          } else {
-            m.pendingCommit = null;
-          }
-        } else if (nextBatchId !== m.batchId && !keepOverrides) {
-          const saved = nextJobId ? readSubjectDraft(m.owner, m.kind, nextJobId) : null;
-          m.overrides = saved && saved.batchId === nextBatchId ? saved.overrides : {};
-          m.preview = null;
+        if (source && source !== lane.source) {
+          lane.source = source;
+          const saved = readSubjectDraft(lane, "");
+          lane.batchId = saved ? saved.batchId : "";
+          lane.jobId = saved ? saved.jobId : "";
+          lane.overrides = saved ? saved.overrides : {};
+          lane.pendingCommit = saved ? saved.pendingCommit : null;
         }
-        m.batchId = nextBatchId;
-        const pruned = {};
-        for (const [ticket, choice] of Object.entries(m.overrides || {})) {
-          if (validTickets.has(ticket)) pruned[ticket] = choice;
-        }
-        m.overrides = pruned;
-        if (m.preview && !validTickets.has(m.preview)) m.preview = null;
-        writeSubjectDraft(m);
-      } else if (status.state === "idle") {
-        m.batchId = "";
-        m.jobId = "";
-        m.overrides = {};
-        m.pendingCommit = null;
-        m.preserveOverridesOnLoad = false;
-        m.preview = null;
-        clearSubjectDraft(m.kind);
       }
-      if (status.state === "scanning") m.timer = setTimeout(() => loadSubjectReview(m, false), 3000);
+      lane.status = status;
+      if (status.state === "ready") applySubjectReadyStatus(lane, status);
+      else if (status.state === "idle") {
+        lane.batchId = "";
+        lane.jobId = "";
+        lane.overrides = {};
+        lane.pendingCommit = null;
+        lane.preserveOverridesOnLoad = false;
+        writeSubjectDraft(lane);
+      }
+      if (status.state === "scanning" && lane.view === "add" && subjectFeedVisible()) {
+        lane.timer = setTimeout(() => loadSubjectLane(lane), 3000);
+      }
+      // 补充通道扫描结束时一并刷新同类的纠错通道。
+      if (wasScanning && status.state !== "scanning" && lane.view === "add") {
+        const fixLane = lane.feed.lanes[`${lane.kind}:fix`];
+        if (fixLane && fixLane !== lane) loadSubjectLane(fixLane);
+      }
     } catch (e) {
-      if (active()) m.error = e.message || "加载失败";
+      if (active()) {
+        lane.error = e.message || "加载失败";
+        // 家人收回共享或权限后不再展示旧批次。
+        if (lane.kind === "family" && e.status === 403) lane.status = null;
+      }
     } finally {
       if (active()) {
-        m.busy = false;
-        m.loading = false;
-        render();
+        lane.busy = false;
+        lane.loading = false;
+        if (state.subjectPreview && state.subjectPreview.lane === lane.key) {
+          const batch = resolveActiveSubjectBatch(lane.status);
+          if (!batch || !batch.items.some((x) => x.ticket === state.subjectPreview.ticket)) closeSubjectPreview();
+        }
+        renderSubjectIfVisible();
       }
     }
   }
 
-  function subjectName(m, id) {
-    const a = ((m.status && m.status.albums) || m.albums).find((x) => x.id === id);
+  function applySubjectReadyStatus(lane, status) {
+    const nextJobId = typeof status.jobId === "string" ? status.jobId : "";
+    if (nextJobId && lane.jobId && nextJobId !== lane.jobId) {
+      lane.overrides = {};
+      lane.pendingCommit = null;
+    }
+    lane.jobId = nextJobId;
+    const batch = resolveActiveSubjectBatch(status);
+    const nextBatchId = batch ? batch.id : "";
+    const keepOverrides = lane.preserveOverridesOnLoad === true;
+    lane.preserveOverridesOnLoad = false;
+    const validTickets = new Set(batch ? batch.items.map((x) => x.ticket) : []);
+
+    if (lane.pendingCommit) {
+      const pc = lane.pendingCommit;
+      const batchStillExists = Array.isArray(status.batches) && status.batches.some((b) => b.id === pc.batchId);
+      if (pc.batchId === nextBatchId) {
+        let presentCount = 0;
+        for (const d of pc.decisions) if (validTickets.has(d.ticket)) presentCount++;
+        const restored = {};
+        for (const d of pc.decisions) {
+          if (validTickets.has(d.ticket) && (d.action === "keep" || d.action === "neither")) restored[d.ticket] = d.action;
+        }
+        if (presentCount === 0) {
+          lane.pendingCommit = null;
+          if (!lane.notice) lane.notice = "上次提交已完成";
+        } else if (presentCount < pc.decisions.length) {
+          // 上次提交在响应丢失前已部分生效：剩余照片恢复原来的保留/都不是选择。
+          lane.overrides = restored;
+          lane.pendingCommit = null;
+          if (!lane.warning) lane.warning = `上次提交已部分生效，剩余 ${presentCount} 张已保留原选择`;
+        } else {
+          // 全部仍在：保留 pendingCommit 以便重试复用 requestId。
+          lane.overrides = restored;
+        }
+      } else {
+        lane.pendingCommit = null;
+        if (!batchStillExists && !lane.notice) lane.notice = "上次提交已完成";
+      }
+    } else if (nextBatchId !== lane.batchId && !keepOverrides) {
+      const saved = nextJobId ? readSubjectDraft(lane, nextJobId) : null;
+      lane.overrides = saved && saved.batchId === nextBatchId ? saved.overrides : {};
+    }
+    lane.batchId = nextBatchId;
+    const pruned = {};
+    for (const [ticket, choice] of Object.entries(lane.overrides || {})) {
+      if (validTickets.has(ticket)) pruned[ticket] = choice;
+    }
+    lane.overrides = pruned;
+    writeSubjectDraft(lane);
+  }
+
+  function subjectLaneAlbums(lane) {
+    if (lane.status && Array.isArray(lane.status.albums)) return lane.status.albums;
+    const setup = lane.feed.setup;
+    if (lane.kind !== "family") return setup.albums;
+    const pair = setup.shared.find((p) => p.source === lane.source);
+    return pair ? pair.albums : [];
+  }
+
+  function subjectName(lane, id) {
+    const a = subjectLaneAlbums(lane).find((x) => x.id === id);
     return a ? a.name : "相册不可用";
   }
 
-  function subjectBatchTitle(m, batch) {
-    const to = subjectName(m, batch.to);
-    const from = batch.from ? subjectName(m, batch.from) : "";
-    if (batch.action === "move") return `移至「${to}」`;
-    if (batch.action === "unlink") return `移出「${from}」`;
-    return `加入「${to}」`;
+  function subjectKindLabel(kind) {
+    return kind === "people" ? "人物" : kind === "family" ? "家人共享宠物" : "宠物";
   }
 
-  function subjectBatchVerb(batch) {
-    if (batch.action === "move") return "确认移动";
-    if (batch.action === "unlink") return "确认移出";
-    return "确认补充";
+  function subjectBatchTitle(lane, batch) {
+    if (batch.action === "move") return `移至「${subjectName(lane, batch.to)}」`;
+    if (batch.action === "unlink") return `移出「${batch.from ? subjectName(lane, batch.from) : "相册"}」`;
+    return `加入「${subjectName(lane, batch.to)}」`;
+  }
+
+  function subjectBatchVerb(lane) {
+    return lane.view === "fix" ? "确认纠错" : "确认补充";
   }
 
   function subjectBatchDateLabel(batch) {
@@ -14033,85 +14134,39 @@
     return `${batch.startDate}~${batch.endDate}`;
   }
 
-  async function subjectAction(m, op) {
-    if (!subjectCurrent(m) || m.busy || m.loading) return;
-    const isSave = op === "save" || op === "disable";
-    const body = { rev: m.pair ? m.pair.rev : null };
-    if (m.kind === "family" && m.pair) body.source = m.pair.source;
-    let prompt = "";
-    if (op === "save") {
-      if (
-        [m.draft.albums, ...(m.kind === "people" ? [m.draft.people] : [])].some(
-          (ids) => !ids[0] || !ids[1] || ids[0] === ids[1]
-        )
-      ) {
-        showToast("请选择两个不同的相册和对应身份");
-        return;
-      }
-      Object.assign(body, m.draft);
-      prompt =
-        "选中的两本相册仅提供整理建议，暂停原推荐和自动加入。不会移动或删除照片。";
-    } else if (op === "disable") {
-      body.disable = true;
-      prompt = "停用后将恢复这两本相册之前的智能规则。";
+  function computeSubjectBatchCounts(lane, batch) {
+    const items = (batch && batch.items) || [];
+    let checkedCount = 0;
+    let keepCount = 0;
+    let neitherCount = 0;
+    for (const x of items) {
+      const ov = lane.overrides && lane.overrides[x.ticket];
+      if (ov === "keep") keepCount++;
+      else if (ov === "neither") neitherCount++;
+      else checkedCount++;
     }
-    if (prompt) {
-      const ok = await showConfirmDialog({
-        title: "确认设置",
-        message: prompt,
-        confirmLabel: "确认",
-        danger: op === "disable",
-      });
-      if (!ok || !subjectCurrent(m) || m.busy) return;
-    }
-    clearTimeout(m.timer);
-    m.seq++;
-    m.busy = true;
-    m.error = "";
-    m.notice = "";
-    m.warning = "";
-    render();
-    try {
-      const res = await subjectRequest(`/${m.kind}${isSave ? "" : "/" + op}`, isSave ? "PUT" : "POST", body);
-      if (!subjectCurrent(m)) return;
-      if (!res.ok) throw new Error("操作未确认，请刷新核对");
-      if (isSave) {
-        state.photoRecs.loaded = false;
-        const affected = new Set(m.draft.albums);
-        state.photoRecs.addToExisting = (state.photoRecs.addToExisting || []).filter(
-          (x) => !affected.has(x.albumId)
-        );
-        for (const albumId of affected) clearPhotoRecPendingRetry("existing", albumId);
-        m.notice = "整理设置已更新";
-      }
-      if (isSave || op === "scan") {
-        m.view = "add";
-        m.batchId = "";
-        m.jobId = "";
-        m.overrides = {};
-        m.pendingCommit = null;
-        m.preserveOverridesOnLoad = false;
-        m.preview = null;
-        clearSubjectDraft(m.kind);
-      }
-      await loadSubjectReview(m, isSave);
-    } catch (e) {
-      if (subjectCurrent(m)) {
-        m.error = e.message || "操作未确认，请刷新核对";
-        m.busy = false;
-        render();
-      }
-    }
+    return { total: items.length, checkedCount, keepCount, neitherCount };
   }
 
-  async function subjectBatchCommit(m, mode) {
-    if (!subjectCurrent(m) || m.busy || m.loading) return;
-    const batch = resolveActiveSubjectBatch(m.status);
+  function beginSubjectLaneOp(lane) {
+    clearTimeout(lane.timer);
+    lane.seq++;
+    lane.busy = true;
+    lane.error = "";
+    lane.notice = "";
+    lane.warning = "";
+    renderSubjectIfVisible();
+  }
+
+  async function subjectBatchCommit(lane, mode) {
+    if (!subjectLaneCurrent(lane) || lane.busy || lane.loading) return;
+    const batch = resolveActiveSubjectBatch(lane.status);
     if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) return;
+    const pets = subjectPetLike(lane.kind);
     const decisions = batch.items.map((x) => {
       if (mode === "keep-all") return { ticket: x.ticket, action: "keep" };
-      if (mode === "neither-all" && m.kind !== "people") return { ticket: x.ticket, action: "neither" };
-      const override = m.overrides && m.overrides[x.ticket];
+      if (mode === "neither-all" && pets) return { ticket: x.ticket, action: "neither" };
+      const override = lane.overrides && lane.overrides[x.ticket];
       return { ticket: x.ticket, action: override || x.action };
     });
     let applyCount = 0;
@@ -14122,23 +14177,20 @@
       else if (d.action === "neither") neitherCount++;
       else applyCount++;
     }
-    const to = subjectName(m, batch.to);
-    const from = batch.from ? subjectName(m, batch.from) : "";
+    const to = subjectName(lane, batch.to);
+    const from = batch.from ? subjectName(lane, batch.from) : "";
     let prompt = "";
     if (applyCount === 0) {
       if (neitherCount > 0 && keepCount === 0) {
-        prompt = `确认本批 ${neitherCount} 张均不属于${m.kind === "family" && m.pair && m.pair.albums.length === 1 ? "这只" : "这两只"}宠物？仅用于识别学习，不会移出相册。`;
+        const single = lane.kind === "family" && subjectLaneAlbums(lane).length === 1;
+        prompt = `确认本批 ${neitherCount} 张均不属于${single ? "这只" : "这两只"}宠物？仅用于识别学习，不会移出相册。`;
       } else {
         prompt = `确认本批 ${decisions.length} 张保留现状，不再提示？${neitherCount > 0 ? `其中 ${neitherCount} 张将标记为「都不是」。` : ""}`;
       }
     } else {
-      if (batch.action === "move") {
-        prompt = `将 ${applyCount} 张照片先加入「${to}」，确认后从「${from}」移出。`;
-      } else if (batch.action === "unlink") {
-        prompt = `将 ${applyCount} 张照片从「${from}」移出（均已在「${to}」）。`;
-      } else {
-        prompt = `将 ${applyCount} 张照片加入「${to}」。`;
-      }
+      if (batch.action === "move") prompt = `将 ${applyCount} 张照片先加入「${to}」，确认后从「${from}」移出。`;
+      else if (batch.action === "unlink") prompt = `将 ${applyCount} 张照片从「${from}」移出（均已在「${to}」）。`;
+      else prompt = `将 ${applyCount} 张照片加入「${to}」。`;
       if (keepCount > 0 || neitherCount > 0) {
         const parts = [];
         if (keepCount > 0) parts.push(`${keepCount} 张保留现状`);
@@ -14146,50 +14198,42 @@
         prompt += `未勾选的 ${parts.join("、")}。`;
       }
       prompt += "不会删除原件。";
-      const albums = (m.status && m.status.albums) || m.albums || [];
-      if (albums.some((a) => a.shared && (a.id === batch.to || a.id === batch.from))) {
+      if (subjectLaneAlbums(lane).some((a) => a.shared && (a.id === batch.to || a.id === batch.from))) {
         prompt += "涉及共享相册，成员可见内容会改变。";
       }
     }
     const ok = await showConfirmDialog({
-      title: applyCount > 0 ? subjectBatchVerb(batch) : "确认本批反馈",
+      title: applyCount > 0 ? subjectBatchVerb(lane) : "确认本批反馈",
       message: prompt,
       confirmLabel: "确认",
       danger: !!(applyCount > 0 && batch.from),
     });
-    if (!ok || !subjectCurrent(m) || m.busy) return;
-    clearTimeout(m.timer);
-    m.seq++;
-    m.busy = true;
-    m.error = "";
-    m.notice = "";
-    m.warning = "";
-    render();
+    if (!ok || !subjectLaneCurrent(lane) || lane.busy) return;
+    beginSubjectLaneOp(lane);
     const decisionsKey = decisions.map((d) => `${d.ticket}:${d.action}`).sort().join("|");
     const reusePending =
-      m.pendingCommit &&
-      m.pendingCommit.batchId === batch.id &&
-      m.pendingCommit.decisionsKey === decisionsKey;
-    const requestId = reusePending ? m.pendingCommit.requestId : makeSubjectRequestId();
+      lane.pendingCommit &&
+      lane.pendingCommit.batchId === batch.id &&
+      lane.pendingCommit.decisionsKey === decisionsKey;
+    const requestId = reusePending ? lane.pendingCommit.requestId : makeSubjectRequestId();
     if (mode === "keep-all" || mode === "neither-all") {
       const synced = {};
       for (const d of decisions) synced[d.ticket] = d.action;
-      m.overrides = synced;
+      lane.overrides = synced;
     }
-    m.pendingCommit = { batchId: batch.id, requestId, decisionsKey, decisions };
-    writeSubjectDraft(m);
+    lane.pendingCommit = { batchId: batch.id, requestId, decisionsKey, decisions };
+    writeSubjectDraft(lane);
     try {
-      const res = await subjectRequest(`/${m.kind}/batch-decide`, "POST", {
+      const res = await subjectRequest(`/${lane.kind}/batch-decide`, "POST", {
         batchId: batch.id,
         batchSize: SUBJECT_REVIEW_BATCH_SIZE,
         requestId,
         decisions,
       });
-      if (!subjectCurrent(m)) return;
+      if (!subjectLaneCurrent(lane)) return;
       if (!res.ok) throw new Error("操作未确认，请刷新核对");
-      m.pendingCommit = null;
+      lane.pendingCommit = null;
       state.photoRecs.loaded = false;
-      m.preview = null;
       const doneFeedback = (Number(res.kept) || 0) + (Number(res.neither) || 0);
       const doneApplied = Number(res.applied) || 0;
       const failedList = Array.isArray(res.failed) ? res.failed : [];
@@ -14197,168 +14241,143 @@
         const failedSet = new Set(failedList.map((f) => f.ticket));
         const preserved = {};
         for (const d of decisions) {
-          if (failedSet.has(d.ticket) && (d.action === "keep" || d.action === "neither")) {
-            preserved[d.ticket] = d.action;
-          }
+          if (failedSet.has(d.ticket) && (d.action === "keep" || d.action === "neither")) preserved[d.ticket] = d.action;
         }
-        m.overrides = preserved;
-        m.batchId = res.retryBatchId || batch.id;
-        m.preserveOverridesOnLoad = true;
-        m.warning = `已处理 ${doneApplied + doneFeedback} 张，${failedList.length} 张未完成，已保留在当前批次`;
+        lane.overrides = preserved;
+        lane.batchId = res.retryBatchId || batch.id;
+        lane.preserveOverridesOnLoad = true;
+        lane.warning = `已处理 ${doneApplied + doneFeedback} 张，${failedList.length} 张未完成，已保留在当前批次`;
       } else {
-        m.overrides = {};
-        m.batchId = "";
-        m.notice =
+        lane.overrides = {};
+        lane.batchId = "";
+        lane.notice =
           doneApplied > 0
             ? `已完成 ${doneApplied} 张${doneFeedback > 0 ? `，另忽略 ${doneFeedback} 张` : ""}`
             : `已记录 ${doneFeedback} 张反馈`;
+        if (lane.kind !== "family") {
+          // 补充与纠错共用一份扫描结果：一条通道写入后另一条也要刷新。
+          const sibling = lane.feed.lanes[`${lane.kind}:${lane.view === "fix" ? "add" : "fix"}`];
+          if (sibling && !sibling.busy) loadSubjectLane(sibling);
+        }
       }
-      writeSubjectDraft(m);
-      await loadSubjectReview(m, false);
+      writeSubjectDraft(lane);
+      await loadSubjectLane(lane);
     } catch (e) {
-      if (subjectCurrent(m)) {
-        m.warning = e.message || "操作未确认，请刷新核对";
+      if (subjectLaneCurrent(lane)) {
+        lane.warning = e.message || "操作未确认，请刷新核对";
         if (e.status === 400) {
-          m.pendingCommit = null;
-          m.busy = false;
-          render();
+          lane.pendingCommit = null;
+          lane.busy = false;
+          renderSubjectIfVisible();
         } else if (e.status === 409) {
-          m.pendingCommit = null;
-          await loadSubjectReview(m, false);
+          lane.pendingCommit = null;
+          await loadSubjectLane(lane);
         } else {
-          // Network/5xx/unknown outcome: keep pendingCommit so retry reuses requestId for backend idempotency.
-          m.busy = false;
-          render();
+          // 网络/5xx/结果未知：保留 pendingCommit，重试时复用 requestId 由后端去重。
+          lane.busy = false;
+          renderSubjectIfVisible();
         }
       }
     }
   }
 
-  async function subjectBatchSkip(m) {
-    if (!subjectCurrent(m) || m.busy || m.loading) return;
-    const batch = resolveActiveSubjectBatch(m.status);
+  async function subjectBatchSkip(lane) {
+    if (!subjectLaneCurrent(lane) || lane.busy || lane.loading) return;
+    const batch = resolveActiveSubjectBatch(lane.status);
     if (!batch) return;
-    clearTimeout(m.timer);
-    m.seq++;
-    m.busy = true;
-    m.error = "";
-    m.notice = "";
-    m.warning = "";
-    render();
+    beginSubjectLaneOp(lane);
     try {
-      const res = await subjectRequest(`/${m.kind}/batch-skip`, "POST", {
-        view: m.view,
+      const res = await subjectRequest(`/${lane.kind}/batch-skip`, "POST", {
+        view: lane.view,
         batchId: batch.id,
         batchSize: SUBJECT_REVIEW_BATCH_SIZE,
       });
-      if (!subjectCurrent(m)) return;
+      if (!subjectLaneCurrent(lane)) return;
       if (!res.ok) throw new Error("切换批次失败");
-      m.overrides = {};
-      m.pendingCommit = null;
-      m.preview = null;
-      m.batchId = res.nextBatchId || "";
-      m.notice = res.cycled ? "已回到队列首批" : "已换下一批";
-      writeSubjectDraft(m);
-      await loadSubjectReview(m, false);
+      lane.overrides = {};
+      lane.pendingCommit = null;
+      lane.batchId = res.nextBatchId || "";
+      lane.notice = res.cycled ? "已回到第一批" : "已换一批";
+      writeSubjectDraft(lane);
+      await loadSubjectLane(lane);
     } catch (e) {
-      if (subjectCurrent(m)) {
-        m.warning = e.message || "切换批次失败";
-        m.busy = false;
-        render();
+      if (subjectLaneCurrent(lane)) {
+        lane.warning = e.message || "切换批次失败";
+        lane.busy = false;
+        renderSubjectIfVisible();
       }
     }
   }
 
-  function renderSubjectPreview(m, batch, disabled) {
-    const item = batch && batch.items.find((x) => x.ticket === m.preview);
-    if (!item) return "";
-    const pets = m.kind !== "people";
-    const curState = (m.overrides && m.overrides[item.ticket]) || "apply";
-    const applyLabel = item.action === "move" ? "确认移动" : item.action === "unlink" ? "确认移出" : "确认加入";
-    return `<div class="subject-viewer-wrap">
-      <div class="subject-viewer-head">
-        <button type="button" class="btn btn-ghost btn-sm" data-action="subject-preview-back">${icon("arrowLeft", 15)}<span>返回批次</span></button>
-        ${item.date ? `<span class="subject-viewer-date">${esc(item.date)}</span>` : ""}
-      </div>
-      <div class="subject-viewer-frame">
-        <img src="/api/family/photos/assets/${esc(item.id)}/view?type=image" alt="待复核照片">
-      </div>
-      <div class="${pets ? "action-grid-3" : "action-grid-2"} subject-viewer-actions">
-        <button type="button" class="btn btn-sm ${curState === "apply" ? "btn-primary" : "btn-secondary"}" data-action="subject-item-state" data-id="${esc(item.ticket)}" data-state="apply" aria-pressed="${curState === "apply"}" ${disabled}><span>${applyLabel}</span></button>
-        <button type="button" class="btn btn-sm ${curState === "keep" ? "btn-primary" : "btn-secondary"}" data-action="subject-item-state" data-id="${esc(item.ticket)}" data-state="keep" aria-pressed="${curState === "keep"}" ${disabled}><span>保留现状</span></button>
-        ${pets ? `<button type="button" class="btn btn-sm ${curState === "neither" ? "btn-danger" : "btn-ghost"}" data-action="subject-item-state" data-id="${esc(item.ticket)}" data-state="neither" aria-pressed="${curState === "neither"}" ${disabled}><span>都不是</span></button>` : ""}
-      </div>
-    </div>`;
-  }
-
-  function computeSubjectBatchCounts(m, batch) {
-    const items = (batch && batch.items) || [];
-    let checkedCount = 0;
-    let keepCount = 0;
-    let neitherCount = 0;
-    for (const x of items) {
-      const ov = m.overrides && m.overrides[x.ticket];
-      if (ov === "keep") keepCount++;
-      else if (ov === "neither") neitherCount++;
-      else checkedCount++;
-    }
-    return { total: items.length, checkedCount, keepCount, neitherCount };
-  }
-
-  function renderSubjectBatchFooter(m, status, batch, disabled) {
-    if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) return "";
-    const pets = m.kind !== "people";
+  function renderSubjectBatchActions(lane, status, batch, disabled) {
     const totalBatches = Number.isInteger(status.totalBatches) ? status.totalBatches : 1;
-    const { checkedCount } = computeSubjectBatchCounts(m, batch);
+    const { checkedCount, keepCount, neitherCount } = computeSubjectBatchCounts(lane, batch);
+    const k = esc(lane.key);
+    const primary = (label, withIcon) =>
+      `<button type="button" class="btn btn-primary btn-sm" data-action="subject-batch-apply" data-lane="${k}" ${disabled}>${
+        lane.busy ? `<span class="btn-spinner" aria-hidden="true"></span>` : withIcon ? icon("check", 14) : ""
+      }<span>${label}</span></button>`;
+    const skip = (variant) =>
+      `<button type="button" class="btn ${variant} btn-sm" data-action="subject-batch-skip" data-lane="${k}" ${disabled}><span>换一批</span></button>`;
+    const keepAll = `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-keep-all" data-lane="${k}" ${disabled}><span>全部保留</span></button>`;
     if (checkedCount > 0) {
-      return `<div class="subject-dialog-footer"><div class="action-grid-2 subject-batch-actions">
-        <button type="button" class="btn btn-primary btn-sm" data-action="subject-batch-apply" ${disabled}>${icon("check", 14)}<span>${subjectBatchVerb(batch)}</span></button>
-        ${
-          totalBatches > 1
-            ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-skip" ${disabled}><span>换下一批</span></button>`
-            : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-keep-all" ${disabled}><span>全部保留</span></button>`
-        }
-      </div></div>`;
+      return `<div class="action-grid-2 subject-batch-actions">${primary(subjectBatchVerb(lane), true)}${totalBatches > 1 ? skip("btn-secondary") : keepAll}</div>`;
     }
-    if (pets) {
-      const { keepCount, neitherCount } = computeSubjectBatchCounts(m, batch);
-      const primaryLabel = neitherCount > 0 ? "确认反馈" : "全部保留";
-      const secondaryBtn =
+    if (subjectPetLike(lane.kind)) {
+      const secondary =
         neitherCount > 0 && keepCount === 0
-          ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-keep-all" ${disabled}><span>全部保留</span></button>`
-          : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-neither-all" ${disabled}><span>全部都不是</span></button>`;
-      return `<div class="subject-dialog-footer"><div class="${totalBatches > 1 ? "action-grid-3" : "action-grid-2"} subject-batch-actions">
-        <button type="button" class="btn btn-primary btn-sm" data-action="subject-batch-apply" ${disabled}><span>${primaryLabel}</span></button>
-        ${secondaryBtn}
-        ${totalBatches > 1 ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-batch-skip" ${disabled}><span>换下一批</span></button>` : ""}
-      </div></div>`;
+          ? keepAll
+          : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-neither-all" data-lane="${k}" ${disabled}><span>全部都不是</span></button>`;
+      return `<div class="${totalBatches > 1 ? "action-grid-3" : "action-grid-2"} subject-batch-actions">${primary(neitherCount > 0 ? "确认反馈" : "全部保留", false)}${secondary}${totalBatches > 1 ? skip("btn-ghost") : ""}</div>`;
     }
-    return `<div class="subject-dialog-footer"><div class="action-grid-2 subject-batch-actions">
-      <button type="button" class="btn btn-primary btn-sm" data-action="subject-batch-apply" ${disabled}><span>全部保留</span></button>
-      ${
-        totalBatches > 1
-          ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-skip" ${disabled}><span>换下一批</span></button>`
-          : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-toggle-all" ${disabled}><span>重新全选</span></button>`
-      }
-    </div></div>`;
+    return `<div class="action-grid-2 subject-batch-actions">${primary("全部保留", false)}${
+      totalBatches > 1
+        ? skip("btn-secondary")
+        : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-batch-toggle-all" data-lane="${k}" ${disabled}><span>重新全选</span></button>`
+    }</div>`;
   }
 
-  function renderSubjectBatchCard(m, status, batch, disabled) {
+  function renderSubjectLaneCard(lane) {
+    const s = lane.status;
+    if (!s) return "";
+    const label = subjectKindLabel(lane.kind);
+    const k = esc(lane.key);
+    if (s.state === "scanning") {
+      if (lane.view !== "add") return "";
+      return `<article class="photo-rec-card subject-scan-card" data-subject-lane="${k}" role="status">
+        <div class="photo-rec-card-head">
+          <div style="min-width:0;flex:1">
+            <div class="photo-rec-card-title"><span>${esc(label)}相册识别中</span></div>
+            <div class="photo-rec-card-sub">${s.total ? `已检查 ${Number(s.processed) || 0} / ${Number(s.total) || 0} 张` : "正在核对相册索引…"} · 完成后在此逐批确认</div>
+          </div>
+          <span class="btn-spinner" aria-hidden="true"></span>
+        </div>
+      </article>`;
+    }
+    if (s.state === "error") {
+      if (lane.view !== "add") return "";
+      return `<article class="photo-rec-card subject-scan-card" data-subject-lane="${k}">
+        <div class="photo-rec-card-title"><span>${esc(label)}相册扫描未完成</span></div>
+        <div class="subject-warning" role="alert">${esc(s.message || "扫描未完成")}，可在云相册设置中重新扫描</div>
+      </article>`;
+    }
+    const batch = resolveActiveSubjectBatch(s);
+    if (s.state !== "ready" || !batch) return "";
+    const disabled = lane.busy || lane.loading ? "disabled" : "";
     const items = batch.items || [];
-    const totalBatches = Number.isInteger(status.totalBatches) ? status.totalBatches : 1;
-    const batchIndex = Number.isInteger(status.batchIndex) ? status.batchIndex : 0;
-    const otherBatchItems = Number.isInteger(status.otherBatchItems)
-      ? status.otherBatchItems
-      : Math.max(0, ((status.counts && status.counts[m.view]) || items.length) - items.length);
-    const { checkedCount, keepCount, neitherCount } = computeSubjectBatchCounts(m, batch);
+    const totalBatches = Number.isInteger(s.totalBatches) ? s.totalBatches : 1;
+    const batchIndex = Number.isInteger(s.batchIndex) ? s.batchIndex : 0;
+    const otherBatchItems = Number.isInteger(s.otherBatchItems)
+      ? s.otherBatchItems
+      : Math.max(0, ((s.counts && s.counts[lane.view]) || items.length) - items.length);
+    const { checkedCount, keepCount, neitherCount } = computeSubjectBatchCounts(lane, batch);
     const allChecked = checkedCount === items.length;
     const dateLabel = subjectBatchDateLabel(batch);
-    const metaParts = [];
-    if (batch.action === "move" && batch.from) metaParts.push(`原在「${subjectName(m, batch.from)}」`);
-    if (batch.action === "unlink") metaParts.push(`保留在「${subjectName(m, batch.to)}」`);
+    const metaParts = [`${label} · ${lane.view === "fix" ? "智能纠错" : "智能补充"}`];
+    if (batch.action === "move" && batch.from) metaParts.push(`原在「${subjectName(lane, batch.from)}」`);
+    if (batch.action === "unlink") metaParts.push(`保留在「${subjectName(lane, batch.to)}」`);
     if (dateLabel) metaParts.push(dateLabel);
     if (totalBatches > 1) metaParts.push(`第 ${batchIndex + 1}/${totalBatches} 批 · 另余 ${otherBatchItems} 张`);
-    const badgeClass = batch.action === "add" ? "badge-family" : "badge-private";
     const badgeText =
       checkedCount === items.length
         ? `${batch.action === "add" ? "+" : ""}${items.length} 张`
@@ -14366,159 +14385,354 @@
     const statusParts = [`已选 ${checkedCount}/${items.length} 张`];
     if (keepCount > 0) statusParts.push(`保留 ${keepCount} 张`);
     if (neitherCount > 0) statusParts.push(`都不是 ${neitherCount} 张`);
-    const titleText = subjectBatchTitle(m, batch);
-
-    const upcoming = Array.isArray(status.batches)
-      ? status.batches.filter((b) => b.id !== batch.id).slice(0, 4)
-      : [];
-
-    return `<article class="photo-rec-card subject-batch-card" data-batch-id="${esc(batch.id)}">
+    const titleText = subjectBatchTitle(lane, batch);
+    const skipped = Number(s.skipped) || 0;
+    return `<article class="photo-rec-card subject-batch-card" data-subject-lane="${k}" data-batch-id="${esc(batch.id)}">
       <div class="photo-rec-card-head">
         <div style="min-width:0;flex:1">
           <div class="photo-rec-card-title">
             <span class="subject-batch-title-text" title="${esc(titleText)}">${esc(titleText)}</span>
-            <span class="badge ${badgeClass}">${esc(badgeText)}</span>
+            <span class="badge ${batch.action === "add" ? "badge-family" : "badge-private"}">${esc(badgeText)}</span>
           </div>
-          ${metaParts.length ? `<div class="photo-rec-card-sub">${esc(metaParts.join(" · "))}</div>` : ""}
+          <div class="photo-rec-card-sub">${esc(metaParts.join(" · "))}</div>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm subject-toggle-all-btn" data-action="subject-batch-toggle-all" ${disabled}><span>${allChecked ? "全不选" : "全选"}</span></button>
+        <button type="button" class="btn btn-ghost btn-sm subject-toggle-all-btn" data-action="subject-batch-toggle-all" data-lane="${k}" ${disabled}><span>${allChecked ? "全不选" : "全选"}</span></button>
       </div>
       <div class="subject-batch-meta">${esc(statusParts.join(" · "))}</div>
+      ${lane.notice ? `<div role="status" class="subject-success">${esc(lane.notice)}</div>` : ""}
+      ${lane.warning || lane.error ? `<div role="alert" class="subject-warning">${esc(lane.warning || lane.error)}</div>` : ""}
+      ${skipped && lane.kind === "people" ? `<div class="subject-note">${skipped} 张缺少人脸位置，未参与推荐。</div>` : ""}
       <div class="subject-batch-grid" role="list" aria-label="本批候选照片">
         ${items
           .map((x) => {
-            const ov = m.overrides && m.overrides[x.ticket];
+            const ov = lane.overrides && lane.overrides[x.ticket];
             const selected = !ov;
             const stateTag = ov === "neither" ? "都不是" : ov === "keep" ? "保留" : "";
             return `<div class="subject-batch-tile ${selected ? "is-selected" : "is-excluded"}" role="listitem">
-              <button type="button" class="subject-batch-tile-btn" data-action="subject-toggle" data-id="${esc(x.ticket)}" aria-pressed="${selected}" aria-label="${selected ? "取消勾选" : "重新勾选"}" ${disabled}>
+              <button type="button" class="subject-batch-tile-btn" data-action="subject-toggle" data-lane="${k}" data-id="${esc(x.ticket)}" aria-pressed="${selected}" aria-label="${selected ? "取消勾选" : "重新勾选"}" ${disabled}>
                 <img src="/api/family/photos/assets/${esc(x.id)}/thumbnail" alt="候选照片" loading="lazy" decoding="async">
                 <span class="photo-select-check ${selected ? "checked" : ""}" aria-hidden="true">${selected ? icon("check", 11) : ""}</span>
                 ${stateTag ? `<span class="subject-tile-tag ${ov === "neither" ? "is-danger" : ""}">${stateTag}</span>` : ""}
               </button>
-              <button type="button" class="subject-batch-zoom" data-action="subject-preview" data-id="${esc(x.ticket)}" aria-label="查看大图" title="查看大图" ${disabled}>${icon("eye", 12)}</button>
+              <button type="button" class="subject-batch-zoom" data-action="subject-preview" data-lane="${k}" data-id="${esc(x.ticket)}" aria-label="查看大图" title="查看大图" ${disabled}>${icon("eye", 12)}</button>
             </div>`;
           })
           .join("")}
       </div>
-    </article>
-    ${
-      upcoming.length > 0
-        ? `<div class="subject-queue">
-             <div class="photo-rec-group-title">待处理批次（另余 ${otherBatchItems} 张）</div>
-             <div class="subject-queue-list">
-               ${upcoming
-                 .map((b) => {
-                   const subDate = subjectBatchDateLabel(b);
-                   return `<button type="button" class="subject-queue-item" data-action="subject-batch-select" data-batch-id="${esc(b.id)}" ${disabled}>
-                     <span class="subject-queue-title">${esc(subjectBatchTitle(m, b))}${subDate ? ` · ${esc(subDate)}` : ""}</span>
-                     <span class="badge ${b.deferred ? "badge-private" : "badge-family"}">${b.count} 张${b.deferred ? " · 已跳过" : ""}</span>
-                   </button>`;
-                 })
-                 .join("")}
-             </div>
-           </div>`
-        : ""
-    }`;
+      ${renderSubjectBatchActions(lane, s, batch, disabled)}
+    </article>`;
   }
 
-  function renderSubjectReview() {
-    const m = state.subjectReview;
-    if (!subjectCurrent(m)) return "";
-    const s = m.status || {};
-    const disabled = m.busy || m.loading ? "disabled" : "";
-    const pets = m.kind !== "people";
-    const family = m.kind === "family";
-    const activeBatch = resolveActiveSubjectBatch(s);
-    const sharedHtml = m.kind === "pets" && m.shared.length
-      ? `<div class="subject-shared"><strong>${icon("users", 15)}<span>家人共享的宠物相册</span></strong>
-      ${m.shared.map((p) => `<div class="subject-shared-row"><span>${esc(p.albums.map((a) => a.name).join(" · "))}</span><button type="button" class="btn btn-secondary btn-sm" data-action="subject-family" data-source="${esc(p.source)}" ${disabled}><span>识别加入</span></button></div>`).join("")}
-      <p class="subject-note">用家人已共享的相册识别你拍到的同一只宠物，建议加入这些相册，无需新建。</p></div>`
-      : "";
-    const familyWarning = family && m.pair && !m.pair.albums.some((a) => a.canAdd)
-      ? "需要相册所有者开启编辑权限后才能加入。"
-      : "宠物模型未就绪，未退回旧推荐。";
-    const select = (kind, i, options) => `<select aria-label="${kind === "albums" ? "相册" : "人物"}${i + 1}" class="form-input" data-subject-field="${kind}" data-slot="${i}" ${disabled}>
-      <option value="">选择${kind === "albums" ? "相册" : "人物"}</option>
-      ${options.map((o) => `<option value="${esc(o.id)}" ${m.draft[kind][i] === o.id ? "selected" : ""}>${esc(o.name)}${o.shared ? "（共享）" : ""}</option>`).join("")}</select>`;
+  function renderSubjectFeedCards() {
+    const feed = state.subjectFeed;
+    if (!subjectFeedCurrent(feed) || !feed.loaded) return "";
+    return SUBJECT_LANE_DEFS.map(([kind, view]) => {
+      const lane = feed.lanes[`${kind}:${view}`];
+      return lane ? renderSubjectLaneCard(lane) : "";
+    }).join("");
+  }
 
-    let body = "";
-    if (m.error) {
-      body = `<div class="photo-state-box" role="alert"><p>${esc(m.error)}</p><button type="button" class="btn btn-secondary" data-action="subject-retry">重新加载</button></div>`;
-    } else if (m.loading) {
-      body = `<div class="photo-state-box" role="status"><div class="spinner"></div>正在读取整理建议…</div>`;
-    } else if (m.edit) {
-      body = `${sharedHtml}
-        <p class="subject-note">${pets ? "选择两本各含一只猫的相册作为参考。" : "将两位已命名人物分别对应到各自相册。"}</p>
+  function openSubjectPreview(lane, ticket) {
+    if (!subjectLaneCurrent(lane) || !ticket) return;
+    const batch = resolveActiveSubjectBatch(lane.status);
+    if (!batch || !batch.items.some((x) => x.ticket === ticket)) return;
+    if (!state.subjectPreview) pushOverlayHistory("subject-preview");
+    state.subjectPreview = { lane: lane.key, ticket };
+    render();
+  }
+
+  function closeSubjectPreview(fromHistory) {
+    if (!state.subjectPreview) return;
+    state.subjectPreview = null;
+    if (!fromHistory) {
+      popOverlayHistory("subject-preview");
+      render();
+    }
+  }
+
+  function renderSubjectPreviewModal() {
+    const p = state.subjectPreview;
+    const lane = p && getSubjectLane(p.lane);
+    const batch = lane && resolveActiveSubjectBatch(lane.status);
+    const item = batch && batch.items.find((x) => x.ticket === p.ticket);
+    if (!item) return "";
+    const disabled = lane.busy || lane.loading ? "disabled" : "";
+    const curState = (lane.overrides && lane.overrides[item.ticket]) || "apply";
+    const applyLabel = item.action === "move" ? "确认移动" : item.action === "unlink" ? "确认移出" : "确认加入";
+    const pets = subjectPetLike(lane.kind);
+    const k = esc(lane.key);
+    const stateBtn = (value, text, on, off) =>
+      `<button type="button" class="btn btn-sm ${curState === value ? on : off}" data-action="subject-item-state" data-lane="${k}" data-id="${esc(item.ticket)}" data-state="${value}" aria-pressed="${curState === value}" ${disabled}><span>${text}</span></button>`;
+    return `<div class="modal-backdrop" data-action="subject-preview-backdrop"><div class="modal-card subject-dialog" data-modal-id="subject-preview-${k}-${esc(item.ticket)}" role="dialog" aria-modal="true" aria-label="查看照片">
+      <div class="modal-header">
+        <h2 class="modal-title subject-batch-title-text">${esc(subjectBatchTitle(lane, batch))}</h2>
+        <button type="button" class="btn btn-ghost btn-icon" data-action="subject-preview-back" aria-label="返回批次" title="返回批次">${icon("x", 18)}</button>
+      </div>
+      <div class="modal-body"><div class="subject-viewer-wrap">
+        ${item.date ? `<span class="subject-viewer-date">${esc(item.date)}</span>` : ""}
+        <div class="subject-viewer-frame"><img src="/api/family/photos/assets/${esc(item.id)}/view?type=image" alt="待复核照片"></div>
+        <div class="${pets ? "action-grid-3" : "action-grid-2"} subject-viewer-actions">
+          ${stateBtn("apply", applyLabel, "btn-primary", "btn-secondary")}
+          ${stateBtn("keep", "保留现状", "btn-primary", "btn-secondary")}
+          ${pets ? stateBtn("neither", "都不是", "btn-danger", "btn-ghost") : ""}
+        </div>
+      </div></div></div></div>`;
+  }
+
+  // 「云相册设置」里的最小设置：两类相册的绑定、重新扫描/停止，以及家人共享宠物相册的识别入口。
+  function subjectSetupCurrent(m) {
+    return !!m && state.subjectSetup === m && m.owner === getCurrentAccountKey() &&
+      m.binding === photoBindingEpoch && !signOutInProgress;
+  }
+
+  function closeSubjectSetup(fromHistory) {
+    if (!state.subjectSetup) return;
+    state.subjectSetup = null;
+    if (!fromHistory) {
+      popOverlayHistory("subject-setup");
+      render();
+    }
+  }
+
+  async function openSubjectSetup(kind) {
+    if (kind !== "pets" && kind !== "people") return;
+    if (!state.subjectSetup) pushOverlayHistory("subject-setup");
+    const m = {
+      kind,
+      owner: getCurrentAccountKey(),
+      binding: photoBindingEpoch,
+      loading: true,
+      busy: false,
+      error: "",
+      ready: false,
+      pair: null,
+      albums: [],
+      people: [],
+      draft: { albums: ["", ""], people: ["", ""] },
+    };
+    state.subjectSetup = m;
+    render();
+    try {
+      const data = await subjectRequest("");
+      if (!subjectSetupCurrent(m)) return;
+      if (!Array.isArray(data.albums) || !Array.isArray(data.pairs)) throw new Error("无法读取相册");
+      m.albums = data.albums;
+      m.ready = kind === "people" || data.petReady === true;
+      m.pair = data.pairs.find((p) => p.kind === kind) || null;
+      m.draft = {
+        albums: m.pair ? m.pair.albums.slice() : ["", ""],
+        people: m.pair && Array.isArray(m.pair.people) ? m.pair.people.slice() : ["", ""],
+      };
+      if (kind === "people") {
+        const res = await apiFetch("/api/family/photos/people");
+        const body = await res.json();
+        if (!subjectSetupCurrent(m)) return;
+        if (!res.ok || !Array.isArray(body.people)) throw new Error("人物列表加载失败");
+        m.people = body.people.filter((p) => p.name && !p.isHidden);
+      }
+    } catch (e) {
+      if (subjectSetupCurrent(m)) m.error = e.message || "加载失败";
+    } finally {
+      if (subjectSetupCurrent(m)) {
+        m.loading = false;
+        render();
+      }
+    }
+  }
+
+  async function saveSubjectSetup(m, disable) {
+    if (!subjectSetupCurrent(m) || m.busy || m.loading) return;
+    const body = { rev: m.pair ? m.pair.rev : null };
+    if (disable) {
+      body.disable = true;
+    } else {
+      if (
+        [m.draft.albums, ...(m.kind === "people" ? [m.draft.people] : [])].some(
+          (ids) => !ids[0] || !ids[1] || ids[0] === ids[1]
+        )
+      ) {
+        showToast("请选择两个不同的相册和对应身份");
+        return;
+      }
+      Object.assign(body, m.draft);
+    }
+    const ok = await showConfirmDialog({
+      title: disable ? "停用整理" : "确认设置",
+      message: disable
+        ? "停用后将恢复这两本相册之前的智能规则。"
+        : "这两本相册只接收整理建议，暂停原推荐和自动加入；保存后开始识别，不会移动或删除照片。",
+      confirmLabel: "确认",
+      danger: !!disable,
+    });
+    if (!ok || !subjectSetupCurrent(m) || m.busy) return;
+    m.busy = true;
+    m.error = "";
+    render();
+    try {
+      const res = await subjectRequest(`/${m.kind}`, "PUT", body);
+      if (!subjectSetupCurrent(m)) return;
+      if (!res.ok) throw new Error("操作未确认，请刷新核对");
+      state.photoRecs.loaded = false;
+      const affected = new Set([...(m.pair ? m.pair.albums : []), ...m.draft.albums]);
+      state.photoRecs.addToExisting = (state.photoRecs.addToExisting || []).filter((x) => !affected.has(x.albumId));
+      for (const albumId of affected) clearPhotoRecPendingRetry("existing", albumId);
+      clearSubjectDraft(m.kind);
+      let message = disable ? "已停用整理" : "已保存设置";
+      if (!disable && res.pair && res.pair.rev) {
+        try {
+          await subjectRequest(`/${m.kind}/scan`, "POST", { rev: res.pair.rev });
+          message = "已保存并开始识别";
+        } catch (scanErr) {
+          message = `已保存，${scanErr.message || "识别未开始"}`;
+        }
+      }
+      closeSubjectSetup();
+      showToast(message);
+      loadSubjectFeed(true);
+    } catch (e) {
+      if (subjectSetupCurrent(m)) {
+        m.error = e.message || "操作未确认，请刷新核对";
+        m.busy = false;
+        render();
+      }
+    }
+  }
+
+  async function runSubjectScan(kind, op, source) {
+    const feed = state.subjectFeed;
+    if (!subjectFeedCurrent(feed) || !feed.setup || feed.scanBusy) return;
+    const body = {};
+    if (kind === "family") {
+      const shared = feed.setup.shared.find((p) => p.source === source);
+      if (!shared) return;
+      body.source = shared.source;
+      body.rev = shared.rev;
+    } else {
+      const pair = feed.setup.pairs.find((p) => p.kind === kind);
+      if (!pair) return;
+      body.rev = pair.rev;
+    }
+    feed.scanBusy = true;
+    render();
+    try {
+      const res = await subjectRequest(`/${kind}/${op}`, "POST", body);
+      if (!subjectFeedCurrent(feed)) return;
+      if (!res.ok) throw new Error("操作未确认，请刷新核对");
+      clearSubjectDraft(kind);
+      for (const lane of Object.values(feed.lanes)) {
+        if (lane.kind !== kind) continue;
+        lane.batchId = "";
+        lane.jobId = "";
+        lane.overrides = {};
+        lane.pendingCommit = null;
+        lane.notice = "";
+        lane.warning = "";
+        if (kind === "family") lane.source = body.source;
+      }
+      showToast(op === "stop" ? "已停止识别" : "已开始识别");
+      for (const lane of Object.values(feed.lanes)) if (lane.kind === kind) loadSubjectLane(lane);
+    } catch (e) {
+      if (subjectFeedCurrent(feed)) showToast(e.message || "操作未确认，请刷新核对");
+    } finally {
+      if (subjectFeedCurrent(feed)) {
+        feed.scanBusy = false;
+        render();
+      }
+    }
+  }
+
+  function renderSubjectSettingsCard() {
+    if (!isCurrentAccountBackupReady()) return "";
+    const feed = state.subjectFeed;
+    const loaded = subjectFeedCurrent(feed) && feed.loaded;
+    const busy = loaded && feed.scanBusy ? "disabled" : "";
+    let rows = "";
+    if (!loaded) {
+      rows = `<div class="subject-note">${feed && feed.error ? esc(feed.error) : "正在读取…"}</div>`;
+    } else {
+      const setup = feed.setup;
+      const row = (kind) => {
+        const pair = setup.pairs.find((p) => p.kind === kind);
+        const lane = feed.lanes[`${kind}:add`];
+        const s = lane && lane.status;
+        const scanning = !!s && s.state === "scanning";
+        const names = pair ? pair.albums.map((id) => (setup.albums.find((a) => a.id === id) || { name: "相册不可用" }).name).join(" · ") : "";
+        const statusText = !pair
+          ? kind === "pets" && !setup.petReady ? "宠物模型未就绪" : "未设置"
+          : scanning
+          ? `识别中${s.total ? ` ${Number(s.processed) || 0}/${Number(s.total) || 0}` : "…"}`
+          : !s || s.state === "idle"
+          ? "未扫描"
+          : s.state === "error"
+          ? "上次扫描未完成"
+          : "已识别";
+        const scanBtn = pair
+          ? scanning
+            ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-stop" data-kind="${kind}" ${busy}><span>停止</span></button>`
+            : `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-scan" data-kind="${kind}" ${busy || (kind === "pets" && !setup.petReady) ? "disabled" : ""}>${icon("refresh", 13)}<span>重扫</span></button>`
+          : "";
+        return `<div class="subject-settings-row">
+          <div class="subject-settings-info">
+            <strong>${kind === "pets" ? "宠物相册" : "人物相册"}</strong>
+            <span title="${esc(names)}">${esc(names ? `${names} · ${statusText}` : statusText)}</span>
+          </div>
+          <div class="subject-settings-actions">${scanBtn}<button type="button" class="btn btn-secondary btn-sm" data-action="subject-setup-open" data-kind="${kind}" ${busy}><span>${pair ? "设置" : "绑定"}</span></button></div>
+        </div>`;
+      };
+      const familyLane = feed.lanes["family:add"];
+      const familyStatus = familyLane && familyLane.status;
+      const familyRows = setup.shared
+        .map((p) => {
+          const scanning = !!familyStatus && familyStatus.state === "scanning" && familyLane.source === p.source;
+          const canAdd = p.albums.some((a) => a.canAdd);
+          const names = p.albums.map((a) => a.name).join(" · ");
+          return `<div class="subject-settings-row">
+            <div class="subject-settings-info">
+              <strong>家人共享宠物</strong>
+              <span title="${esc(names)}">${esc(`${names}${scanning ? " · 识别中" : !canAdd ? " · 需所有者开启编辑权限" : ""}`)}</span>
+            </div>
+            <div class="subject-settings-actions"><button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || scanning || !canAdd || !setup.petReady ? "disabled" : ""}><span>识别加入</span></button></div>
+          </div>`;
+        })
+        .join("");
+      rows = row("pets") + row("people") + familyRows;
+    }
+    return `<section class="settings-account-card subject-settings-card">
+      <div class="subject-settings-title">${icon("sparkles", 15)}<span>宠物与人物相册</span></div>
+      ${rows}
+    </section>`;
+  }
+
+  function renderSubjectSetupModal() {
+    const m = state.subjectSetup;
+    if (!subjectSetupCurrent(m)) return "";
+    const pets = m.kind === "pets";
+    const disabled = m.busy || m.loading ? "disabled" : "";
+    const select = (field, i, options) => `<select aria-label="${field === "albums" ? "相册" : "人物"}${i + 1}" class="form-input" data-subject-field="${field}" data-slot="${i}" ${disabled}>
+      <option value="">选择${field === "albums" ? "相册" : "人物"}</option>
+      ${options.map((o) => `<option value="${esc(o.id)}" ${m.draft[field][i] === o.id ? "selected" : ""}>${esc(o.name)}${o.shared ? "（共享）" : ""}</option>`).join("")}</select>`;
+    let body;
+    if (m.loading) {
+      body = `<div class="photo-state-box" role="status"><div class="spinner"></div>正在读取相册…</div>`;
+    } else if (m.error && !m.albums.length) {
+      body = `<div class="photo-state-box" role="alert"><p>${esc(m.error)}</p><button type="button" class="btn btn-secondary" data-action="subject-setup-retry" data-kind="${m.kind}">重新加载</button></div>`;
+    } else {
+      const blocked = !m.ready || m.albums.length < 2 || (!pets && m.people.length < 2);
+      body = `<p class="subject-note">${pets ? "选两本各含一只猫的相册作为参考。" : "两位已命名人物分别对应各自相册。"}</p>
         ${!m.ready ? `<p class="subject-warning">宠物模型未就绪，请先配置本机识别服务。</p>` : ""}
         ${m.albums.length < 2 ? `<p class="subject-note">需要至少两本自己创建的相册。</p>` : ""}
         ${!pets && m.people.length < 2 ? `<p class="subject-note">请先在「探索」中为至少两位人物命名。</p>` : ""}
+        ${m.error ? `<p class="subject-warning" role="alert">${esc(m.error)}</p>` : ""}
         ${[0, 1].map((i) => `<div class="subject-field"><strong>${pets ? "宠物相册" : "人物与相册"} ${i + 1}</strong>${pets ? "" : select("people", i, m.people)}${select("albums", i, m.albums)}</div>`).join("")}
-        <div class="action-grid-2"><button type="button" class="btn btn-secondary" data-action="subject-cancel" ${disabled}><span>取消</span></button><button type="button" class="btn btn-primary" data-action="subject-save" ${disabled || !m.ready || m.albums.length < 2 || (!pets && m.people.length < 2) ? "disabled" : ""}><span>保存设置</span></button></div>
+        <div class="action-grid-2"><button type="button" class="btn btn-secondary" data-action="subject-setup-close" ${disabled}><span>取消</span></button><button type="button" class="btn btn-primary" data-action="subject-save" ${disabled || blocked ? "disabled" : ""}><span>保存设置</span></button></div>
         ${m.pair ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-disable" ${disabled}><span>停用整理</span></button>` : ""}`;
-    } else if (s.state === "scanning") {
-      body = `<div class="photo-state-box" role="status"><div class="spinner"></div><strong>${s.total ? `已检查 ${s.processed} / ${s.total} 张` : "正在核对相册索引…"}</strong><p>关闭窗口后仍会继续，不会自动改动照片。</p><button type="button" class="btn btn-secondary btn-sm" data-action="subject-stop" ${disabled}><span>停止扫描</span></button></div>`;
-    } else {
-      const counts = s.counts || { add: 0, fix: 0 };
-      const summary = m.pair.albums
-        .map((a) => (family ? a.id : a))
-        .map((id, i) => {
-          const person = pets ? null : m.people.find((p) => p.id === m.pair.people[i]);
-          return (person ? `${person.name} → ` : "") + subjectName(m, id);
-        })
-        .join(" · ");
-      const notices = `${m.notice ? `<div role="status" class="subject-success">${esc(m.notice)}</div>` : ""}${m.warning ? `<div role="alert" class="subject-warning">${esc(m.warning)}</div>` : ""}`;
-
-      if (s.state !== "ready") {
-        body = `${sharedHtml}<div class="photo-rec-card subject-idle-card">
-          <div class="subject-names" title="${esc(summary)}">${esc(summary)}</div>
-          ${family ? `<p class="subject-note">${m.pair.albums.length === 1 ? "家人只共享了这一本宠物相册，只建议把你拍到的同一只宠物加入它，逐张确认。" : "家人共享的宠物相册。只建议加入你自己的照片，逐张确认。"}</p>` : ""}
-          ${notices}
-          ${!m.ready ? `<div class="subject-warning">${familyWarning}</div>` : ""}
-          ${s.state === "error" ? `<div class="subject-warning" role="alert">${esc(s.message)}</div>` : ""}
-          <div class="action-grid-2">
-            <button type="button" class="btn btn-primary btn-sm" data-action="subject-scan" ${disabled || !m.ready ? "disabled" : ""}>${icon("refresh", 14)}<span>${s.state === "idle" ? "开始扫描" : "重新扫描"}</span></button>
-            ${family ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-close" ${disabled}><span>关闭</span></button>` : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-edit" ${disabled}>${icon("settings", 14)}<span>更改设置</span></button>`}
-          </div>
-        </div>`;
-      } else {
-        const otherView = m.view === "fix" ? "add" : "fix";
-        const otherCount = counts[otherView] || 0;
-        // 家庭共享宠物只有「加入」建议，不显示纠错页签。
-        body = `${family ? "" : `<div class="action-grid-2 subject-tabs">${["add", "fix"]
-          .map(
-            (v, i) =>
-              `<button type="button" class="btn btn-sm ${m.view === v ? "btn-primary" : "btn-ghost"}" data-action="subject-view" data-view="${v}" aria-pressed="${m.view === v}" ${disabled}><span>${i ? "智能纠错" : "智能补充"} · ${counts[v] || 0}</span></button>`
-          )
-          .join("")}</div>`}
-          ${notices}
-          ${!m.ready ? `<div class="subject-warning">${familyWarning}</div>` : ""}
-          ${s.skipped ? `<div class="subject-warning">${s.skipped} 张缺少人脸位置，未参与推荐。</div>` : ""}
-          ${
-            !activeBatch
-              ? `<div class="photo-state-box subject-empty-box">
-                   <p>${s.skipped && s.skipped === s.total ? "无法核验人物位置，请检查人物元数据权限。" : m.view === "fix" ? "本次没有需要纠错的照片" : "本次没有需要补充的照片"}</p>
-                   ${otherCount > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-view" data-view="${otherView}" ${disabled}><span>查看${otherView === "fix" ? "智能纠错" : "智能补充"} · ${otherCount}</span></button>` : ""}
-                 </div>`
-              : renderSubjectBatchCard(m, s, activeBatch, disabled)
-          }`;
-      }
     }
-
-    const showHeaderTools = !m.loading && !m.error && !m.edit && s.state === "ready";
-    const showStickyFooter = showHeaderTools && !m.preview && activeBatch;
-    const modalId = `subject-${m.kind}-${m.view}-${activeBatch ? activeBatch.id : "empty"}-${m.preview ? "preview" : "grid"}`;
-    return `<div class="modal-backdrop" data-action="subject-backdrop"><div class="modal-card subject-dialog" data-modal-id="${esc(modalId)}" role="dialog" aria-modal="true" aria-label="身份整理">
+    return `<div class="modal-backdrop" data-action="subject-setup-backdrop"><div class="modal-card narrow subject-dialog" data-modal-id="subject-setup-${m.kind}" role="dialog" aria-modal="true" aria-label="${pets ? "宠物相册" : "人物相册"}设置">
       <div class="modal-header">
-        <h2 class="modal-title">${family ? "家庭宠物相册" : pets ? "宠物相册整理" : "人物相册整理"}</h2>
-        <div class="subject-header-actions">
-          ${showHeaderTools ? `<button type="button" class="btn btn-ghost btn-icon" data-action="subject-scan" aria-label="重新扫描" title="重新扫描" ${disabled || !m.ready ? "disabled" : ""}>${icon("refresh", 16)}</button>${family ? "" : `<button type="button" class="btn btn-ghost btn-icon" data-action="subject-edit" aria-label="更改设置" title="更改设置" ${disabled}>${icon("settings", 16)}</button>`}` : ""}
-          <button type="button" class="btn btn-ghost btn-icon" data-action="subject-close" aria-label="关闭" title="关闭">${icon("x", 18)}</button>
-        </div>
+        <h2 class="modal-title">${pets ? "宠物相册" : "人物相册"}</h2>
+        <button type="button" class="btn btn-ghost btn-icon" data-action="subject-setup-close" aria-label="关闭" title="关闭">${icon("x", 18)}</button>
       </div>
-      <div class="modal-body">${m.preview && activeBatch ? renderSubjectPreview(m, activeBatch, disabled) : body}</div>
-      ${showStickyFooter ? renderSubjectBatchFooter(m, s, activeBatch, disabled) : ""}
-      ${m.busy ? `<div class="subject-busy" role="status"><span class="btn-spinner"></span> 正在处理…</div>` : ""}</div></div>`;
+      <div class="modal-body">${body}</div></div></div>`;
   }
 
   function renderPhotoRecommendationsBlock() {
@@ -14530,8 +14744,9 @@
     const autoAdded = recs.autoAdded || [];
     const dupGroups = dup.groups || [];
     const isBusy = Boolean(recs.loading || dup.loading);
+    const subjectCards = renderSubjectFeedCards();
 
-    if (recs.loading && !recs.loaded && dupGroups.length === 0) {
+    if (recs.loading && !recs.loaded && dupGroups.length === 0 && !subjectCards) {
       return `
         <div class="photo-rec-section">
           <div class="photo-gallery-head">
@@ -14542,7 +14757,7 @@
       `;
     }
 
-    if (existing.length === 0 && createNew.length === 0 && autoAdded.length === 0 && dupGroups.length === 0) {
+    if (existing.length === 0 && createNew.length === 0 && autoAdded.length === 0 && dupGroups.length === 0 && !subjectCards) {
       if (!recs.loaded && !recs.error) return "";
       const emptyLabel = recs.error ? "智能整理建议 · 加载失败" : "智能整理建议 · 暂无待整理";
       return `
@@ -14711,6 +14926,8 @@
                </div>`
             : ""
         }
+
+        ${subjectCards ? `<div class="photo-rec-list subject-rec-list">${subjectCards}</div>` : ""}
       </div>
     `;
   }
@@ -14815,17 +15032,6 @@
     return `
       <section class="photo-gallery" style="display:flex;flex-direction:column;gap:16px">
         <div>${searchBarHtml}</div>
-        <section class="subject-entry-section">
-          <div class="photo-gallery-head" style="margin-bottom:0">
-            <span class="photo-gallery-count" style="display:inline-flex;align-items:center;gap:5px">${icon("sparkles", 14)}<span>智能补充与纠错</span></span>
-          </div>
-          <article class="photo-rec-card subject-entry">
-            <div class="action-grid-2">
-              <button type="button" class="btn btn-secondary btn-sm" data-action="subject-open" data-kind="pets">${icon("image", 15)}<span>宠物相册</span></button>
-              <button type="button" class="btn btn-secondary btn-sm" data-action="subject-open" data-kind="people">${icon("users", 15)}<span>人物相册</span></button>
-            </div>
-          </article>
-        </section>
         ${renderPhotoRecommendationsBlock()}
 
         <div>
@@ -18469,6 +18675,7 @@
               </div>
             </section>
             <div id="photo-backup-panel-slot">${renderBackupCardHtml()}</div>
+            ${renderSubjectSettingsCard()}
             ${renderPhotoDupThresholdCard()}
           </div>
         </div>
@@ -18792,7 +18999,7 @@
                      <p class="subject-note" style="margin:0;text-align:center">${esc(m.error || "读取智能规则失败，请稍后重试")}</p>
                      <button type="button" class="btn btn-secondary btn-sm" data-action="photo-open-smart-rule" data-album-id="${esc(m.albumId)}" data-album-name="${esc(m.albumName)}">重新加载</button>
                    </div>`
-                : m.managed ? `<p class="subject-note">此相册由「探索 → 智能补充与纠错」管理，仅在确认后调整归属。原智能规则已暂停。</p>`
+                : m.managed ? `<p class="subject-note">此相册由「云相册设置 → 宠物与人物相册」管理，仅在确认后调整归属。原智能规则已暂停。</p>`
                 : `<div class="form-field">
                      <label class="form-label" for="photo-sr-mode">自动匹配方式</label>
                      <select class="form-input" id="photo-sr-mode">
@@ -19403,7 +19610,8 @@
           renderPhotoAlbumMembersModal() +
           renderPhotoPersonMergeModal() +
           renderPhotoSmartRuleModal() +
-          renderSubjectReview() +
+          renderSubjectSetupModal() +
+          renderSubjectPreviewModal() +
           renderPhotoQrUrlModal() +
           renderQrModal() +
           renderScannerModal() +
@@ -19788,97 +19996,59 @@
       }
     } else if (action === "photo-explore-refresh") {
       loadPhotoExploreData(true);
-    } else if (action === "subject-open") {
-      openSubjectReview(el.dataset.kind);
-    } else if (action === "subject-close" || (action === "subject-backdrop" && e.target === el)) {
-      closeSubjectReview();
-    } else if (action === "subject-retry") {
-      if (state.subjectReview) openSubjectReview(state.subjectReview.kind, state.subjectReview.source);
-    } else if (action === "subject-family") {
-      const m = state.subjectReview;
-      if (subjectCurrent(m) && !m.busy && el.dataset.source) openSubjectReview("family", el.dataset.source);
-    } else if (action === "subject-edit" || action === "subject-cancel") {
-      const m = state.subjectReview;
-      if (!subjectCurrent(m) || m.busy) return;
-      if (action === "subject-cancel" && !m.pair) closeSubjectReview();
-      else {
-        m.edit = action === "subject-edit";
-        m.preview = null;
-        if (m.pair) m.draft = { albums: m.pair.albums.slice(), people: m.pair.people.slice() };
-        render();
-      }
-    } else if (action === "subject-save" || action === "subject-disable" || action === "subject-scan" || action === "subject-stop") {
-      subjectAction(state.subjectReview, action.slice(8));
-    } else if (action === "subject-view") {
-      const m = state.subjectReview;
-      if (!subjectCurrent(m) || m.busy || m.loading) return;
-      m.notice = "";
-      m.warning = "";
-      m.view = el.dataset.view === "fix" ? "fix" : "add";
-      m.batchId = "";
-      m.overrides = {};
-      m.pendingCommit = null;
-      m.preview = null;
-      writeSubjectDraft(m);
-      loadSubjectReview(m, false);
-    } else if (action === "subject-batch-select") {
-      const m = state.subjectReview;
-      if (!subjectCurrent(m) || m.busy || m.loading) return;
-      m.notice = "";
-      m.warning = "";
-      m.batchId = el.dataset.batchId || "";
-      m.overrides = {};
-      m.pendingCommit = null;
-      m.preview = null;
-      writeSubjectDraft(m);
-      loadSubjectReview(m, false);
+    } else if (action === "subject-setup-open" || action === "subject-setup-retry") {
+      openSubjectSetup(el.dataset.kind);
+    } else if (action === "subject-setup-close" || (action === "subject-setup-backdrop" && e.target === el)) {
+      if (!state.subjectSetup || !state.subjectSetup.busy) closeSubjectSetup();
+    } else if (action === "subject-save" || action === "subject-disable") {
+      saveSubjectSetup(state.subjectSetup, action === "subject-disable");
+    } else if (action === "subject-scan" || action === "subject-stop") {
+      runSubjectScan(el.dataset.kind, action === "subject-stop" ? "stop" : "scan");
+    } else if (action === "subject-family-scan") {
+      runSubjectScan("family", "scan", el.dataset.source);
     } else if (action === "subject-toggle") {
-      const m = state.subjectReview;
-      if (!subjectCurrent(m) || m.busy || m.loading) return;
-      if (!id) return;
-      if (m.overrides[id]) delete m.overrides[id];
-      else m.overrides[id] = "keep";
-      m.pendingCommit = null;
-      writeSubjectDraft(m);
+      const lane = getSubjectLane(el.dataset.lane);
+      if (!lane || lane.busy || lane.loading || !id) return;
+      if (lane.overrides[id]) delete lane.overrides[id];
+      else lane.overrides[id] = "keep";
+      lane.pendingCommit = null;
+      writeSubjectDraft(lane);
       render();
     } else if (action === "subject-batch-toggle-all") {
-      const m = state.subjectReview;
-      const batch = subjectCurrent(m) && resolveActiveSubjectBatch(m.status);
-      if (!batch || m.busy || m.loading) return;
-      const allChecked = batch.items.every((x) => !m.overrides[x.ticket]);
-      if (allChecked) {
+      const lane = getSubjectLane(el.dataset.lane);
+      const batch = lane && resolveActiveSubjectBatch(lane.status);
+      if (!batch || lane.busy || lane.loading) return;
+      if (batch.items.every((x) => !lane.overrides[x.ticket])) {
         const next = {};
         for (const x of batch.items) next[x.ticket] = "keep";
-        m.overrides = next;
+        lane.overrides = next;
       } else {
-        m.overrides = {};
+        lane.overrides = {};
       }
-      m.pendingCommit = null;
-      writeSubjectDraft(m);
+      lane.pendingCommit = null;
+      writeSubjectDraft(lane);
       render();
-    } else if (action === "subject-preview" || action === "subject-preview-back") {
-      const m = state.subjectReview;
-      if (subjectCurrent(m)) {
-        m.preview = action === "subject-preview" ? id : null;
-        render();
-      }
+    } else if (action === "subject-preview") {
+      openSubjectPreview(getSubjectLane(el.dataset.lane), id);
+    } else if (action === "subject-preview-back" || (action === "subject-preview-backdrop" && e.target === el)) {
+      closeSubjectPreview();
     } else if (action === "subject-item-state") {
-      const m = state.subjectReview;
-      if (!subjectCurrent(m) || m.busy || m.loading || !id) return;
+      const lane = getSubjectLane(el.dataset.lane);
+      if (!lane || lane.busy || lane.loading || !id) return;
       const nextState = el.dataset.state;
-      if (nextState === "apply") delete m.overrides[id];
-      else if (nextState === "keep" || (nextState === "neither" && m.kind !== "people")) m.overrides[id] = nextState;
-      m.pendingCommit = null;
-      writeSubjectDraft(m);
+      if (nextState === "apply") delete lane.overrides[id];
+      else if (nextState === "keep" || (nextState === "neither" && subjectPetLike(lane.kind))) lane.overrides[id] = nextState;
+      lane.pendingCommit = null;
+      writeSubjectDraft(lane);
       render();
     } else if (action === "subject-batch-apply") {
-      subjectBatchCommit(state.subjectReview, "apply");
+      subjectBatchCommit(getSubjectLane(el.dataset.lane), "apply");
     } else if (action === "subject-batch-keep-all") {
-      subjectBatchCommit(state.subjectReview, "keep-all");
+      subjectBatchCommit(getSubjectLane(el.dataset.lane), "keep-all");
     } else if (action === "subject-batch-neither-all") {
-      subjectBatchCommit(state.subjectReview, "neither-all");
+      subjectBatchCommit(getSubjectLane(el.dataset.lane), "neither-all");
     } else if (action === "subject-batch-skip") {
-      subjectBatchSkip(state.subjectReview);
+      subjectBatchSkip(getSubjectLane(el.dataset.lane));
     } else if (action === "photo-recs-refresh") {
       if ((state.photoRecs && state.photoRecs.loading) || (state.photoDuplicates && state.photoDuplicates.loading)) {
         return;
@@ -19887,6 +20057,7 @@
       const isErrorRetry = Boolean(state.photoRecs && state.photoRecs.error);
       loadPhotoRecommendations(true, { retryFromError: isErrorRetry });
       loadPhotoDuplicates(true);
+      loadSubjectFeed(true);
     } else if (action === "photo-dup-open") {
       if (typeof pendingExploreRestore !== "undefined") pendingExploreRestore = null;
       if (typeof photoNavEpoch === "number") photoNavEpoch += 1;
@@ -21071,6 +21242,7 @@
       render();
     } else if (action === "open-photos-settings") {
       state.photosSettingsOpen = true;
+      if (isCurrentAccountBackupReady()) loadSubjectFeed(false);
       state.photosBindFormOpen = false;
       state.photoDupThreshold.statusText = "";
       state.photoDupThreshold.statusTone = "";
@@ -21363,8 +21535,8 @@
 
   document.addEventListener("change", (e) => {
     const field = e.target.dataset && e.target.dataset.subjectField;
-    if ((field === "albums" || field === "people") && subjectCurrent(state.subjectReview)) {
-      state.subjectReview.draft[field][Number(e.target.dataset.slot)] = e.target.value;
+    if ((field === "albums" || field === "people") && subjectSetupCurrent(state.subjectSetup)) {
+      state.subjectSetup.draft[field][Number(e.target.dataset.slot)] = e.target.value;
       return;
     }
     const catEl = e.target.closest("[data-action='set-cat']");
@@ -21641,8 +21813,15 @@
         continue;
       }
 
-      if (top === "subject-review" && state.subjectReview) {
-        closeSubjectReview(true);
+      if (top === "subject-preview" && state.subjectPreview) {
+        closeSubjectPreview(true);
+        popOverlayStackEntry();
+        uiChanged = true;
+        continue;
+      }
+
+      if (top === "subject-setup" && state.subjectSetup) {
+        closeSubjectSetup(true);
         popOverlayStackEntry();
         uiChanged = true;
         continue;

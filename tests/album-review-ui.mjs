@@ -200,132 +200,179 @@ try {
     })
   );
 
+  const addCard = page.locator('.photo-rec-section .subject-batch-card[data-subject-lane="pets:add"]');
+  const fixCard = page.locator('.photo-rec-section .subject-batch-card[data-subject-lane="pets:fix"]');
+  const inCard = (card, name) => card.locator(`[data-action="subject-${name}"]`).first();
   const action = name => page.locator(`[data-action="subject-${name}"]`).first();
+  const tiles = card => card.locator('.subject-batch-tile');
+  const waitTiles = (lane, n) =>
+    page.waitForFunction(
+      ([key, count]) => document.querySelectorAll(`.subject-batch-card[data-subject-lane="${key}"] .subject-batch-tile`).length === count,
+      [lane, n]
+    );
+  const openSettings = async () => {
+    await page.locator('[data-action="open-photos-settings"]').first().click();
+    await page.locator('.subject-settings-card').waitFor();
+  };
+  const closeSettings = async () => {
+    await page.locator('[data-action="close-photos-settings"]').click();
+    await page.locator('[data-modal-id="photos-settings"]').waitFor({ state: 'detached' });
+  };
+  const columns = card =>
+    card.evaluate(el => {
+      const all = [...el.querySelectorAll('.subject-batch-tile')];
+      if (!all.length) return 0;
+      const top = Math.round(all[0].getBoundingClientRect().top);
+      return all.filter(t => Math.round(t.getBoundingClientRect().top) === top).length;
+    });
   const checkLayout = async name => {
     const geom = await page.evaluate(() => {
       const overflow = document.documentElement.scrollWidth > innerWidth + 1;
-      const clipped = [...document.querySelectorAll('.subject-dialog button, .subject-dialog select')].some(
-        b => b.getBoundingClientRect().right > innerWidth + 1
-      );
-      const gridBtns = [...document.querySelectorAll('.subject-batch-actions > button')];
+      const clipped = [
+        ...document.querySelectorAll(
+          '.subject-batch-card button, .subject-batch-card .subject-batch-tile, .subject-dialog button, .subject-dialog select, .subject-settings-card button'
+        ),
+      ].some(b => {
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && (r.right > innerWidth + 1 || r.left < -1);
+      });
+      const tilesClipped = [...document.querySelectorAll('.subject-batch-card')].some(card => {
+        const c = card.getBoundingClientRect();
+        return [...card.querySelectorAll('.subject-batch-tile')].some(t => {
+          const r = t.getBoundingClientRect();
+          return r.left < c.left - 1 || r.right > c.right + 1 || Math.abs(r.width - r.height) > 1.5;
+        });
+      });
       let widthSpread = 0;
-      if (gridBtns.length >= 2) {
-        const ws = gridBtns.map(b => b.getBoundingClientRect().width);
-        widthSpread = Math.max(...ws) - Math.min(...ws);
+      for (const grid of document.querySelectorAll('.subject-batch-actions')) {
+        const ws = [...grid.children].map(b => b.getBoundingClientRect().width);
+        if (ws.length >= 2) widthSpread = Math.max(widthSpread, Math.max(...ws) - Math.min(...ws));
       }
-      const footer = document.querySelector('.subject-dialog-footer');
-      const footerOffscreen = footer ? footer.getBoundingClientRect().bottom > innerHeight + 1 : false;
-      return { overflow, clipped, widthSpread, footerOffscreen };
+      return { overflow, clipped, tilesClipped, widthSpread };
     });
     assert.equal(geom.overflow, false, `Horizontal overflow at ${name}`);
     assert.equal(geom.clipped, false, `Clipped control at ${name}`);
-    assert.equal(geom.footerOffscreen, false, `Sticky footer offscreen at ${name}`);
+    assert.equal(geom.tilesClipped, false, `Clipped or non-square tile at ${name}`);
     assert.ok(geom.widthSpread <= 3.5, `Unequal action button widths (${geom.widthSpread}px) at ${name}`);
     if (process.env.UI_GUARD_SCREENSHOT_DIR) {
       await page.screenshot({ path: path.join(process.env.UI_GUARD_SCREENSHOT_DIR, `subject-${name}.png`) });
     }
   };
 
-  // 1. Model missing + load failure retry + setup
+  // 1. 首屏不再有独立的「智能补充与纠错」入口；绑定与重扫收在「云相册设置」。
   await page.goto(ctx.baseUrl + '/#tab=photos&sub=explore');
-  await action('open').click();
-  await page.locator('.subject-warning').waitFor();
+  await page.locator('.photo-ai-search-bar').waitFor();
+  assert.equal(await page.locator('.subject-entry-section').count(), 0, '首屏不应出现独立入口区块');
+  assert.equal(await page.locator('[data-action="subject-open"]').count(), 0, '首屏不应出现独立入口按钮');
+  assert.equal(await page.getByText('智能补充与纠错').count(), 0, '首屏不应出现独立板块标题');
+
+  // 模型未就绪时不能保存；加载失败可重试；绑定两本相册后自动开始识别。
+  await openSettings();
+  await page.locator('.subject-settings-card', { hasText: '宠物模型未就绪' }).waitFor();
+  await page.locator('[data-action="subject-setup-open"][data-kind="pets"]').click();
+  await page.locator('.subject-dialog .subject-warning').waitFor();
   assert.ok(await action('save').isDisabled());
-  await action('close').click();
+  await action('setup-close').click();
 
   ready = true;
   fail = true;
-  await action('open').click();
-  await action('retry').waitFor();
+  await page.locator('[data-action="subject-setup-open"][data-kind="pets"]').click();
+  await action('setup-retry').waitFor();
   fail = false;
-  await action('retry').click();
+  await action('setup-retry').click();
   await page.getByLabel('相册1', { exact: true }).selectOption(a);
   await page.getByLabel('相册2', { exact: true }).selectOption(b);
   await checkLayout('setup');
   await action('save').click();
   await page.click('#fh-dialog-ok');
-  await action('scan').click();
+  await page.locator('.subject-dialog').waitFor({ state: 'detached' });
+  assert.equal(scan, true, '保存后应自动开始识别');
+  await page.locator('.subject-settings-card', { hasText: '暖阳 · 雪团 · 已识别' }).waitFor();
+  assert.equal(await page.locator('[data-action="subject-scan"][data-kind="pets"]').count(), 1, '二级设置保留重扫');
+  await checkLayout('settings');
+  await closeSettings();
 
-  // 2. Multi-batch card verification: 30 add items -> 24 in Batch 1 + 6 remaining in Batch 2
-  await action('batch-apply').waitFor();
-  assert.equal(await page.locator('.subject-batch-tile').count(), 24);
-  assert.match(await page.innerText('.subject-batch-card'), /加入「暖阳」/);
-  assert.match(await page.innerText('.subject-batch-card'), /第 1\/2 批 · 另余 6 张/);
-  assert.equal(await page.locator('[data-action="subject-batch-select"]').count(), 1);
+  // 2. 批次卡片并入主「智能整理建议」：30 张补充 -> 第 1 批 24 张 + 余 6 张；纠错卡同在推荐流。
+  await waitTiles('pets:add', 24);
+  assert.match(await addCard.innerText(), /加入「暖阳」/);
+  assert.match(await addCard.innerText(), /宠物 · 智能补充/);
+  assert.match(await addCard.innerText(), /第 1\/2 批 · 另余 6 张/);
+  assert.match(await inCard(addCard, 'batch-apply').innerText(), /确认补充/);
+  assert.match(await inCard(addCard, 'batch-skip').innerText(), /换一批/);
+  await waitTiles('pets:fix', 3);
+  assert.match(await fixCard.innerText(), /宠物 · 智能纠错/);
+  assert.equal(await columns(addCard), 3, '390px 手机 3 列');
   await checkLayout('add-batch');
 
-  // 3. Deselect tile #0 (-> keep), verify "全选" restores all 24 (not clears!), then mark tile #0 keep & tile #1 neither
-  await page.locator('[data-action="subject-toggle"]').nth(0).click();
-  assert.match(await page.innerText('.subject-batch-meta'), /已选 23\/24 张 · 保留 1 张/);
-  assert.match(await page.innerText('[data-action="subject-batch-toggle-all"]'), /全选/);
-  await action('batch-toggle-all').click();
-  assert.match(await page.innerText('.subject-batch-meta'), /已选 24\/24 张/);
+  // 3. 点选取消误判，「全选」恢复；预览标「都不是」
+  await tiles(addCard).nth(0).locator('[data-action="subject-toggle"]').click();
+  assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 23\/24 张 · 保留 1 张/);
+  assert.match(await inCard(addCard, 'batch-toggle-all').innerText(), /全选/);
+  await inCard(addCard, 'batch-toggle-all').click();
+  assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 24\/24 张/);
 
-  await page.locator('[data-action="subject-toggle"]').nth(0).click();
-  await page.locator('[data-action="subject-preview"]').nth(1).click();
+  await tiles(addCard).nth(0).locator('[data-action="subject-toggle"]').click();
+  await tiles(addCard).nth(1).locator('[data-action="subject-preview"]').click();
+  await page.locator('.subject-viewer-wrap').waitFor();
   await page.locator('[data-action="subject-item-state"][data-state="neither"]').click();
   await checkLayout('preview');
   await action('preview-back').click();
-  assert.match(await page.innerText('.subject-batch-meta'), /已选 22\/24 张 · 保留 1 张 · 都不是 1 张/);
+  await page.locator('.subject-viewer-wrap').waitFor({ state: 'detached' });
+  assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 22\/24 张 · 保留 1 张 · 都不是 1 张/);
 
-  // 4. Refresh page & reopen modal -> state preserved (batch + overrides!)
+  // 4. 刷新页面 -> 推荐流直接恢复批次与勾选
   await page.reload();
-  await action('open').click();
-  await action('batch-apply').waitFor();
-  assert.match(await page.innerText('.subject-batch-meta'), /已选 22\/24 张 · 保留 1 张 · 都不是 1 张/);
+  await waitTiles('pets:add', 24);
+  assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 22\/24 张 · 保留 1 张 · 都不是 1 张/);
 
-  // 5. Skip batch -> switches to Batch 2 (6 items); test partial failure on Batch 2 preserving `neither` choice & batch identity!
-  await action('batch-skip').click();
-  await page.waitForFunction(() => document.querySelectorAll('.subject-batch-tile').length === 6);
-  assert.match(await page.innerText('.subject-batch-card'), /加入「雪团」/);
-  assert.match(await page.innerText('.subject-queue'), /已跳过/);
+  // 5. 换一批 -> 第 2 批 6 张；第 2 批部分失败时保留「都不是」与批次
+  await inCard(addCard, 'batch-skip').click();
+  await waitTiles('pets:add', 6);
+  assert.match(await addCard.innerText(), /加入「雪团」/);
 
-  // Mark tile #1 of Batch 2 as `neither` and simulate it failing validation while the other 5 succeed
-  const b2Tile1Ticket = await page.locator('[data-action="subject-toggle"]').nth(1).getAttribute('data-id');
-  await page.locator('[data-action="subject-preview"]').nth(1).click();
+  const b2Tile1Ticket = await tiles(addCard).nth(1).locator('[data-action="subject-toggle"]').getAttribute('data-id');
+  await tiles(addCard).nth(1).locator('[data-action="subject-preview"]').click();
   await page.locator('[data-action="subject-item-state"][data-state="neither"]').click();
   await action('preview-back').click();
   failNextTicketOnce = b2Tile1Ticket;
-  await action('batch-apply').click();
+  await inCard(addCard, 'batch-apply').click();
   await page.click('#fh-dialog-ok');
-  await page.waitForFunction(() => document.querySelectorAll('.subject-batch-tile').length === 1);
-  // Must stay pinned on Batch 2 (加入「雪团」), NOT jump back to Batch 1, AND keep `都不是` override intact with honest button labels!
-  assert.match(await page.innerText('.subject-batch-card'), /加入「雪团」/);
-  assert.match(await page.innerText('.subject-warning'), /1 张未完成/);
-  assert.match(await page.innerText('.subject-batch-meta'), /已选 0\/1 张 · 都不是 1 张/);
-  assert.match(await page.innerText('[data-action="subject-batch-apply"]'), /确认反馈/);
-  assert.match(await page.innerText('[data-action="subject-batch-keep-all"]'), /全部保留/);
+  await waitTiles('pets:add', 1);
+  assert.match(await addCard.innerText(), /加入「雪团」/);
+  assert.match(await addCard.locator('.subject-warning').innerText(), /1 张未完成/);
+  assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 0\/1 张 · 都不是 1 张/);
+  assert.match(await inCard(addCard, 'batch-apply').innerText(), /确认反馈/);
+  assert.match(await inCard(addCard, 'batch-keep-all').innerText(), /全部保留/);
 
-  // Select Batch 1 from queue strip -> returns to Batch 1 (24 items)
-  await page.locator('[data-action="subject-batch-select"]').first().click();
-  await page.waitForFunction(() => document.querySelectorAll('.subject-batch-tile').length === 24);
+  // 再换一批 -> 跳过的批次进队尾，循环回到第 1 批（24 张）
+  await inCard(addCard, 'batch-skip').click();
+  await waitTiles('pets:add', 24);
+  assert.match(await addCard.innerText(), /已回到第一批/);
 
-  // 6. Partial batch confirm: cancel writes 0; lost HTTP response reuses exact same requestId on retry (idempotent!)
-  await page.locator('[data-action="subject-toggle"]').nth(0).click();
-  await page.locator('[data-action="subject-preview"]').nth(1).click();
+  // 6. 确认取消零写入；响应丢失后重试复用同一 requestId（后端幂等）
+  await tiles(addCard).nth(0).locator('[data-action="subject-toggle"]').click();
+  await tiles(addCard).nth(1).locator('[data-action="subject-preview"]').click();
   await page.locator('[data-action="subject-item-state"][data-state="neither"]').click();
   await action('preview-back').click();
 
   const callsBeforeB1 = batchCalls.length;
-  await action('batch-apply').click();
+  await inCard(addCard, 'batch-apply').click();
   assert.match(await page.innerText('.fh-dialog-msg'), /将 22 张照片加入「暖阳」.*1 张保留现状.*1 张标为都不是.*不会删除原件.*共享/);
   await page.click('#fh-dialog-cancel');
   assert.equal(batchCalls.length, callsBeforeB1);
-  assert.match(await page.innerText('.subject-batch-meta'), /已选 22\/24 张 · 保留 1 张 · 都不是 1 张/);
+  assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 22\/24 张 · 保留 1 张 · 都不是 1 张/);
 
-  // Simulate server committing Batch 1 then gateway dropping the HTTP response (504)
   decideDelayMs = 120;
   dropResponseOnce = true;
-  await action('batch-apply').click();
+  await inCard(addCard, 'batch-apply').click();
   await page.click('#fh-dialog-ok');
-  assert.ok(await action('batch-apply').isDisabled());
-  await page.locator('.subject-warning').waitFor();
+  assert.ok(await inCard(addCard, 'batch-apply').isDisabled());
+  await addCard.locator('.subject-warning').waitFor();
   decideDelayMs = 0;
 
-  // Retry same batch -> MUST reuse the EXACT SAME requestId and receive idempotent 200, then advance to remaining 1-item Batch 2
-  await action('batch-apply').click();
+  await inCard(addCard, 'batch-apply').click();
   await page.click('#fh-dialog-ok');
-  await page.waitForFunction(() => document.querySelectorAll('.subject-batch-tile').length === 1);
+  await waitTiles('pets:add', 1);
 
   assert.equal(batchCalls.length, callsBeforeB1 + 2);
   const firstTry = batchCalls[callsBeforeB1];
@@ -336,74 +383,77 @@ try {
   assert.equal(firstTry.decisions.filter(d => d.action === 'keep').length, 1);
   assert.equal(firstTry.decisions.filter(d => d.action === 'neither').length, 1);
 
-  // 7. Fix tab: partial keep-all + lost 504 response + page reload/reopen preserves `keep` intent (never flips to move!)
-  await page.click('[data-action="subject-view"][data-view="fix"]');
-  await page.waitForFunction(() => document.querySelectorAll('.subject-batch-tile').length === 3);
-  assert.match(await page.innerText('.subject-batch-card'), /移至「雪团」/);
-  assert.match(await page.innerText('.subject-batch-card'), /原在「暖阳」/);
+  // 7. 纠错卡：部分「全部保留」+ 504 响应丢失 + 刷新后保留「保留」意图（不会翻回移动）
+  await waitTiles('pets:fix', 3);
+  assert.match(await fixCard.innerText(), /移至「雪团」/);
+  assert.match(await fixCard.innerText(), /原在「暖阳」/);
   await checkLayout('fix-batch');
 
-  const fixLastTicket = await page.locator('[data-action="subject-toggle"]').nth(2).getAttribute('data-id');
+  const fixLastTicket = await tiles(fixCard).nth(2).locator('[data-action="subject-toggle"]').getAttribute('data-id');
   failNextTicketOnce = fixLastTicket;
   dropResponseOnce = true;
-  await action('batch-keep-all').click();
+  await inCard(fixCard, 'batch-keep-all').click();
   await page.click('#fh-dialog-ok');
-  await page.locator('.subject-warning').waitFor();
-  // Reload page & reopen modal -> must preserve the remaining 1 item's `keep` choice instead of defaulting back to `move`!
+  await fixCard.locator('.subject-warning').waitFor();
   await page.reload();
-  await action('open').click();
-  await page.waitForFunction(() => document.querySelectorAll('.subject-batch-tile').length === 1);
-  assert.match(await page.innerText('.subject-batch-meta'), /已选 0\/1 张 · 保留 1 张/);
-  assert.match(await page.innerText('[data-action="subject-batch-apply"]'), /全部保留/);
-  assert.match(await page.innerText('[data-action="subject-batch-neither-all"]'), /全部都不是/);
-  // Toggle all on -> confirm move on that remaining 1 item -> reaches empty state with quick jump to add
-  await action('batch-toggle-all').click();
-  assert.match(await page.innerText('[data-action="subject-batch-apply"]'), /确认移动/);
+  await waitTiles('pets:fix', 1);
+  assert.match(await fixCard.locator('.subject-batch-meta').innerText(), /已选 0\/1 张 · 保留 1 张/);
+  assert.match(await inCard(fixCard, 'batch-apply').innerText(), /全部保留/);
+  assert.match(await inCard(fixCard, 'batch-neither-all').innerText(), /全部都不是/);
+  await inCard(fixCard, 'batch-toggle-all').click();
+  assert.match(await inCard(fixCard, 'batch-apply').innerText(), /确认纠错/);
 
   const callsBeforeFix = batchCalls.length;
-  await action('batch-apply').click();
+  await inCard(fixCard, 'batch-apply').click();
+  assert.match(await page.innerText('.fh-dialog-title'), /确认纠错/);
   assert.match(await page.innerText('.fh-dialog-msg'), /将 1 张照片先加入「雪团」.*「暖阳」.*不会删除原件.*共享/);
   await page.click('#fh-dialog-ok');
-  await page.getByText('本次没有需要纠错的照片').waitFor();
+  await fixCard.waitFor({ state: 'detached' });
   assert.equal(batchCalls.length, callsBeforeFix + 1);
-  // Quick jump button to remaining 1-item add batch
-  await page.locator('.subject-empty-box [data-action="subject-view"][data-view="add"]').click();
-  await page.waitForFunction(() => document.querySelectorAll('.subject-batch-tile').length === 1);
+  assert.equal(await tiles(addCard).count(), 1, '补充卡仍在推荐流中');
 
-  // 8. Browser Back closes modal
+  // 8. 浏览器返回关闭预览
+  await tiles(addCard).first().locator('[data-action="subject-preview"]').click();
+  await page.locator('.subject-viewer-wrap').waitFor();
   await page.goBack();
-  await page.locator('.subject-dialog').waitFor({ state: 'hidden' });
+  await page.locator('.subject-viewer-wrap').waitFor({ state: 'detached' });
 
-  // 9. Extreme long album name (250 chars) at 390px + Android hardware Back (preview -> modal)
+  // 9. 超长相册名（250 字）390px + 二级设置重扫 + Android 返回关闭预览
   albums[0].name = '超长相册名'.repeat(50);
   allItems = makeItems();
   deferred = { add: new Map(), fix: new Map() };
   batchMaps = new Map();
   completedRequests.clear();
-  await action('open').click();
-  await action('batch-apply').waitFor();
+  scan = false;
+  await openSettings();
+  await page.locator('[data-action="subject-scan"][data-kind="pets"]').click();
+  await page.waitForFunction(() => !document.querySelector('.subject-settings-card [data-action="subject-setup-open"][disabled]'));
+  assert.equal(scan, true, '二级设置的重扫应触发扫描');
+  await checkLayout('settings-long-390');
+  await closeSettings();
+  await waitTiles('pets:add', 24);
   await checkLayout('long-390');
 
-  await page.locator('[data-action="subject-preview"]').first().click();
+  await tiles(addCard).first().locator('[data-action="subject-preview"]').click();
   await page.locator('.subject-viewer-wrap').waitFor();
-  // First Android Back closes preview, keeps modal open
+  await checkLayout('preview-long-390');
   await page.evaluate(() => window.__handleAndroidBack__());
   assert.equal(await page.locator('.subject-viewer-wrap').count(), 0);
-  assert.equal(await page.locator('.subject-dialog').count(), 1);
-  // Second Android Back closes modal
-  await page.evaluate(() => window.__handleAndroidBack__());
-  assert.equal(await page.locator('.subject-dialog').count(), 0);
+  assert.equal(await addCard.count(), 1);
 
-  // 10. Desktop 1280x800 check
+  // 10. 桌面 1280x800：4 列、零溢出
   albums[0].name = '暖阳';
   await page.setViewportSize({ width: 1280, height: 800 });
-  await action('open').click();
-  await action('batch-apply').waitFor();
+  await page.locator('[data-action="photo-recs-refresh"]').first().click();
+  await addCard.locator('.subject-batch-title-text', { hasText: '加入「暖阳」' }).waitFor();
+  assert.equal(await columns(addCard), 4, '桌面 4 列');
   await checkLayout('desktop-1280');
-  await action('close').click();
+  await openSettings();
+  await checkLayout('settings-desktop-1280');
+  await closeSettings();
 
   assert.deepEqual(errors, []);
-  console.log('PASS 390px/1280px 批次卡片/勾选纠错/预览标都不是/刷新保态/换批/防重提交/空态跳转/长名称/返回栈');
+  console.log('PASS 390px/1280px 首屏无独立入口/二级设置绑定与重扫/批次卡并入智能整理建议/勾选纠错/预览标都不是/刷新保态/换一批/防重提交/长名称/返回栈');
 } finally {
   if (browser) await browser.close();
   await ctx.stop();
