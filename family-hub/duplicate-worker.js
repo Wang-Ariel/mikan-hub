@@ -60,10 +60,73 @@ function statistics(pixels) {
   return { mean, std: Math.sqrt(Math.max(0, squares / pixels.length - mean * mean)) };
 }
 
+function checkSize(width, height) {
+  if (!width || !height || width * height > 4096 ** 2) throw Error('invalid_size');
+}
+
+// 压缩字节数不能约束原生解码内存。仅接受有可核验尺寸的静态缩略图。
+function checkThumbnail(bytes) {
+  const invalid = () => { throw Error('invalid_thumbnail'); };
+  const tag = i => bytes.toString('latin1', i, i + 4);
+  if (bytes.toString('hex', 0, 8) === '89504e470d0a1a0a') {
+    if (bytes.length < 33 || bytes.readUInt32BE(8) !== 13 || tag(12) !== 'IHDR') invalid();
+    return checkSize(bytes.readUInt32BE(16), bytes.readUInt32BE(20));
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    // 跳过带长度的元数据段，不能把 EXIF 内嵌小图的尺寸当作主图尺寸。
+    let i = 2;
+    while (i < bytes.length) {
+      if (bytes[i++] !== 0xff) invalid();
+      while (bytes[i] === 0xff) i++;
+      const marker = bytes[i++];
+      if (!marker || marker === 0xda || marker === 0xd9 || i + 2 > bytes.length) invalid();
+      const size = bytes.readUInt16BE(i);
+      if (size < 2 || i + size > bytes.length) invalid();
+      if (marker >= 0xc0 && marker <= 0xc2) {
+        if (size < 8) invalid();
+        return checkSize(bytes.readUInt16BE(i + 5), bytes.readUInt16BE(i + 3));
+      }
+      i += size;
+    }
+  }
+  if (tag(0) === 'RIFF' && tag(8) === 'WEBP' && bytes.readUInt32LE(4) + 8 === bytes.length) {
+    // 扩展 WebP 同时核对画布与实际帧，拒绝动画或矛盾的尺寸。
+    let width, height;
+    for (let i = 12; i + 8 <= bytes.length;) {
+      const kind = tag(i), size = bytes.readUInt32LE(i + 4), p = i + 8;
+      if (p + size > bytes.length) invalid();
+      if (kind === 'VP8X') {
+        if (i !== 12 || size !== 10 || (bytes[p] & 2)) invalid();
+        width = bytes.readUIntLE(p + 4, 3) + 1;
+        height = bytes.readUIntLE(p + 7, 3) + 1;
+        checkSize(width, height);
+      } else if (kind === 'VP8 ' || kind === 'VP8L') {
+        let w, h;
+        if (kind === 'VP8 ') {
+          if (size < 10 || bytes.readUIntBE(p + 3, 3) !== 0x9d012a) invalid();
+          w = bytes.readUInt16LE(p + 6) & 0x3fff;
+          h = bytes.readUInt16LE(p + 8) & 0x3fff;
+        } else {
+          if (size < 5 || bytes[p] !== 0x2f) invalid();
+          const bits = bytes.readUInt32LE(p + 1);
+          w = (bits & 0x3fff) + 1;
+          h = ((bits >>> 14) & 0x3fff) + 1;
+        }
+        checkSize(w, h);
+        if (width && (w !== width || h !== height)) invalid();
+        return;
+      } else if (kind === 'ANIM' || kind === 'ANMF') invalid();
+      i = p + size + (size & 1);
+    }
+  }
+  invalid();
+}
+
 async function fingerprint(bytes, ratio) {
+  checkThumbnail(bytes);
   const { loadImage, createCanvas } = require('@napi-rs/canvas');
   const image = await loadImage(bytes);
-  if (!image.width || !image.height || image.width * image.height > 4096 ** 2) throw Error('invalid_size');
+  checkSize(image.width, image.height);
   const pixels = gray(createCanvas, image, SIDE, SIDE);
   const small = gray(createCanvas, image, 9, 8);
   const pHash = perceptualHash(gray(createCanvas, image, 32, 32));

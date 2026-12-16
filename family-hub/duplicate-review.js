@@ -17,12 +17,14 @@ function captureTime(a) {
   const raw = fallback ? a.fileCreatedAt : a.localDateTime;
   if (typeof raw !== 'string') return null;
   const match = /^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:?\d\d)?$/.exec(raw);
-  if (!match || (match[4] && match[4] !== 'Z' && !/^[+-](?:0\d|1[0-4]):?[0-5]\d$/.test(match[4]))) return null;
+  if (!match || (match[4] && match[4] !== 'Z' && !/^[+-](?:(?:0\d|1[0-3]):?[0-5]\d|14:?00)$/.test(match[4]))) return null;
   const wall = Date.parse(`${match[1]}T${match[2]}${match[3] || ''}Z`);
   if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0, 10) !== match[1]) return null;
-  if (fallback && match[4] === 'Z') {
-    if (!Number.isFinite(a.localOffsetHours) || Math.abs(a.localOffsetHours) > 14) return null;
-    return wall + a.localOffsetHours * 3600000;
+  if (fallback && !match[4]) return null;
+  if (fallback && /^(?:Z|[+-]00:?00)$/.test(match[4])) {
+    const offset = a.localOffsetHours;
+    if (!Number.isFinite(offset) || Math.abs(offset) > 14 || !Number.isInteger(offset * 60)) return null;
+    return wall + offset * 3600000;
   }
   return wall;
 }

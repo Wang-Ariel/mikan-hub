@@ -124,6 +124,19 @@ jobs:
         with:
           node-version: "22"
 
+      - name: 验证标准和可选镜像可加载整理模块
+        run: |
+          set -euo pipefail
+          docker build -t hub-standard-ci family-hub
+          docker build -f contrib/pet-review/Dockerfile -t hub-pet-ci .
+          for image in hub-standard-ci hub-pet-ci; do
+            docker run --rm --network none "$image" node -e '
+              const assert = require("node:assert/strict");
+              assert.equal(typeof require("./duplicate-review").install, "function");
+              assert.equal(typeof require("./duplicate-worker").fingerprint, "function");
+              require("@napi-rs/canvas").createCanvas(1, 1);'
+          done
+
       - name: Install family-hub dependencies
         working-directory: family-hub
         run: npm ci --omit=dev

@@ -1477,7 +1477,7 @@
     photoRecs: { addToExisting: [], createNew: [], autoAdded: [], rules: {}, pendingRetryByKey: {}, createClientReqByKey: {}, loaded: false, loading: false, error: null, lastAttemptStartedAt: 0 },
     photoDuplicates: { groups: [], totalGroups: 0, totalSavingsBytes: 0, loaded: false, loading: false },
     photoDuplicatesOpen: false,
-    photoDupKeepMap: {}, // duplicateId -> array of kept assetIds
+    photoDupKeepMap: {}, // 只记录手动选择（含空数组）；未操作时跟随当前推荐。
     photoDupLightboxItems: [],
     photoDupBusy: false,
     photoDupThreshold: {
@@ -11795,7 +11795,7 @@
         if (!g.duplicateId || validIds.size < 2 || !validIds.has(g.recommendedKeepId) ||
             (!legacy && (!["exact", "similar"].includes(g.kind) || !g.version))) throw Error();
         const previous = state.photoDupKeepMap[g.duplicateId];
-        nextMap[g.duplicateId] = Array.isArray(previous) ? previous.filter(id => validIds.has(id)) : [g.recommendedKeepId];
+        if (Array.isArray(previous)) nextMap[g.duplicateId] = previous.filter(id => validIds.has(id));
       }
       state.photoDupKeepMap = nextMap;
       if (!dup.tab && groups.length) dup.tab = groups.some(g => g.kind === "exact") ? "exact" : "similar";
@@ -20170,8 +20170,8 @@
       const did = el.dataset.dupId;
       const grp = state.photoDuplicates.groups.find(g => g.duplicateId === did);
       if (grp && !state.photoDupBusy) {
-        state.photoDupKeepMap[did] = action === "photo-dup-reset-keep" ? [grp.recommendedKeepId] :
-          reviewSelection(grp).length === grp.assets.length ? [] : grp.assets.map(a => a.id);
+        if (action === "photo-dup-reset-keep") delete state.photoDupKeepMap[did];
+        else state.photoDupKeepMap[did] = reviewSelection(grp).length === grp.assets.length ? [] : grp.assets.map(a => a.id);
         render();
       }
     } else if (action === "photo-dup-ignore") {

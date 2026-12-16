@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import http from 'node:http';
-import { startFixtureServer } from './fixture-server.mjs';
+import { signTestJwt, startFixtureServer } from './fixture-server.mjs';
 import algorithm from '../family-hub/duplicate-worker.js';
 import review from '../family-hub/duplicate-review.js';
 
@@ -62,6 +62,16 @@ const same = { localDateTime: '2025-03-01T08:00:00.000Z' };
 const times = ['00', '08'].map(h => review.captureTime({ ...same, exifInfo: { dateTimeOriginal: `2025-03-01T${h}:00:00Z` } }));
 assert.equal(times[0], times[1]);
 assert.equal(review.captureTime({ fileCreatedAt: '2025-03-01T00:00:00Z', localOffsetHours: 8 }), times[0]);
+for (const suffix of ['Z', '+00:00', '+0000', '-00:00', '-0000']) {
+  const fileCreatedAt = `2025-03-01T00:00:00${suffix}`;
+  assert.equal(review.captureTime({ fileCreatedAt, localOffsetHours: 8 }), times[0]);
+  assert.equal(review.captureTime({ fileCreatedAt, localOffsetHours: 0 }), times[0] - 8 * hour);
+  for (const localOffsetHours of [undefined, null, '8', 15, NaN]) {
+    assert.equal(review.captureTime({ fileCreatedAt, localOffsetHours }), null);
+  }
+}
+assert.equal(review.captureTime({ fileCreatedAt: '2025-03-01T08:00:00+08:00' }), times[0]);
+assert.equal(review.captureTime({ fileCreatedAt: '2025-03-01T08:00:00' }), null);
 assert.equal(review.captureTime({ localDateTime: '2025-02-30T00:00:00Z' }), null);
 assert.equal(review.captureTime({ exifInfo: { dateTimeOriginal: same.localDateTime } }), null);
 assert.equal(partition([item(1, times[0], 0), item(2, times[1], 255)]).groups[0].kind, 'similar');
@@ -97,6 +107,17 @@ for (const type of ['webp', 'jpeg', 'png']) {
   assert.equal(fp.pixels.length, 16384);
   assert(fp.std > 20 && fp.ratio === 1 && fp.pHash.length === 16 && fp.dHash.length === 16);
 }
+// 只修改头部尺寸，不创建超大画布。必须在原生解码器检查数据完整性之前拒绝。
+const oversized = texture(1);
+oversized.writeUInt32BE(4097, 16);
+oversized.writeUInt32BE(4096, 20);
+const largeJpeg = Buffer.from('ffd8ffe000040000ffc2000b081000100101011100', 'hex');
+const largeWebp = texture(1, 'webp');
+const frameAt = largeWebp.indexOf('VP8 ') + 8;
+assert(frameAt >= 20);
+largeWebp.writeUInt16LE(4097, frameAt + 6);
+largeWebp.writeUInt16LE(4096, frameAt + 8);
+for (const bytes of [oversized, largeJpeg, largeWebp]) await assert.rejects(fingerprint(bytes), /invalid_size/);
 const owner = 'immich-u-1', other = 'immich-u-2';
 const images = new Map();
 function asset(seed, extra = {}) {
@@ -205,6 +226,13 @@ try {
   assert(bad.partial && bad.failedGroups === 1 && !find(bad, exact[0]) && !find(bad, similar[0]));
   assert.equal((await cleanup(ex, [])).status, 502);
   broken = null;
+  const good = images.get(exact[0].id);
+  images.set(exact[0].id, oversized);
+  const deferred = await api();
+  assert(deferred.partial && deferred.failedGroups === 1);
+  assert.deepEqual(deferred.groups, first.groups.filter(g => g.assets.some(a => [videos[0], another.assets[0]].some(x => x.id === a.id))));
+  assert.equal((await cleanup(ex, [])).status, 502);
+  images.set(exact[0].id, good);
   assert.deepEqual(await api(), first);
   const before = downloads.length;
   const isolated = await api(null, null, ctx.restrictedCookie);
@@ -291,6 +319,30 @@ try {
   assert((await fs.readdir(dir)).filter(name => name.startsWith('ignore-')).length === 2);
   const legacy = body => api(another.duplicateId, body, ctx.ownerCookie, true);
   const all = another.assets.map(a => a.id);
+  const empty = { action: 'keep_selected', keepIds: [] };
+  assert.equal((await legacy(empty)).status, 409);
+  const shown = await api(null, null, ctx.ownerCookie, true);
+  assert.deepEqual(ids(find(shown, another.assets[0])).sort(), [...all].sort());
+  const independent = `access_token=${signTestJwt({ id: ctx.owner.id })}`;
+  assert.notEqual(independent, ctx.ownerCookie);
+  assert.equal((await api(another.duplicateId, empty, independent, true)).status, 409);
+  another.assets.push(asset(33));
+  for (const body of [empty, { action: 'keep_selected', keepIds: all.slice(0, 1) },
+    { action: 'trash_all' }, { action: 'trash_all', trashIds: all }, { action: 'keep_all' }]) {
+    assert.equal((await legacy(body)).status, 409);
+  }
+  another.assets.pop();
+  const saved = another.assets[1];
+  another.assets[1] = asset(34);
+  assert.equal((await legacy(empty)).status, 409);
+  another.assets[1] = saved;
+  changeAt = lists + 2;
+  const reviewSource = body => api(source.duplicateId, body, ctx.ownerCookie, true);
+  assert.equal((await reviewSource(empty)).status, 409);
+  exact[0].isTrashed = false;
+  assert.equal(writes.length, 9);
+  assert.equal(markerWrites, 0);
+  console.log('[PASS] 旧版按会话核对展示快照，扩容、替换与写前变化均零写入');
   assert.equal((await legacy({ action: 'keep_selected', keepIds: all, trashIds: [] })).trashedCount, 0);
   assert.equal(markerWrites, 0);
   for (const keepIds of [[], all.slice(0, 2)]) {

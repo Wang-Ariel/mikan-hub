@@ -103,6 +103,24 @@ async function run(browser, viewport) {
       await active(kind);
       await selected(1);
       assert.equal(await first.locator(`${boxes}:checked`).getAttribute('data-asset-id'), sources[index].assets[1].id);
+      // 同一批成员推荐变化时，默认值跟随推荐；手动选择即使恰好等于旧推荐也必须保留。
+      const recommend = async n => {
+        sources[index].assets.forEach((a, i) => { a.isOriginal = i === n; });
+        await refresh.click();
+        await ready();
+      };
+      await recommend(2);
+      await selected(1);
+      assert.equal(await first.locator(`${boxes}:checked`).getAttribute('data-asset-id'), sources[index].assets[2].id);
+      const manual = first.locator(`${boxes}[data-asset-id="${sources[index].assets[2].id}"]`);
+      await manual.click();
+      await manual.click();
+      await recommend(1);
+      await selected(1);
+      assert(await manual.isChecked());
+      await first.locator(action('reset-keep')).click();
+      await recommend(2);
+      assert(await manual.isChecked());
       assert.equal(await first.locator('input[type="radio"]').count(), 0);
       assert.equal(await pick.count(), index ? 9 : 4);
       if (index) assert.match(await first.innerText(), /第 1\/3 批/);
@@ -118,6 +136,8 @@ async function run(browser, viewport) {
       await selected(0);
       await change(other);
       await change(kind);
+      await recommend(1);
+      await selected(0);
       await refresh.click();
       await ready();
       await selected(0);
@@ -216,6 +236,10 @@ async function run(browser, viewport) {
     assert.equal(await page.locator(card).count(), 0);
     assert.equal(writes.length, 5);
     // 旧接口遇到 HTTP 成功但逐项失败时，不能清除上游标记或宣称全部完成。
+    const legacyView = await context.request.get(`${ctx.baseUrl}${endpoint}`);
+    assert.equal(legacyView.status(), 200);
+    const shown = (await legacyView.json()).groups.find(g => g.duplicateId === added.duplicateId);
+    assert.deepEqual(shown.assets.map(a => a.id).sort(), added.assets.map(a => a.id).sort());
     partial = 200;
     const legacy = await context.request.post(`${ctx.baseUrl}${endpoint}/${added.duplicateId}/resolve`, {
       data: { action: 'keep_selected', keepIds: [] },
