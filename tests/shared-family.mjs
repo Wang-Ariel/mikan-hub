@@ -553,8 +553,9 @@ try {
   ok('TTL 清理、私有配置零侧信道、实时元数据投影与可见变更重扫');
 
   // P1：扫描完成后撤销共享 → 旧任务、磁盘快照与隔离特征目录立即作废（不等 6 小时）
-  const memberFeatureDir = path.join(featureBaseDir, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER));
-  assert.equal(fs.existsSync(memberFeatureDir), true, '共享扫描应写入按来源与绑定隔离的特征目录');
+  const memberFeatureRoot = path.join(featureBaseDir, reviewMod.featureUserDir(saved.userId));
+  const memberFeatureDir = path.join(memberFeatureRoot, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER));
+  assert.equal(fs.existsSync(memberFeatureDir), true, '共享扫描应写入按用户、来源与绑定隔离的特征目录');
   albums.get(PET_A).members.delete(MEMBER);
   const revokedStatus = await review(member, '/family/status');
   assert.equal(revokedStatus.status, 403, revokedStatus.text);
@@ -757,16 +758,29 @@ try {
   assert.equal((await review(member, '/family/stop', {}, 'POST')).status, 409, '多来源无 source 停止必须返回 409');
   assert.equal((await review(member, `/family/status?source=${OWNER}`)).json.jobId, s1.json.jobId, '来源 A 任务未受影响');
   assert.equal((await review(member, `/family/status?source=${OWNER2}`)).json.jobId, s2.json.jobId, '来源 B 任务未受影响');
-  ok('多来源省略 source 返回 409，绝不误停其他家人任务');
+  // 即使来源 A 任务已过期不在内存中，只要实时仍有两个可编辑来源，省略 source 仍必须返回 409 且不误触来源 B
+  const snapAFile = path.join(cacheDir, `${reviewMod.jobKey(saved.userId, saved.owner, 'family', OWNER)}.json`);
+  const snapAData = JSON.parse(fs.readFileSync(snapAFile, 'utf8'));
+  fs.writeFileSync(snapAFile, JSON.stringify({ ...snapAData, scannedAt: Date.now() - 7 * 3600000 }));
+  await ctx.restartHub();
+  assert.equal((await review(member, `/family/status?source=${OWNER}`)).json.state, 'idle', '来源 A 已过期清理');
+  assert.equal((await review(member, `/family/status?source=${OWNER2}`)).json.jobId, s2.json.jobId, '来源 B 仍在内存中');
+  assert.equal((await review(member, '/family/status')).status, 409, '仅剩 1 个内存任务但有 2 个实时来源时仍不得猜测');
+  assert.equal((await review(member, '/family/stop', {}, 'POST')).status, 409, '仅剩 1 个内存任务但有 2 个实时来源时无 source 停止仍返 409');
+  ok('多来源省略 source（含单任务过期仅剩另一任务场景）均返回 409，绝不误停其他家人任务');
 
-  // 解绑 Immich 后立即清理该用户在持久卷上的快照与特征目录
-  assert.ok(fs.readdirSync(cacheDir).length >= 2);
+  // 模拟「扫描完成 → 全部快照 TTL 过期（内存中已无该用户任务） → 解绑 Immich」：仍必须彻底回收该用户的特征目录
+  const snapBFile = path.join(cacheDir, `${reviewMod.jobKey(saved.userId, saved.owner, 'family', OWNER2)}.json`);
+  const snapBData = JSON.parse(fs.readFileSync(snapBFile, 'utf8'));
+  fs.writeFileSync(snapBFile, JSON.stringify({ ...snapBData, scannedAt: Date.now() - 7 * 3600000 }));
+  await ctx.restartHub();
+  assert.equal(fs.existsSync(memberFeatureRoot), true, 'TTL 过期重启后解绑前特征目录尚在磁盘');
   const unbindRes = await member('/api/family/photos/binding', null, 'DELETE');
   assert.equal(unbindRes.status, 200, unbindRes.text);
   const remainingSnapshots = fs.readdirSync(cacheDir).map((f) => JSON.parse(fs.readFileSync(path.join(cacheDir, f), 'utf8')));
   assert.equal(remainingSnapshots.some((j) => j.userId === saved.userId), false, '解绑后成员磁盘快照必须立即清空');
-  assert.equal(fs.existsSync(memberFeatureDir), false, '解绑后成员特征目录必须立即清空');
-  ok('解绑 Immich 立即清理持久卷快照与特征目录');
+  assert.equal(fs.existsSync(memberFeatureRoot), false, '即使任务已过期不在内存，解绑后成员特征根目录仍必须彻底清空');
+  ok('扫描完成 → TTL 过期 → 解绑 Immich 彻底清理持久卷快照与特征根目录');
 
   console.log(`PASS 家庭共享推荐与识别（${passed} 项）`);
 } finally {

@@ -129,13 +129,15 @@ try {
   // 隔离到 Hub 用户 + Immich 绑定 + 类型 + 共享来源，同一绑定的别名也不得命中。
   const dir=path.join(petDir,'store');
   const sample={userId:'account-1',owner:'library',kind:'pets',binding:'binding-1',id:'scan-1',
-    rev:'revision-1',configFingerprint:'config-1',scannedAt:Date.now(),targets:[a,b],albums:[{id:a},{id:b}],items:[]};
+    rev:'revision-1',configFingerprint:'config-1',scannedAt:Date.now(),targets:[a,b],albums:[{id:a,name:'甲',shared:true},{id:b,name:'乙',shared:false}],items:[]};
   const key=review.jobKey(sample.userId,sample.owner,sample.kind);
   const cache=review.reviewStore(dir);
   cache.save({...sample,snap:{privateContext:true}});
   const restored=review.reviewStore(dir).load();
   assert.equal(restored.get(key).state,'ready');
   assert.equal(restored.get(key).snap,undefined);
+  assert.equal(restored.get(key).albums[0].shared,true);
+  assert.equal(restored.get(key).albums[1].shared,false,'私有相册 shared:false 必须在快照往返中完整保留');
   assert.ok(!restored.has(review.jobKey('account-2',sample.owner,sample.kind)));
   assert.notEqual(review.jobKey('account-1','library','family','source-a'),review.jobKey('account-1','library','family','source-b'));
   cache.save({...sample,id:'scan-2'});
@@ -164,6 +166,13 @@ try {
   const blockedDir=path.join(petDir,'not-a-dir');
   fs.writeFileSync(blockedDir,'x');
   assert.equal(review.reviewStore(blockedDir).load().size,0);
+  // 写前严格删盘 removeStrict 遇到无法删除的路径必须 fail-closed（503），不得继续远端写入
+  const stuckKey=review.jobKey('account-stuck','library','pets');
+  const stuckPath=path.join(dir,`${stuckKey}.json`);
+  fs.mkdirSync(stuckPath,{recursive:true});
+  fs.writeFileSync(path.join(stuckPath,'hold'),'x');
+  assert.throws(()=>cache.removeStrict(stuckKey),err=>err.reviewStatus===503,'写前无法撤销旧快照时必须中止写入');
+  fs.rmSync(stuckPath,{recursive:true,force:true});
 
   ctx=await startFixtureServer({env:{IMMICH_INTERNAL_URL:`http://127.0.0.1:${upstream.address().port}`,PET_REVIEW_DIR:petDir,PET_MODEL_DIR:petDir}});
   const api=async(path='',body,method='GET',cookie=ctx.ownerCookie)=>{
@@ -206,21 +215,24 @@ try {
   const automatic=await waitForPeople();
   assert.equal(automatic.state,'ready','普通推荐请求自动触发人物扫描');
   await ctx.restartHub();
-  assert.equal((await status()).jobId,automatic.jobId,'重启直接恢复主账号人物建议');
+  const afterRestartStatus=await status();
+  assert.equal(afterRestartStatus.jobId,automatic.jobId,'重启直接恢复主账号人物建议');
+  // 关键回归：重启恢复含私有相册(shared:false)的快照后，不重扫直接提交旧票据必须通过相册元数据核验
+  const restoredKeep=await decide(afterRestartStatus.items[0],'keep');
+  assert.equal(restoredKeep.code,200,'重启后直接提交恢复快照中的旧票据不得因 shared:false 丢失被 409 误拒');
   await api('?auto=1');
   assert.equal((await status()).jobId,automatic.jobId);
   degraded=true;assert.equal((await scan()).state,'error');degraded=false;
   await api('?auto=1');
   const first=await waitForPeople();assert.equal(first.state,'ready',JSON.stringify(first));
   assert.notEqual(first.jobId,automatic.jobId,'失败后打开探索自动重试');
-  assert.deepEqual(first.counts,{add:3,fix:4});assert.equal(writes.length,0);
+  assert.deepEqual(first.counts,{add:2,fix:4});assert.equal(writes.length,0);
   const fix=await status('fix');const byId=id=>fix.items.find(i=>i.id===id);
-  assert.deepEqual(first.items.map(x=>x.id),[missing,pair,pair]);
+  assert.deepEqual(first.items.map(x=>x.id),[pair,pair]);
   assert.ok(first.items.every(x=>!x.from));
   assert.equal((await api('/people/decide',{ticket:byId(wrong).ticket,action:'move'},'POST',ctx.restrictedCookie)).code,409);
   assert.equal((await decide(byId(wrong),'unlink')).code,400);
   const hubCacheDir=path.join(path.dirname(ctx.hubDbPath),'album-review-cache');
-  assert.equal((await decide(first.items[0],'keep')).code,200);assert.equal(writes.length,0);
   // 远端写入前先撤销旧磁盘快照，确保写入与本地反馈之间崩溃不会在重启后回魂
   let snapshotClearedBeforeSingleWrite=false;
   onWrite=(method)=>{ if (method==='PUT') snapshotClearedBeforeSingleWrite=fs.readdirSync(hubCacheDir).length===0; };
@@ -232,7 +244,7 @@ try {
   assert.equal((await decide(byId(wrong))).code,409);
   assert.equal((await decide(byId(both))).code,200);
   assert.deepEqual(writes[2],['DELETE',b,both]);assert.ok(albums.get(a).has(both));
-  assert.equal((await decide(first.items[1])).code,200);assert.equal((await decide(first.items[2])).code,200);
+  assert.equal((await decide(first.items[0])).code,200);assert.equal((await decide(first.items[1])).code,200);
   assert.ok(albums.get(a).has(pair) && albums.get(b).has(pair));
   albums.get(b).delete(stale);assert.equal((await decide(byId(stale))).code,409);
   failWrite=true;assert.equal((await decide(byId(fail))).code,502);assert.ok(albums.get(b).has(fail));

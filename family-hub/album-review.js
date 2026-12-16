@@ -23,6 +23,7 @@ const transient = () => ({deferred:new Map(),batchMaps:new Map(),deferSeq:0,comp
 
 const isNonEmptyStr = value => typeof value === 'string' && value.length > 0;
 const isNonNegInt = value => Number.isInteger(value) && value >= 0;
+const featureUserDir = userId => hash(String(userId));
 const featureKey = (userId, owner, kind, binding, source = '') =>
   hash(JSON.stringify(kind === 'family' ? [userId, owner, 'family', source, binding] : [userId, owner, 'pets', binding]));
 
@@ -32,7 +33,7 @@ function projectAlbum(a) {
     ...(a.name !== undefined ? { name: a.name } : {}),
     ...(a.canAdd !== undefined ? { canAdd: Boolean(a.canAdd) } : {}),
     ...(Number.isFinite(a.count) ? { count: a.count } : {}),
-    ...(a.shared ? { shared: true } : {}),
+    ...(a.shared !== undefined ? { shared: Boolean(a.shared) } : {}),
   };
 }
 function projectItem(x) {
@@ -67,6 +68,13 @@ function validItem(x, targets) {
 function reviewStore(dir) {
   const file = key => path.join(dir, `${key}.json`);
   const remove = key => { try { fs.rmSync(file(key), {force:true}); } catch { /* 非关键缓存清理失败不阻断服务 */ } };
+  const removeStrict = key => {
+    const dest = file(key);
+    try { fs.rmSync(dest, {force:true}); } catch {
+      fail('无法清理旧扫描快照，已中止写入以防状态不一致，请重试。', 503);
+    }
+    if (fs.existsSync(dest)) fail('无法清理旧扫描快照，已中止写入以防状态不一致，请重试。', 503);
+  };
   function save(job) {
     const {id,userId,owner,kind,source,scope,rev,binding,configFingerprint,scannedAt,
       processed,total,skipped,items,albums,targets} = job;
@@ -154,7 +162,7 @@ function reviewStore(dir) {
     }
     return jobs;
   }
-  return {load,save,remove};
+  return {load,save,remove,removeStrict};
 }
 function clampBatchSize(raw) {
   if (raw == null || raw === '') return DEFAULT_BATCH_SIZE;
@@ -412,10 +420,25 @@ function install(app, deps) {
   const locked = new Set();
   const pending = new Map();
   const active = new Set();
+  const pendingUserPurges = new Set();
+  function userFeatureRoot(userId) {
+    return path.join(cacheDir, featureUserDir(userId));
+  }
+  function jobFeatureDir(job) {
+    return path.join(userFeatureRoot(job.userId), featureKey(job.userId, job.owner, job.kind, job.binding, job.source || ''));
+  }
   function removeFeatureDir(job) {
     if (!job || !petLike(job.kind) || !job.binding) return;
-    const dir = path.join(cacheDir, featureKey(job.userId, job.owner, job.kind, job.binding, job.source || ''));
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(jobFeatureDir(job), { recursive: true, force: true }); } catch {}
+  }
+  function removeUserFeatureRoot(userId) {
+    if (!userId) return;
+    if ([...active].some(j => j.userId === userId)) {
+      pendingUserPurges.add(userId);
+      return;
+    }
+    pendingUserPurges.delete(userId);
+    try { fs.rmSync(userFeatureRoot(userId), { recursive: true, force: true }); } catch {}
   }
   function discard(job, opts = {}) {
     if (!job || jobs.get(job.key)!==job) return;
@@ -434,11 +457,13 @@ function install(app, deps) {
     for (const j of [...jobs.values()]) {
       if (j.userId === userId) discard(j, { purgeFeatures: true });
     }
+    // 即使旧任务早已过期或停止，解绑/换绑时仍直接回收该用户在持久卷下的全部特征目录。
+    removeUserFeatureRoot(userId);
   }
   const valid = id => typeof id === 'string' && uuid.test(id);
   const cleanup = setInterval(() => {
-    for (const j of jobs.values()) if (expired(j) && !locked.has(j.owner)) {
-      try { discard(j); } catch { console.warn('相册扫描缓存清理失败'); }
+    for (const j of [...jobs.values()]) if (expired(j) && !locked.has(j.owner)) {
+      try { discard(j, { purgeFeatures: true }); } catch { console.warn('相册扫描缓存清理失败'); }
     }
   }, 60000);
   cleanup.unref();
@@ -465,11 +490,14 @@ function install(app, deps) {
         if (kind && !['pets','people','family'].includes(kind)) fail('无效的分类',400);
         let source = kind==='family' ? req.body?.source || req.query.source : undefined;
         if (source && typeof source!=='string') fail('无效的共享来源',400);
-        // 旧版单通道客户端没有传 source；仅在唯一来源时兼容省略，多来源拒绝按最近访问猜测。
+        // 旧版单通道客户端没有传 source；按实时可编辑共享来源与本人任务并集判定唯一性，多来源拒绝猜测。
         if (kind==='family' && !source) {
           const own = [...jobs.values()].filter(j=>j.userId===user.id && j.owner===ctx.owner && j.kind===kind);
-          if (own.length > 1) fail('存在多个共享来源，请明确指定来源。', 409);
-          source = own[0]?.source;
+          const liveList = await ctx.read('/api/albums?shared=true');
+          const liveEditable = familyPairs(ctx, liveList).filter(p=>p.albums.some(a=>a.canAdd)).map(p=>p.source);
+          const candidates = new Set([...liveEditable, ...own.map(j=>j.source).filter(Boolean)]);
+          if (candidates.size > 1) fail('存在多个共享来源，请明确指定来源。', 409);
+          source = [...candidates][0];
         }
         const result = await action({...lane(ctx,kind,source),req});
         ctx.check(); res.json(result);
@@ -666,7 +694,7 @@ function install(app, deps) {
         return Buffer.concat(chunks).toString('base64');
       };
       if (family) job.verify=()=>familyLive(ctx,job);
-      matches=await runPetWorker(job,records,thumbnail,path.join(cacheDir,featureKey(ctx.user.id,ctx.owner,ctx.kind,job.binding,job.source||'')),check,itemMeta,single);
+      matches=await runPetWorker(job,records,thumbnail,jobFeatureDir(job),check,itemMeta,single);
     } else {
       const found=[];
       for (const person of pair.people) found.push(await search(ctx,{personIds:[person]},check));
@@ -723,6 +751,7 @@ function install(app, deps) {
             delete job.purgeFeaturesOnExit;
             removeFeatureDir(job);
           }
+          if (pendingUserPurges.has(job.userId)) removeUserFeatureRoot(job.userId);
           drain();
         }
       });
@@ -935,8 +964,8 @@ function install(app, deps) {
     const failed=[];
     let applied=0, kept=0, neither=0;
     const markWriting = () => {
-      // 首次远端写入前先撤销旧磁盘快照，避免远端成功与本地反馈提交之间崩溃后重启恢复旧建议。
-      if (!wrote) store.remove(job.key);
+      // 首次远端写入前必须确认旧磁盘快照已删除（fail-closed），避免远端成功与本地反馈提交之间崩溃后重启恢复旧建议。
+      if (!wrote) store.removeStrict(job.key);
       wrote = true;
     };
     const check=()=>{ctx.check();if(jobFor(ctx)!==job)fail('本次扫描已过期。');};
@@ -1149,7 +1178,7 @@ function install(app, deps) {
         if (was.has(item.to)!==item.inTarget || was.has(other)!==item.inOther) fail('照片归属已变化，请重新扫描。');
         if (!item.inTarget) {
           if (ctx.kind==='family') await familyLive(ctx,job);
-          if (!wrote) store.remove(job.key);
+          if (!wrote) store.removeStrict(job.key);
           wrote=true;
           const receipt=await add(item.to,[item.id],ctx.row.api_key);
           if (receipt.failedCount || receipt.added+receipt.duplicates!==1) fail('加入未确认，未移出原相册，请重新扫描。',502);
@@ -1157,7 +1186,7 @@ function install(app, deps) {
         if (item.from) {
           await validate();const now=await contains();check();
           if (!now.has(item.to) || !now.has(item.from)) fail('未确认两册归属，已停止移出，请重新扫描。');
-          if (!wrote) store.remove(job.key);
+          if (!wrote) store.removeStrict(job.key);
           wrote=true;
           const res=await ctx.send(`/api/albums/${item.from}/assets`,{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[item.id]}),timeoutMs:20000});
           if (!res.ok) fail('目标相册已包含照片，移出未确认，请重新扫描。',502);
@@ -1185,4 +1214,4 @@ function install(app, deps) {
   scheduleReviews.purgeUser = purgeUser;
   return scheduleReviews;
 }
-module.exports={install,init,reviewStore,jobKey,featureKey,managed,managedAmong,kindsAmong,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};
+module.exports={install,init,reviewStore,jobKey,featureUserDir,featureKey,managed,managedAmong,kindsAmong,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};
