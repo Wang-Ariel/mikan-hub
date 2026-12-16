@@ -1,5 +1,6 @@
 // 相册置顶与自定义标签：账号隔离、越权与字段校验、并发原子写、损坏文件容错、自动分类标识透出。
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -216,11 +217,64 @@ await test("store fails closed on I/O read failure, quarantine failure, short wr
   }
 });
 
-await test("backup scripts include album-meta.json alongside family-hub.db", () => {
+await test("backup scripts archive album-meta.json safely (default path, custom ALBUM_META_PATH, fail-closed missing path)", () => {
   const localBackup = fs.readFileSync(path.join(REPO_ROOT, "scripts", "backup-local.sh"), "utf8");
   const azureBackup = fs.readFileSync(path.join(REPO_ROOT, "contrib", "azure", "backup-to-blob.py"), "utf8");
-  assert.ok(localBackup.includes("album-meta.json"), "scripts/backup-local.sh must back up album-meta.json");
-  assert.ok(azureBackup.includes("album-meta.json"), "contrib/azure/backup-to-blob.py must back up album-meta.json");
+  for (const [name, src] of [
+    ["scripts/backup-local.sh", localBackup],
+    ["contrib/azure/backup-to-blob.py", azureBackup],
+  ]) {
+    assert.ok(src.includes("album-meta.json"), `${name} must back up album-meta.json`);
+    assert.ok(src.includes("ALBUM_META_PATH"), `${name} must support explicit ALBUM_META_PATH`);
+    assert.ok(src.includes("json.loads(") && src.includes("meta_snap"), `${name} must read once, validate JSON and snapshot before tar.add`);
+  }
+
+  // Real execution test of scripts/backup-local.sh with default path, custom ALBUM_META_PATH, and missing custom path
+  const pyBin = process.platform === "win32" ? "python" : "python3";
+  const bashBin = process.platform === "win32" ? "bash" : "/bin/bash";
+  const tmpDeploy = fs.mkdtempSync(path.join(os.tmpdir(), "album-meta-backup-"));
+  try {
+    const hubDir = path.join(tmpDeploy, "data", "family-hub");
+    const backupDir = path.join(tmpDeploy, "backups");
+    fs.mkdirSync(hubDir, { recursive: true });
+    const defaultMeta = { version: 1, users: { u1: { albums: { a1: { pinned: true, tags: ["默认备份"] } } } } };
+    fs.writeFileSync(path.join(hubDir, "album-meta.json"), JSON.stringify(defaultMeta));
+
+    const runBackup = (extraEnv) =>
+      spawnSync(bashBin, [path.join(REPO_ROOT, "scripts", "backup-local.sh")], {
+        env: { ...process.env, DEPLOY_DIR: tmpDeploy, BACKUP_DIR: backupDir, ...extraEnv },
+        encoding: "utf8",
+      });
+    const readArchivedMeta = (archivePath) => {
+      const r = spawnSync(
+        pyBin,
+        ["-B", "-c", "import sys, tarfile; t=tarfile.open(sys.argv[1],'r:gz'); print(t.extractfile('album-meta.json').read().decode('utf-8'))", archivePath],
+        { encoding: "utf8" }
+      );
+      assert.equal(r.status, 0, r.stderr);
+      return JSON.parse(r.stdout);
+    };
+
+    const r1 = runBackup({});
+    assert.equal(r1.status, 0, `default backup failed: ${r1.stderr}`);
+    const archives1 = fs.readdirSync(backupDir).filter((f) => f.endsWith(".tar.gz")).sort();
+    assert.ok(archives1.length >= 1, "backup archive created");
+    assert.deepEqual(readArchivedMeta(path.join(backupDir, archives1[archives1.length - 1])), defaultMeta);
+
+    const customMetaPath = path.join(tmpDeploy, "custom-meta.json");
+    const customMeta = { version: 1, users: { u2: { albums: { a2: { pinned: true, tags: ["自定义路径"] } } } } };
+    fs.writeFileSync(customMetaPath, JSON.stringify(customMeta));
+    const backupDir2 = path.join(tmpDeploy, "backups-custom");
+    const r2 = runBackup({ BACKUP_DIR: backupDir2, ALBUM_META_PATH: customMetaPath });
+    assert.equal(r2.status, 0, `custom ALBUM_META_PATH backup failed: ${r2.stderr}`);
+    const archives2 = fs.readdirSync(backupDir2).filter((f) => f.endsWith(".tar.gz")).sort();
+    assert.deepEqual(readArchivedMeta(path.join(backupDir2, archives2[archives2.length - 1])), customMeta);
+
+    const r3 = runBackup({ BACKUP_DIR: path.join(tmpDeploy, "backups-missing"), ALBUM_META_PATH: path.join(tmpDeploy, "does-not-exist.json") });
+    assert.notEqual(r3.status, 0, "explicit missing ALBUM_META_PATH must fail closed");
+  } finally {
+    fs.rmSync(tmpDeploy, { recursive: true, force: true });
+  }
 });
 
 // ---------- Integration: real server + mock Immich ----------
@@ -499,6 +553,92 @@ try {
     assert.equal(Boolean(parsed.users[ctx.owner.id].albums[vanished.id]), false, "full list prunes vanished album");
     assert.ok(parsed.users[ctx.owner.id].albums[privateAlbum], "visible albums kept");
     assert.ok(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id], "other account untouched");
+  });
+
+  await test("GET albums never prunes on malformed/incomplete upstream arrays or owned-recheck retries", async () => {
+    // 1. Upstream non-array 200 -> 502 and existing owner meta untouched
+    ctx.mockImmich.setAlbumsGetHook(({ urlObj, res }) => {
+      if (urlObj.searchParams.get("shared") !== "true") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ unexpected: true }));
+        return true;
+      }
+      return false;
+    });
+    try {
+      const badRes = await req(ctx.ownerCookie, "GET", "/api/family/photos/albums?refresh=1");
+      assert.equal(badRes.status, 502, "non-array owned albums response must return 502");
+      const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+      assert.ok(parsed.users[ctx.owner.id].albums[privateAlbum], "existing meta preserved on non-array 200");
+    } finally {
+      ctx.mockImmich.setAlbumsGetHook(null);
+    }
+
+    // 2. Upstream array containing an invalid/null item -> valid albums shown, but prune is skipped
+    ctx.mockImmich.setAlbumsGetHook(({ urlObj, res }) => {
+      if (urlObj.searchParams.get("shared") !== "true") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([null]));
+        return true;
+      }
+      return false;
+    });
+    try {
+      const incRes = await req(ctx.restrictedCookie, "GET", "/api/family/photos/albums?refresh=1");
+      assert.equal(incRes.status, 200);
+      const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+      assert.ok(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id], "invalid entry in owned list skips prune");
+    } finally {
+      ctx.mockImmich.setAlbumsGetHook(null);
+    }
+
+    // 3. Owned-recheck retry while holding older shared snapshot must NOT prune a newly pinned shared album
+    const newSharedForB = ownerOnly("并发新共享相册", {
+      shared: true,
+      albumUsers: [
+        { user: { id: "immich-u-1", name: "Owner User", email: "owner-photos@example.com" }, role: "owner" },
+        { user: { id: "immich-u-2", name: "Restricted Guest", email: "restricted@example.com" }, role: "viewer" },
+      ],
+    });
+    let ownedReads = 0;
+    let sharedReads = 0;
+    let triggeredMidFlight = false;
+    ctx.mockImmich.setAlbumsGetHook(async ({ urlObj, res, keyOwnerId }) => {
+      if (keyOwnerId !== "immich-u-2") return false;
+      if (urlObj.searchParams.get("shared") === "true") {
+        sharedReads++;
+        // Snapshot shared list BEFORE newSharedForB exists
+        const oldSharedSnap = [familyAlbum];
+        if (!triggeredMidFlight) {
+          triggeredMidFlight = true;
+          // Now newSharedForB appears and B pins/tags it, while an owned album mutation bumps B's albums epoch
+          ctx.mockImmich.addMockAlbum(newSharedForB);
+          const pr = await patchMeta(ctx.restrictedCookie, newSharedForB.id, { pinned: true, tags: ["重试保护"] });
+          assert.equal(pr.status, 200);
+          // Bump photos:albums cache epoch across all users (including B) via album rename during B's shared fetch
+          const bumpRes = await req(ctx.ownerCookie, "PATCH", `/api/family/photos/albums/${extraAlbums[0].id}`, { albumName: "触发重试" });
+          assert.equal(bumpRes.status, 200, "epoch bump request must succeed");
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(oldSharedSnap));
+        return true;
+      }
+      ownedReads++;
+      return false;
+    });
+    try {
+      const r = await req(ctx.restrictedCookie, "GET", "/api/family/photos/albums?refresh=1");
+      assert.equal(r.status, 200);
+      assert.ok(ownedReads >= 2 && sharedReads === 1, `expected retry path (ownedReads=${ownedReads}, sharedReads=${sharedReads})`);
+      const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+      assert.deepEqual(
+        parsed.users[ctx.restrictedUser.id].albums[newSharedForB.id].tags,
+        ["重试保护"],
+        "newly written shared album meta must survive owned-recheck retry"
+      );
+    } finally {
+      ctx.mockImmich.setAlbumsGetHook(null);
+    }
   });
 
   await test("a corrupt store never breaks the album list and recovers on the next write", async () => {

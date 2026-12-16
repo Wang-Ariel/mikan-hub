@@ -6756,18 +6756,20 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
             }
           }
           const containingAlbumIds = (Array.isArray(containsList) ? containsList : []).map((a) => a && a.id).filter(Boolean);
+          const ownHadInvalidEntry = ownList.some((a) => !a || typeof a !== "object" || Array.isArray(a) || !a.id);
           const ownedAlbums = ownList
-            .filter((a) => a && a.id)
+            .filter((a) => a && typeof a === "object" && !Array.isArray(a) && a.id)
             .map((a) => mapAlbumItem(a, expectedOwner))
             .filter((a) => a.isOwned);
           const payload = containsFailed
-            ? { albums: ownedAlbums, containingAlbumIds, ready: true, degraded: true, rev: startRev }
-            : { albums: ownedAlbums, containingAlbumIds, ready: true, rev: startRev };
-          return { status: 200, cacheable: !containsFailed, payload };
+            ? { albums: ownedAlbums, containingAlbumIds, ready: true, degraded: true, ownHadInvalidEntry, rev: startRev }
+            : { albums: ownedAlbums, containingAlbumIds, ready: true, ownHadInvalidEntry, rev: startRev };
+          return { status: 200, cacheable: !containsFailed && !ownHadInvalidEntry, payload };
         },
       });
 
-    let listFetchStartedAt = Date.now();
+    // 清理截止时间锚定在首次快照开始之前，绝不晚于参与合并的最早数据源快照。
+    const listFetchStartedAt = Date.now();
     let ownedOut = await fetchOwnedAlbums(bypass);
     if (res.writableEnded) return;
     if (ownedOut.status !== 200 || !ownedOut.payload || ownedOut.payload.ready === false) {
@@ -6830,6 +6832,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
     // If an owned-album mutation/deletion occurred during the await window, re-fetch fresh owned-albums from upstream before merging!
     const MAX_OWNED_RECHECK_RETRIES = 2;
     let ownedConsistent = false;
+    let ownedRetried = false;
     for (let retry = 0; retry <= MAX_OWNED_RECHECK_RETRIES; retry++) {
       const postAwaitEpoch = hubReadCache.getEpoch("photos:albums", user.id);
       const postAwaitAttempt = resolveLiveImmichBindingAttempt(user, `a=${filterAssetId}`, unboundAlbums, getAlbumsAuthRev);
@@ -6841,7 +6844,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
         break;
       }
       if (retry === MAX_OWNED_RECHECK_RETRIES) break;
-      listFetchStartedAt = Date.now();
+      ownedRetried = true;
       ownedOut = await fetchOwnedAlbums(true);
       if (res.writableEnded) return;
       if (ownedOut.status !== 200 || !ownedOut.payload || ownedOut.payload.ready === false) {
@@ -6864,8 +6867,13 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
     for (const a of Array.isArray(ownedOut.payload.albums) ? ownedOut.payload.albums : []) {
       if (a && a.id && !byId.has(a.id)) byId.set(a.id, a);
     }
+    let sharedHadInvalidEntry = false;
     for (const rawShared of sharedList) {
-      if (!rawShared || !rawShared.id || byId.has(rawShared.id)) continue;
+      if (!rawShared || typeof rawShared !== "object" || Array.isArray(rawShared) || !rawShared.id) {
+        sharedHadInvalidEntry = true;
+        continue;
+      }
+      if (byId.has(rawShared.id)) continue;
       const sharedOwn = parseAlbumOwnership(rawShared, sharedOwner);
       if (!sharedOwn.isOwned && sharedOwn.isMember) {
         byId.set(rawShared.id, mapAlbumItem(rawShared, sharedOwner));
@@ -6873,10 +6881,19 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
     }
     const allAlbums = Array.from(byId.values()).sort((x, y) => String(y.updatedAt || "").localeCompare(String(x.updatedAt || "")));
     const degraded = Boolean(ownedOut.payload.degraded || sharedFailed);
-    // 只有实时直查（非短缓存命中）且完整的相册列表才能判断哪些相册已不可见；
-    // 同时以 listFetchStartedAt 保护查询期间并发新写入的整理记录。
+    // 只有实时直查（非短缓存命中、未发生重试）且自有/共享列表均完整有效时，才清理已不可见的过期记录；
+    // 同时以首次查询开始时间 listFetchStartedAt 保护期间并发写入的新记录。
     const ownedWasFresh = ownedOut.cacheStatus === "BYPASS" || ownedOut.cacheStatus === "MISS";
-    if (!degraded && ownedWasFresh && !filterAssetId && !onlyWritable && allAlbums.length > 0) {
+    const listCompleteForPrune =
+      !degraded &&
+      !ownedRetried &&
+      !ownedOut.payload.ownHadInvalidEntry &&
+      !sharedHadInvalidEntry &&
+      ownedWasFresh &&
+      !filterAssetId &&
+      !onlyWritable &&
+      allAlbums.length > 0;
+    if (listCompleteForPrune) {
       try {
         albumMetaStore.prune(user.id, allAlbums.map((a) => a.id), { beforeTs: listFetchStartedAt });
       } catch {}
