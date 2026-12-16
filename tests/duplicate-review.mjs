@@ -185,7 +185,7 @@ const raw = [source, another];
 let ctx, broken, failure, hold, release, changeAt, failListAt, lists = 0, markerWrites = 0;
 const downloads = [], writes = [], unexpected = [];
 const statusChecks = new Map();
-let pauseWrite, replaceAfterDownload;
+let pauseWrite, replaceAfterDownload, onList;
 function pauseAt(stage) {
   const arrived = Promise.withResolvers(), resume = Promise.withResolvers();
   pauseWrite = async current => {
@@ -201,6 +201,7 @@ const mock = http.createServer(async (req, res) => {
   const send = (body, code = 200) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
   if (req.url === '/api/duplicates' && req.method === 'GET') {
     lists++;
+    onList?.(lists);
     if (lists === changeAt) exact[0].isTrashed = true;
     if (lists === failListAt) return send({}, 503);
     if (hold) { hold = false; await new Promise(r => { release = r; }); }
@@ -670,6 +671,42 @@ try {
   assert.equal(markerWrites, markersAtFallback);
   console.log('[PASS] 旧版无内容版本时核对缩略图字节与元数据，变化或缺图零写入');
 
+  // 写前扫描已成功，最后读取候选时元数据不变，但缩略图被替换或取图失败。
+  const noRevision = seed => asset(seed, { checksum: undefined });
+  const uncertainPair = [noRevision(80), asset(80)];
+  const uncertainSeries = Array.from({ length: 13 }, (_, i) => noRevision(81 + i));
+  const combined = group([...uncertainPair, ...uncertainSeries]);
+  raw.splice(0, raw.length, combined);
+  const shownModern = await api();
+  const exactView = find(shownModern, uncertainPair[0]);
+  const seriesViews = shownModern.groups.filter(g => g.kind === 'similar');
+  assert.equal(exactView.kind, 'exact');
+  assert.equal(seriesViews.length, 2);
+  const otherBatchId = ids(seriesViews[1])[0];
+  for (const [view, id] of [[exactView, uncertainPair[0].id], [seriesViews[0], ids(seriesViews[0])[0]], [seriesViews[0], otherBatchId]]) {
+    const saved = images.get(id);
+    assert(!JSON.stringify(shownModern).includes(digest(saved)));
+    for (const mode of ['changed', 'failed', 'ignore']) {
+      const finalList = lists + 2, start = downloads.length;
+      onList = n => {
+        if (n !== finalList) return;
+        if (mode === 'failed') broken = id;
+        else images.set(id, texture(101));
+      };
+      const response = await (mode === 'ignore' ? ignore(view) : cleanup(view, []));
+      onList = null;
+      broken = null;
+      images.set(id, saved);
+      assert.equal(lists, finalList);
+      assert.equal(response.status, mode === 'failed' ? 502 : 409);
+      assert.equal(downloads.slice(start).filter(d => d.id === id).length, 2);
+      assert.equal(writes.length, beforeFallback);
+      assert.equal(markerWrites, markersAtFallback);
+    }
+  }
+  assert.deepEqual(await api(), shownModern);
+  console.log('[PASS] 两类写前末次候选读取后核对整源缩略图，当前组、跨批变化或缺图均零写入');
+
   const large = group(Array.from({ length: 1415 }, (_, i) => {
     const id = randomUUID();
     images.set(id, good);
@@ -762,6 +799,48 @@ try {
     assert.equal(reset.state.verified, 0);
   });
   console.log('[PASS] 1415 张无版本缩略图采集与最终复核可跨轮续算，写前独立从头复核，发现内容变化清空进度');
+
+  const slow = group(Array.from({ length: 40 }, () => noRevision(102)));
+  raw.splice(0, raw.length, slow);
+  const [slowBucket] = review.candidates([slow], owner);
+  const order = slowBucket.assets.map(a => a.id);
+  const previousPage = find(await api(), slow.assets[0]);
+  const beforeSlow = writes.length;
+  const seen = [];
+  const round = async (writing = false) => {
+    let result;
+    await withClock(async advance => {
+      // 两路并发，每两次请求消耗两秒，完整取图一遍需要四十秒。
+      result = await algorithm.segmented(dir, { ...slowBucket, writing }, async id => {
+        seen.push(id);
+        if (!(seen.length % 2)) advance(2000);
+        return images.get(id);
+      }, writing ? 180000 : 30000);
+    });
+    return result;
+  };
+  let finished;
+  for (let i = 0; i < 8; i++) {
+    const previousCount = seen.length;
+    finished = await round();
+    assert(seen.length > previousCount);
+    if (!finished.pending) break;
+    assert(!finished.results);
+    assert.equal((await cleanup(previousPage, [])).status, 502);
+    assert.equal(writes.length, beforeSlow);
+  }
+  assert.deepEqual(seen, [...order, ...order]);
+  assert.deepEqual(finished.results.map(g => g.ids), [order]);
+  seen.length = 0;
+  assert.deepEqual((await round(true)).results, finished.results);
+  assert.deepEqual(seen, order);
+  const finalDownloads = downloads.length;
+  assert.equal((await cleanup(previousPage, [])).trashedCount, 40);
+  assert.equal(downloads.length - finalDownloads, 80);
+  assert.equal(writes.length, beforeSlow + 1);
+  assert.deepEqual(writes.at(-1).body, { ids: order, force: false });
+  assert.deepEqual(unexpected, []);
+  console.log('[PASS] 40 张慢缩略图跨轮采集和复核，未完成时旧页不可回收，完成后独立复核及零保留成功');
 } finally {
   release?.();
   await ctx?.stop();

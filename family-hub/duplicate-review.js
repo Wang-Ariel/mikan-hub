@@ -3,7 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Worker, MessageChannel } = require('node:worker_threads');
-const { atomicWrite, checkThumbnail, digest, withinPairBudget } = require('./duplicate-worker');
+const { atomicWrite, checkThumbnail, digest, loadUntil } = require('./duplicate-worker');
 
 const hash = value => digest(JSON.stringify(value));
 const validId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
@@ -233,7 +233,8 @@ function computeBucket(dir, bucket, request, timeout) {
     }
     const timer = setTimeout(() => { worker = null; thread.terminate(); fail(); }, timeout);
     thread.once('exit', fail);
-    port1.on('message', async ({ id, done, failed }) => {
+    port1.on('message', async ({ id, done, failed, changed }) => {
+      if (changed && bucket.writing) return finish({ changed });
       if (done) return finish(done);
       if (failed || !allowed.has(id)) return fail();
       const bytes = await thumbnail(request, id).catch(() => null);
@@ -249,22 +250,24 @@ function compute(dir, buckets, request, writing) {
   const run = tail.then(async () => {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     const deadline = performance.now() + 180000;
-    const complete = new Map();
+    const complete = new Map(), previews = new Map();
     let missingTime = 0, pendingGroups = 0;
     // 先完成小组，返回时保持原排序；分段未完成或缺图均整组暂缓。
     for (const bucket of buckets.slice().sort((a, b) => a.assets.length - b.assets.length)) {
       const remaining = deadline - performance.now();
       if (remaining <= 0) break;
       if (bucket.unverified) continue;
-      // 写前不能沿用展示断点；只给目标大组使用本轮剩余总预算。
-      const timeout = writing && !withinPairBudget(bucket.assets.length) ? remaining : Math.min(30000, remaining);
+      // 写前只计算目标来源组；即使成员不多，独立取图也可能超过展示时限。
+      const timeout = writing ? remaining : Math.min(30000, remaining);
       const done = await computeBucket(dir, writing ? { ...bucket, writing } : bucket, request, timeout);
       if (!done) continue;
+      if (done.changed) throw stale();
       if (done.pending) { pendingGroups++; continue; }
+      if (writing) previews.set(bucket.source, done.previews);
       complete.set(bucket.source, done.results);
       missingTime += done.missingTime;
     }
-    return { results: buckets.flatMap(b => complete.get(b.source) || []), failedGroups: buckets.length - complete.size, missingTime, pendingGroups };
+    return { results: buckets.flatMap(b => complete.get(b.source) || []), failedGroups: buckets.length - complete.size, missingTime, pendingGroups, previews };
   }).finally(() => { queued--; });
   tail = run.catch(() => {});
   return run;
@@ -291,7 +294,7 @@ function validate(body, id) {
 async function scan(ctx, source) {
   const buckets = await ctx.list(source);
   if (!buckets.length) return { groups: [], failedGroups: 0, missingTime: 0 };
-  const { results, failedGroups, missingTime, pendingGroups } = await compute(ctx.dir, buckets, ctx.request, Boolean(source));
+  const { results, failedGroups, missingTime, pendingGroups, previews } = await compute(ctx.dir, buckets, ctx.request, Boolean(source));
   const bySource = new Map(buckets.map(b => [b.source, b]));
   const byId = new Map();
   for (const b of buckets) for (const asset of b.assets) byId.set(asset.id, asset);
@@ -314,7 +317,7 @@ async function scan(ctx, source) {
     groups.push({ marker, stamp, data: { duplicateId, version, kind, batchIndex, batchCount, assets,
       recommendedKeepId: recommended.id, potentialSavingsBytes } });
   }
-  return { groups, failedGroups, missingTime, pendingGroups };
+  return { groups, failedGroups, missingTime, pendingGroups, previews: previews.get(source) };
 }
 
 // Immich 正常回执为 204；兼容逐项回执时仅统计明确成功的成员。
@@ -339,10 +342,24 @@ async function trash(request, ids) {
     { partial: confirmed.length > 0, trashedIds: confirmed, trashedCount: confirmed.length });
 }
 
+const incomplete = () => problem(502, 'review_incomplete', '无法核验缩略图，请稍后重试');
+
+// stamp 已核对整组及其稳定顺序。未携带可靠版本的成员即使在另一批，也可能改变当前分组。
+async function recheckContent(ctx, assets, previews) {
+  const missing = assets.filter(a => !a.revision);
+  if (previews?.length !== missing.length) throw incomplete();
+  const next = await loadUntil(0, missing.length, performance.now() + 180000, async i => {
+    const bytes = await thumbnail(ctx.request, missing[i].id).catch(() => null);
+    if (!bytes) throw incomplete();
+    if (digest(bytes) !== previews[i]) throw stale();
+  });
+  if (next !== missing.length) throw incomplete();
+}
+
 async function resolve(ctx, id, body) {
   const source = id.split('-')[1];
-  const { groups, failedGroups } = await scan(ctx, source);
-  if (failedGroups) throw problem(502, 'review_incomplete', '无法核验缩略图，请稍后重试');
+  const { groups, failedGroups, previews } = await scan(ctx, source);
+  if (failedGroups) throw incomplete();
   const entry = groups.find(g => g.data.duplicateId === id);
   if (!entry || entry.data.kind !== body.kind || entry.data.version !== body.version) throw stale();
   const members = new Set(entry.data.assets.map(a => a.id));
@@ -351,6 +368,7 @@ async function resolve(ctx, id, body) {
   // 首次解码或排队可能耗时，再查一次完整来源组，核对成员、归属和排序依据。
   const [current] = await ctx.list(source);
   if (current?.stamp !== entry.stamp) throw stale();
+  await recheckContent(ctx, current.assets, previews);
   ctx.checkSession();
   if (body.action === 'ignore') {
     await atomicWrite(path.join(ctx.dir, entry.marker), '1');

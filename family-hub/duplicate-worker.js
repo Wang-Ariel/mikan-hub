@@ -295,32 +295,41 @@ function result(source, checksums, { groups, missingTime }) {
   return { results: groups.map(group => ({ source, content, ...group })), missingTime };
 }
 
-// 大组按块续算。只保留两块像素和全组并查集，跨块的边也参与同一次聚类。
+// 按时间和比较量双重预算续算。只保留两块像素和全组并查集，跨块的边也参与同一次聚类。
 const TILE = 128;
 async function segmented(dir, { source, assets, stamp, writing }, thumbnail, timeout) {
   const deadline = performance.now() + Math.max(0, timeout - 14000);
   const file = path.join(dir, `pairs-${source}.json`);
   const identity = digest(JSON.stringify(['preview-pass', CACHE_FORMAT, TILE, path.basename(dir), source, stamp]));
   const pending = { pending: true };
+  const small = withinPairBudget(assets.length);
   let state;
-  async function save() {
+  async function save(complete = false) {
+    state.complete = complete;
     await atomicWrite(file, JSON.stringify({ state, checksum: digest(JSON.stringify(state)) }));
     return pending;
   }
+  function initial() {
+    return { identity, row: 0, col: 0, parents: assets.map((_, i) => i), checksums: [], previews: [], verified: 0 };
+  }
   async function initialize() {
-    state = { identity, row: 0, col: 0, parents: assets.map((_, i) => i), checksums: [], previews: [], verified: 0 };
+    state = initial();
     return save();
   }
   try {
     const record = JSON.parse(await fs.readFile(file, 'utf8'));
-    if (record.state?.identity !== identity || record.checksum !== digest(JSON.stringify(record.state))) return initialize();
-    state = record.state;
+    if (record.state?.identity === identity && record.checksum === digest(JSON.stringify(record.state))) state = record.state;
   } catch (error) {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
-    return initialize();
   }
+  // 大组首轮只登记计划；普通组立即计算，仅实际超时才落盘。写请求不能推进展示断点。
+  const resumed = Boolean(state);
+  if (!state) {
+    if (!small) return initialize();
+    state = initial();
+  } else if (writing && (state.row < assets.length || (small && !state.complete))) return pending;
 
-  // 首轮只登记计划。每次刷新最多一百万对，单块耗时过长前也能落盘。
+  // 每次刷新最多一百万对，单块耗时过长前也能落盘。
   let pairs = 0, savedAt = performance.now();
   const { parents, checksums, previews } = state;
   // 缺少上游版本时先按成员固定本轮缩略图摘要。跨块重复读取只用相同摘要的指纹，
@@ -382,14 +391,15 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
       }
       pairs += count;
       state.col += TILE;
-      if (performance.now() - savedAt >= 1000) { await save(); savedAt = performance.now(); }
+      if (!small && performance.now() - savedAt >= 1000) { await save(); savedAt = performance.now(); }
     }
     state.row += TILE;
     state.col = 0;
   }
-  if (pairs) await save();
-  // 最终核验按成员续算；只用于当前轮展示，写入必须从零独立重验整组。
-  if (missing.length) {
+  if (pairs && !small) await save();
+  // 跨轮结果必须再核验；写请求始终从零开始，不复用展示核验游标。
+  // 未跨轮的普通组已在当前请求中逐个取图，无需在此处重复下载。
+  if (resumed && missing.length) {
     let next;
     try {
       next = await loadUntil(writing ? 0 : state.verified, missing.length, deadline, i => reload(missing[i].id));
@@ -402,19 +412,16 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
       state.verified = next;
       return save();
     }
-    if (state.verified) {
-      state.verified = 0;
-      await save();
-    }
   }
-  return result(source, checksums, finishPartition(assets, parents));
-}
-
-async function analyze(dir, bucket, thumbnail, timeout) {
-  const { source, assets } = bucket;
-  if (!withinPairBudget(assets.length)) return segmented(dir, bucket, thumbnail, timeout);
-  await loadFingerprints(dir, assets, thumbnail);
-  return result(source, assets.map(a => a.fp.checksum), partition(assets));
+  if (writing && resumed && !state.complete) return pending;
+  if (!writing && resumed && !state.complete) {
+    state.verified = 0;
+    await save(true);
+  }
+  const done = result(source, checksums, finishPartition(assets, parents));
+  // 仅内部写前复核使用，顺序与来源组中无版本成员一致。
+  if (writing) done.previews = previews;
+  return done;
 }
 
 if (!isMainThread && require.main === module) {
@@ -430,10 +437,10 @@ if (!isMainThread && require.main === module) {
       pending.set(id, { resolve, reject });
       port.postMessage({ id });
     });
-    try { port.postMessage({ done: await analyze(dir, bucket, thumbnail, timeout) }); }
-    catch { port.postMessage({ failed: true }); }
+    try { port.postMessage({ done: await segmented(dir, bucket, thumbnail, timeout) }); }
+    catch (error) { port.postMessage({ failed: true, changed: error.message === 'content_changed' }); }
     finally { port.close(); }
   });
 }
 
-module.exports = { coarse, precise, metrics, statistics, fingerprint, partition, atomicWrite, digest, withinPairBudget, checkThumbnail, segmented };
+module.exports = { coarse, precise, metrics, statistics, fingerprint, partition, atomicWrite, digest, withinPairBudget, checkThumbnail, loadUntil, segmented };
