@@ -5159,6 +5159,7 @@ app.put("/api/family/photos/binding", asyncHandler(async (req, res) => {
     }
 
     bumpUserImmichBindingGen(user.id);
+    if (typeof scheduleSubjectReviews?.purgeUser === "function") scheduleSubjectReviews.purgeUser(user.id);
     invalidateUserPhotosReadCache(user.id, {
       allUsersAlbums: true,
       mediaChanged: true,
@@ -5186,6 +5187,7 @@ app.delete("/api/family/photos/binding", asyncHandler(async (req, res) => {
   const existingRow = getUserImmichKeyRow(user);
   const del = hubDb.prepare("DELETE FROM immich_backup_keys WHERE pingvin_user_id = ?").run(user.id);
   bumpUserImmichBindingGen(user.id);
+  if (typeof scheduleSubjectReviews?.purgeUser === "function") scheduleSubjectReviews.purgeUser(user.id);
   invalidateUserPhotosReadCache(user.id, {
     allUsersAlbums: true,
     mediaChanged: true,

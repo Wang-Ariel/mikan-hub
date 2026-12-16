@@ -782,9 +782,12 @@
     state.photoShareLinkModal = null;
     state.photoAlbumMembersOpen = false;
     state.photoPersonMergeModal = null;
-    state.subjectFeed = null;
-    state.subjectPreview = null;
-    state.subjectSetup = null;
+    if (typeof resetSubjectFeed === "function") resetSubjectFeed();
+    else {
+      state.subjectFeed = null;
+      state.subjectPreview = null;
+      state.subjectSetup = null;
+    }
     state.photoSmartRuleModal = null;
     state.photoAlbumMenuId = "";
     state.photoAlbumTagModal = null;
@@ -2700,9 +2703,13 @@
       state.photoAlbumOrg = null;
       state.photoAlbumMenuId = "";
       state.photoAlbumTagModal = null;
-      state.subjectFeed = null;
-      state.subjectPreview = null;
-      state.subjectSetup = null;
+      if (typeof resetSubjectFeed === "function") resetSubjectFeed();
+      else {
+        state.subjectFeed = null;
+        state.subjectPreview = null;
+        state.subjectSetup = null;
+      }
+      if (typeof clearSubjectDraft === "function") clearSubjectDraft();
       // B-03: Reset ALL Explore, Search, People, Recommendations, Duplicates & Partner presentation state
       state.photoPeople = [];
       state.photoPeopleLoaded = false;
@@ -10294,9 +10301,13 @@
     state.photoRecTargetAlbum = null;
     state.photoRecPreviewKey = null;
     state.photoRecPreviewStale = false;
-    state.subjectFeed = null;
-    state.subjectPreview = null;
-    state.subjectSetup = null;
+    if (typeof resetSubjectFeed === "function") resetSubjectFeed();
+    else {
+      state.subjectFeed = null;
+      state.subjectPreview = null;
+      state.subjectSetup = null;
+    }
+    if (typeof clearSubjectDraft === "function") clearSubjectDraft("", "", getCurrentAccountKey());
     state.photoSmartRuleModal = null;
     state.photoAlbumOrg = null;
     state.photoAlbumMenuId = "";
@@ -14023,11 +14034,16 @@
     return out;
   }
 
+  function subjectDraftKey(lane) {
+    return JSON.stringify([lane.owner || "", lane.bindingId || "", lane.kind, lane.view, lane.source || ""]);
+  }
+
   function readSubjectDraft(lane, expectedJobId) {
-    const parsed = readSubjectDrafts()[lane.key];
+    const parsed = readSubjectDrafts()[subjectDraftKey(lane)];
     if (!parsed || typeof parsed !== "object") return null;
     if (parsed.owner !== lane.owner) return null;
-    if (lane.kind === "family" && lane.source && parsed.source !== lane.source) return null;
+    if ((parsed.binding || "") !== (lane.bindingId || "")) return null;
+    if ((parsed.source || "") !== (lane.source || "")) return null;
     if (expectedJobId && parsed.jobId && parsed.jobId !== expectedJobId) return null;
     const allowed = ["add", "move", "unlink", "keep", ...(subjectPetLike(lane.kind) ? ["neither"] : [])];
     const batchId = typeof parsed.batchId === "string" ? parsed.batchId : "";
@@ -14084,8 +14100,11 @@
       }
       lane.batchOverrides = batchOverrides;
       const all = readSubjectDrafts();
-      all[lane.key] = {
+      all[subjectDraftKey(lane)] = {
         owner: lane.owner,
+        binding: lane.bindingId || "",
+        kind: lane.kind,
+        view: lane.view,
         source: lane.source || "",
         jobId: lane.jobId || "",
         batchId: lane.batchId || "",
@@ -14097,15 +14116,25 @@
     } catch (_e) {}
   }
 
-  function clearSubjectDraft(kind, source) {
+  function clearSubjectDraft(kind, source, ownerOverride) {
     try {
-      if (!kind) {
+      if (!kind && !ownerOverride) {
         sessionStorage.removeItem(SUBJECT_REVIEW_DRAFT_KEY);
         return;
       }
+      const targetOwner = ownerOverride !== undefined ? ownerOverride : getCurrentAccountKey();
       const all = readSubjectDrafts();
-      for (const key of Object.keys(all)) if (key.split(":")[0] === kind && (!source || all[key].source === source)) delete all[key];
-      sessionStorage.setItem(SUBJECT_REVIEW_DRAFT_KEY, JSON.stringify(all));
+      for (const [key, entry] of Object.entries(all)) {
+        const entryOwner = entry && typeof entry.owner === "string" ? entry.owner : "";
+        const entryKind = entry && typeof entry.kind === "string" ? entry.kind : key.split(":")[0];
+        const entrySource = entry && typeof entry.source === "string" ? entry.source : "";
+        if (targetOwner && entryOwner !== targetOwner) continue;
+        if (kind && entryKind !== kind) continue;
+        if (source && entrySource !== source) continue;
+        delete all[key];
+      }
+      if (Object.keys(all).length === 0) sessionStorage.removeItem(SUBJECT_REVIEW_DRAFT_KEY);
+      else sessionStorage.setItem(SUBJECT_REVIEW_DRAFT_KEY, JSON.stringify(all));
     } catch (_e) {}
   }
 
@@ -14190,10 +14219,11 @@
       const key = index ? `family:add:${family.source}` : `${kind}:${view}`;
       const pair = family || setup.pairs.find((p) => p.kind === kind);
       if (!pair) continue;
-      const rev = family ? JSON.stringify([family.source, family.rev, family.albums.map((a) => a.canAdd)]) : pair.rev;
+      const rev = family ? JSON.stringify([setup.binding || "", family.source, family.rev, family.albums.map((a) => a.canAdd)]) : JSON.stringify([setup.binding || "", pair.rev]);
       const prev = feed.lanes[key];
       if (prev && prev.rev === rev) {
         prev.pair = pair;
+        prev.bindingId = setup.binding || "";
         next[key] = prev;
         continue;
       }
@@ -14204,6 +14234,7 @@
         view,
         feed,
         owner: feed.owner,
+        bindingId: setup.binding || "",
         rev,
         pair,
         source: family ? family.source : "",
@@ -14236,6 +14267,7 @@
       albums: data.albums,
       pairs: data.pairs.filter((p) => p && (p.kind === "pets" || p.kind === "people") && Array.isArray(p.albums)),
       petReady: data.petReady === true,
+      binding: typeof data.binding === "string" ? data.binding : "",
       shared: Array.isArray(data.shared)
         ? data.shared.filter((p) => p && p.source && Array.isArray(p.albums) && p.albums.length >= 1 && p.albums.length <= 2)
         : [],
@@ -14997,6 +15029,10 @@
     if (kind === "family") {
       const familyLane = Object.values(feed.lanes).find((lane) => lane.source === source);
       body.source = source;
+      if (op === "stop" && familyLane) {
+        const activeJobId = (familyLane.status && familyLane.status.jobId) || familyLane.jobId || "";
+        if (activeJobId) body.jobId = activeJobId;
+      }
       if (op === "scan") {
         if (familyLane && familyLane.status && familyLane.status.state === "scanning") return;
         const shared = feed.setup.shared.find((p) => p.source === source);
@@ -15008,6 +15044,10 @@
       const pair = feed.setup.pairs.find((p) => p.kind === kind);
       if (!pair) return;
       body.rev = pair.rev;
+      if (op === "stop") {
+        const activeLane = Object.values(feed.lanes).find((lane) => lane.kind === kind && lane.status && lane.status.jobId);
+        if (activeLane) body.jobId = activeLane.status.jobId;
+      }
     }
     feed.scanBusy = true;
     render();

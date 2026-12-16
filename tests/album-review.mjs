@@ -79,7 +79,7 @@ function asset(id) {
     fileCreatedAt: photoDates.get(id) || '2026-03-10T08:00:00.000Z',
     people:id===pair?[asPerson(pa),asPerson(pb)]:[asPerson(pa,id===edge?corner:face)]};
 }
-let degraded=false,hold=false,release,failWrite=false,failDelete=false;
+let degraded=false,hold=false,release,failWrite=false,failDelete=false,onWrite=null;
 const failWriteIds = new Set();
 const writes=[];
 const upstream=http.createServer(async (req,res)=>{
@@ -105,6 +105,7 @@ const upstream=http.createServer(async (req,res)=>{
   if (path.startsWith('/api/assets/') && req.method==='GET') return send(asset(path.split('/')[3]));
   if (path.endsWith('/assets') && ['PUT','DELETE'].includes(req.method)) {
     const id=path.split('/')[3];
+    if (onWrite) onWrite(req.method, id, data);
     if (req.method==='DELETE' && failDelete) return send({message:'delete failed'}, 500);
     const reqIds = Array.isArray(data.ids) ? data.ids : [];
     const receipts = [];
@@ -140,11 +141,29 @@ try {
   cache.save({...sample,id:'scan-2'});
   assert.equal(cache.load().get(key).id,'scan-2');
   assert.deepEqual(fs.readdirSync(dir),[`${key}.json`]);
+  // 严格白名单字段投影：多余字段不带入内存，非法动作组合被拒绝并清理
+  fs.writeFileSync(path.join(dir,`${key}.json`),JSON.stringify({
+    version:1,status:'ready',...sample,id:'scan-projected',injected:'evil',
+    items:[{ticket:'t1',id:missing,to:a,from:null,inTarget:false,inOther:false,action:'add',date:'2026-05-01',extra:'drop'}],
+  }));
+  const projected=cache.load().get(key);
+  assert.equal(projected.id,'scan-projected');
+  assert.equal(projected.injected,undefined);
+  assert.equal(projected.items[0].extra,undefined);
+  fs.writeFileSync(path.join(dir,`${key}.json`),JSON.stringify({
+    version:1,status:'ready',...sample,id:'scan-bad-item',
+    items:[{ticket:'t2',id:missing,to:a,from:null,inTarget:true,inOther:false,action:'add'}],
+  }));
+  assert.equal(cache.load().size,0,'非法候选组合不得恢复');
   fs.writeFileSync(path.join(dir,`${key}.json`),'{');
   assert.equal(cache.load().size,0,'损坏的快照不对外提供');
   cache.save({...sample,scannedAt:Date.now()-6*3600000});
   assert.equal(cache.load().size,0);
   assert.deepEqual(fs.readdirSync(dir),[]);
+  // 非关键缓存目录不可读（例如被文件占用）时降级为空缓存，绝不阻断 Hub 启动
+  const blockedDir=path.join(petDir,'not-a-dir');
+  fs.writeFileSync(blockedDir,'x');
+  assert.equal(review.reviewStore(blockedDir).load().size,0);
 
   ctx=await startFixtureServer({env:{IMMICH_INTERNAL_URL:`http://127.0.0.1:${upstream.address().port}`,PET_REVIEW_DIR:petDir,PET_MODEL_DIR:petDir}});
   const api=async(path='',body,method='GET',cookie=ctx.ownerCookie)=>{
@@ -200,8 +219,15 @@ try {
   assert.ok(first.items.every(x=>!x.from));
   assert.equal((await api('/people/decide',{ticket:byId(wrong).ticket,action:'move'},'POST',ctx.restrictedCookie)).code,409);
   assert.equal((await decide(byId(wrong),'unlink')).code,400);
+  const hubCacheDir=path.join(path.dirname(ctx.hubDbPath),'album-review-cache');
   assert.equal((await decide(first.items[0],'keep')).code,200);assert.equal(writes.length,0);
+  // 远端写入前先撤销旧磁盘快照，确保写入与本地反馈之间崩溃不会在重启后回魂
+  let snapshotClearedBeforeSingleWrite=false;
+  onWrite=(method)=>{ if (method==='PUT') snapshotClearedBeforeSingleWrite=fs.readdirSync(hubCacheDir).length===0; };
   assert.equal((await decide(byId(wrong))).code,200);
+  onWrite=null;
+  assert.equal(snapshotClearedBeforeSingleWrite,true,'单条远端写入前必须先撤销旧快照');
+  assert.equal(fs.readdirSync(hubCacheDir).length,1,'单条提交完成后回写最新快照');
   assert.deepEqual(writes,[['PUT',a,wrong],['DELETE',b,wrong]]);
   assert.equal((await decide(byId(wrong))).code,409);
   assert.equal((await decide(byId(both))).code,200);
@@ -341,12 +367,16 @@ try {
   // Partial upstream failure on NON-FIRST batch (Batch 2): item #0 succeeds, item #5 fails -> batchId MUST stay stable!
   const failTarget = b2Items[5];
   failWriteIds.add(failTarget.id);
+  let snapshotClearedBeforeBatchWrite=false;
+  onWrite=(method)=>{ if (method==='PUT' && !snapshotClearedBeforeBatchWrite) snapshotClearedBeforeBatchWrite=fs.readdirSync(hubCacheDir).length===0; };
   const resPartial = await request('batch-decide', {
     batchId: b2Id,
     batchSize: 24,
     requestId: 'req-batch-partial',
     decisions: b2Items.map(it => ({ ticket: it.ticket, action: 'add' })),
   });
+  onWrite=null;
+  assert.equal(snapshotClearedBeforeBatchWrite,true,'批量远端写入前必须先撤销旧快照');
   assert.equal(resPartial.code, 200, JSON.stringify(resPartial));
   assert.equal(resPartial.partial, true);
   assert.equal(resPartial.applied, 23);

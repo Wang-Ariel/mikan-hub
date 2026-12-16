@@ -68,7 +68,7 @@ try {
   // 另一位家人只共享了一本（另一本未共享，不会出现在数据里）
   const singleShared = { source: 'immich-u-8', rev: randomUUID(), albums: [{ id: randomUUID(), name: 'Pet C', canAdd: true, count: 20, shared: true }] };
   const viewer = { source: 'immich-u-7', rev: randomUUID(), albums: [{ id: randomUUID(), name: 'Shared Pet Album', canAdd: false }] };
-  let familyScan = null, autoScans = 0, scanning = false;
+  let familyScan = null, autoScans = 0, scanning = false, bindingToken = 'bind-1';
   const autoRequests = [];
   await page.route('**/api/family/photos/album-review**', (route) => {
     const req = route.request();
@@ -79,7 +79,7 @@ try {
         autoRequests.push(force);
         if (!autoScans || force) { autoScans++; scanning = true; }
       }
-      return route.fulfill({ json: { albums: [], pairs: [], petReady: true, shared: [shared, singleShared, viewer] } });
+      return route.fulfill({ json: { albums: [], pairs: [], petReady: true, binding: bindingToken, shared: [shared, singleShared, viewer] } });
     }
     if (url.pathname.endsWith('/family/scan')) { familyScan = req.postDataJSON(); return route.fulfill({ json: { ok: true } }); }
     if (url.pathname.endsWith('/family/status')) {
@@ -180,6 +180,23 @@ try {
   await familyCard.locator('[data-action="subject-preview"]').first().click();
   await page.locator('.subject-viewer-wrap').waitFor();
   assert.equal(await page.locator('[data-action="subject-item-state"][data-state="neither"]').count(), 1, '共享宠物可标「都不是」');
+  await page.locator('[data-action="subject-item-state"][data-state="neither"]').click();
+  const draftState = await page.evaluate(() => JSON.parse(sessionStorage.getItem('family_hub_subject_review_v2') || '{}'));
+  const draftKeys = Object.keys(draftState);
+  assert.ok(draftKeys.length >= 1 && draftKeys.every((k) => k.includes('bind-1')), '草稿键按账号和绑定隔离');
+  const sharedDraftKey = draftKeys.find((k) => k.includes('immich-u-9'));
+  assert.ok(sharedDraftKey, '来源 immich-u-9 拥有独立草稿键');
+  assert.equal(draftState[sharedDraftKey].overrides['family-ticket-1'], 'neither', '单来源草稿独立落盘');
+  assert.ok(draftKeys.filter((k) => k.includes('immich-u-8')).every((k) => !draftState[k].overrides['family-ticket-1']), '不串写到另一位家人的草稿');
+  await page.evaluate(() => window.__handleAndroidBack__());
+  assert.equal(await page.locator('.subject-dialog').count(), 0);
+  // 切换绑定后重新进入探索，旧绑定草稿不得被恢复
+  bindingToken = 'bind-2';
+  await page.reload();
+  await familyCard.waitFor();
+  await familyCard.locator('[data-action="subject-preview"]').first().click();
+  await page.locator('.subject-viewer-wrap').waitFor();
+  assert.equal(await page.locator('[data-action="subject-item-state"][data-state="neither"].active').count(), 0, '换绑后不恢复旧绑定草稿');
   await page.evaluate(() => window.__handleAndroidBack__());
   assert.equal(await page.locator('.subject-dialog').count(), 0);
 

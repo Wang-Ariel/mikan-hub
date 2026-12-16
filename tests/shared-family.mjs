@@ -6,11 +6,13 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createRequire } from 'node:module';
 import { startFixtureServer } from './fixture-server.mjs';
 
 const require = createRequire(import.meta.url);
 const share = require('../family-hub/family-share.js');
+const reviewMod = require('../family-hub/album-review.js');
 let passed = 0;
 const ok = (label) => { passed++; console.log(`  [PASS] ${label}`); };
 
@@ -277,7 +279,11 @@ await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
 
 const petDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-family-'));
 fs.writeFileSync(path.join(petDir, 'worker.py'), [
-  'import json, sys',
+  'import json, os, sys',
+  'cache_dir = sys.argv[2] if len(sys.argv) > 2 else ""',
+  'if cache_dir:',
+  '    os.makedirs(cache_dir, exist_ok=True)',
+  "    with open(os.path.join(cache_dir, 'ref.npz'), 'wb') as f: f.write(b'ok')",
   'rows = []',
   'for line in sys.stdin:',
   '    m = json.loads(line)',
@@ -458,6 +464,7 @@ try {
   violations.length = 0;
   const auto = (force = false) => review(member, force ? '?auto=1&force=1' : '?auto=1');
   const cacheDir = path.join(path.dirname(ctx.hubDbPath), 'album-review-cache');
+  const featureBaseDir = path.join(path.dirname(ctx.hubDbPath), 'pet-features');
   albums.get(PET_A).members.set(MEMBER, 'viewer');
   assert.equal((await auto(true)).status, 200);
   assert.equal((await review(member, '/family/status')).json.state, 'idle');
@@ -520,18 +527,40 @@ try {
   await auto();
   const renewed = await waitReady();
   assert.notEqual(renewed.json.jobId, refreshed.json.jobId);
+  // 私有侧配置变化不得通过成员任务失效泄露给成员（jobId、票据与缩略图读取次数均不变）
+  const thumbsBeforePrivateEdit = thumbRequests.length;
   const revised = await review(owner, '/pets', { albums: [PET_A, PET_D], rev: setSingle.json.pair.rev }, 'PUT');
   setSingle.json.pair.rev = revised.json.pair.rev;
   await auto();
   status = await waitReady();
-  assert.notEqual(status.json.jobId, renewed.json.jobId, '所有者重新配置后使内部指纹失效');
-  ok('TTL 清理与配置指纹变化自动重扫');
+  assert.equal(status.json.jobId, renewed.json.jobId, '所有者只改未共享相册时，成员任务不换代、无私有配置侧信道');
+  assert.equal(thumbRequests.length, thumbsBeforePrivateEdit, '私有侧修改不触发成员重扫');
+  // 篡改磁盘快照中的相册显示名后重启：状态接口必须返回实时授权结果中的真实名称
+  const beforeTamper = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
+  beforeTamper.albums[0].name = 'Tampered Disk Name';
+  fs.writeFileSync(snapshotFile, JSON.stringify(beforeTamper));
+  await ctx.restartHub();
+  const liveAfterRestart = await waitReady();
+  assert.equal(liveAfterRestart.json.albums[0].name, 'Pet A', '状态展示必须以实时授权结果为准');
+  // 可见共享相册名变化才属于成员可见变化：触发指纹失效并自动重扫
+  albums.get(PET_A).name = 'Pet A Renamed';
+  await auto();
+  status = await waitReady();
+  assert.notEqual(status.json.jobId, renewed.json.jobId, '可见共享相册变化后指纹失效并重扫');
+  albums.get(PET_A).name = 'Pet A';
+  await auto();
+  status = await waitReady();
+  ok('TTL 清理、私有配置零侧信道、实时元数据投影与可见变更重扫');
 
-  // P1：扫描完成后撤销共享 → 旧任务与建议立即作废（不等 6 小时）
+  // P1：扫描完成后撤销共享 → 旧任务、磁盘快照与隔离特征目录立即作废（不等 6 小时）
+  const memberFeatureDir = path.join(featureBaseDir, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER));
+  assert.equal(fs.existsSync(memberFeatureDir), true, '共享扫描应写入按来源与绑定隔离的特征目录');
   albums.get(PET_A).members.delete(MEMBER);
   const revokedStatus = await review(member, '/family/status');
   assert.equal(revokedStatus.status, 403, revokedStatus.text);
   assertNoPrivate(revokedStatus.text, '撤销后的状态');
+  assert.equal(fs.existsSync(snapshotFile), false, '撤销共享后磁盘快照立即删除');
+  assert.equal(fs.existsSync(memberFeatureDir), false, '撤销共享后隔离特征目录立即回收');
   assert.equal((await review(member, '/family/status')).json.state, 'idle', '旧任务已删除');
   const staleDecide = await review(member, '/family/decide', { ticket: status.json.items[0].ticket, action: 'add' });
   assert.notEqual(staleDecide.status, 200, '旧建议不能再提交');
@@ -694,6 +723,50 @@ try {
   assert.deepEqual(ownRefresh.json.items.map(x => x.id), [ownPhoto]);
   assert.equal((await review(member, '/pets/status')).json.state, 'idle');
   ok('主账号宠物建议自动生成、重启恢复、强刷后仍可见且成员读不到');
+
+  // 多来源省略 source 保护（409 不误停其他来源）与解绑即清理持久卷快照和特征目录
+  const OWNER2 = 'immich-u-3';
+  const PET_F = addAlbum('Pet F', OWNER2, 'editor', days('2026-01-15', 16).map((d) => addAsset(OWNER2, d)));
+  albums.get(PET_A).members.set(MEMBER, 'editor');
+  {
+    const db = new DatabaseSync(ctx.hubDbPath);
+    db.prepare('INSERT OR REPLACE INTO subject_pairs (owner,kind,rev,settings) VALUES (?,?,?,?)')
+      .run(OWNER2, 'pets', randomUUID(), JSON.stringify({ albums: [PET_F, randomUUID()] }));
+    db.close();
+  }
+  await auto();
+  const s1 = await (async () => {
+    for (let i = 0; i < 200; i++) {
+      const r = await review(member, `/family/status?source=${OWNER}`);
+      if (r.json.state !== 'scanning') return r;
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    throw new Error('owner1 scan timeout');
+  })();
+  const s2 = await (async () => {
+    for (let i = 0; i < 200; i++) {
+      const r = await review(member, `/family/status?source=${OWNER2}`);
+      if (r.json.state !== 'scanning') return r;
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    throw new Error('owner2 scan timeout');
+  })();
+  assert.equal(s1.json.state, 'ready');
+  assert.equal(s2.json.state, 'ready');
+  assert.equal((await review(member, '/family/status')).status, 409, '多来源省略 source 必须拒绝猜测');
+  assert.equal((await review(member, '/family/stop', {}, 'POST')).status, 409, '多来源无 source 停止必须返回 409');
+  assert.equal((await review(member, `/family/status?source=${OWNER}`)).json.jobId, s1.json.jobId, '来源 A 任务未受影响');
+  assert.equal((await review(member, `/family/status?source=${OWNER2}`)).json.jobId, s2.json.jobId, '来源 B 任务未受影响');
+  ok('多来源省略 source 返回 409，绝不误停其他家人任务');
+
+  // 解绑 Immich 后立即清理该用户在持久卷上的快照与特征目录
+  assert.ok(fs.readdirSync(cacheDir).length >= 2);
+  const unbindRes = await member('/api/family/photos/binding', null, 'DELETE');
+  assert.equal(unbindRes.status, 200, unbindRes.text);
+  const remainingSnapshots = fs.readdirSync(cacheDir).map((f) => JSON.parse(fs.readFileSync(path.join(cacheDir, f), 'utf8')));
+  assert.equal(remainingSnapshots.some((j) => j.userId === saved.userId), false, '解绑后成员磁盘快照必须立即清空');
+  assert.equal(fs.existsSync(memberFeatureDir), false, '解绑后成员特征目录必须立即清空');
+  ok('解绑 Immich 立即清理持久卷快照与特征目录');
 
   console.log(`PASS 家庭共享推荐与识别（${passed} 项）`);
 } finally {

@@ -21,45 +21,136 @@ const bindingId = snap => hash(JSON.stringify([snap.userId, snap.immichUserId, s
 const expired = job => Date.now() - (job.scannedAt ?? job.touched) >= jobTTL;
 const transient = () => ({deferred:new Map(),batchMaps:new Map(),deferSeq:0,completedRequests:new Map()});
 
+const isNonEmptyStr = value => typeof value === 'string' && value.length > 0;
+const isNonNegInt = value => Number.isInteger(value) && value >= 0;
+const featureKey = (userId, owner, kind, binding, source = '') =>
+  hash(JSON.stringify(kind === 'family' ? [userId, owner, 'family', source, binding] : [userId, owner, 'pets', binding]));
+
+function projectAlbum(a) {
+  return {
+    id: a.id,
+    ...(a.name !== undefined ? { name: a.name } : {}),
+    ...(a.canAdd !== undefined ? { canAdd: Boolean(a.canAdd) } : {}),
+    ...(Number.isFinite(a.count) ? { count: a.count } : {}),
+    ...(a.shared ? { shared: true } : {}),
+  };
+}
+function projectItem(x) {
+  return {
+    ticket: x.ticket,
+    id: x.id,
+    to: x.to,
+    from: x.from ?? null,
+    inTarget: Boolean(x.inTarget),
+    inOther: Boolean(x.inOther),
+    action: x.action,
+    ...(x.date !== undefined ? { date: x.date } : {}),
+    ...(x.score !== undefined ? { score: Number.isFinite(x.score) ? x.score : null } : {}),
+  };
+}
+function validItem(x, targets) {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
+  if (!isNonEmptyStr(x.id) || !isNonEmptyStr(x.ticket) || !targets.includes(x.to)) return false;
+  if (x.from != null && (!isNonEmptyStr(x.from) || !targets.includes(x.from) || x.from === x.to)) return false;
+  if (!['add', 'move', 'unlink'].includes(x.action)) return false;
+  if (x.inTarget !== undefined && typeof x.inTarget !== 'boolean') return false;
+  if (x.inOther !== undefined && typeof x.inOther !== 'boolean') return false;
+  if (x.date !== undefined && typeof x.date !== 'string') return false;
+  if (x.score !== undefined && x.score !== null && !Number.isFinite(x.score)) return false;
+  if (x.action === 'add' && (x.from || x.inTarget)) return false;
+  if (x.action === 'move' && (!x.from || x.inTarget)) return false;
+  if (x.action === 'unlink' && (!x.from || !x.inTarget)) return false;
+  return true;
+}
+
 // 可重建的短期缓存，不备份特征或任务上下文。长期反馈仍由 hub DB 备份。
 function reviewStore(dir) {
   const file = key => path.join(dir, `${key}.json`);
-  const remove = key => fs.rmSync(file(key), {force:true});
+  const remove = key => { try { fs.rmSync(file(key), {force:true}); } catch { /* 非关键缓存清理失败不阻断服务 */ } };
   function save(job) {
     const {id,userId,owner,kind,source,scope,rev,binding,configFingerprint,scannedAt,
       processed,total,skipped,items,albums,targets} = job;
-    const data = {version:1,status:'ready',id,userId,owner,kind,source,scope,rev,binding,configFingerprint,
-      scannedAt,processed,total,skipped,items,albums,targets};
+    const data = {
+      version:1,status:'ready',id,userId,owner,kind,rev,binding,configFingerprint,scannedAt,
+      processed: isNonNegInt(processed) ? processed : 0,
+      total: isNonNegInt(total) ? total : 0,
+      skipped: isNonNegInt(skipped) ? skipped : 0,
+      targets: Array.isArray(targets) ? [...targets] : [],
+      albums: Array.isArray(albums) ? albums.map(projectAlbum) : [],
+      items: Array.isArray(items) ? items.map(projectItem) : [],
+      ...(kind==='family' ? { source, scope: scope ? { source:scope.source, rev:scope.rev, configFingerprint:scope.configFingerprint, albums:[...scope.albums] } : undefined } : {}),
+    };
     const dest = file(jobKey(userId,owner,kind,source)), tmp = `${dest}.${randomUUID()}.tmp`;
-    fs.mkdirSync(dir,{recursive:true,mode:0o700});
     try {
+      fs.mkdirSync(dir,{recursive:true,mode:0o700});
       fs.writeFileSync(tmp,JSON.stringify(data),{flag:'wx',mode:0o600,flush:true});
       fs.renameSync(tmp,dest);
-    } finally { fs.rmSync(tmp,{force:true}); }
+    } catch {
+      console.warn('相册扫描缓存写入失败');
+    } finally {
+      try { fs.rmSync(tmp,{force:true}); } catch {}
+    }
   }
   function load() {
     const jobs = new Map();
-    if (!fs.existsSync(dir)) return jobs;
-    for (const name of fs.readdirSync(dir)) {
+    let entries;
+    try {
+      if (!fs.existsSync(dir)) return jobs;
+      entries = fs.readdirSync(dir);
+    } catch {
+      console.warn('相册扫描缓存目录不可读，已降级为空缓存');
+      return jobs;
+    }
+    for (const name of entries) {
       if (/^[a-f0-9]{64}\.json\.[a-f0-9-]+\.tmp$/.test(name)) {
-        fs.rmSync(path.join(dir,name),{force:true}); continue;
+        try { fs.rmSync(path.join(dir,name),{force:true}); } catch {}
+        continue;
       }
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
       const key = name.slice(0,-5);
       let j;
       try { j = JSON.parse(fs.readFileSync(file(key),'utf8')); } catch { /* 缓存损坏时按未扫描处理 */ }
-      if (j?.version!==1 || j.status!=='ready' || !j.userId || !j.owner || !j.binding || !j.configFingerprint ||
-          !['family','pets','people'].includes(j.kind) || key!==jobKey(j.userId,j.owner,j.kind,j.source) ||
-          !Number.isFinite(j.scannedAt) || j.scannedAt>Date.now() || expired(j) || !Array.isArray(j.items) ||
-          !Array.isArray(j.albums) || !Array.isArray(j.targets) || ![1,2].includes(j.targets.length) ||
-          j.albums.length!==j.targets.length || j.albums.some((a,i)=>!a?.id || a.id!==j.targets[i]) ||
-          j.items.some(x=>!x?.id || !x.ticket || !j.targets.includes(x.to) || (x.from && !j.targets.includes(x.from))) ||
-          (j.kind==='family' && (!j.source || j.source!==j.scope?.source || j.rev!==j.scope.rev ||
-            j.configFingerprint!==j.scope.configFingerprint || JSON.stringify(j.targets)!==JSON.stringify(j.scope.albums) ||
-            j.albums.some(a=>!a.canAdd || !a.shared) || j.items.some(x=>x.from || x.inTarget || x.action!=='add')))) {
+      const targetsOk = Array.isArray(j?.targets) && [1,2].includes(j.targets.length) &&
+        j.targets.every(isNonEmptyStr) && new Set(j.targets).size===j.targets.length;
+      const albumsOk = targetsOk && Array.isArray(j.albums) && j.albums.length===j.targets.length &&
+        j.albums.every((a,i)=>a && typeof a==='object' && !Array.isArray(a) && a.id===j.targets[i] &&
+          (a.name===undefined || typeof a.name==='string') &&
+          (a.canAdd===undefined || typeof a.canAdd==='boolean') &&
+          (a.shared===undefined || typeof a.shared==='boolean') &&
+          (a.count===undefined || Number.isFinite(a.count)));
+      const itemsOk = targetsOk && Array.isArray(j.items) && j.items.every(x=>validItem(x,j.targets));
+      const familyOk = j?.kind!=='family' || (
+        isNonEmptyStr(j.source) && j.scope && typeof j.scope==='object' && !Array.isArray(j.scope) &&
+        j.source===j.scope.source && j.rev===j.scope.rev && j.configFingerprint===j.scope.configFingerprint &&
+        Array.isArray(j.scope.albums) && JSON.stringify(j.targets)===JSON.stringify(j.scope.albums) &&
+        albumsOk && j.albums.every(a=>a.canAdd===true && a.shared===true) &&
+        itemsOk && j.items.every(x=>!x.from && !x.inTarget && !x.inOther && x.action==='add')
+      );
+      if (!j || typeof j!=='object' || Array.isArray(j) || j.version!==1 || j.status!=='ready' ||
+          !isNonEmptyStr(j.id) || !isNonEmptyStr(j.userId) || !isNonEmptyStr(j.owner) ||
+          !isNonEmptyStr(j.rev) || !isNonEmptyStr(j.binding) || !isNonEmptyStr(j.configFingerprint) ||
+          !['family','pets','people'].includes(j.kind) || (j.kind!=='family' && j.source!==undefined) ||
+          key!==jobKey(j.userId,j.owner,j.kind,j.source) ||
+          !Number.isFinite(j.scannedAt) || j.scannedAt<=0 || j.scannedAt>Date.now() || expired(j) ||
+          (j.processed!==undefined && !isNonNegInt(j.processed)) ||
+          (j.total!==undefined && !isNonNegInt(j.total)) ||
+          (j.skipped!==undefined && !isNonNegInt(j.skipped)) ||
+          !targetsOk || !albumsOk || !itemsOk || !familyOk) {
         remove(key); continue;
       }
-      jobs.set(key,{...j,key,state:'ready',touched:j.scannedAt,...transient()});
+      jobs.set(key,{
+        id:j.id, userId:j.userId, owner:j.owner, kind:j.kind, rev:j.rev, binding:j.binding,
+        configFingerprint:j.configFingerprint, scannedAt:j.scannedAt,
+        processed:j.processed ?? 0, total:j.total ?? 0, skipped:j.skipped ?? 0,
+        targets:[...j.targets],
+        albums:j.albums.map(projectAlbum),
+        items:j.items.map(projectItem),
+        ...(j.kind==='family' ? {
+          source:j.source,
+          scope:{source:j.scope.source,rev:j.scope.rev,configFingerprint:j.scope.configFingerprint,albums:[...j.scope.albums]},
+        } : {}),
+        key,state:'ready',touched:j.scannedAt,...transient(),
+      });
     }
     return jobs;
   }
@@ -101,7 +192,7 @@ function visibleIn(db, sql, args, albumIds) {
   return db.prepare(sql.replace('%IDS%', ids.map(() => '?').join(','))).all(...args, ...ids);
 }
 function petAlbumsAmong(db, viewer, albumIds) {
-  return visibleIn(db, "SELECT p.owner AS owner, p.rev AS configRev, j.value AS album FROM subject_pairs p, json_each(p.settings, '$.albums') j " +
+  return visibleIn(db, "SELECT p.owner AS owner, j.value AS album FROM subject_pairs p, json_each(p.settings, '$.albums') j " +
     "WHERE p.kind = 'pets' AND p.owner <> ? AND j.value IN (%IDS%)", [viewer], albumIds);
 }
 function managedAmong(db, owner, albumIds) {
@@ -321,13 +412,28 @@ function install(app, deps) {
   const locked = new Set();
   const pending = new Map();
   const active = new Set();
-  function discard(job) {
+  function removeFeatureDir(job) {
+    if (!job || !petLike(job.kind) || !job.binding) return;
+    const dir = path.join(cacheDir, featureKey(job.userId, job.owner, job.kind, job.binding, job.source || ''));
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+  function discard(job, opts = {}) {
     if (!job || jobs.get(job.key)!==job) return;
     jobs.delete(job.key);
     pending.delete(job.key);
     job.stop?.();
     job.state='revoked';job.items=[];
     store.remove(job.key);
+    if (opts.purgeFeatures) {
+      if (active.has(job)) job.purgeFeaturesOnExit = true;
+      else removeFeatureDir(job);
+    }
+  }
+  function purgeUser(userId) {
+    if (!userId) return;
+    for (const j of [...jobs.values()]) {
+      if (j.userId === userId) discard(j, { purgeFeatures: true });
+    }
   }
   const valid = id => typeof id === 'string' && uuid.test(id);
   const cleanup = setInterval(() => {
@@ -359,10 +465,11 @@ function install(app, deps) {
         if (kind && !['pets','people','family'].includes(kind)) fail('无效的分类',400);
         let source = kind==='family' ? req.body?.source || req.query.source : undefined;
         if (source && typeof source!=='string') fail('无效的共享来源',400);
-        // 旧版单通道客户端没有传 source；仅回退到本人最近的共享任务。
+        // 旧版单通道客户端没有传 source；仅在唯一来源时兼容省略，多来源拒绝按最近访问猜测。
         if (kind==='family' && !source) {
           const own = [...jobs.values()].filter(j=>j.userId===user.id && j.owner===ctx.owner && j.kind===kind);
-          source = own.sort((a,b)=>b.touched-a.touched)[0]?.source;
+          if (own.length > 1) fail('存在多个共享来源，请明确指定来源。', 409);
+          source = own[0]?.source;
         }
         const result = await action({...lane(ctx,kind,source),req});
         ctx.check(); res.json(result);
@@ -379,7 +486,7 @@ function install(app, deps) {
     ctx.check();
     if (expired(j) || j.binding!==bindingId(ctx.snap) || (j.snap && !verify(ctx.user,j.snap).ok) ||
         (ctx.kind!=='family' && j.rev!==current(ctx)?.rev)) {
-      discard(j); return null;
+      discard(j, { purgeFeatures: j.binding!==bindingId(ctx.snap) }); return null;
     }
     // 进程代次不跨重启持久化。先核对稳定的绑定指纹，再使用本次会话的核验快照。
     if (!j.snap) {
@@ -398,15 +505,13 @@ function install(app, deps) {
         canAdd:String(me?.role||'').toLowerCase()==='editor', shared:true, count:a.assetCount};
     }).filter(a=>a.isMember);
   }
-  // 按单本开放：每位所有者的宠物相册中共享给本人的那一本或两本；rev 只由可见范围决定。
+  // 按单本开放：每位所有者的宠物相册中共享给本人的那一本或两本；rev 与指纹只由本人可见范围与角色决定，不泄露私有配置变化。
   function familyPairs(ctx,list) {
     const visible = sharedList(ctx,list);
     const rows = petAlbumsAmong(db(), ctx.owner, visible.map(a=>a.id));
-    const revisions = new Map(rows.map(r=>[r.owner,r.configRev]));
     return familyShare.visibleSharedPetPairs(rows, visible, ctx.owner).map(p=>{
       const albums=p.albums.map(({id,name,canAdd,count})=>({id,name,canAdd,count,shared:true}));
-      // 所有者配置代次只在服务内参与失效判断，绝不向成员返回私有配置或代次。
-      const configFingerprint=hash(JSON.stringify([p.rev,revisions.get(p.owner),albums.map(a=>[a.id,a.name,a.canAdd])]));
+      const configFingerprint=hash(JSON.stringify([p.rev,albums.map(a=>[a.id,a.name,a.canAdd])]));
       return {source:p.owner,rev:p.rev,albums,configFingerprint};
     });
   }
@@ -424,9 +529,11 @@ function install(app, deps) {
     try {
       const live = await ensureFamily(ctx,job.scope);
       if (jobs.get(ctx.key)!==job || JSON.stringify(live.albums.map(a=>a.id))!==JSON.stringify(job.scope.albums)) fail('家人已调整宠物相册共享，请重新进入。',403);
+      // 展示信息始终使用实时授权结果，避免磁盘快照中的名称或计数失真。
+      job.albums = live.albums;
       return job;
     } catch (e) {
-      if (e.reviewStatus===403) discard(job);
+      if (e.reviewStatus===403) discard(job, { purgeFeatures: true });
       throw e;
     }
   }
@@ -446,7 +553,7 @@ function install(app, deps) {
     const [own,list]=await Promise.all([albums(ctx),ctx.read('/api/albums?shared=true')]);
     const shared=familyPairs(ctx,list), configured=pairs(db(),ctx.owner);
     if (ctx.req.query.auto==='1' || ctx.req.query.force==='1') autoScan(ctx,configured,shared,ctx.req.query.force==='1');
-    return {albums:own,pairs:configured,petReady:petReady(),shared:shared.map(({source,rev,albums})=>({source,rev,albums}))};
+    return {albums:own,pairs:configured,petReady:petReady(),binding:bindingId(ctx.snap),shared:shared.map(({source,rev,albums})=>({source,rev,albums}))};
   });
   route('put','/:kind',async ctx=>{
     const body=ctx.req.body || {};
@@ -474,7 +581,7 @@ function install(app, deps) {
       db().prepare('INSERT OR REPLACE INTO subject_pairs (owner,kind,rev,settings) VALUES (?,?,?,?)')
         .run(ctx.owner,ctx.kind,randomUUID(),JSON.stringify(config));
     }
-    discard(jobs.get(ctx.key));invalidate(ctx.user.id,ctx.owner);
+    discard(jobs.get(ctx.key), { purgeFeatures: body.disable === true });invalidate(ctx.user.id,ctx.owner);
     return {ok:true,pair:current(ctx)||null};
   });
 
@@ -559,7 +666,7 @@ function install(app, deps) {
         return Buffer.concat(chunks).toString('base64');
       };
       if (family) job.verify=()=>familyLive(ctx,job);
-      matches=await runPetWorker(job,records,thumbnail,path.join(cacheDir,hash(JSON.stringify([ctx.user.id,ctx.owner]))),check,itemMeta,single);
+      matches=await runPetWorker(job,records,thumbnail,path.join(cacheDir,featureKey(ctx.user.id,ctx.owner,ctx.kind,job.binding,job.source||'')),check,itemMeta,single);
     } else {
       const found=[];
       for (const person of pair.people) found.push(await search(ctx,{personIds:[person]},check));
@@ -612,6 +719,10 @@ function install(app, deps) {
         } finally {
           delete job.verify;
           active.delete(job);
+          if (job.purgeFeaturesOnExit) {
+            delete job.purgeFeaturesOnExit;
+            removeFeatureDir(job);
+          }
           drain();
         }
       });
@@ -638,10 +749,17 @@ function install(app, deps) {
   function autoScan(ctx,configured,shared,force) {
     ctx.check();
     if (locked.has(ctx.owner)) return;
+    const currentBinding=bindingId(ctx.snap);
     const editable=shared.filter(p=>p.albums.some(a=>a.canAdd));
-    for (const job of jobs.values()) {
-      if (job.userId===ctx.user.id && job.owner===ctx.owner && job.kind==='family' &&
-          !editable.some(p=>p.source===job.source && p.configFingerprint===job.configFingerprint)) discard(job);
+    for (const job of [...jobs.values()]) {
+      if (job.userId!==ctx.user.id) continue;
+      if (job.owner!==ctx.owner || job.binding!==currentBinding) {
+        discard(job, { purgeFeatures: true });
+        continue;
+      }
+      if (job.kind==='family' && !editable.some(p=>p.source===job.source && p.configFingerprint===job.configFingerprint)) {
+        discard(job, { purgeFeatures: true });
+      }
     }
     for (const p of editable) schedule(lane(ctx,'family',p.source),p,force);
     for (const p of configured) schedule(lane(ctx,p.kind),p,force);
@@ -733,7 +851,8 @@ function install(app, deps) {
   });
   route('post','/:kind/stop',ctx=>{
     const job=jobFor(ctx);
-    if (job?.state==='scanning') discard(job);
+    const wantedId=typeof ctx.req.body?.jobId==='string' && ctx.req.body.jobId ? ctx.req.body.jobId : '';
+    if (job?.state==='scanning' && (!wantedId || job.id===wantedId)) discard(job);
     return {ok:true};
   });
   route('post','/:kind/batch-skip',async ctx=>{
@@ -815,6 +934,11 @@ function install(app, deps) {
     const before=job.items;
     const failed=[];
     let applied=0, kept=0, neither=0;
+    const markWriting = () => {
+      // 首次远端写入前先撤销旧磁盘快照，避免远端成功与本地反馈提交之间崩溃后重启恢复旧建议。
+      if (!wrote) store.remove(job.key);
+      wrote = true;
+    };
     const check=()=>{ctx.check();if(jobFor(ctx)!==job)fail('本次扫描已过期。');};
     const contains=async assetId=>{
       const list=await ctx.read(`/api/albums?assetId=${assetId}`);
@@ -867,7 +991,7 @@ function install(app, deps) {
         }
         if (ready.length>0) {
           if (ctx.kind==='family') await validatePair();
-          wrote=true;
+          markWriting();
           ambiguousWrite=true;
           const ids=ready.map(e=>e.item.id);
           const receipt=await add(toAlbum,ids,ctx.row.api_key);
@@ -907,7 +1031,7 @@ function install(app, deps) {
           continue;
         }
         if (!item.inTarget) {
-          wrote=true;
+          markWriting();
           ambiguousWrite=true;
           const receipt=await add(item.to,[item.id],ctx.row.api_key);
           check();
@@ -928,7 +1052,7 @@ function install(app, deps) {
         if (!now.has(item.to) || !now.has(item.from)) {
           fail('未确认两册归属，已停止移出，请重新扫描。');
         }
-        wrote=true;
+        markWriting();
         const res=await ctx.send(`/api/albums/${item.from}/assets`,{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[item.id]}),timeoutMs:20000});
         if (!res.ok) {
           fail('目标相册已包含照片，移出未确认，请重新扫描。',502);
@@ -988,7 +1112,7 @@ function install(app, deps) {
       locked.delete(ctx.owner);
       if (wrote) invalidate(ctx.user.id,ctx.owner);
       if (job.state==='error') store.remove(job.key);
-      else if (jobs.get(job.key)===job && job.items!==before) store.save(job);
+      else if (jobs.get(job.key)===job && (job.items!==before || wrote)) store.save(job);
     }
   });
 
@@ -1025,6 +1149,7 @@ function install(app, deps) {
         if (was.has(item.to)!==item.inTarget || was.has(other)!==item.inOther) fail('照片归属已变化，请重新扫描。');
         if (!item.inTarget) {
           if (ctx.kind==='family') await familyLive(ctx,job);
+          if (!wrote) store.remove(job.key);
           wrote=true;
           const receipt=await add(item.to,[item.id],ctx.row.api_key);
           if (receipt.failedCount || receipt.added+receipt.duplicates!==1) fail('加入未确认，未移出原相册，请重新扫描。',502);
@@ -1032,6 +1157,7 @@ function install(app, deps) {
         if (item.from) {
           await validate();const now=await contains();check();
           if (!now.has(item.to) || !now.has(item.from)) fail('未确认两册归属，已停止移出，请重新扫描。');
+          if (!wrote) store.remove(job.key);
           wrote=true;
           const res=await ctx.send(`/api/albums/${item.from}/assets`,{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[item.id]}),timeoutMs:20000});
           if (!res.ok) fail('目标相册已包含照片，移出未确认，请重新扫描。',502);
@@ -1052,9 +1178,11 @@ function install(app, deps) {
       if (wrote) invalidate(ctx.user.id,ctx.owner);
     }
   });
-  return (user,row,list,force)=>{
+  const scheduleReviews = (user,row,list,force)=>{
     const ctx=context(user,row);
     autoScan(ctx,pairs(db(),ctx.owner),familyPairs(ctx,list),force);
   };
+  scheduleReviews.purgeUser = purgeUser;
+  return scheduleReviews;
 }
-module.exports={install,init,reviewStore,jobKey,managed,managedAmong,kindsAmong,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};
+module.exports={install,init,reviewStore,jobKey,featureKey,managed,managedAmong,kindsAmong,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};
