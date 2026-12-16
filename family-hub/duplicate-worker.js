@@ -167,21 +167,28 @@ function precise({ alMAD, block, ncc }, stdA, stdB) {
 }
 
 // 不用日期剪枝。仅在同一上游组、同一媒体类型内求连通分量。
+function root(parents, i) {
+  while (parents[i] !== i) { parents[i] = parents[parents[i]]; i = parents[i]; }
+  return i;
+}
+
+function compare(parents, i, j, a, b) {
+  const left = root(parents, i), right = root(parents, j);
+  if (left !== right && coarse(a, b) && precise(metrics(a, b), a.std, b.std)) parents[left] = right;
+}
+
 function partition(items) {
   const parents = items.map((_, i) => i);
-  function root(i) {
-    while (parents[i] !== i) { parents[i] = parents[parents[i]]; i = parents[i]; }
-    return i;
-  }
   for (let i = 0; i < items.length; i++) {
-    for (let j = 0; j < i; j++) {
-      const a = items[i].fp, b = items[j].fp;
-      if (root(i) !== root(j) && coarse(a, b) && precise(metrics(a, b), a.std, b.std)) parents[root(i)] = root(j);
-    }
+    for (let j = 0; j < i; j++) compare(parents, i, j, items[i].fp, items[j].fp);
   }
+  return finishPartition(items, parents);
+}
+
+function finishPartition(items, parents) {
   const components = new Map();
   for (const [i, item] of items.entries()) {
-    const key = root(i);
+    const key = root(parents, i);
     if (!components.has(key)) components.set(key, []);
     components.get(key).push(item);
   }
@@ -250,16 +257,17 @@ async function cached(dir, asset, thumbnail) {
   return { ...fp, checksum };
 }
 
-// 取图前限制最坏情况下的比较次数。不能拆分大组，否则可能切断连通分量。
+// 单次直接计算的预算；超过预算时分块遍历下三角，不能分开聚类。
 function withinPairBudget(size) {
   return size * (size - 1) / 2 <= 1_000_000 && size * AREA <= 128 * 1024 * 1024;
 }
 
-async function analyze(dir, { source, assets }, thumbnail) {
+async function loadFingerprints(dir, assets, thumbnail, deadline = Infinity) {
   let next = 0;
   async function load() {
     try {
       while (next < assets.length) {
+        if (performance.now() >= deadline) break;
         const asset = assets[next++];
         asset.fp = await cached(dir, asset, thumbnail);
         if (!(asset.fp.std > 0)) throw Error('undefined_correlation');
@@ -271,13 +279,94 @@ async function analyze(dir, { source, assets }, thumbnail) {
   }
   const loads = await Promise.allSettled([load(), load()]);
   if (loads.some(r => r.status === 'rejected')) throw Error('incomplete');
-  const { groups, missingTime } = partition(assets);
-  const content = digest(JSON.stringify(assets.map(a => a.fp.checksum)));
+  return next === assets.length;
+}
+
+function result(source, checksums, { groups, missingTime }) {
+  const content = digest(JSON.stringify(checksums));
   return { results: groups.map(group => ({ source, content, ...group })), missingTime };
 }
 
+// 大组按块续算。只保留两块像素和全组并查集，跨块的边也参与同一次聚类。
+const TILE = 128;
+async function segmented(dir, { source, assets, stamp }, thumbnail, timeout) {
+  const deadline = performance.now() + Math.max(0, timeout - 14000);
+  const file = path.join(dir, `pairs-${source}.json`);
+  const identity = digest(JSON.stringify([CACHE_FORMAT, TILE, path.basename(dir), source, stamp]));
+  const pending = { pending: true };
+  let state;
+  async function save() {
+    await atomicWrite(file, JSON.stringify({ state, checksum: digest(JSON.stringify(state)) }));
+    return pending;
+  }
+  async function initialize() {
+    state = { identity, row: 0, col: 0, parents: assets.map((_, i) => i), checksums: [] };
+    return save();
+  }
+  try {
+    const record = JSON.parse(await fs.readFile(file, 'utf8'));
+    if (record.state?.identity !== identity || record.checksum !== digest(JSON.stringify(record.state))) return initialize();
+    state = record.state;
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    return initialize();
+  }
+
+  // 首轮只登记计划。每次刷新最多一百万对，单块耗时过长前也能落盘。
+  let pairs = 0, savedAt = performance.now();
+  const { parents, checksums } = state;
+  async function load(start) {
+    const tile = assets.slice(start, start + TILE).map(a => ({ ...a }));
+    if (!await loadFingerprints(dir, tile, thumbnail, deadline)) return null;
+    for (const [i, a] of tile.entries()) {
+      const prior = checksums[start + i];
+      if (prior && prior !== a.fp.checksum) {
+        await initialize();
+        throw Error('content_changed');
+      }
+      checksums[start + i] = a.fp.checksum;
+    }
+    return tile;
+  }
+  while (state.row < assets.length) {
+    const row = await load(state.row);
+    if (!row) return save();
+    while (state.col <= state.row) {
+      const diagonal = state.row === state.col;
+      const col = diagonal ? row : await load(state.col);
+      if (!col) return save();
+      const count = diagonal ? row.length * (row.length - 1) / 2 : row.length * col.length;
+      if (pairs + count > 1_000_000 || performance.now() >= deadline) return save();
+      for (let i = 0; i < row.length; i++) {
+        for (let j = 0; j < (diagonal ? i : col.length); j++) {
+          compare(parents, state.row + i, state.col + j, row[i].fp, col[j].fp);
+        }
+      }
+      pairs += count;
+      state.col += TILE;
+      if (performance.now() - savedAt >= 1000) { await save(); savedAt = performance.now(); }
+    }
+    state.row += TILE;
+    state.col = 0;
+  }
+  if (pairs) await save();
+  // 没有上游内容版本时不能只信断点；展示和写前均重新核对缩略图。
+  for (let i = 0; i < assets.length; i += TILE) {
+    const tile = assets.slice(i, i + TILE);
+    if (tile.some(a => !a.revision) && !await load(i)) return pending;
+  }
+  return result(source, checksums, finishPartition(assets, parents));
+}
+
+async function analyze(dir, bucket, thumbnail, timeout) {
+  const { source, assets } = bucket;
+  if (!withinPairBudget(assets.length)) return segmented(dir, bucket, thumbnail, timeout);
+  await loadFingerprints(dir, assets, thumbnail);
+  return result(source, assets.map(a => a.fp.checksum), partition(assets));
+}
+
 if (!isMainThread && require.main === module) {
-  parentPort.on('message', async ({ dir, bucket, port }) => {
+  parentPort.on('message', async ({ dir, bucket, timeout, port }) => {
     const pending = new Map();
     port.on('message', ({ id, bytes }) => {
       const task = pending.get(id);
@@ -289,7 +378,7 @@ if (!isMainThread && require.main === module) {
       pending.set(id, { resolve, reject });
       port.postMessage({ id });
     });
-    try { port.postMessage({ done: await analyze(dir, bucket, thumbnail) }); }
+    try { port.postMessage({ done: await analyze(dir, bucket, thumbnail, timeout) }); }
     catch { port.postMessage({ failed: true }); }
     finally { port.close(); }
   });

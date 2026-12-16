@@ -4,6 +4,9 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { signTestJwt, startFixtureServer } from './fixture-server.mjs';
 import algorithm from '../family-hub/duplicate-worker.js';
 import review from '../family-hub/duplicate-review.js';
@@ -137,6 +140,18 @@ const another = group([asset(30), asset(31), asset(32)]);
 const raw = [source, another];
 let ctx, broken, failure, hold, release, changeAt, failListAt, lists = 0, markerWrites = 0;
 const downloads = [], writes = [], unexpected = [];
+const statusChecks = new Map();
+let pauseWrite;
+function pauseAt(stage) {
+  const arrived = Promise.withResolvers(), resume = Promise.withResolvers();
+  pauseWrite = async current => {
+    if (current !== stage) return;
+    pauseWrite = null;
+    arrived.resolve();
+    await resume.promise;
+  };
+  return { arrived: arrived.promise, resume: resume.resolve };
+}
 const mock = http.createServer(async (req, res) => {
   const restricted = ctx && req.headers['x-api-key'] === ctx.mockImmich.restrictedKey;
   const send = (body, code = 200) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
@@ -154,17 +169,21 @@ const mock = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'image/png' });
     return res.end(id === broken ? Buffer.from('bad') : images.get(id));
   }
+  const detail = /^\/api\/assets\/([^/]+)$/.exec(req.url);
+  if (detail && statusChecks.has(detail[1]) && req.method === 'GET') return send(statusChecks.get(detail[1])());
   if (req.url === '/api/assets' && req.method === 'DELETE') {
     const data = [];
     for await (const chunk of req) data.push(chunk);
     const body = JSON.parse(Buffer.concat(data));
     writes.push({ body, restricted });
+    await pauseWrite?.('trash');
     if (failure === 'partial') return send(body.ids.map((id, i) => ({ id, success: !i })), 207);
     if (failure) return send({}, 500);
     res.writeHead(204); return res.end();
   }
   if (req.url.startsWith('/api/duplicates/') && req.method === 'DELETE') {
     markerWrites++;
+    await pauseWrite?.('marker');
     return send({}, failure ? 500 : 204);
   }
   unexpected.push(req.method);
@@ -176,7 +195,7 @@ function groupForOther() {
 await new Promise(r => mock.listen(0, 'localhost', r));
 try {
   ctx = await startFixtureServer({ env: { IMMICH_INTERNAL_URL: `http://localhost:${mock.address().port}` } });
-  const url = ctx.baseUrl + '/api/family/photos/duplicates';
+  let url = ctx.baseUrl + '/api/family/photos/duplicates';
   async function api(id, body, cookie = ctx.ownerCookie, legacy = false) {
     const response = await fetch(id ? `${url}/${id}/resolve` : url, {
       method: id ? 'POST' : 'GET', headers: { Cookie: cookie, 'Content-Type': 'application/json', ...(legacy ? {} : { 'X-Photo-Review': 'v2' }) },
@@ -454,6 +473,154 @@ try {
   assert.deepEqual(writes.at(-1).body, { ids: ids(smallOnly.groups[0]), force: false });
   assert.deepEqual(unexpected, []);
   console.log('[PASS] 独立持久化忽略、旧接口空保留/多保留及忽略错误');
+
+  const pair = group([asset(51), asset(51)]);
+  raw.splice(0, raw.length, pair);
+  const postOld = body => api(pair.duplicateId, body, ctx.ownerCookie, true);
+  for (const [firstOld, secondOld, stage] of [[true, true, 'trash'], [true, false, 'trash'],
+    [false, true, 'trash'], [true, true, 'marker'], [true, false, 'marker']]) {
+    const old = find(await listLegacy(), pair.assets[0]);
+    const modern = find(await api(), pair.assets[0]);
+    const send = (useOld, i) => {
+      const keep = [pair.assets[i].id];
+      return useOld ? postOld({ ...empty, version: old.version, keepIds: keep }) : cleanup(modern, keep);
+    };
+    const before = writes.length, markers = markerWrites;
+    const gate = pauseAt(stage);
+    const winner = send(firstOld, 0);
+    try {
+      await Promise.race([gate.arrived, winner.then(() => assert.fail('未进入预期写入阶段'))]);
+      assert.equal((await send(secondOld, 1)).status, 409);
+    } finally { gate.resume(); }
+    assert.equal((await winner).status, 200);
+    assert.equal(writes.length, before + 1);
+    assert.deepEqual(writes.at(-1).body, { ids: [pair.assets[1].id], force: false });
+    assert.equal(markerWrites, markers + Number(firstOld));
+  }
+  console.log('[PASS] 旧旧、新旧双向并发相反选择，回收及标记阶段始终仅一次回收');
+
+  const uncertain = asset(51);
+  delete uncertain.deletedAt;
+  delete uncertain.isTrashed;
+  assert(!review.active(uncertain));
+  assert(review.active({ ...uncertain, isTrashed: false }));
+  assert(review.active({ ...uncertain, deletedAt: null }));
+  const checked = { ...uncertain, isTrashed: false };
+  pair.assets.push(uncertain);
+  const safeWrites = writes.length, safeMarkers = markerWrites;
+  for (const meta of [uncertain, { ...checked, id: randomUUID() }, { ...checked, ownerId: other }, { ...checked, type: 'VIDEO' }]) {
+    statusChecks.set(uncertain.id, () => meta);
+    for (const page of [await listLegacy(), await api()]) {
+      assert(page.partial && page.message && page.failedGroups === 1 && !page.groups.length);
+    }
+  }
+  assert(!downloads.some(d => d.id === uncertain.id));
+  statusChecks.set(uncertain.id, () => checked);
+  const oldVerified = find(await listLegacy(), uncertain);
+  const modernVerified = find(await api(), uncertain);
+  for (const useOld of [true, false]) {
+    let attempts = 0;
+    statusChecks.set(uncertain.id, () => ++attempts === 1 ? checked : uncertain);
+    const rejected = useOld ? await postOld({ ...empty, version: oldVerified.version }) : await cleanup(modernVerified, []);
+    assert.equal(rejected.status, 409);
+    assert.equal(attempts, 2);
+  }
+  assert.equal(writes.length, safeWrites);
+  assert.equal(markerWrites, safeMarkers);
+  assert.deepEqual(unexpected, []);
+  console.log('[PASS] 状态双缺失时两代接口复查身份、类型和删除状态，写前失证零写入');
+
+  // 两次启动独立服务进程，沿用同一套本地合成数据和登录，原夹具只提供隔离目录。
+  const home = url;
+  async function withBoot(run) {
+    const probe = http.createServer();
+    await new Promise(r => probe.listen(0, 'localhost', r));
+    const port = String(probe.address().port);
+    await new Promise(r => probe.close(r));
+    const app = `http://localhost:${port}`;
+    const cwd = fileURLToPath(new URL('../family-hub/', import.meta.url));
+    const child = spawn(process.execPath, ['server.js'], { cwd, stdio: 'ignore', env: {
+      ...process.env, PORT: port, APP_URL: app, ENABLE_IMMICH: 'true', HUB_DB_PATH: ctx.hubDbPath,
+      PINGVIN_DB_PATH: ctx.pingvinDbPath, PINGVIN_UPLOADS_DIR: ctx.uploadsDir, PINGVIN_INTERNAL_URL: ctx.mockPingvin.url,
+      ARTIFACTS_DIR: path.join(path.dirname(ctx.hubDbPath), 'artifacts'), IMMICH_INTERNAL_URL: `http://localhost:${mock.address().port}`,
+    } });
+    const stopped = once(child, 'close');
+    try {
+      const until = Date.now() + 15000;
+      while (!(await fetch(`${app}/api/family/health`).catch(() => null))?.ok) {
+        assert(child.exitCode === null && Date.now() < until, '本地重启失败');
+        await new Promise(r => setTimeout(r, 100));
+      }
+      url = app + '/api/family/photos/duplicates';
+      await run();
+    } finally {
+      url = home;
+      child.kill();
+      await stopped;
+    }
+  }
+  const stable = group([asset(61), asset(62)]), expanded = group([asset(63), asset(64)]);
+  raw.splice(0, raw.length, stable, expanded);
+  let oldTab;
+  await withBoot(async () => { oldTab = await listLegacy(); assert.equal(oldTab.totalGroups, 2); });
+  const extra = asset(65);
+  expanded.assets.push(extra);
+  await withBoot(async () => {
+    const refreshed = await listLegacy();
+    const current = find(refreshed, extra), previous = find(oldTab, expanded.assets[0]);
+    assert.equal(find(oldTab, stable.assets[0]).version, find(refreshed, stable.assets[0]).version);
+    assert.notEqual(previous.version, current.version);
+    const send = body => api(expanded.duplicateId, body, ctx.ownerCookie, true);
+    for (const body of [empty, mark, { action: 'trash_all' }, { ...empty, version: previous.version }]) {
+      assert.equal((await send(body)).status, 409);
+    }
+    assert.equal(writes.length, safeWrites);
+    assert.equal(markerWrites, safeMarkers);
+    assert.equal((await api(stable.duplicateId, empty, ctx.ownerCookie, true)).trashedCount, 2);
+    assert.equal((await send({ ...empty, version: current.version })).trashedCount, 3);
+  });
+  await withBoot(async () => {
+    expanded.assets.pop();
+    await listLegacy();
+    assert.equal((await api(expanded.duplicateId, empty, ctx.ownerCookie, true)).status, 409);
+    assert.equal(writes.length, safeWrites + 2);
+  });
+  console.log('[PASS] 同一登录跨进程重启双页扩容和回退均阻断，未变组及显式当前版本可零保留');
+
+  const large = group(Array.from({ length: 1415 }, (_, i) => {
+    const id = randomUUID();
+    images.set(id, good);
+    return { ...exact[0], id, checksum: digest(good) };
+  }));
+  raw.splice(0, raw.length, large);
+  const startCount = downloads.length;
+  async function advance() {
+    const page = await api();
+    assert.equal(page.status, 200);
+    if (page.partial) assert(page.pendingGroups === 1 && page.message && !page.groups.length);
+    return page;
+  }
+  assert((await advance()).partial);
+  assert.equal(downloads.length, startCount);
+  assert((await advance()).partial);
+  assert(downloads.length > startCount);
+  let complete;
+  for (let step = 0; step < 16; step++) {
+    complete = await advance();
+    if (!complete.partial) break;
+  }
+  assert.equal(complete.partial, false);
+  assert.equal(complete.groups.length, 1);
+  const full = complete.groups[0];
+  assert.equal(full.kind, 'exact');
+  assert.deepEqual(ids(full), ids(large).sort());
+  assert.equal(downloads.length - startCount, 1415);
+  assert.equal((await cleanup(full, ids(full))).trashedCount, 0);
+  large.assets[0].checksum = 'new-revision';
+  assert.equal((await cleanup(full, [])).status, 502);
+  assert.equal(writes.length, safeWrites + 2);
+  assert.deepEqual(unexpected, []);
+  console.log('[PASS] 1415 张跨块续算、连通分量完整、仅取一次缩略图、版本变化旧请求零写入');
 } finally {
   release?.();
   await ctx?.stop();

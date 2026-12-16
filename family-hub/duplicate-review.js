@@ -3,13 +3,54 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Worker, MessageChannel } = require('node:worker_threads');
-const { atomicWrite, digest, withinPairBudget } = require('./duplicate-worker');
+const { atomicWrite, digest } = require('./duplicate-worker');
 
 const hash = value => digest(JSON.stringify(value));
 const validId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
-const active = a => a.deletedAt == null && (a.isTrashed === false || a.isTrashed === undefined) &&
+const active = a => (a.deletedAt === null || a.isTrashed === false) &&
+  a.deletedAt == null && (a.isTrashed === false || a.isTrashed === undefined) &&
   a.isOffline !== true && a.isDeleted !== true && ['IMAGE', 'VIDEO'].includes(a.type);
 const positive = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
+
+// 两代接口按同一云账号互斥；冲突直接拒绝，不排队重放旧选择。
+const writes = new Set();
+function acquireWrite(owner) {
+  if (writes.has(owner)) return null;
+  writes.add(owner);
+  return () => writes.delete(owner);
+}
+
+const unknown = (a, owner) => a?.ownerId === owner && ['IMAGE', 'VIDEO'].includes(a.type) &&
+  a.isOffline !== true && a.isDeleted !== true && a.deletedAt === undefined && a.isTrashed === undefined;
+
+// 仅补查候选缺失的状态，不能从详情接口引入新成员。限制单次复查的并发和等待。
+async function verifyStatuses(groups, owner, lookup, target) {
+  if (!Array.isArray(groups)) throw Error('invalid_candidates');
+  const deadline = performance.now() + 15000;
+  const pending = [];
+  for (const g of groups) {
+    if (!Array.isArray(g?.assets)) continue;
+    for (const a of g.assets) {
+      if (!unknown(a, owner) || !validId(a.id)) continue;
+      if (target && target !== g.duplicateId && target !== hash([g.duplicateId, a.type])) continue;
+      pending.push(a);
+    }
+  }
+  let next = 0;
+  async function check() {
+    while (next < pending.length && performance.now() < deadline) {
+      const a = pending[next++];
+      const meta = await lookup(a.id).catch(() => null);
+      if (meta?.id !== a.id || meta.ownerId !== owner || meta.type !== a.type) continue;
+      if (active(meta) || meta.isTrashed === true || meta.deletedAt != null) {
+        a.deletedAt = meta.deletedAt;
+        a.isTrashed = meta.isTrashed;
+      }
+    }
+  }
+  await Promise.all([check(), check()]);
+  return groups;
+}
 
 // localDateTime 是拍摄地墙上时间；保留钟面数值，不按服务端时区换算。
 function captureTime(a) {
@@ -51,11 +92,12 @@ function recommend(a, b) {
 
 function candidates(raw, owner, target) {
   if (!Array.isArray(raw)) throw Error('invalid_candidates');
-  const buckets = new Map(), seen = new Map();
+  const buckets = new Map(), seen = new Map(), deferred = new Set();
   for (const g of raw) {
     if (!validId(g?.duplicateId) || !Array.isArray(g.assets)) throw Error('invalid_group');
     const sources = { IMAGE: hash([g.duplicateId, 'IMAGE']), VIDEO: hash([g.duplicateId, 'VIDEO']) };
     for (const a of g.assets) {
+      if (unknown(a, owner) && (!target || target === sources[a.type])) deferred.add(sources[a.type]);
       if (!a || a.ownerId !== owner || !active(a)) continue;
       if (!validId(a.id)) throw Error('invalid_asset');
       const source = sources[a.type];
@@ -73,9 +115,9 @@ function candidates(raw, owner, target) {
       buckets.get(source).set(a.id, describe(a));
     }
   }
-  const result = [];
+  const result = [...deferred].map(source => ({ source, assets: [], unverified: true }));
   for (const [source, members] of buckets) {
-    if (members.size < 2) continue;
+    if (members.size < 2 || deferred.has(source)) continue;
     const assets = [...members.values()].sort((a, b) => a.id.localeCompare(b.id));
     result.push({ source, assets, stamp: hash(assets) });
   }
@@ -134,7 +176,7 @@ function computeBucket(dir, bucket, request, timeout) {
       const bytes = await thumbnail(request, id).catch(() => null);
       port1.postMessage({ id, bytes });
     });
-    thread.postMessage({ dir, bucket, port: port2 }, [port2]);
+    thread.postMessage({ dir, bucket, timeout, port: port2 }, [port2]);
   });
 }
 
@@ -145,18 +187,19 @@ function compute(dir, buckets, request) {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     const deadline = performance.now() + 180000;
     const complete = new Map();
-    let missingTime = 0;
-    // 先完成小组，返回时保持原排序；超时、超限和缺图均整组暂缓。
+    let missingTime = 0, pendingGroups = 0;
+    // 先完成小组，返回时保持原排序；分段未完成或缺图均整组暂缓。
     for (const bucket of buckets.slice().sort((a, b) => a.assets.length - b.assets.length)) {
       const remaining = deadline - performance.now();
       if (remaining <= 0) break;
-      if (!withinPairBudget(bucket.assets.length)) continue;
+      if (bucket.unverified) continue;
       const done = await computeBucket(dir, bucket, request, Math.min(30000, remaining));
       if (!done) continue;
+      if (done.pending) { pendingGroups++; continue; }
       complete.set(bucket.source, done.results);
       missingTime += done.missingTime;
     }
-    return { results: buckets.flatMap(b => complete.get(b.source) || []), failedGroups: buckets.length - complete.size, missingTime };
+    return { results: buckets.flatMap(b => complete.get(b.source) || []), failedGroups: buckets.length - complete.size, missingTime, pendingGroups };
   }).finally(() => { queued--; });
   tail = run.catch(() => {});
   return run;
@@ -183,7 +226,7 @@ function validate(body, id) {
 async function scan(ctx, source) {
   const buckets = await ctx.list(source);
   if (!buckets.length) return { groups: [], failedGroups: 0, missingTime: 0 };
-  const { results, failedGroups, missingTime } = await compute(ctx.dir, buckets, ctx.request);
+  const { results, failedGroups, missingTime, pendingGroups } = await compute(ctx.dir, buckets, ctx.request);
   const bySource = new Map(buckets.map(b => [b.source, b]));
   const byId = new Map();
   for (const b of buckets) for (const asset of b.assets) byId.set(asset.id, asset);
@@ -206,7 +249,7 @@ async function scan(ctx, source) {
     groups.push({ marker, stamp, data: { duplicateId, version, kind, batchIndex, batchCount, assets,
       recommendedKeepId: recommended.id, potentialSavingsBytes } });
   }
-  return { groups, failedGroups, missingTime };
+  return { groups, failedGroups, missingTime, pendingGroups };
 }
 
 // Immich 正常回执为 204；兼容逐项回执时仅统计明确成功的成员。
@@ -255,7 +298,7 @@ async function resolve(ctx, id, body) {
 }
 
 function install(app, deps) {
-  const reads = new Map(), writes = new Set();
+  const reads = new Map();
   const endpoint = '/api/family/photos/duplicates';
   const handler = deps.wrap(async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
@@ -284,29 +327,36 @@ function install(app, deps) {
         check();
         const groups = await deps.list(row.api_key);
         check();
+        await verifyStatuses(groups, snap.immichUserId, id => {
+          check();
+          return deps.lookup(id, row.api_key);
+        }, source);
+        check();
         return candidates(groups, snap.immichUserId, source);
       },
       request(route, options) { check(); return deps.request(route, row.api_key, options); },
       invalidate(ids) { deps.invalidate(user.id, snap.immichUserId, ids); },
     };
     try {
-      if (writes.has(account)) throw stale();
+      if (writes.has(snap.immichUserId)) throw stale();
       if (writing) {
         const id = req.params.duplicateId;
         validate(req.body, id);
-        writes.add(account);
+        const release = acquireWrite(snap.immichUserId);
+        if (!release) throw stale();
         try {
           const trashedIds = await resolve(ctx, id, req.body);
           if (!deps.verify(user, snap).ok) throw stale();
           return res.json({ ok: true, action: req.body.action, trashedCount: trashedIds.length, trashedIds, mediaRev: deps.rev(user) });
-        } finally { writes.delete(account); }
+        } finally { release(); }
       }
       if (!reads.has(binding)) reads.set(binding, scan(ctx).finally(() => reads.delete(binding)));
-      const { groups, failedGroups, missingTime } = await reads.get(binding);
+      const { groups, failedGroups, missingTime, pendingGroups = 0 } = await reads.get(binding);
       ctx.checkSession();
       const partial = Boolean(failedGroups || missingTime);
-      return res.json({ ready: true, partial, failedGroups, missingTime,
-        message: partial ? '部分照片无法核验，已暂缓处理，请稍后刷新' : '',
+      return res.json({ ready: true, partial, failedGroups, missingTime, pendingGroups,
+        message: pendingGroups ? '大组正在分段核验，请刷新继续；未核验完成的组已暂缓' :
+          partial ? '部分照片无法核验，已暂缓处理，请稍后刷新' : '',
         groups: groups.map(g => g.data), totalGroups: groups.length,
         totalSavingsBytes: groups.reduce((sum, g) => sum + g.data.potentialSavingsBytes, 0) });
     } catch (e) {
@@ -319,4 +369,4 @@ function install(app, deps) {
     req.params.duplicateId.startsWith('v2-') || req.get('X-Photo-Review') === 'v2' ? handler(req, res, next) : next());
 }
 
-module.exports = { install, candidates, recommend, captureTime, active, trash };
+module.exports = { install, candidates, recommend, captureTime, active, unknown, verifyStatuses, acquireWrite, trash };

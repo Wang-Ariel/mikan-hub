@@ -39,6 +39,7 @@ const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
 const albumReview = require("./album-review");
 const duplicateReview = require("./duplicate-review");
+const { atomicWrite: writeDuplicateHistory } = require("./duplicate-worker");
 const familyShare = require("./family-share");
 
 const PORT = parseInt(process.env.PORT || "3100", 10);
@@ -10238,7 +10239,14 @@ app.get("/api/family/photos/desktop-uploader.zip", asyncHandler(async (req, res)
 }));
 
 // === Duplicate Photo Detection & Safe Trash Cleanup ===
+const lookupDuplicateStatus = (id, key) => fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/assets/${id}`, key, undefined, 5000);
+async function legacyDuplicateList(key, owner, target) {
+  const groups = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/duplicates`, key, undefined, 20000, 16 * 1024 * 1024);
+  return duplicateReview.verifyStatuses(groups, owner, id => lookupDuplicateStatus(id, key), target);
+}
+
 duplicateReview.install(app, {
+  lookup: lookupDuplicateStatus,
   wrap: asyncHandler, auth: getAuthUser, binding: getUserImmichKeyRow,
   snapshot: captureImmichBindingSnapshot, verify: verifyImmichBindingSnapshot, rev: getUserMediaRev,
   cacheDir: path.join(path.dirname(HUB_DB_PATH), "duplicate-features"),
@@ -10252,7 +10260,8 @@ duplicateReview.install(app, {
 // 旧页不一定回传版本。有效展示凭据与歧义记录分开：列表刷新、组暂时消失或
 // 快照淘汰都不能把同一登录中见过多个版本的组重新变成可无版本提交的组。
 const legacyDuplicateViews = new Map();
-const legacyDuplicateHistory = new Map();
+const historyDir = path.join(path.dirname(HUB_DB_PATH), "duplicate-views");
+let historyQueue = Promise.resolve(), nextHistorySweep = 0;
 function legacyDuplicateSession(req, snap) {
   return hashApiKeyForCache(JSON.stringify([req.cookies.access_token, snap.userId]));
 }
@@ -10261,27 +10270,47 @@ function legacyDuplicateStamp(session, snap, id, assets) {
     a?.fileModifiedAt, a?.deletedAt, a?.isTrashed, a?.isDeleted, a?.isOffline, Boolean(a && duplicateReview.active(a))])).sort();
   return hashApiKeyForCache(JSON.stringify([session, snap.immichUserId, snap.keyHash, snap.updatedAt, snap.bindingGen, id, members]));
 }
-function rememberLegacyDuplicates(req, key, stamps) {
+async function rememberLegacyDuplicates(key, expires, stamps) {
   const now = Date.now();
-  for (const [session, record] of legacyDuplicateHistory) {
-    if (record.expires <= now) legacyDuplicateHistory.delete(session);
+  if (!Number.isSafeInteger(expires) || expires <= now) throw Error("duplicate_session_expired");
+  await fs.promises.mkdir(historyDir, { recursive: true, mode: 0o700 });
+  if (now >= nextHistorySweep) {
+    nextHistorySweep = now + 3600000;
+    for (const name of await fs.promises.readdir(historyDir)) {
+      const match = /^(\d+)-[a-f0-9]{64}\.json$/.exec(name);
+      if (match && Number(match[1]) <= now) await fs.promises.unlink(path.join(historyDir, name)).catch(() => {});
+    }
   }
-  if (!legacyDuplicateHistory.has(key)) {
-    // 只记录已认证会话的摘要，历史容量不足时不能丢弃仍有效的歧义记录。
-    if (legacyDuplicateHistory.size >= 128) throw Error("duplicate_history_full");
-    const expires = jwt.decode(req.cookies.access_token)?.exp * 1000;
-    legacyDuplicateHistory.set(key, { first: new Map(), expires: expires || Infinity });
+  // 仅写会话、组和版本的摘要；损坏时拒绝展示，不能当成首次访问。
+  const file = path.join(historyDir, `${expires}-${key}.json`);
+  const checksum = entries => hashApiKeyForCache(JSON.stringify([key, expires, entries]));
+  let first = new Map();
+  try {
+    const record = JSON.parse(await fs.promises.readFile(file, "utf8"));
+    if (!Array.isArray(record.entries) || checksum(record.entries) !== record.checksum) throw Error("duplicate_history_invalid");
+    first = new Map(record.entries);
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
   }
-  const { first } = legacyDuplicateHistory.get(key);
+  let dirty = false;
   for (const [id, stamp] of stamps) {
-    if (!first.has(id)) {
+    const group = hashApiKeyForCache(id);
+    if (!first.has(group)) {
       if (first.size >= 16384) throw Error("duplicate_history_full");
-      first.set(id, stamp);
-    } else if (first.get(id) !== stamp) first.set(id, null);
+      first.set(group, stamp);
+      dirty = true;
+    } else if (first.get(group) !== null && first.get(group) !== stamp) {
+      first.set(group, null);
+      dirty = true;
+    }
+  }
+  if (dirty) {
+    const entries = [...first];
+    await writeDuplicateHistory(file, JSON.stringify({ entries, checksum: checksum(entries) }));
   }
   legacyDuplicateViews.delete(key);
   if (legacyDuplicateViews.size >= 32) legacyDuplicateViews.delete(legacyDuplicateViews.keys().next().value);
-  legacyDuplicateViews.set(key, { stamps, expires: now + 30 * 60 * 1000 });
+  legacyDuplicateViews.set(key, { stamps, first, expires: Math.min(expires, now + 30 * 60 * 1000) });
 }
 
 app.get("/api/family/photos/duplicates", asyncHandler(async (req, res) => {
@@ -10295,16 +10324,17 @@ app.get("/api/family/photos/duplicates", asyncHandler(async (req, res) => {
   const expectedOwner = snap?.immichUserId;
   if (!expectedOwner) return res.status(403).json({ error: "asset_not_owned", message: "无法确认云相册身份" });
   try {
-    const raw = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/duplicates`, row.api_key, undefined, 20000, 16 * 1024 * 1024);
+    const raw = await legacyDuplicateList(row.api_key, expectedOwner);
     if (!verifyImmichBindingSnapshot(user, snap).ok) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
     const list = Array.isArray(raw) ? raw : [];
     const groups = [];
     const session = legacyDuplicateSession(req, snap);
     const stamps = new Map();
-    let totalSavingsBytes = 0;
+    let totalSavingsBytes = 0, failedGroups = 0;
 
     for (const g of list) {
       if (!g || !UUID_RE.test(String(g.duplicateId || "")) || !Array.isArray(g.assets)) continue;
+      if (g.assets.some(a => duplicateReview.unknown(a, expectedOwner))) { failedGroups++; continue; }
       const assets = g.assets
         .filter((a) => a && duplicateReview.active(a) && a.ownerId === expectedOwner)
         .map((a) => {
@@ -10347,8 +10377,14 @@ app.get("/api/family/photos/duplicates", asyncHandler(async (req, res) => {
       });
     }
 
-    rememberLegacyDuplicates(req, session, stamps);
+    const expires = jwt.decode(req.cookies.access_token)?.exp * 1000;
+    // 同一进程内串行合并，先持久化再交给页面，避免并行刷新丢失歧义。
+    const saved = historyQueue.then(() => rememberLegacyDuplicates(session, expires, stamps));
+    historyQueue = saved.catch(() => {});
+    await saved;
+    if (!verifyImmichBindingSnapshot(user, snap).ok) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
     return res.json({
+      ...(failedGroups ? { partial: true, failedGroups, message: "部分照片状态无法核验，已暂缓处理" } : {}),
       groups,
       totalGroups: groups.length,
       totalSavingsBytes,
@@ -10377,19 +10413,22 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
 
   let trashedCount = 0;
   let trashedIds = [];
+  let releaseWrite;
   try {
     let alreadyTrashedCount = 0;
     let shouldClearGroupMarker = true;
     const snap = captureImmichBindingSnapshot(user, row);
     const expectedOwner = snap?.immichUserId;
     if (!expectedOwner) return res.status(403).json({ error: "asset_not_owned", message: "无法确认云相册身份" });
+    releaseWrite = duplicateReview.acquireWrite(expectedOwner);
+    if (!releaseWrite) return res.status(409).json({ error: "review_changed", message: "正在处理，请刷新后重试" });
     const bindingChanged = () => !verifyImmichBindingSnapshot(user, snap).ok;
     const session = legacyDuplicateSession(req, snap);
     const shown = legacyDuplicateViews.get(session)?.stamps.get(duplicateId);
     const stamp = assets => legacyDuplicateStamp(session, snap, duplicateId, assets);
     const validView = () => {
       const view = legacyDuplicateViews.get(session);
-      const submitted = body.version === undefined ? legacyDuplicateHistory.get(session)?.first.get(duplicateId) : body.version;
+      const submitted = body.version === undefined ? view?.first.get(hashApiKeyForCache(duplicateId)) : body.version;
       return shown && submitted === shown && view?.expires > Date.now() && view.stamps.get(duplicateId) === shown;
     };
     const matchesView = groups => {
@@ -10399,7 +10438,8 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
     const changed = () => res.status(409).json({ statusCode: 409, error: "review_changed",
       ...(trashedCount ? { partial: true, trashedCount, trashedIds, message: "已移入回收站，但分组已变化，请刷新核对" }
         : { message: "分组已变化，请刷新后重试" }) });
-    const listForMarker = () => fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/duplicates`, row.api_key, undefined, 20000, 16 * 1024 * 1024)
+    const listCurrent = () => legacyDuplicateList(row.api_key, expectedOwner, duplicateId);
+    const listForMarker = () => listCurrent()
       .catch(err => { if (err.code === "IMMICH_NOT_FOUND") return []; throw err; });
     let beforeTrash;
     if (action === "keep_all") {
@@ -10453,7 +10493,7 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
       }
 
       // Verify duplicate group & strict asset ownership against upstream Immich before trashing
-      const rawGroups = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/duplicates`, row.api_key, undefined, 20000, 16 * 1024 * 1024);
+      const rawGroups = await listCurrent();
       const groupList = Array.isArray(rawGroups) ? rawGroups : [];
       const group = groupList.find(g => g?.duplicateId === duplicateId) || null;
       if (shown && !matchesView(groupList)) return changed();
@@ -10579,7 +10619,7 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
       if (toTrashIds.length > 0) {
         if (!shown) return changed();
         // 逐项校验期间上游仍可能发生变化，真正回收前再核对一次。
-        const latest = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/duplicates`, row.api_key, undefined, 20000, 16 * 1024 * 1024);
+        const latest = await listCurrent();
         if (!matchesView(latest) || res.destroyed || getAuthUser(req)?.id !== user.id) return changed();
         if (bindingChanged()) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
         beforeTrash = group.assets;
@@ -10644,6 +10684,8 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
     if (trashedCount) return res.status(502).json({ statusCode: 502, error: "immich_dup_clear_failed", partial: true,
       trashedIds, trashedCount, message: "已移入回收站，但未能复核分组，请刷新核对" });
     return res.status(502).json({ statusCode: 502, error: "immich_unreachable", message: "处理重复照片失败，请刷新核对" });
+  } finally {
+    releaseWrite?.();
   }
 }));
 
