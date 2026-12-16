@@ -6727,7 +6727,23 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
               payload: { statusCode: 502, error: "immich_error", message: `读取云相册列表失败 (${ownRes.status})` },
             };
           }
-          const ownList = await ownRes.json();
+          let ownList;
+          try {
+            ownList = await ownRes.json();
+          } catch {
+            return {
+              status: 502,
+              cacheable: false,
+              payload: { statusCode: 502, error: "immich_error", message: "读取云相册列表失败 (响应格式异常)" },
+            };
+          }
+          if (!Array.isArray(ownList)) {
+            return {
+              status: 502,
+              cacheable: false,
+              payload: { statusCode: 502, error: "immich_error", message: "读取云相册列表失败 (响应格式异常)" },
+            };
+          }
           let containsFailed = Boolean(filterAssetId) && (!containsRes || !containsRes.ok);
           let containsList = [];
           if (filterAssetId && !containsFailed) {
@@ -6740,7 +6756,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
             }
           }
           const containingAlbumIds = (Array.isArray(containsList) ? containsList : []).map((a) => a && a.id).filter(Boolean);
-          const ownedAlbums = (Array.isArray(ownList) ? ownList : [])
+          const ownedAlbums = ownList
             .filter((a) => a && a.id)
             .map((a) => mapAlbumItem(a, expectedOwner))
             .filter((a) => a.isOwned);
@@ -6751,6 +6767,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
         },
       });
 
+    let listFetchStartedAt = Date.now();
     let ownedOut = await fetchOwnedAlbums(bypass);
     if (res.writableEnded) return;
     if (ownedOut.status !== 200 || !ownedOut.payload || ownedOut.payload.ready === false) {
@@ -6824,6 +6841,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
         break;
       }
       if (retry === MAX_OWNED_RECHECK_RETRIES) break;
+      listFetchStartedAt = Date.now();
       ownedOut = await fetchOwnedAlbums(true);
       if (res.writableEnded) return;
       if (ownedOut.status !== 200 || !ownedOut.payload || ownedOut.payload.ready === false) {
@@ -6855,10 +6873,12 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
     }
     const allAlbums = Array.from(byId.values()).sort((x, y) => String(y.updatedAt || "").localeCompare(String(x.updatedAt || "")));
     const degraded = Boolean(ownedOut.payload.degraded || sharedFailed);
-    // 只有完整列表才能判断哪些相册已不可见；部分失败或带筛选的结果不做清理。
-    if (!degraded && !filterAssetId && !onlyWritable && allAlbums.length > 0) {
+    // 只有实时直查（非短缓存命中）且完整的相册列表才能判断哪些相册已不可见；
+    // 同时以 listFetchStartedAt 保护查询期间并发新写入的整理记录。
+    const ownedWasFresh = ownedOut.cacheStatus === "BYPASS" || ownedOut.cacheStatus === "MISS";
+    if (!degraded && ownedWasFresh && !filterAssetId && !onlyWritable && allAlbums.length > 0) {
       try {
-        albumMetaStore.prune(user.id, allAlbums.map((a) => a.id));
+        albumMetaStore.prune(user.id, allAlbums.map((a) => a.id), { beforeTs: listFetchStartedAt });
       } catch {}
     }
     const albums = decorateAlbumsWithMeta(
@@ -7549,6 +7569,9 @@ app.patch("/api/family/photos/albums/:albumId/meta", asyncHandler(async (req, re
   } catch (err) {
     if (err && err.code === "ALBUM_META_LIMIT") {
       return res.status(400).json({ statusCode: 400, error: "album_meta_limit", message: "整理过的相册数量已达上限" });
+    }
+    if (err && err.code === "ALBUM_TAG_LIMIT") {
+      return res.status(400).json({ statusCode: 400, error: "invalid_album_meta", message: err.message });
     }
     return res.status(500).json({ statusCode: 500, error: "album_meta_write_failed", message: "保存失败，请稍后重试" });
   }

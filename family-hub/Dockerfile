@@ -2,7 +2,7 @@ FROM node:22-alpine
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY server.js album-review.js family-share.js duplicate-review.js duplicate-worker.js ./
+COPY server.js album-review.js family-share.js duplicate-review.js duplicate-worker.js album-meta.js ./
 COPY desktop-uploader ./desktop-uploader
 COPY public ./public
 EXPOSE 3100

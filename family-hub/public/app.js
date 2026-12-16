@@ -2635,6 +2635,7 @@
       };
       try {
         window.sessionStorage.removeItem(LAST_AUTH_USER_KEY);
+        window.sessionStorage.removeItem(ALBUM_ORG_STORAGE_KEY);
       } catch (_e) {}
     }
     if (opts && opts.broadcast) {
@@ -2693,6 +2694,10 @@
     state.me = me;
     state.authRecovering = false;
     try {
+      const prevUid = window.sessionStorage.getItem(LAST_AUTH_USER_KEY) || "";
+      if (prevUid && prevUid !== nextUid) {
+        window.sessionStorage.removeItem(ALBUM_ORG_STORAGE_KEY);
+      }
       window.sessionStorage.setItem(LAST_AUTH_USER_KEY, nextUid);
     } catch (_e) {}
     await syncSwThumbAuth(nextUid);
@@ -5827,6 +5832,9 @@
       } catch (_e) {}
       if (prevAuthUserId && currentAuthUserId && prevAuthUserId !== currentAuthUserId) {
         clearPendingDeepLink();
+        try {
+          window.sessionStorage.removeItem(ALBUM_ORG_STORAGE_KEY);
+        } catch (_e) {}
         await clearAllClientCaches("account_switch", { resetState: true, broadcast: false });
         if (seq !== bootstrapSeq) return;
       }
@@ -15392,6 +15400,8 @@
           collapsed: Array.isArray(raw.collapsed) ? raw.collapsed.filter((y) => /^(?:\d{4}|other|pinned)$/.test(String(y))).slice(0, 80) : [],
         };
         if (next.chip === "tag" && !next.tag) next.chip = "all";
+      } else if (raw && (!uid || raw.uid !== uid)) {
+        window.sessionStorage.removeItem(ALBUM_ORG_STORAGE_KEY);
       }
     } catch (_e) {}
     state.photoAlbumOrg = next;
@@ -15521,7 +15531,7 @@
   function normalizeAlbumTagInput(raw) {
     const cleaned = String(raw == null ? "" : raw)
       .normalize("NFC")
-      .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028\u2029\ufeff]/g, " ")
+      .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, " ")
       .replace(/\s+/g, " ")
       .trim()
       .replace(/^#+/, "")
@@ -15745,12 +15755,14 @@
   function openAlbumTagEditor(albumId) {
     const alb = (state.photoAlbums || []).find((a) => a && a.id === albumId);
     if (!alb) return;
+    const baseTags = Array.isArray(alb.tags) ? alb.tags.slice() : [];
     state.photoAlbumMenuId = "";
     state.photoAlbumTagModal = {
       mode: "album",
       albumId,
       albumName: alb.albumName || "相册",
-      tags: Array.isArray(alb.tags) ? alb.tags.slice() : [],
+      initialTags: baseTags.slice(),
+      tags: baseTags,
       draft: "",
       busy: false,
       error: "",
@@ -15808,11 +15820,24 @@
       return;
     }
     m.draft = "";
+    const initTags = Array.isArray(m.initialTags) ? m.initialTags : [];
+    const initKeys = new Set(initTags.map(albumTagKey));
+    const curKeys = new Set(m.tags.map(albumTagKey));
+    const addTags = m.tags.filter((t) => !initKeys.has(albumTagKey(t)));
+    const removeTags = initTags.filter((t) => !curKeys.has(albumTagKey(t)));
+    if (addTags.length === 0 && removeTags.length === 0) {
+      if (state.photoAlbumTagModal === m) state.photoAlbumTagModal = null;
+      render();
+      return;
+    }
+    const patchBody = {};
+    if (addTags.length > 0) patchBody.addTags = addTags;
+    if (removeTags.length > 0) patchBody.removeTags = removeTags;
     m.busy = true;
     m.error = "";
     render();
     try {
-      const out = await patchAlbumMeta(m.albumId, { tags: m.tags });
+      const out = await patchAlbumMeta(m.albumId, patchBody);
       if (out.stale) return;
       if (!out.ok) {
         m.busy = false;

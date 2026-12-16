@@ -35,6 +35,7 @@ GPG_RECIPIENT = os.environ.get("BACKUP_GPG_RECIPIENT", "").strip()
 DB_PATH = BASE_DIR / "data/pingvin/data/pingvin-share.db"
 UPLOADS_DIR = BASE_DIR / "data/pingvin/data/uploads"
 FAMILY_HUB_DB = BASE_DIR / "data/family-hub/family-hub.db"
+ALBUM_META_PATH = BASE_DIR / "data/family-hub/album-meta.json"
 
 
 def get_imds_token() -> str:
@@ -92,6 +93,9 @@ def main() -> None:
                 hub_snap = tmp_dir / "family-hub.db"
                 sqlite_backup(FAMILY_HUB_DB, hub_snap)
                 tar.add(hub_snap, arcname="family-hub.db")
+
+            if ALBUM_META_PATH.is_file():
+                tar.add(ALBUM_META_PATH, arcname="album-meta.json")
 
             # Dump Immich Postgres database if container is running
             pg_check = subprocess.run(

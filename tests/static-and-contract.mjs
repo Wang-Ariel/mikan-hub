@@ -440,6 +440,15 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
   assert.ok(!/pkgs\.visualstudio\.com|pkgs\.dev\.azure\.com/i.test(lockText), "family-hub/package-lock.json must use public npm registry");
   const dockerfile = read("family-hub/Dockerfile");
   assert.ok(dockerfile.includes("package-lock.json") && dockerfile.includes("npm ci --omit=dev"), "family-hub/Dockerfile must install via npm ci --omit=dev with package-lock.json");
+  const petDockerfile = read("contrib/pet-review/Dockerfile");
+  const petDockerignore = read("contrib/pet-review/Dockerfile.dockerignore");
+  const serverSrc = read("family-hub/server.js");
+  for (const m of serverSrc.matchAll(/require\(\s*["']\.\/([A-Za-z0-9._-]+)["']\s*\)/g)) {
+    const mod = m[1].endsWith(".js") ? m[1] : `${m[1]}.js`;
+    assert.ok(dockerfile.includes(mod), `family-hub/Dockerfile must COPY ${mod}`);
+    assert.ok(petDockerfile.includes(`family-hub/${mod}`), `contrib/pet-review/Dockerfile must COPY family-hub/${mod}`);
+    assert.ok(petDockerignore.includes(`!family-hub/${mod}`), `contrib/pet-review/Dockerfile.dockerignore must whitelist !family-hub/${mod}`);
+  }
 });
 
 step("Pingvin Share pure-file patch transformer (Docker-free, zero committed upstream build artifacts)", () => {

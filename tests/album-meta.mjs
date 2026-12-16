@@ -22,6 +22,7 @@ async function test(name, fn) {
 await test("normalizeTag trims, collapses whitespace, strips zero-width chars and rejects unsafe / oversized tags", () => {
   assert.deepEqual(albumMeta.normalizeTag("  海边   假期 "), { tag: "海边 假期" });
   assert.deepEqual(albumMeta.normalizeTag("ca\u200bt\u0007"), { tag: "ca t" });
+  assert.deepEqual(albumMeta.normalizeTag("a\u202eb\u2066c"), { tag: "a b c" });
   for (const bad of ["", "   ", "<script>", "a\"b", "x'y", "`cmd`", "a&b", "back\\slash", 12, null, {}, ["x"]]) {
     assert.ok(albumMeta.normalizeTag(bad).error, `tag ${JSON.stringify(bad)} must be rejected`);
   }
@@ -34,6 +35,7 @@ await test("normalizeTag trims, collapses whitespace, strips zero-width chars an
 await test("parseMetaPatch accepts only pinned:boolean and tags:string[] (deduped case-insensitively, max 8)", () => {
   assert.deepEqual(albumMeta.parseMetaPatch({ pinned: true }), { patch: { pinned: true } });
   assert.deepEqual(albumMeta.parseMetaPatch({ tags: ["Cat", "cat", " CAT ", "Dog"] }), { patch: { tags: ["Cat", "Dog"] } });
+  assert.deepEqual(albumMeta.parseMetaPatch({ addTags: ["新"], removeTags: ["旧"] }), { patch: { addTags: ["新"], removeTags: ["旧"] } });
   assert.deepEqual(albumMeta.parseMetaPatch({ tags: Array.from({ length: 8 }, (_, i) => `t${i}`) }).patch.tags.length, 8);
   for (const bad of [
     null,
@@ -44,6 +46,10 @@ await test("parseMetaPatch accepts only pinned:boolean and tags:string[] (dedupe
     { pinned: 1 },
     { tags: "a" },
     { tags: [1] },
+    { tags: ["a"], addTags: ["b"] },
+    { tags: ["a"], removeTags: ["b"] },
+    { addTags: "b" },
+    { removeTags: [1] },
     { tags: Array.from({ length: 9 }, (_, i) => `t${i}`) },
     { tags: ["ok"], owner: "someone-else" },
     { __proto__: null, userId: "x" },
@@ -117,13 +123,113 @@ await test("store tolerates corrupt or malformed JSON and keeps the bad file asi
     assert.equal(m.has("album-1"), false, "malformed entry without valid pin/tags is dropped");
     assert.deepEqual(m.get("album-2"), { pinned: true, tags: [] });
     assert.deepEqual([...store.forUser("../evil")], []);
+    assert.deepEqual([...store.forUser("constructor")], []);
+    assert.deepEqual([...store.forUser("__proto__")], []);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
+await test("store fails closed on I/O read failure, quarantine failure, short write and fsync error", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "album-meta-fault-"));
+  const origRead = fs.readFileSync;
+  const origRename = fs.renameSync;
+  const origWrite = fs.writeSync;
+  const origFsync = fs.fsyncSync;
+  try {
+    const file = path.join(dir, "album-meta.json");
+    const store = albumMeta.createAlbumMetaStore(file, { log: () => {} });
+    store.update("user-a", "album-1", { pinned: true, tags: ["原始"] });
+    const snapshot = origRead.call(fs, file, "utf8");
+
+    // 1. Transient read I/O error must throw and must NOT overwrite user-a with user-b only
+    const store2 = albumMeta.createAlbumMetaStore(file, { log: () => {} });
+    fs.readFileSync = (...args) => {
+      if (String(args[0]) === file) {
+        const e = new Error("simulated EIO");
+        e.code = "EIO";
+        throw e;
+      }
+      return origRead.apply(fs, args);
+    };
+    assert.throws(() => store2.update("user-b", "album-2", { pinned: true }), /EIO|simulated/);
+    fs.readFileSync = origRead;
+    assert.equal(origRead.call(fs, file, "utf8"), snapshot, "existing store untouched after read EIO");
+
+    // 2. Corrupt file whose quarantine rename fails must throw and never overwrite original
+    fs.writeFileSync(file, "{corrupt");
+    const store3 = albumMeta.createAlbumMetaStore(file, { log: () => {} });
+    fs.renameSync = (from, to) => {
+      if (String(from) === file) {
+        const e = new Error("simulated EACCES");
+        e.code = "EACCES";
+        throw e;
+      }
+      return origRename.call(fs, from, to);
+    };
+    assert.throws(() => store3.update("user-b", "album-2", { pinned: true }), /corrupt_quarantine_failed/);
+    fs.renameSync = origRename;
+    assert.equal(origRead.call(fs, file, "utf8"), "{corrupt", "corrupt original preserved when quarantine fails");
+
+    // Restore clean store for write fault checks
+    fs.writeFileSync(file, snapshot);
+    const store4 = albumMeta.createAlbumMetaStore(file, { log: () => {} });
+
+    // 3. Partial writeSync loop writes full UTF-8 buffer cleanly
+    fs.writeSync = (fd, buf, off, len) => origWrite.call(fs, fd, buf, off, Math.min(len, 7));
+    store4.update("user-b", "album-2", { tags: ["分段写入测试"] });
+    fs.writeSync = origWrite;
+    const afterPartial = JSON.parse(origRead.call(fs, file, "utf8"));
+    assert.deepEqual(afterPartial.users["user-b"].albums["album-2"].tags, ["分段写入测试"]);
+    assert.deepEqual(afterPartial.users["user-a"].albums["album-1"].tags, ["原始"]);
+
+    // 4. Zero-byte short write aborts, leaves previous valid file intact and cleans up temp file
+    const beforeZero = origRead.call(fs, file, "utf8");
+    fs.writeSync = () => 0;
+    assert.throws(() => store4.update("user-b", "album-2", { tags: ["坏数据"] }), /short_write/);
+    fs.writeSync = origWrite;
+    assert.equal(origRead.call(fs, file, "utf8"), beforeZero, "valid store intact after short write");
+    assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp")), [], "no leftover temp file after short write");
+
+    // 5. Real fsyncSync failure aborts and preserves previous valid file
+    fs.fsyncSync = () => {
+      const e = new Error("simulated ENOSPC");
+      e.code = "ENOSPC";
+      throw e;
+    };
+    assert.throws(() => store4.update("user-b", "album-2", { tags: ["失落"] }), /ENOSPC|simulated/);
+    fs.fsyncSync = origFsync;
+    assert.equal(origRead.call(fs, file, "utf8"), beforeZero, "valid store intact after fsync failure");
+    assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp")), [], "no leftover temp file after fsync failure");
+
+    // 6. prune with beforeTs protects concurrently written entries
+    const cutoff = Date.now() - 10;
+    store4.update("user-a", "album-fresh", { pinned: true });
+    assert.equal(store4.prune("user-a", ["album-1"], { beforeTs: cutoff }), 0);
+    assert.equal(store4.forUser("user-a").has("album-fresh"), true, "fresh entry newer than snapshot kept");
+  } finally {
+    fs.readFileSync = origRead;
+    fs.renameSync = origRename;
+    fs.writeSync = origWrite;
+    fs.fsyncSync = origFsync;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("backup scripts include album-meta.json alongside family-hub.db", () => {
+  const localBackup = fs.readFileSync(path.join(REPO_ROOT, "scripts", "backup-local.sh"), "utf8");
+  const azureBackup = fs.readFileSync(path.join(REPO_ROOT, "contrib", "azure", "backup-to-blob.py"), "utf8");
+  assert.ok(localBackup.includes("album-meta.json"), "scripts/backup-local.sh must back up album-meta.json");
+  assert.ok(azureBackup.includes("album-meta.json"), "contrib/azure/backup-to-blob.py must back up album-meta.json");
+});
+
 // ---------- Integration: real server + mock Immich ----------
+const prevAlbumMetaEnv = process.env.ALBUM_META_PATH;
+const decoyMetaPath = path.join(os.tmpdir(), `album-meta-decoy-${randomUUID()}.json`);
+process.env.ALBUM_META_PATH = decoyMetaPath;
 const ctx = await startFixtureServer();
+if (prevAlbumMetaEnv === undefined) delete process.env.ALBUM_META_PATH;
+else process.env.ALBUM_META_PATH = prevAlbumMetaEnv;
 try {
   const base = ctx.baseUrl;
   const metaFile = path.join(path.dirname(ctx.hubDbPath), "album-meta.json");
@@ -355,6 +461,24 @@ try {
     await patchMeta(ctx.ownerCookie, extraAlbums[1].id, { tags: [] });
     const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
     assert.equal(Object.prototype.hasOwnProperty.call(parsed.users[ctx.owner.id].albums, extraAlbums[1].id), false);
+    assert.equal(fs.existsSync(decoyMetaPath), false, "fixture must isolate ALBUM_META_PATH from parent process.env");
+  });
+
+  await test("delta tag updates (addTags/removeTags) preserve concurrent renames and enforce max 8 tags", async () => {
+    const target = extraAlbums[3];
+    assert.equal((await patchMeta(ctx.ownerCookie, target.id, { tags: ["旧名", "保留"] })).status, 200);
+    // Another tab renames 旧名 -> 新名 and adds 并行添加
+    assert.equal((await req(ctx.ownerCookie, "PATCH", "/api/family/photos/album-tags", { from: "旧名", to: "新名" })).status, 200);
+    assert.equal((await patchMeta(ctx.ownerCookie, target.id, { addTags: ["并行添加"] })).status, 200);
+    // First tab only adds 窗口1新增 and removes 保留 via delta patch
+    const r = await patchMeta(ctx.ownerCookie, target.id, { addTags: ["窗口1新增"], removeTags: ["保留"] });
+    assert.equal(r.status, 200);
+    const body = await r.json();
+    assert.deepEqual(body.tags, ["新名", "并行添加", "窗口1新增"], "concurrent rename & addition preserved without resurrecting 旧名");
+    // Adding tags past MAX_TAGS_PER_ALBUM (8) is rejected cleanly with 400
+    const overflow = await patchMeta(ctx.ownerCookie, target.id, { addTags: ["t1", "t2", "t3", "t4", "t5", "t6"] });
+    assert.equal(overflow.status, 400);
+    assert.equal((await overflow.json()).error, "invalid_album_meta");
   });
 
   await test("deleting an album or losing access prunes its meta on the next full list", async () => {

@@ -442,7 +442,7 @@ try {
   assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
   await context.close();
 
-  await step("account isolation in the UI: another account never sees these pins or tags", async () => {
+  await step("account isolation in the UI: another account never sees these pins or tags (fresh & same-tab switch)", async () => {
     const other = await newPage(ctx.restrictedCookie, { width: 390, height: 844 });
     await other.page.goto(`${ctx.baseUrl}/#tab=photos&sub=albums`, { waitUntil: "networkidle" });
     await other.page.waitForSelector("#photo-albums-results .photo-album-card");
@@ -452,6 +452,27 @@ try {
     assert.equal(await other.page.locator('[data-action="photo-albums-tag-chip"]').count(), 0);
     assert.notEqual(await other.page.inputValue("#album-org-sort"), "count", "filter state is per account");
     await other.context.close();
+
+    // Same-tab A -> B switch must purge A's album organizer filter/search from sessionStorage
+    const sameTab = await newPage(ctx.ownerCookie, { width: 390, height: 844 });
+    await sameTab.page.goto(`${ctx.baseUrl}/#tab=photos&sub=albums`, { waitUntil: "networkidle" });
+    await sameTab.page.waitForSelector("#album-org-search");
+    await sameTab.page.fill("#album-org-search", "A私密搜索词");
+    await sameTab.page.waitForTimeout(80);
+    const storedBefore = await sameTab.page.evaluate(() => window.sessionStorage.getItem("family_hub_album_org_v1"));
+    assert.ok(storedBefore && storedBefore.includes("A私密搜索词"), "precondition: A's filter saved in sessionStorage");
+    const bPairs = ctx.restrictedCookie.split(";").map((s) => s.trim()).filter(Boolean).map((kv) => {
+      const i = kv.indexOf("=");
+      return { name: kv.slice(0, i), value: kv.slice(i + 1), url: ctx.baseUrl };
+    });
+    await sameTab.context.clearCookies();
+    await sameTab.context.addCookies(bPairs);
+    await sameTab.page.reload({ waitUntil: "networkidle" });
+    await sameTab.page.waitForSelector("#photo-albums-results .photo-album-card");
+    assert.equal(await sameTab.page.inputValue("#album-org-search"), "", "B's search input is clean after same-tab switch");
+    const storedAfter = await sameTab.page.evaluate(() => window.sessionStorage.getItem("family_hub_album_org_v1"));
+    assert.ok(!storedAfter || !storedAfter.includes("A私密搜索词"), "A's search term purged from sessionStorage after same-tab switch");
+    await sameTab.context.close();
   });
 
   await step("1280px desktop: single-row toolbar, multi-column grid, zero overflow", async () => {

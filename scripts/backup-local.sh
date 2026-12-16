@@ -66,6 +66,10 @@ with tarfile.open(archive_path, "w:gz") as tar:
         sqlite_backup(hub_db, snap)
         tar.add(snap, arcname="family-hub.db")
 
+    album_meta = base_dir / "data/family-hub/album-meta.json"
+    if album_meta.is_file():
+        tar.add(album_meta, arcname="album-meta.json")
+
     pg_check = subprocess.run(
         ["docker", "inspect", "-f", "{{.State.Running}}", "immich_postgres"],
         capture_output=True, text=True,

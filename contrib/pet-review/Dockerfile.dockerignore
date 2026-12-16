@@ -5,6 +5,7 @@
 !family-hub/family-share.js
 !family-hub/duplicate-review.js
 !family-hub/duplicate-worker.js
+!family-hub/album-meta.js
 !family-hub/package.json
 !family-hub/package-lock.json
 !family-hub/public/
