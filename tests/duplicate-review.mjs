@@ -135,13 +135,57 @@ const similar = Array.from({ length: 13 }, (_, i) => asset(i + 2, { fileSizeInBy
 const videos = [asset(1, { type: 'VIDEO' }), asset(1, { type: 'VIDEO' })];
 const excluded = [asset(1, { deletedAt: same.localDateTime }), asset(1, { isTrashed: true }), asset(1, { ownerId: other }),
   asset(1, { ownerId: null }), asset(1, { type: 'AUDIO' }), asset(1, { isOffline: true })];
+// 让两条通道每轮恰好核验四项，不等待真实超时。
+async function withClock(run) {
+  const now = performance.now;
+  let elapsed = 0;
+  performance.now = () => elapsed;
+  try { await run(ms => { elapsed += ms; }); }
+  finally { performance.now = now; }
+}
+await withClock(async advance => {
+  const pending = Array.from({ length: 6 }, () => group([asset(70), asset(71)].map(a => {
+    delete a.isTrashed;
+    delete a.deletedAt;
+    return a;
+  })));
+  const calls = [];
+  const lookup = async id => {
+    calls.push(id);
+    advance(4000);
+    return { id, ownerId: owner, type: 'IMAGE', isTrashed: false };
+  };
+  const verify = (list, scope, target) => review.verifyStatuses(structuredClone(list), owner, lookup, target, scope);
+  const complete = list => list.filter(g => g.assets.every(review.active)).length;
+  for (let round = 1; round <= 3; round++) {
+    const page = await verify(round === 2 ? pending.slice().reverse() : pending, 'first');
+    assert.equal(complete(page), round * 2);
+  }
+  assert.equal(new Set(calls).size, 12);
+  assert.equal(calls.length, 12);
+  await verify(pending, 'first');
+  assert.equal(complete(await verify(pending, 'second')), 2);
+  assert.deepEqual(calls.slice(-4), calls.slice(0, 4));
+  const fresh = await verify(pending, 'first', pending[0].duplicateId);
+  assert.equal(complete(fresh), 1);
+  assert.deepEqual(calls.slice(-2), calls.slice(0, 2));
+  pending[0].assets[0].checksum = 'changed';
+  const revised = await verify(pending, 'first');
+  assert.equal(complete(revised), 3);
+  assert.deepEqual(calls.slice(-4, -2), calls.slice(0, 2));
+  const foreign = pending.map(g => ({ ...g, assets: g.assets.map(a => ({ ...a, ownerId: other })) }));
+  await review.verifyStatuses(foreign, other, lookup, undefined, 'first');
+  assert.equal(complete(foreign), 0);
+  assert.deepEqual(calls.slice(-4), calls.slice(0, 4));
+});
+console.log('[PASS] 六组限时核验三轮全部完成，乱序、账号、绑定、版本隔离和目标重新核验');
 const source = group([...exact, ...similar, ...videos, ...excluded, exact[0]]);
 const another = group([asset(30), asset(31), asset(32)]);
 const raw = [source, another];
 let ctx, broken, failure, hold, release, changeAt, failListAt, lists = 0, markerWrites = 0;
 const downloads = [], writes = [], unexpected = [];
 const statusChecks = new Map();
-let pauseWrite;
+let pauseWrite, replaceAfterDownload;
 function pauseAt(stage) {
   const arrived = Promise.withResolvers(), resume = Promise.withResolvers();
   pauseWrite = async current => {
@@ -167,7 +211,12 @@ const mock = http.createServer(async (req, res) => {
     const id = match[1];
     downloads.push({ id, restricted });
     res.writeHead(200, { 'Content-Type': 'image/png' });
-    return res.end(id === broken ? Buffer.from('bad') : images.get(id));
+    const bytes = id === broken ? Buffer.from('bad') : images.get(id);
+    if (id === replaceAfterDownload) {
+      replaceAfterDownload = null;
+      images.set(id, texture(74));
+    }
+    return res.end(bytes);
   }
   const detail = /^\/api\/assets\/([^/]+)$/.exec(req.url);
   if (detail && statusChecks.has(detail[1]) && req.method === 'GET') return send(statusChecks.get(detail[1])());
@@ -587,6 +636,40 @@ try {
   });
   console.log('[PASS] 同一登录跨进程重启双页扩容和回退均阻断，未变组及显式当前版本可零保留');
 
+  const fallback = group([asset(72, { checksum: undefined }), asset(73)]);
+  const sample = fallback.assets[0];
+  raw.splice(0, raw.length, fallback, stable);
+  const sendFallback = body => api(fallback.duplicateId, body, ctx.ownerCookie, true);
+  const beforeFallback = writes.length, markersAtFallback = markerWrites;
+  const originalView = find(await listLegacy(), sample);
+  assert(originalView.version && !JSON.stringify(originalView).includes(digest(images.get(sample.id))));
+  for (const [key, value] of [['thumbhash', 'different'], ['width', 300], ['fileSizeInByte', 456]]) {
+    const saved = sample[key];
+    sample[key] = value;
+    assert.equal((await sendFallback(empty)).status, 409);
+    sample[key] = saved;
+  }
+  // 第一次核验返回旧图，真正写入前再次获取时字节已变化。
+  const checksBefore = downloads.length;
+  replaceAfterDownload = sample.id;
+  assert.equal((await sendFallback(empty)).status, 409);
+  assert.deepEqual(downloads.slice(checksBefore).map(d => d.id), [sample.id, sample.id]);
+  for (const body of [empty, mark, { ...empty, version: originalView.version }, { action: 'trash_all' }]) {
+    assert.equal((await sendFallback(body)).status, 409);
+  }
+  const refresh = find(await listLegacy(), sample);
+  assert.notEqual(refresh.version, originalView.version);
+  assert.equal((await sendFallback(empty)).status, 409);
+  broken = sample.id;
+  assert.equal((await sendFallback({ ...empty, version: refresh.version })).status, 409);
+  const incomplete = await listLegacy();
+  assert(incomplete.partial && incomplete.failedGroups === 1 && !find(incomplete, sample) && find(incomplete, stable.assets[0]));
+  broken = null;
+  const currentView = find(await listLegacy(), sample);
+  assert.equal(writes.length, beforeFallback);
+  assert.equal(markerWrites, markersAtFallback);
+  console.log('[PASS] 旧版无内容版本时核对缩略图字节与元数据，变化或缺图零写入');
+
   const large = group(Array.from({ length: 1415 }, (_, i) => {
     const id = randomUUID();
     images.set(id, good);
@@ -621,6 +704,64 @@ try {
   assert.equal(writes.length, safeWrites + 2);
   assert.deepEqual(unexpected, []);
   console.log('[PASS] 1415 张跨块续算、连通分量完整、仅取一次缩略图、版本变化旧请求零写入');
+
+  raw.splice(0, raw.length, fallback);
+  assert.equal((await sendFallback({ ...empty, version: currentView.version })).trashedCount, 2);
+  assert.deepEqual(writes.at(-1).body, { ids: ids(fallback), force: false });
+  console.log('[PASS] 旧版无内容版本的当前展示组可零保留回收');
+
+  await withClock(async advance => {
+    const unstamped = group(large.assets.map(a => ({ ...a, checksum: undefined })));
+    const [bucket] = review.candidates([unstamped], owner);
+    const seen = [];
+    let change;
+    const different = texture(75);
+    const fetchPreview = async id => {
+      advance(50);
+      seen.push(id);
+      return id === change ? different : good;
+    };
+    const step = (writing = false, timeout = 30000) => algorithm.segmented(dir, { ...bucket, writing }, fetchPreview, timeout);
+    assert((await step()).pending);
+    let page;
+    for (let i = 0; i < 20; i++) {
+      page = await step();
+      if (!page.pending) break;
+      assert(!page.results);
+    }
+    const order = bucket.assets.map(a => a.id);
+    assert.deepEqual(page.results.map(g => g.ids), [order]);
+    assert.deepEqual(seen, [...order, ...order]);
+    // 最终核验完成后下一轮必须从头开始；单轮预算甚至不足一块。
+    seen.length = 0;
+    assert((await step(false, 15000)).pending);
+    assert.deepEqual(seen, order.slice(0, 20));
+    assert((await step(false, 15000)).pending);
+    assert.deepEqual(seen, order.slice(0, 40));
+    change = order[0];
+    await assert.rejects(step(true), /content_changed/);
+    assert.equal(seen[40], order[0]);
+    seen.length = 0;
+    assert((await step(false, 15000)).pending);
+    assert.deepEqual(seen, order.slice(0, 20));
+    const record = JSON.parse(await fs.readFile(path.join(dir, `pairs-${bucket.source}.json`)));
+    assert.equal(record.state.row, 0);
+    assert.equal(record.state.verified, 0);
+    assert.equal(record.state.previews[0], digest(different));
+    // 重算后仅在展示最终核验的后续段发生变化，也必须作废整组。
+    const threshold = order.length + 20;
+    for (let i = 0; i < 12 && seen.length < threshold; i++) {
+      assert((await step()).pending);
+    }
+    assert(seen.length >= threshold);
+    const nextId = order[seen.length - order.length];
+    change = nextId;
+    await assert.rejects(step(), /content_changed/);
+    const reset = JSON.parse(await fs.readFile(path.join(dir, `pairs-${bucket.source}.json`)));
+    assert.deepEqual(reset.state.previews, []);
+    assert.equal(reset.state.verified, 0);
+  });
+  console.log('[PASS] 1415 张无版本缩略图采集与最终复核可跨轮续算，写前独立从头复核，发现内容变化清空进度');
 } finally {
   release?.();
   await ctx?.stop();

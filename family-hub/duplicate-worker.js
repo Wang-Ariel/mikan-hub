@@ -262,23 +262,31 @@ function withinPairBudget(size) {
   return size * (size - 1) / 2 <= 1_000_000 && size * AREA <= 128 * 1024 * 1024;
 }
 
-async function loadFingerprints(dir, assets, thumbnail, deadline = Infinity) {
-  let next = 0;
+async function loadUntil(start, end, deadline, task) {
+  let next = start;
   async function load() {
     try {
-      while (next < assets.length) {
+      while (next < end) {
         if (performance.now() >= deadline) break;
-        const asset = assets[next++];
-        asset.fp = await cached(dir, asset, thumbnail);
-        if (!(asset.fp.std > 0)) throw Error('undefined_correlation');
+        await task(next++);
       }
     } catch (error) {
-      next = assets.length; // 另一通道完成当前请求后停止，不能拿残组分类。
+      next = end; // 另一通道完成当前请求后停止，不能拿残组分类。
       throw error;
     }
   }
   const loads = await Promise.allSettled([load(), load()]);
-  if (loads.some(r => r.status === 'rejected')) throw Error('incomplete');
+  const failure = loads.find(r => r.status === 'rejected');
+  if (failure) throw failure.reason;
+  return next;
+}
+
+async function loadFingerprints(dir, assets, thumbnail, deadline = Infinity) {
+  const next = await loadUntil(0, assets.length, deadline, async i => {
+    const asset = assets[i];
+    asset.fp = await cached(dir, asset, thumbnail);
+    if (!(asset.fp.std > 0)) throw Error('undefined_correlation');
+  });
   return next === assets.length;
 }
 
@@ -289,10 +297,10 @@ function result(source, checksums, { groups, missingTime }) {
 
 // 大组按块续算。只保留两块像素和全组并查集，跨块的边也参与同一次聚类。
 const TILE = 128;
-async function segmented(dir, { source, assets, stamp }, thumbnail, timeout) {
+async function segmented(dir, { source, assets, stamp, writing }, thumbnail, timeout) {
   const deadline = performance.now() + Math.max(0, timeout - 14000);
   const file = path.join(dir, `pairs-${source}.json`);
-  const identity = digest(JSON.stringify([CACHE_FORMAT, TILE, path.basename(dir), source, stamp]));
+  const identity = digest(JSON.stringify(['preview-pass', CACHE_FORMAT, TILE, path.basename(dir), source, stamp]));
   const pending = { pending: true };
   let state;
   async function save() {
@@ -300,7 +308,7 @@ async function segmented(dir, { source, assets, stamp }, thumbnail, timeout) {
     return pending;
   }
   async function initialize() {
-    state = { identity, row: 0, col: 0, parents: assets.map((_, i) => i), checksums: [] };
+    state = { identity, row: 0, col: 0, parents: assets.map((_, i) => i), checksums: [], previews: [], verified: 0 };
     return save();
   }
   try {
@@ -314,10 +322,40 @@ async function segmented(dir, { source, assets, stamp }, thumbnail, timeout) {
 
   // 首轮只登记计划。每次刷新最多一百万对，单块耗时过长前也能落盘。
   let pairs = 0, savedAt = performance.now();
-  const { parents, checksums } = state;
+  const { parents, checksums, previews } = state;
+  // 缺少上游版本时先按成员固定本轮缩略图摘要。跨块重复读取只用相同摘要的指纹，
+  // 即使一轮只能下载少于一块，也不会在第一块反复下载。
+  const missing = assets.filter(a => !a.revision);
+  const expected = new Map();
+  for (let i = 0; i < previews.length; i++) expected.set(missing[i].id, previews[i]);
+  if (previews.length < missing.length) {
+    const next = await loadUntil(previews.length, missing.length, deadline, async i => {
+      const asset = missing[i];
+      const bytes = await thumbnail(asset.id);
+      const revision = digest(bytes);
+      await cached(dir, { ...asset, revision }, async () => bytes);
+      previews[i] = revision;
+      expected.set(asset.id, revision);
+    });
+    if (next < missing.length) return save();
+  }
+  let changed = false;
+  async function reload(id) {
+    const bytes = await thumbnail(id);
+    if (expected.has(id) && expected.get(id) !== digest(bytes)) {
+      changed = true;
+      throw Error('content_changed');
+    }
+    return bytes;
+  }
   async function load(start) {
-    const tile = assets.slice(start, start + TILE).map(a => ({ ...a }));
-    if (!await loadFingerprints(dir, tile, thumbnail, deadline)) return null;
+    const tile = assets.slice(start, start + TILE).map(a => ({ ...a, revision: a.revision || expected.get(a.id) }));
+    try {
+      if (!await loadFingerprints(dir, tile, reload, deadline)) return null;
+    } catch (error) {
+      if (changed) await initialize();
+      throw error;
+    }
     for (const [i, a] of tile.entries()) {
       const prior = checksums[start + i];
       if (prior && prior !== a.fp.checksum) {
@@ -350,10 +388,24 @@ async function segmented(dir, { source, assets, stamp }, thumbnail, timeout) {
     state.col = 0;
   }
   if (pairs) await save();
-  // 没有上游内容版本时不能只信断点；展示和写前均重新核对缩略图。
-  for (let i = 0; i < assets.length; i += TILE) {
-    const tile = assets.slice(i, i + TILE);
-    if (tile.some(a => !a.revision) && !await load(i)) return pending;
+  // 最终核验按成员续算；只用于当前轮展示，写入必须从零独立重验整组。
+  if (missing.length) {
+    let next;
+    try {
+      next = await loadUntil(writing ? 0 : state.verified, missing.length, deadline, i => reload(missing[i].id));
+    } catch (error) {
+      if (changed) await initialize();
+      throw error;
+    }
+    if (next < missing.length) {
+      if (writing) return pending;
+      state.verified = next;
+      return save();
+    }
+    if (state.verified) {
+      state.verified = 0;
+      await save();
+    }
   }
   return result(source, checksums, finishPartition(assets, parents));
 }
@@ -384,4 +436,4 @@ if (!isMainThread && require.main === module) {
   });
 }
 
-module.exports = { coarse, precise, metrics, statistics, fingerprint, partition, atomicWrite, digest, withinPairBudget };
+module.exports = { coarse, precise, metrics, statistics, fingerprint, partition, atomicWrite, digest, withinPairBudget, checkThumbnail, segmented };

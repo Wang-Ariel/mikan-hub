@@ -3,7 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Worker, MessageChannel } = require('node:worker_threads');
-const { atomicWrite, digest } = require('./duplicate-worker');
+const { atomicWrite, checkThumbnail, digest, withinPairBudget } = require('./duplicate-worker');
 
 const hash = value => digest(JSON.stringify(value));
 const validId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
@@ -23,33 +23,95 @@ function acquireWrite(owner) {
 const unknown = (a, owner) => a?.ownerId === owner && ['IMAGE', 'VIDEO'].includes(a.type) &&
   a.isOffline !== true && a.isDeleted !== true && a.deletedAt === undefined && a.isTrashed === undefined;
 
-// 仅补查候选缺失的状态，不能从详情接口引入新成员。限制单次复查的并发和等待。
-async function verifyStatuses(groups, owner, lookup, target) {
+const hasRevision = a => [a.checksum, a.updatedAt, a.fileModifiedAt].some(s => typeof s === 'string' && s.trim());
+const thumbnailHash = Symbol('thumbnailHash');
+function memberDigest(a) {
+  return hash([a?.id, a?.ownerId, a?.type, a?.isOffline, a?.isDeleted, a?.deletedAt, a?.isTrashed,
+    Boolean(a && active(a)), Boolean(a && unknown(a, a.ownerId)), a?.checksum, a?.updatedAt, a?.fileModifiedAt,
+    a?.thumbhash, a?.width, a?.height, a?.fileSizeInByte, a?.exifInfo?.exifImageWidth,
+    a?.exifInfo?.exifImageHeight, a?.exifInfo?.fileSizeInByte, a?.[thumbnailHash]]);
+}
+
+// 只保留未完成一轮的摘要及核验结果。按绑定和候选版本隔离，列表乱序不重置；
+// 失败也算一次尝试，避免异常成员长期占用前两个槽位。写请求绝不读取列表断点。
+const checks = new Map();
+async function verifyCandidates(groups, owner, binding, target, kind, needs, lookup) {
   if (!Array.isArray(groups)) throw Error('invalid_candidates');
-  const deadline = performance.now() + 15000;
-  const pending = [];
+  const scope = hash([kind, owner, binding]);
+  const previous = !target && checks.get(scope);
+  const jobs = new Map();
   for (const g of groups) {
-    if (!Array.isArray(g?.assets)) continue;
-    for (const a of g.assets) {
-      if (!unknown(a, owner) || !validId(a.id)) continue;
-      if (target && target !== g.duplicateId && target !== hash([g.duplicateId, a.type])) continue;
-      pending.push(a);
+    if (!validId(g?.duplicateId) || !Array.isArray(g.assets)) continue;
+    const members = g.assets.filter(a => a?.ownerId === owner && validId(a.id) && needs(a) &&
+      (!target || target === g.duplicateId || target === hash([g.duplicateId, a.type])));
+    if (!members.length) continue;
+    const version = hash([g.duplicateId, g.assets.map(memberDigest).sort()]);
+    for (const a of members) {
+      const key = hash([version, a.id, a.type]);
+      if (!jobs.has(key)) jobs.set(key, { key, assets: [] });
+      jobs.get(key).assets.push(a);
     }
   }
+  const pending = [], done = new Map();
+  const now = performance.now();
+  for (const job of jobs.values()) {
+    const cached = previous && previous.get(job.key);
+    if (!cached) pending.push(job);
+    else if (now - cached.at < 300000) done.set(job.key, cached);
+    else {
+      done.set(job.key, { at: cached.at, value: null });
+      pending.push({ ...job, expiredAt: cached.at });
+    }
+  }
+  // 超长队列也要先走到末尾，再按最早尝试时间更新过期项。
+  pending.sort((a, b) => (a.expiredAt ?? -1) - (b.expiredAt ?? -1));
+  const deadline = now + (target ? 180000 : 15000);
   let next = 0;
   async function check() {
     while (next < pending.length && performance.now() < deadline) {
-      const a = pending[next++];
-      const meta = await lookup(a.id).catch(() => null);
-      if (meta?.id !== a.id || meta.ownerId !== owner || meta.type !== a.type) continue;
-      if (active(meta) || meta.isTrashed === true || meta.deletedAt != null) {
-        a.deletedAt = meta.deletedAt;
-        a.isTrashed = meta.isTrashed;
-      }
+      const { key, assets } = pending[next++];
+      const value = await lookup(assets[0]).catch(() => null);
+      done.set(key, { at: performance.now(), value });
     }
   }
   await Promise.all([check(), check()]);
+  if (!target) {
+    checks.delete(scope);
+    if (next < pending.length) {
+      if (checks.size >= 16) checks.delete(checks.keys().next().value);
+      checks.set(scope, done);
+    }
+  }
+  for (const { key, assets } of jobs.values()) {
+    const value = done.get(key)?.value;
+    if (value) for (const a of assets) Object.assign(a, value);
+  }
   return groups;
+}
+
+// 仅补查候选缺失的状态，不能从详情接口引入新成员。
+function verifyStatuses(groups, owner, lookup, target, binding) {
+  return verifyCandidates(groups, owner, binding, target, 'status', a => unknown(a, owner), async a => {
+    const meta = await lookup(a.id);
+    if (meta?.id !== a.id || meta.ownerId !== owner || meta.type !== a.type) return null;
+    if (active(meta) || meta.isTrashed === true || meta.deletedAt != null) {
+      return { deletedAt: meta.deletedAt, isTrashed: meta.isTrashed };
+    }
+    return null;
+  });
+}
+
+function legacyMembers(assets, owner) {
+  if (assets.some(a => a?.ownerId === owner && (unknown(a, owner) ||
+      (active(a) && !hasRevision(a) && !a[thumbnailHash])))) return null;
+  return assets.map(memberDigest).sort();
+}
+function verifyLegacyContent(groups, owner, request, target, binding) {
+  return verifyCandidates(groups, owner, binding, target, 'content', a => active(a) && !hasRevision(a), async a => {
+    const bytes = await thumbnail(request, a.id);
+    checkThumbnail(bytes);
+    return { [thumbnailHash]: digest(bytes) };
+  });
 }
 
 // localDateTime 是拍摄地墙上时间；保留钟面数值，不按服务端时区换算。
@@ -78,12 +140,13 @@ function describe(a) {
   const time = captureTime(a);
   const ratio = width && height ? width / height : 0;
   const type = a.type;
-  const revision = [a.checksum, a.updatedAt, a.fileModifiedAt].some(s => typeof s === 'string' && s.trim())
+  const revision = hasRevision(a)
     ? hash([type, a.checksum, a.updatedAt, a.fileModifiedAt, a.thumbhash, width, height, fileSize]) : null;
   const derivative = a.isOriginal === false || a.isEdited === true || a.isResized === true ||
     /(?:^|[_. -])(?:thumb(?:nail)?|copy|small|edited|resized|compressed|preview|副本|压缩|缩略图)(?:[_. -]|$)/i.test(a.originalFileName || '');
   const original = a.isOriginal === true ? 2 : derivative ? 0 : 1;
-  return { id: a.id, type, width, height, ratio, fileSize, original, time, revision };
+  return { id: a.id, type, width, height, ratio, fileSize, original, time, revision,
+    ...(!revision && a.thumbhash ? { preview: hash(a.thumbhash) } : {}) };
 }
 
 function recommend(a, b) {
@@ -180,7 +243,7 @@ function computeBucket(dir, bucket, request, timeout) {
   });
 }
 
-function compute(dir, buckets, request) {
+function compute(dir, buckets, request, writing) {
   if (queued >= 6) throw problem(503, 'review_busy', '正在整理照片，请稍后再试');
   queued++;
   const run = tail.then(async () => {
@@ -193,7 +256,9 @@ function compute(dir, buckets, request) {
       const remaining = deadline - performance.now();
       if (remaining <= 0) break;
       if (bucket.unverified) continue;
-      const done = await computeBucket(dir, bucket, request, Math.min(30000, remaining));
+      // 写前不能沿用展示断点；只给目标大组使用本轮剩余总预算。
+      const timeout = writing && !withinPairBudget(bucket.assets.length) ? remaining : Math.min(30000, remaining);
+      const done = await computeBucket(dir, writing ? { ...bucket, writing } : bucket, request, timeout);
       if (!done) continue;
       if (done.pending) { pendingGroups++; continue; }
       complete.set(bucket.source, done.results);
@@ -226,7 +291,7 @@ function validate(body, id) {
 async function scan(ctx, source) {
   const buckets = await ctx.list(source);
   if (!buckets.length) return { groups: [], failedGroups: 0, missingTime: 0 };
-  const { results, failedGroups, missingTime, pendingGroups } = await compute(ctx.dir, buckets, ctx.request);
+  const { results, failedGroups, missingTime, pendingGroups } = await compute(ctx.dir, buckets, ctx.request, Boolean(source));
   const bySource = new Map(buckets.map(b => [b.source, b]));
   const byId = new Map();
   for (const b of buckets) for (const asset of b.assets) byId.set(asset.id, asset);
@@ -330,7 +395,7 @@ function install(app, deps) {
         await verifyStatuses(groups, snap.immichUserId, id => {
           check();
           return deps.lookup(id, row.api_key);
-        }, source);
+        }, source, binding);
         check();
         return candidates(groups, snap.immichUserId, source);
       },
@@ -369,4 +434,4 @@ function install(app, deps) {
     req.params.duplicateId.startsWith('v2-') || req.get('X-Photo-Review') === 'v2' ? handler(req, res, next) : next());
 }
 
-module.exports = { install, candidates, recommend, captureTime, active, unknown, verifyStatuses, acquireWrite, trash };
+module.exports = { install, candidates, recommend, captureTime, active, unknown, verifyStatuses, verifyLegacyContent, legacyMembers, acquireWrite, trash };

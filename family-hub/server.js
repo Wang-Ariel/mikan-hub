@@ -10240,9 +10240,12 @@ app.get("/api/family/photos/desktop-uploader.zip", asyncHandler(async (req, res)
 
 // === Duplicate Photo Detection & Safe Trash Cleanup ===
 const lookupDuplicateStatus = (id, key) => fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/assets/${id}`, key, undefined, 5000);
-async function legacyDuplicateList(key, owner, target) {
+async function legacyDuplicateList(key, snap, target) {
   const groups = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/duplicates`, key, undefined, 20000, 16 * 1024 * 1024);
-  return duplicateReview.verifyStatuses(groups, owner, id => lookupDuplicateStatus(id, key), target);
+  const binding = hashApiKeyForCache(JSON.stringify(snap));
+  await duplicateReview.verifyStatuses(groups, snap.immichUserId, id => lookupDuplicateStatus(id, key), target, binding);
+  return duplicateReview.verifyLegacyContent(groups, snap.immichUserId,
+    (route, options) => fetchImmichNoRedirect(IMMICH_INTERNAL_URL + route, key, options), target, binding);
 }
 
 duplicateReview.install(app, {
@@ -10266,8 +10269,8 @@ function legacyDuplicateSession(req, snap) {
   return hashApiKeyForCache(JSON.stringify([req.cookies.access_token, snap.userId]));
 }
 function legacyDuplicateStamp(session, snap, id, assets) {
-  const members = assets.map(a => JSON.stringify([a?.id, a?.ownerId, a?.type, a?.checksum, a?.updatedAt,
-    a?.fileModifiedAt, a?.deletedAt, a?.isTrashed, a?.isDeleted, a?.isOffline, Boolean(a && duplicateReview.active(a))])).sort();
+  const members = duplicateReview.legacyMembers(assets, snap.immichUserId);
+  if (!members) return null;
   return hashApiKeyForCache(JSON.stringify([session, snap.immichUserId, snap.keyHash, snap.updatedAt, snap.bindingGen, id, members]));
 }
 async function rememberLegacyDuplicates(key, expires, stamps) {
@@ -10324,7 +10327,7 @@ app.get("/api/family/photos/duplicates", asyncHandler(async (req, res) => {
   const expectedOwner = snap?.immichUserId;
   if (!expectedOwner) return res.status(403).json({ error: "asset_not_owned", message: "无法确认云相册身份" });
   try {
-    const raw = await legacyDuplicateList(row.api_key, expectedOwner);
+    const raw = await legacyDuplicateList(row.api_key, snap);
     if (!verifyImmichBindingSnapshot(user, snap).ok) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
     const list = Array.isArray(raw) ? raw : [];
     const groups = [];
@@ -10363,9 +10366,10 @@ app.get("/api/family/photos/duplicates", asyncHandler(async (req, res) => {
       });
       const recommendedKeepId = sorted[0].id;
       const groupSavings = sorted.slice(1).reduce((sum, x) => sum + (x.fileSize || 0), 0);
-      totalSavingsBytes += groupSavings;
       if (stamps.has(g.duplicateId)) throw Error("ambiguous_duplicate_group");
       const version = legacyDuplicateStamp(session, snap, g.duplicateId, g.assets);
+      if (!version) { failedGroups++; continue; }
+      totalSavingsBytes += groupSavings;
       stamps.set(g.duplicateId, version);
 
       groups.push({
@@ -10438,7 +10442,7 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
     const changed = () => res.status(409).json({ statusCode: 409, error: "review_changed",
       ...(trashedCount ? { partial: true, trashedCount, trashedIds, message: "已移入回收站，但分组已变化，请刷新核对" }
         : { message: "分组已变化，请刷新后重试" }) });
-    const listCurrent = () => legacyDuplicateList(row.api_key, expectedOwner, duplicateId);
+    const listCurrent = () => legacyDuplicateList(row.api_key, snap, duplicateId);
     const listForMarker = () => listCurrent()
       .catch(err => { if (err.code === "IMMICH_NOT_FOUND") return []; throw err; });
     let beforeTrash;
