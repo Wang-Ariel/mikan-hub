@@ -2583,7 +2583,7 @@ export async function startFixtureServer(opts = {}) {
   const baseUrl = `http://127.0.0.1:${port}`;
   const serverPath = path.join(REPO_ROOT, "family-hub", "server.js");
 
-  const proc = spawn(process.execPath, [serverPath], {
+  const launch = () => spawn(process.execPath, [serverPath], {
     cwd: path.join(REPO_ROOT, "family-hub"),
     env: {
       ...process.env,
@@ -2607,32 +2607,36 @@ export async function startFixtureServer(opts = {}) {
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-  let logs = "";
-  proc.stdout.on("data", (d) => (logs += d.toString()));
-  proc.stderr.on("data", (d) => (logs += d.toString()));
-
-  // Wait for /api/family/health
-  const deadline = Date.now() + 15000;
-  let ready = false;
-  while (Date.now() < deadline) {
-    if (proc.exitCode !== null) {
-      throw new Error(`family-hub exited prematurely (${proc.exitCode}):\n${logs}`);
+  let proc;
+  async function startHub() {
+    proc = launch();
+    let logs = "";
+    proc.stdout.on("data", (d) => (logs += d.toString()));
+    proc.stderr.on("data", (d) => (logs += d.toString()));
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      if (proc.exitCode !== null) throw new Error(`family-hub exited prematurely (${proc.exitCode}):\n${logs}`);
+      try {
+        const r = await fetch(`${baseUrl}/api/family/health`);
+        if (r.ok) return;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 150));
     }
-    try {
-      const r = await fetch(`${baseUrl}/api/family/health`);
-      if (r.ok) {
-        ready = true;
-        break;
-      }
-    } catch {}
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  if (!ready) {
     proc.kill();
     throw new Error(`family-hub did not become healthy in time:\n${logs}`);
   }
+  await startHub();
 
   return {
+    async restartHub() {
+      // 模拟部署：仅替换本地 Hub 子进程，沿用相同数据卷、账号和模拟上游。
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('fixture stop timeout')), 5000);
+        proc.once('close', () => { clearTimeout(timer); resolve(); });
+        proc.kill();
+      });
+      await startHub();
+    },
     baseUrl,
     pingvinDbPath,
     hubDbPath,

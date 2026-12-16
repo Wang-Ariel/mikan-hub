@@ -125,6 +125,27 @@ await new Promise(r=>upstream.listen(0,'127.0.0.1',r));
 let ctx;
 const petDir=fs.mkdtempSync(path.join(os.tmpdir(),'review-test-'));
 try {
+  // 隔离到 Hub 用户 + Immich 绑定 + 类型 + 共享来源，同一绑定的别名也不得命中。
+  const dir=path.join(petDir,'store');
+  const sample={userId:'account-1',owner:'library',kind:'pets',binding:'binding-1',id:'scan-1',
+    rev:'revision-1',configFingerprint:'config-1',scannedAt:Date.now(),targets:[a,b],albums:[{id:a},{id:b}],items:[]};
+  const key=review.jobKey(sample.userId,sample.owner,sample.kind);
+  const cache=review.reviewStore(dir);
+  cache.save({...sample,snap:{privateContext:true}});
+  const restored=review.reviewStore(dir).load();
+  assert.equal(restored.get(key).state,'ready');
+  assert.equal(restored.get(key).snap,undefined);
+  assert.ok(!restored.has(review.jobKey('account-2',sample.owner,sample.kind)));
+  assert.notEqual(review.jobKey('account-1','library','family','source-a'),review.jobKey('account-1','library','family','source-b'));
+  cache.save({...sample,id:'scan-2'});
+  assert.equal(cache.load().get(key).id,'scan-2');
+  assert.deepEqual(fs.readdirSync(dir),[`${key}.json`]);
+  fs.writeFileSync(path.join(dir,`${key}.json`),'{');
+  assert.equal(cache.load().size,0,'损坏的快照不对外提供');
+  cache.save({...sample,scannedAt:Date.now()-6*3600000});
+  assert.equal(cache.load().size,0);
+  assert.deepEqual(fs.readdirSync(dir),[]);
+
   ctx=await startFixtureServer({env:{IMMICH_INTERNAL_URL:`http://127.0.0.1:${upstream.address().port}`,PET_REVIEW_DIR:petDir,PET_MODEL_DIR:petDir}});
   const api=async(path='',body,method='GET',cookie=ctx.ownerCookie)=>{
     const r=await fetch(ctx.baseUrl+'/api/family/photos/album-review'+path,{method,headers:{Cookie:cookie,'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
@@ -154,14 +175,25 @@ try {
   assert.equal((await api('',null,'GET',ctx.restrictedCookie)).pairs.length,0);
   async function scan() {
     assert.equal((await request('scan',{rev})).code,200);
+    return waitForPeople();
+  }
+  async function waitForPeople() {
     for (let i=0;i<100;i++) {
       const s=await status();if(s.state!=='scanning')return s;
       await new Promise(r=>setTimeout(r,25));
     }
     throw Error('scan timed out');
   }
+  const automatic=await waitForPeople();
+  assert.equal(automatic.state,'ready','普通推荐请求自动触发人物扫描');
+  await ctx.restartHub();
+  assert.equal((await status()).jobId,automatic.jobId,'重启直接恢复主账号人物建议');
+  await api('?auto=1');
+  assert.equal((await status()).jobId,automatic.jobId);
   degraded=true;assert.equal((await scan()).state,'error');degraded=false;
-  const first=await scan();assert.equal(first.state,'ready',JSON.stringify(first));
+  await api('?auto=1');
+  const first=await waitForPeople();assert.equal(first.state,'ready',JSON.stringify(first));
+  assert.notEqual(first.jobId,automatic.jobId,'失败后打开探索自动重试');
   assert.deepEqual(first.counts,{add:3,fix:4});assert.equal(writes.length,0);
   const fix=await status('fix');const byId=id=>fix.items.find(i=>i.id===id);
   assert.deepEqual(first.items.map(x=>x.id),[missing,pair,pair]);
@@ -198,7 +230,7 @@ try {
   const petStop=(setup,cookie)=>api('/pets/stop',{rev:setup.pair.rev},'POST',cookie);
   const before=writes.length;
   release=null;hold=true;
-  assert.equal((await petScan(ownerSetup)).code,200);
+  assert.equal((await api('?auto=1&force=1')).code,200);
   for(let i=0;i<100 && !release;i++) await new Promise(r=>setTimeout(r,20));
   assert.ok(release);
   assert.equal((await petScan(ownerSetup)).code,200); // same job coalesces

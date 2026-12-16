@@ -67,17 +67,31 @@ try {
   const shared = { source: 'immich-u-9', rev: randomUUID(), albums: [{ id: petA, name: 'Pet A', canAdd: true, count: 20, shared: true }, { id: petB, name: long, canAdd: true, count: 20, shared: true }] };
   // 另一位家人只共享了一本（另一本未共享，不会出现在数据里）
   const singleShared = { source: 'immich-u-8', rev: randomUUID(), albums: [{ id: randomUUID(), name: 'Pet C', canAdd: true, count: 20, shared: true }] };
-  let familyScan = null;
+  const viewer = { source: 'immich-u-7', rev: randomUUID(), albums: [{ id: randomUUID(), name: 'Shared Pet Album', canAdd: false }] };
+  let familyScan = null, autoScans = 0, scanning = false;
+  const autoRequests = [];
   await page.route('**/api/family/photos/album-review**', (route) => {
     const req = route.request();
     const url = new URL(req.url());
-    if (url.pathname.endsWith('/album-review')) return route.fulfill({ json: { albums: [], pairs: [], petReady: true, shared: [shared, singleShared] } });
+    if (url.pathname.endsWith('/album-review')) {
+      if (url.searchParams.get('auto') === '1') {
+        const force = url.searchParams.get('force') === '1';
+        autoRequests.push(force);
+        if (!autoScans || force) { autoScans++; scanning = true; }
+      }
+      return route.fulfill({ json: { albums: [], pairs: [], petReady: true, shared: [shared, singleShared, viewer] } });
+    }
     if (url.pathname.endsWith('/family/scan')) { familyScan = req.postDataJSON(); return route.fulfill({ json: { ok: true } }); }
     if (url.pathname.endsWith('/family/status')) {
-      if (!familyScan) return route.fulfill({ json: { state: 'idle' } });
+      const source = url.searchParams.get('source');
+      assert.notEqual(source, viewer.source, '不为只读家人创建推荐通道');
+      if (source === singleShared.source) return route.fulfill({ json: { state: 'ready', source, jobId: 'empty', scannedAt: Date.now(), counts: { add: 0, fix: 0 }, albums: singleShared.albums, items: [] } });
+      assert.equal(source, shared.source);
+      if (scanning) return route.fulfill({ json: { state: 'scanning', source, total: 20, processed: 5 } });
+      if (!autoScans && !familyScan) return route.fulfill({ json: { state: 'idle' } });
       const items = [{ id: asset, ticket: 'family-ticket-1', to: petB, from: null, inTarget: false, inOther: false, action: 'add', date: '2026-05-03' }];
       const activeBatch = { id: 'family-batch-1', action: 'add', to: petB, from: null, inTarget: false, count: 1, startDate: '2026-05-03', endDate: '2026-05-03', deferred: false, previewIds: [asset], items };
-      return route.fulfill({ json: { state: 'ready', jobId: 'family-job-1', source: shared.source, rev: shared.rev, counts: { add: 1, fix: 0 }, albums: shared.albums,
+      return route.fulfill({ json: { state: 'ready', jobId: `family-job-${autoScans}`, scannedAt: Date.now(), source: shared.source, rev: shared.rev, counts: { add: 1, fix: 0 }, albums: shared.albums,
         offset: 0, more: false, batchSize: 24, batchIndex: 0, totalBatches: 1, remainingBatches: 0, remainingItems: 1, otherBatchItems: 0,
         batches: [{ ...activeBatch, items: undefined }], activeBatch, items } });
     }
@@ -99,6 +113,25 @@ try {
   };
 
   await page.goto(`${ctx.baseUrl}/#tab=photos&sub=explore`);
+  const progress = page.locator('.subject-scan-card[data-subject-lane="family:add"]');
+  const familyCard = page.locator('.photo-rec-section .subject-batch-card[data-subject-lane="family:add"]');
+  await progress.waitFor();
+  assert.match(await progress.innerText(), /5 \/ 20/);
+  await geometry('auto-progress');
+  scanning = false;
+  await familyCard.waitFor();
+  assert.equal(familyScan, null, '首次打开不需要设置页或手动扫描');
+  assert.equal(await page.locator('.subject-batch-card').count(), 1, '零候选和 viewer 静默');
+  await page.reload();
+  await familyCard.waitFor();
+  assert.equal(autoScans, 1, '重新打开探索不强刷');
+  assert.ok(autoRequests.length >= 2 && autoRequests.every(x => !x));
+  await page.locator('[data-action="photo-recs-refresh"]').first().click();
+  await progress.waitFor();
+  assert.equal(autoScans, 2);
+  assert.equal(autoRequests.at(-1), true, '刷新建议显式强制重扫');
+  scanning = false;
+  await familyCard.waitFor();
   const tripCard = page.locator(`[data-rec-album="${tripAlbum}"]`);
   await tripCard.waitFor();
   assert.equal((await tripCard.locator('[data-action="photo-rec-accept-existing"]').innerText()).trim(), '加入已有相册');
@@ -131,12 +164,14 @@ try {
   assert.equal(await page.locator('[data-action="subject-family-scan"]').count(), 2, '单本共享的宠物相册同样可用');
   assert.equal(await page.locator('.subject-settings-row', { hasText: '家人共享宠物' }).locator('[data-action="subject-setup-open"]').count(), 0, '成员不能修改共享设置');
   assert.match(await page.locator('.subject-settings-row', { hasText: '家人共享宠物' }).first().innerText(), /Pet A · 超长/, '显示共享相册名称');
+  await page.locator('.subject-sync-note', { hasText: '已自动同步 · 上次扫描' }).first().waitFor();
+  await page.locator('.subject-sync-note', { hasText: '仅查看权限' }).waitFor();
+  await page.locator('.subject-settings-card').scrollIntoViewIfNeeded();
   await geometry('pets-shared');
   await page.locator(`[data-action="subject-family-scan"][data-source="${shared.source}"]`).click();
   for (let i = 0; i < 100 && !familyScan; i++) await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(familyScan, { rev: shared.rev, source: shared.source });
   await page.locator('[data-action="close-photos-settings"]').click();
-  const familyCard = page.locator('.photo-rec-section .subject-batch-card[data-subject-lane="family:add"]');
   await familyCard.waitFor();
   assert.match(await familyCard.innerText(), /加入「超长/, '批次卡片显示加入的共享相册');
   assert.match(await familyCard.innerText(), /家人共享宠物 · 智能补充/);

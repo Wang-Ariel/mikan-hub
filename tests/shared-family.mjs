@@ -422,10 +422,10 @@ try {
 
   // --- 家庭共享宠物 ---
   const review = (who, route, body, method) => who(`/api/family/photos/album-review${route}`, body, method);
-  const waitReady = async () => {
+  const waitReady = async (who = member, kind = 'family') => {
     let s;
     for (let i = 0; i < 200; i++) {
-      s = await review(member, '/family/status');
+      s = await review(who, `/${kind}/status`);
       if (s.json.state !== 'scanning') break;
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -456,9 +456,29 @@ try {
 
   thumbRequests.length = 0;
   violations.length = 0;
-  const singleScan = await review(member, '/family/scan', { rev: mv.json.shared[0].rev, source: OWNER });
-  assert.equal(singleScan.status, 200, singleScan.text);
+  const auto = (force = false) => review(member, force ? '?auto=1&force=1' : '?auto=1');
+  const cacheDir = path.join(path.dirname(ctx.hubDbPath), 'album-review-cache');
+  albums.get(PET_A).members.set(MEMBER, 'viewer');
+  assert.equal((await auto(true)).status, 200);
+  assert.equal((await review(member, '/family/status')).json.state, 'idle');
+  assert.equal((await review(member, '/family/scan', { rev: revBefore, source: OWNER })).status, 403);
+  assert.equal(thumbRequests.length, 0);
+  albums.get(PET_A).members.set(MEMBER, 'editor');
+  ok('只读成员不会触发扫描，手动扫描也被拒绝');
+
+  let unblock;
+  thumbHold = { arrived() {}, wait: new Promise(r => { unblock = r; }) };
+  let starting;
+  try {
+    const rec = await member('/api/family/photos/recommendations');
+    assert.equal(rec.status, 200);
+    starting = await review(member, `/family/status?source=${OWNER}`);
+    assert.equal(starting.json.state, 'scanning', '推荐请求非阻塞启动首次扫描');
+    await Promise.all([auto(), auto(true), auto(true)]);
+    assert.equal((await review(member, '/family/status')).json.jobId, starting.json.jobId, '扫描中并发强刷不重入');
+  } finally { thumbHold = null; unblock(); }
   let status = await waitReady();
+  assert.equal(status.json.jobId, starting.json.jobId);
   assertNoPrivate(status.text, '宠物扫描结果（单本共享）');
   assert.deepEqual(status.json.albums.map((a) => a.id), [PET_A]);
   assert.deepEqual(status.json.items.map((x) => [x.id, x.to, x.action]).sort(), [[P1, PET_A, 'add'], [P2, PET_A, 'add'], [P4, PET_A, 'add']].sort());
@@ -468,6 +488,44 @@ try {
   for (const id of [...petA.slice(0, 3), P3, P1, P2, P4]) assert.ok(thumbSet.has(id), 'Pet A 内的照片（含成员已加入的）作为参考样本');
   assert.deepEqual(violations, [], '成员密钥从未尝试访问未共享相册');
   ok('单本共享：只以 Pet A 为参考做单目标识别，推荐「加入已有相册 Pet A」；Private Pet B 名称/ID/样本/推荐零泄露');
+
+  const beforeReuse = thumbRequests.length;
+  const [snapshotName] = fs.readdirSync(cacheDir);
+  const snapshotFile = path.join(cacheDir, snapshotName);
+  const savedText = fs.readFileSync(snapshotFile, 'utf8');
+  const saved = JSON.parse(savedText);
+  assert.equal(saved.status, 'ready');
+  assert.ok(saved.scannedAt && saved.configFingerprint && saved.userId);
+  assert.deepEqual(saved.scope.albums, [PET_A]);
+  assert.ok(!savedText.includes(memberKey) && !savedText.includes(ownerKey));
+  assertNoPrivate(savedText, '成员扫描快照');
+  await ctx.restartHub();
+  assert.equal((await review(owner, `/family/status?source=${OWNER}`)).json.state, 'idle');
+  assert.equal((await review(owner, '/family/decide', { source: OWNER, ticket: status.json.items[0].ticket, action: 'add' })).status, 409);
+  assert.deepEqual((await waitReady()).json.items, status.json.items);
+  await auto();
+  assert.equal((await waitReady()).json.jobId, status.json.jobId);
+  assert.equal(thumbRequests.length, beforeReuse, '重启后复用非空缓存，不读缩略图');
+  const forced = await member('/api/family/photos/recommendations?force=1');
+  assert.equal(forced.status, 200);
+  const refreshed = await waitReady();
+  assert.notEqual(refreshed.json.jobId, status.json.jobId);
+  assert.ok(thumbRequests.length > beforeReuse);
+  ok('首次自动扫描、并发防重、重启恢复、跨账号隔离和手动刷新');
+
+  fs.writeFileSync(snapshotFile, JSON.stringify({ ...saved, scannedAt: Date.now() - 7 * 3600000 }));
+  await ctx.restartHub();
+  assert.equal(fs.existsSync(snapshotFile), false, '过期快照启动即清理');
+  assert.equal((await review(member, '/family/status')).json.state, 'idle');
+  await auto();
+  const renewed = await waitReady();
+  assert.notEqual(renewed.json.jobId, refreshed.json.jobId);
+  const revised = await review(owner, '/pets', { albums: [PET_A, PET_D], rev: setSingle.json.pair.rev }, 'PUT');
+  setSingle.json.pair.rev = revised.json.pair.rev;
+  await auto();
+  status = await waitReady();
+  assert.notEqual(status.json.jobId, renewed.json.jobId, '所有者重新配置后使内部指纹失效');
+  ok('TTL 清理与配置指纹变化自动重扫');
 
   // P1：扫描完成后撤销共享 → 旧任务与建议立即作废（不等 6 小时）
   albums.get(PET_A).members.delete(MEMBER);
@@ -552,6 +610,19 @@ try {
   assert.ok(!albums.get(PET_D).assets.has(P1));
   ok('单本共享确认（批次）：成员照片加入 Pet A 并核实，保留/都不是只记反馈，从不触及 Private Pet B');
 
+  assert.deepEqual(JSON.parse(fs.readFileSync(snapshotFile, 'utf8')).items, []);
+  await ctx.restartHub();
+  await auto();
+  assert.equal((await waitReady()).json.jobId, status.json.jobId, '批量加入和忽略后重启不重复扫描');
+  assert.deepEqual((await waitReady()).json.items, []);
+  await auto(true);
+  const empty = await waitReady();
+  assert.deepEqual(empty.json.items, [], '强制重扫也不再返回已处理候选');
+  assert.notEqual(empty.json.jobId, status.json.jobId);
+  await auto();
+  assert.equal((await waitReady()).json.jobId, empty.json.jobId, '完整扫描确认零结果后不空转');
+  ok('批次反馈原子落盘、零结果持久化和强刷去重');
+
   // 两本都共享时：两本都参与识别并互相区分
   const setAB = await review(owner, '/pets', { albums: [PET_A, PET_B], rev: setSingle.json.pair.rev }, 'PUT');
   assert.equal(setAB.status, 200, setAB.text);
@@ -559,15 +630,14 @@ try {
   assert.equal(mv.json.shared.length, 1);
   assert.deepEqual(mv.json.shared[0].albums.map((a) => a.name).sort(), ['Pet A', 'Pet B']);
   assert.equal((await review(member, '/family', { albums: [PET_A, PET_B] }, 'PUT')).status, 400, '成员不能修改他人的宠物设置');
-  const memberRec = await member('/api/family/photos/recommendations?refresh=1');
+  thumbRequests.length = 0;
+  violations.length = 0;
+  const memberRec = await member('/api/family/photos/recommendations');
   assert.ok(!memberRec.json.addToExisting.some((x) => [PET_A, PET_B].includes(x.albumId)), '共享宠物相册交给身份整理');
   ok('两本均共享：成员可见两本，设置只读，普通推荐不再重复处理');
 
-  thumbRequests.length = 0;
-  violations.length = 0;
-  const scanned = await review(member, '/family/scan', { rev: mv.json.shared[0].rev, source: OWNER });
-  assert.equal(scanned.status, 200, scanned.text);
   status = await waitReady();
+  assert.notEqual(status.json.jobId, empty.json.jobId, '共享集合变化后自动更新');
   assertNoPrivate(status.text, '宠物扫描结果');
   // 服务端按相册 ID 排序两本相册；模拟进程按拍摄日奇偶给出第 0/1 本。
   const [first, second] = [PET_A, PET_B].sort();
@@ -583,12 +653,22 @@ try {
   const decided = await review(member, '/family/decide', { ticket: item.ticket, action: 'add' });
   assert.equal(decided.status, 200, decided.text);
   assert.ok(albums.get(item.to).assets.has(P4));
+  await ctx.restartHub();
+  assert.deepEqual((await waitReady()).json.items.map(x => x.id), [P2], '单张采纳后重启只剩未处理的候选');
   const other = status.json.items.find((x) => x.id === P2);
   albums.get(other.to).members.set(MEMBER, 'viewer');
   const viewOnly = await review(member, '/family/decide', { ticket: other.ticket, action: 'add' });
   assert.equal(viewOnly.status, 403, viewOnly.text);
   assert.ok(!albums.get(other.to).assets.has(P2));
   ok('家庭宠物确认：加入共享宠物相册并核实；权限降为查看后拒绝写入');
+
+  thumbRequests.length = 0;
+  await auto();
+  const mixed = await waitReady();
+  assert.deepEqual(mixed.json.albums.map(a => a.id), [item.to]);
+  assert.ok(!thumbRequests.some(id => (other.to === PET_A ? petA : petB).includes(id)), '只读相册不作为模型参考');
+  assert.ok(mixed.json.items.every(x => x.to === item.to && assets.get(x.id).ownerId === MEMBER));
+  ok('混合权限仅使用可编辑相册的参考照片和本人候选');
 
   // 主账号取消其中一本的共享：成员只剩另一本；两本都取消后整对消失
   albums.get(other.to).members.delete(MEMBER);
@@ -601,6 +681,19 @@ try {
   const gone = await review(member, '/family/scan', { rev: setAB.json.pair.rev, source: OWNER });
   assert.equal(gone.status, 403, '无共享相册时不能扫描');
   ok('撤销共享：按单本即时生效，全部取消后成员看不到、也无法使用');
+
+  const ownPhoto = addAsset(OWNER, '2026-05-10');
+  await review(owner, '?auto=1');
+  const ownPet = await waitReady(owner, 'pets');
+  assert.deepEqual(ownPet.json.items.map(x => x.id), [ownPhoto]);
+  await ctx.restartHub();
+  assert.equal((await waitReady(owner, 'pets')).json.jobId, ownPet.json.jobId);
+  await review(owner, '?auto=1&force=1');
+  const ownRefresh = await waitReady(owner, 'pets');
+  assert.notEqual(ownRefresh.json.jobId, ownPet.json.jobId);
+  assert.deepEqual(ownRefresh.json.items.map(x => x.id), [ownPhoto]);
+  assert.equal((await review(member, '/pets/status')).json.state, 'idle');
+  ok('主账号宠物建议自动生成、重启恢复、强刷后仍可见且成员读不到');
 
   console.log(`PASS 家庭共享推荐与识别（${passed} 项）`);
 } finally {

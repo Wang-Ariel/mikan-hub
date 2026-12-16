@@ -4147,6 +4147,10 @@ body.lightbox-open {
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
+.subject-settings-info > .subject-sync-note {
+  white-space: normal;
+  line-height: 1.5;
+}
 .subject-settings-actions {
   display: grid;
   grid-auto-flow: column;
