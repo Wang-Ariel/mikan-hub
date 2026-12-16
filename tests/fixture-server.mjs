@@ -1759,6 +1759,13 @@ async function startMockImmichServer() {
     setAlbumsGetHook(fn) {
       albumsGetHook = fn || null;
     },
+    addMockAlbum(album) {
+      if (album && album.id && !mockAlbums.some((a) => a.id === album.id)) mockAlbums.push(album);
+    },
+    removeMockAlbum(albumId) {
+      const idx = mockAlbums.findIndex((a) => a.id === albumId);
+      if (idx >= 0) mockAlbums.splice(idx, 1);
+    },
     setMemoriesGetHook(fn) {
       memoriesGetHook = fn || null;
     },
@@ -2585,6 +2592,7 @@ export async function startFixtureServer(opts = {}) {
       PINGVIN_UPLOADS_DIR: uploadsDir,
       PINGVIN_INTERNAL_URL: mockPingvin.url,
       HUB_DB_PATH: hubDbPath,
+      ALBUM_META_PATH: path.join(tmpDir, "album-meta.json"),
       ARTIFACTS_DIR: artifactsDir,
       APP_URL: baseUrl,
       ENABLE_IMMICH: "true",
@@ -2740,6 +2748,7 @@ export async function createPreChangeSchemaFixture() {
         PINGVIN_DB_PATH: pingvinDbPath,
         PINGVIN_UPLOADS_DIR: uploadsDir,
         HUB_DB_PATH: hubDbPath,
+        ALBUM_META_PATH: path.join(tmpDir, "album-meta.json"),
         APP_URL: baseUrl,
         ENABLE_IMMICH: "true",
         ENABLE_ARTIFACT_HOST: "true",

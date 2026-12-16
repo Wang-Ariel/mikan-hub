@@ -210,6 +210,9 @@
     wifiOff: '<path d="M12 20h.01"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/><path d="M5 12.859a10 10 0 0 1 5.17-2.69"/><path d="M19 12.859a10 10 0 0 0-2.007-1.523"/><path d="M2 8.82a15 15 0 0 1 4.177-2.643"/><path d="M22 8.82a15 15 0 0 0-11.288-3.764"/><path d="m2 2 20 20"/>',
     alertTriangle: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
     arrowUpToLine: '<path d="M5 3h14"/><path d="m18 13-6-6-6 6"/><path d="M12 7v14"/>',
+    tag: '<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/>',
+    moreHorizontal: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+    arrowUpDown: '<path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/>',
   };
 
   function icon(name, size) {
@@ -236,6 +239,7 @@
   const TAB_STORAGE_KEY = "family_hub_active_tab";
   const TAB_FALLBACK_KEY = "family_hub_active_tab_fallback";
   const NAV_STATE_KEY = "family_hub_nav_state_v1";
+  const ALBUM_ORG_STORAGE_KEY = "family_hub_album_org_v1";
   const PENDING_DEEPLINK_KEY = "family_hub_pending_deeplink_v1";
   const DEEPLINK_SHARE_ID_RE = /^[A-Za-z0-9_-]{3,50}$/;
   const DEEPLINK_ARTIFACT_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,79}$/;
@@ -782,6 +786,8 @@
     state.subjectPreview = null;
     state.subjectSetup = null;
     state.photoSmartRuleModal = null;
+    state.photoAlbumMenuId = "";
+    state.photoAlbumTagModal = null;
     state.photoQrUrlModal = null;
 
     if (parsed.kind === "artifact") {
@@ -1504,6 +1510,9 @@
     subjectPreview: null,
     subjectSetup: null,
     photoSmartRuleModal: null, // { albumId, albumName, matchMode, keywords, autoAdd, busy }
+    photoAlbumOrg: null, // 相册列表的搜索 / 排序 / 分组 / 筛选（按账号记在 sessionStorage）
+    photoAlbumMenuId: "", // 当前打开整理菜单的相册
+    photoAlbumTagModal: null, // { mode: "album" | "manage", albumId, albumName, tags, draft, busy, error }
     notifConfig: null,
     notifInbox: [],
     androidNotifStatus: null,
@@ -2282,6 +2291,8 @@
       }
       return;
     }
+    // 置顶 / 标签只改本账号的整理信息：列表就地更新并写回 SWR，不让整页相册列表回到加载态。
+    if (/^\/api\/family\/photos\/albums\/[^/]+\/meta$/.test(pathname)) return;
     if (pathname.startsWith("/api/family/photos/albums")) {
       const delAlbMatch = m === "DELETE" ? pathname.match(/^\/api\/family\/photos\/albums\/([^/]+)$/) : null;
       const deletingAlbumId = delAlbMatch ? decodeURIComponent(delAlbMatch[1]) : "";
@@ -2545,6 +2556,9 @@
       state.photoAlbumMembersOpen = false;
       state.photoQrUrlModal = null;
       state.photoSmartRuleModal = null;
+      state.photoAlbumOrg = null;
+      state.photoAlbumMenuId = "";
+      state.photoAlbumTagModal = null;
       state.subjectFeed = null;
       state.subjectPreview = null;
       state.subjectSetup = null;
@@ -2621,6 +2635,7 @@
       };
       try {
         window.sessionStorage.removeItem(LAST_AUTH_USER_KEY);
+        window.sessionStorage.removeItem(ALBUM_ORG_STORAGE_KEY);
       } catch (_e) {}
     }
     if (opts && opts.broadcast) {
@@ -2679,6 +2694,10 @@
     state.me = me;
     state.authRecovering = false;
     try {
+      const prevUid = window.sessionStorage.getItem(LAST_AUTH_USER_KEY) || "";
+      if (prevUid && prevUid !== nextUid) {
+        window.sessionStorage.removeItem(ALBUM_ORG_STORAGE_KEY);
+      }
       window.sessionStorage.setItem(LAST_AUTH_USER_KEY, nextUid);
     } catch (_e) {}
     await syncSwThumbAuth(nextUid);
@@ -4580,6 +4599,7 @@
       window.sessionStorage.removeItem(TAB_STORAGE_KEY);
       window.sessionStorage.removeItem(TAB_FALLBACK_KEY);
       window.sessionStorage.removeItem(NAV_STATE_KEY);
+      window.sessionStorage.removeItem(ALBUM_ORG_STORAGE_KEY);
       window.sessionStorage.removeItem(LAST_AUTH_USER_KEY);
     } catch (_e) {}
     clearPendingDeepLink();
@@ -5290,6 +5310,16 @@
       render();
       return true;
     }
+    if (state.photoAlbumTagModal) {
+      state.photoAlbumTagModal = null;
+      render();
+      return true;
+    }
+    if (state.photoAlbumMenuId) {
+      state.photoAlbumMenuId = "";
+      render();
+      return true;
+    }
     if (state.photoSmartRuleModal) {
       state.photoSmartRuleModal = null;
       render();
@@ -5754,6 +5784,7 @@
         try {
           window.sessionStorage.removeItem(TAB_STORAGE_KEY);
           window.sessionStorage.removeItem(NAV_STATE_KEY);
+          window.sessionStorage.removeItem(ALBUM_ORG_STORAGE_KEY);
           window.sessionStorage.removeItem(TAB_FALLBACK_KEY);
         } catch (_e) {}
         if (pendingBootNavQueue.length > 0) {
@@ -5801,6 +5832,9 @@
       } catch (_e) {}
       if (prevAuthUserId && currentAuthUserId && prevAuthUserId !== currentAuthUserId) {
         clearPendingDeepLink();
+        try {
+          window.sessionStorage.removeItem(ALBUM_ORG_STORAGE_KEY);
+        } catch (_e) {}
         await clearAllClientCaches("account_switch", { resetState: true, broadcast: false });
         if (seq !== bootstrapSeq) return;
       }
@@ -10105,6 +10139,9 @@
     state.subjectPreview = null;
     state.subjectSetup = null;
     state.photoSmartRuleModal = null;
+    state.photoAlbumOrg = null;
+    state.photoAlbumMenuId = "";
+    state.photoAlbumTagModal = null;
 
     if (typeof syncPhotoLightbox === "function") {
       try { syncPhotoLightbox(); } catch (_e) {}
@@ -15306,26 +15343,686 @@
         ${
           albums.length === 0
             ? `<div class="photo-state-box"><div class="photo-state-msg">还没有相册，点击上方「新建相册」整理家庭回忆</div></div>`
-            : `<div class="photo-albums-grid">
-                ${albums
-                  .map(
-                    (a) => `
-                    <button type="button" class="photo-album-card" data-action="photo-open-album" data-album-id="${esc(a.id)}">
-                      <div class="photo-album-cover">
-                        ${a.thumbUrl ? `<img src="${esc(a.thumbUrl)}" alt="" loading="lazy" decoding="async" />` : `<div class="photo-album-placeholder">${icon("image", 28)}</div>`}
-                        ${a.shared ? `<span class="photo-album-shared-pill">${icon("users", 11)}<span>${a.isOwned ? "已共享" : "家人共享"}</span></span>` : ""}
-                      </div>
-                      <div class="photo-album-info">
-                        <div class="photo-album-name">${esc(a.albumName)}</div>
-                        <div class="photo-album-meta">${a.assetCount} 项${!a.isOwned && a.ownerName ? ` · ${esc(a.ownerName)}` : ""}</div>
-                      </div>
-                    </button>`
-                  )
-                  .join("")}
-              </div>`
+            : `${renderPhotoAlbumOrgBar(albums, getAlbumOrg())}
+               <div id="photo-albums-results" class="album-org-results">${renderPhotoAlbumResultsInner(albums, getAlbumOrg())}</div>`
         }
       </section>
     `;
+  }
+
+  // === 相册列表整理：搜索、排序、按年份分组、自动分类与自定义标签筛选、置顶 ===
+  const ALBUM_SORTS = [
+    { id: "latest", label: "最新照片" },
+    { id: "updated", label: "最近更新" },
+    { id: "name", label: "名称 A-Z" },
+    { id: "count", label: "照片数" },
+  ];
+  const ALBUM_CHIPS = [
+    { id: "all", label: "全部" },
+    { id: "pinned", label: "置顶" },
+    { id: "mine", label: "我的" },
+    { id: "shared", label: "共享" },
+    { id: "trip", label: "旅拍" },
+    { id: "subject", label: "宠物/人物" },
+  ];
+  const ALBUM_SHARE_SCOPES = [
+    { id: "all", label: "全部共享" },
+    { id: "mine", label: "我共享的" },
+    { id: "others", label: "共享给我的" },
+  ];
+  const ALBUM_TAG_MAX = 8;
+  const ALBUM_TAG_MAX_LEN = 20;
+  const ALBUM_TRIP_TITLE_RE = /(?:^|[^\d])(?:19|20)\d{2}\s*(?:[-./年]\s*\d{1,2})/;
+  const ALBUM_TRIP_WORD_RE = /旅|游记|游玩|出游|行程|出行|自驾|度假|假期|trip|travel|vacation|holiday/i;
+  const albumNameCollator = typeof Intl !== "undefined" && Intl.Collator ? new Intl.Collator("zh-Hans-CN", { numeric: true, sensitivity: "base" }) : null;
+  let albumChipsScrollLeft = 0;
+
+  function defaultAlbumOrg(uid) {
+    return { uid, q: "", sort: "latest", group: false, chip: "all", scope: "all", year: "", tag: "", collapsed: [] };
+  }
+
+  function getAlbumOrg() {
+    const uid = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
+    if (state.photoAlbumOrg && state.photoAlbumOrg.uid === uid) return state.photoAlbumOrg;
+    let next = defaultAlbumOrg(uid);
+    try {
+      const raw = JSON.parse(window.sessionStorage.getItem(ALBUM_ORG_STORAGE_KEY) || "null");
+      if (uid && raw && typeof raw === "object" && raw.uid === uid) {
+        next = {
+          uid,
+          q: typeof raw.q === "string" ? raw.q.slice(0, 60) : "",
+          sort: ALBUM_SORTS.some((x) => x.id === raw.sort) ? raw.sort : "latest",
+          group: raw.group === true,
+          chip: raw.chip === "tag" || ALBUM_CHIPS.some((x) => x.id === raw.chip) ? raw.chip : "all",
+          scope: ALBUM_SHARE_SCOPES.some((x) => x.id === raw.scope) ? raw.scope : "all",
+          year: /^\d{4}$/.test(String(raw.year || "")) ? String(raw.year) : "",
+          tag: typeof raw.tag === "string" ? raw.tag.slice(0, 40) : "",
+          collapsed: Array.isArray(raw.collapsed) ? raw.collapsed.filter((y) => /^(?:\d{4}|other|pinned)$/.test(String(y))).slice(0, 80) : [],
+        };
+        if (next.chip === "tag" && !next.tag) next.chip = "all";
+      } else if (raw && (!uid || raw.uid !== uid)) {
+        window.sessionStorage.removeItem(ALBUM_ORG_STORAGE_KEY);
+      }
+    } catch (_e) {}
+    state.photoAlbumOrg = next;
+    return next;
+  }
+
+  function saveAlbumOrg(patch) {
+    const org = Object.assign({}, getAlbumOrg(), patch || {});
+    state.photoAlbumOrg = org;
+    try {
+      if (org.uid) window.sessionStorage.setItem(ALBUM_ORG_STORAGE_KEY, JSON.stringify(org));
+    } catch (_e) {}
+    return org;
+  }
+
+  function isAlbumOrgFiltered(org) {
+    return Boolean(String(org.q || "").trim() || org.chip !== "all" || org.year);
+  }
+
+  function albumDayStr(v) {
+    const day = typeof v === "string" ? v.slice(0, 10) : "";
+    return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : "";
+  }
+
+  // 相册所属年份：优先最新照片日期，其次标题里的年份，最后是更新时间。
+  function albumYear(a) {
+    const day = albumDayStr(a && a.endDate) || albumDayStr(a && a.startDate);
+    if (day) return day.slice(0, 4);
+    const m = /(?:^|\D)((?:19|20)\d{2})(?:\D|$)/.exec(String((a && a.albumName) || ""));
+    if (m) return m[1];
+    const upd = albumDayStr(a && a.updatedAt);
+    return upd ? upd.slice(0, 4) : "";
+  }
+
+  function isTripAlbum(a) {
+    if (!a || a.subjectType) return false;
+    const name = String(a.albumName || "");
+    if (ALBUM_TRIP_TITLE_RE.test(name) || ALBUM_TRIP_WORD_RE.test(name)) return true;
+    if (a.hasSmartRule) return false;
+    const start = albumDayStr(a.startDate);
+    const end = albumDayStr(a.endDate);
+    if (!start || !end) return false;
+    const days = (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86400000;
+    return days >= 1 && days <= 30;
+  }
+
+  function isSubjectAlbum(a) {
+    return Boolean(a && (a.subjectType === "pet" || a.subjectType === "person" || a.hasSmartRule));
+  }
+
+  function isSharedAlbum(a) {
+    return Boolean(a && (a.shared || !a.isOwned));
+  }
+
+  function albumTagKey(t) {
+    return String(t || "").trim().toLowerCase();
+  }
+
+  function albumHasTag(a, tag) {
+    const k = albumTagKey(tag);
+    return Boolean(k && a && Array.isArray(a.tags) && a.tags.some((t) => albumTagKey(t) === k));
+  }
+
+  function albumMatchesChip(a, chip, org) {
+    if (chip === "pinned") return Boolean(a.pinned);
+    if (chip === "mine") return Boolean(a.isOwned);
+    if (chip === "shared") {
+      if (!isSharedAlbum(a)) return false;
+      if (org && org.scope === "mine") return Boolean(a.isOwned);
+      if (org && org.scope === "others") return !a.isOwned;
+      return true;
+    }
+    if (chip === "trip") return isTripAlbum(a);
+    if (chip === "subject") return isSubjectAlbum(a);
+    if (chip === "tag") return albumHasTag(a, org && org.tag);
+    return true;
+  }
+
+  function filterAlbumsForOrg(albums, org) {
+    const q = String(org.q || "").trim().toLowerCase();
+    return (albums || []).filter((a) => {
+      if (!a || !albumMatchesChip(a, org.chip, org)) return false;
+      if (org.year && albumYear(a) !== org.year) return false;
+      if (!q) return true;
+      if (String(a.albumName || "").toLowerCase().includes(q)) return true;
+      if (String(a.description || "").toLowerCase().includes(q)) return true;
+      const tagQ = q.replace(/^#/, "");
+      return Array.isArray(a.tags) && a.tags.some((t) => String(t).toLowerCase().includes(tagQ));
+    });
+  }
+
+  function sortAlbumsForOrg(list, sort) {
+    const photoKey = (a) => String(a.endDate || a.startDate || a.updatedAt || "");
+    return list.slice().sort((x, y) => {
+      if (Boolean(x.pinned) !== Boolean(y.pinned)) return x.pinned ? -1 : 1;
+      let c = 0;
+      if (sort === "name") {
+        const xn = String(x.albumName || "");
+        const yn = String(y.albumName || "");
+        c = albumNameCollator ? albumNameCollator.compare(xn, yn) : xn.localeCompare(yn);
+      } else if (sort === "count") {
+        c = Number(y.assetCount || 0) - Number(x.assetCount || 0);
+      } else if (sort === "updated") {
+        c = String(y.updatedAt || "").localeCompare(String(x.updatedAt || ""));
+      } else {
+        c = photoKey(y).localeCompare(photoKey(x));
+      }
+      return c || String(y.updatedAt || "").localeCompare(String(x.updatedAt || ""));
+    });
+  }
+
+  function getAlbumTagLibrary(albums) {
+    const map = new Map();
+    for (const a of albums || []) {
+      for (const t of Array.isArray(a && a.tags) ? a.tags : []) {
+        const k = albumTagKey(t);
+        if (!k) continue;
+        const cur = map.get(k);
+        if (cur) cur.count++;
+        else map.set(k, { name: String(t), count: 1 });
+      }
+    }
+    return Array.from(map.values()).sort((x, y) => y.count - x.count || x.name.localeCompare(y.name, "zh-Hans-CN"));
+  }
+
+  // 与服务端规则一致：去除控制字符、合并空白、限长并拒绝 HTML 敏感符号。
+  function normalizeAlbumTagInput(raw) {
+    const cleaned = String(raw == null ? "" : raw)
+      .normalize("NFC")
+      .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^#+/, "")
+      .trim();
+    if (!cleaned) return { error: "标签不能为空" };
+    if (/[<>"'`\\&]/.test(cleaned)) return { error: "标签不能包含 < > \" ' ` \\ & 等符号" };
+    if (Array.from(cleaned).length > ALBUM_TAG_MAX_LEN) return { error: `单个标签最多 ${ALBUM_TAG_MAX_LEN} 个字` };
+    return { tag: cleaned };
+  }
+
+  function renderPhotoAlbumOrgBar(albums, org) {
+    const library = getAlbumTagLibrary(albums);
+    const years = Array.from(new Set(albums.map(albumYear).filter(Boolean))).sort((x, y) => y.localeCompare(x));
+    if (org.year && !years.includes(org.year)) years.unshift(org.year);
+    const chips = ALBUM_CHIPS.filter((c) => c.id === "all" || org.chip === c.id || albums.some((a) => albumMatchesChip(a, c.id, null)));
+    const tagChipActive = (t) => org.chip === "tag" && albumTagKey(org.tag) === albumTagKey(t.name);
+    const extraTag = org.chip === "tag" && org.tag && !library.some(tagChipActive) ? [{ name: org.tag, count: 0 }] : [];
+    return `
+      <div class="album-org-bar">
+        <div class="album-org-row">
+          <div class="album-org-search">
+            ${icon("search", 14)}
+            <input type="search" id="album-org-search" class="album-org-search-input" placeholder="搜索相册、描述或标签" aria-label="搜索相册" maxlength="60" autocomplete="off" enterkeyhint="search" value="${esc(org.q || "")}" />
+            <button type="button" class="btn btn-ghost btn-icon album-org-clear" id="album-org-clear-btn" data-action="photo-albums-clear-search" aria-label="清空搜索" title="清空搜索" ${org.q ? "" : "hidden"}>${icon("x", 14)}</button>
+          </div>
+          <label class="album-org-select">
+            ${icon("arrowUpDown", 14)}
+            <select id="album-org-sort" aria-label="排序方式">
+              ${ALBUM_SORTS.map((x) => `<option value="${x.id}" ${org.sort === x.id ? "selected" : ""}>${x.label}</option>`).join("")}
+            </select>
+          </label>
+          <button type="button" class="album-org-toggle ${org.group ? "active" : ""}" data-action="photo-albums-toggle-group" aria-pressed="${org.group ? "true" : "false"}" title="按年份分组">${icon("calendar", 14)}<span>按年</span></button>
+        </div>
+        <div class="album-org-row">
+          <div class="album-org-chips" id="album-org-chips" role="group" aria-label="筛选相册">
+            ${chips
+              .map(
+                (c) =>
+                  `<button type="button" class="album-org-chip ${org.chip === c.id ? "active" : ""}" data-action="photo-albums-chip" data-chip="${c.id}" aria-pressed="${org.chip === c.id ? "true" : "false"}">${c.id === "pinned" ? icon("pin", 12) : ""}<span>${c.label}</span></button>`
+              )
+              .join("")}
+            ${library
+              .concat(extraTag)
+              .map(
+                (t) =>
+                  `<button type="button" class="album-org-chip is-tag ${tagChipActive(t) ? "active" : ""}" data-action="photo-albums-tag-chip" data-tag="${esc(t.name)}" aria-pressed="${tagChipActive(t) ? "true" : "false"}"><span class="album-org-chip-text">#${esc(t.name)}</span></button>`
+              )
+              .join("")}
+            <button type="button" class="album-org-chip is-manage" data-action="photo-albums-manage-tags">${icon(library.length ? "tag" : "plus", 12)}<span>${library.length ? "管理" : "标签"}</span></button>
+          </div>
+          <label class="album-org-select album-org-year ${org.year ? "active" : ""}">
+            <select id="album-org-year" aria-label="按年份筛选">
+              <option value="">年份</option>
+              ${years.map((y) => `<option value="${esc(y)}" ${org.year === y ? "selected" : ""}>${esc(y)}</option>`).join("")}
+            </select>
+            ${icon("chevronDown", 13)}
+          </label>
+        </div>
+        ${
+          org.chip === "shared"
+            ? `<div class="photo-subfilter-tabs album-org-scope" role="group" aria-label="共享范围">
+                 ${ALBUM_SHARE_SCOPES.map(
+                   (x) =>
+                     `<button type="button" class="photo-subfilter-tab ${org.scope === x.id ? "active" : ""}" data-action="photo-albums-share-scope" data-scope="${x.id}" aria-pressed="${org.scope === x.id ? "true" : "false"}">${x.label}</button>`
+                 ).join("")}
+               </div>`
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  function renderPhotoAlbumCard(a) {
+    const tags = Array.isArray(a.tags) ? a.tags : [];
+    const menuOpen = state.photoAlbumMenuId === a.id;
+    const pinBusy = typeof isActionBusy === "function" && isActionBusy(`album-pin:${a.id}`);
+    return `
+      <div class="photo-album-card-wrap ${menuOpen ? "menu-open" : ""}">
+        <button type="button" class="photo-album-card" data-action="photo-open-album" data-album-id="${esc(a.id)}">
+          <div class="photo-album-cover">
+            ${a.thumbUrl ? `<img src="${esc(a.thumbUrl)}" alt="" loading="lazy" decoding="async" />` : `<div class="photo-album-placeholder">${icon("image", 28)}</div>`}
+            ${a.shared ? `<span class="photo-album-shared-pill">${icon("users", 11)}<span>${a.isOwned ? "已共享" : "家人共享"}</span></span>` : ""}
+          </div>
+          <div class="photo-album-info">
+            <div class="photo-album-name-line">
+              ${a.pinned ? `<span class="photo-album-pin" title="已置顶" aria-label="已置顶">${icon("pin", 12)}</span>` : ""}
+              <div class="photo-album-name">${esc(a.albumName)}</div>
+            </div>
+            <div class="photo-album-meta">${a.assetCount} 项${!a.isOwned && a.ownerName ? ` · ${esc(a.ownerName)}` : ""}</div>
+            ${
+              tags.length
+                ? `<div class="photo-album-tags">${tags
+                    .slice(0, 2)
+                    .map((t) => `<span class="photo-album-tag">#${esc(t)}</span>`)
+                    .join("")}${tags.length > 2 ? `<span class="photo-album-tag is-more">+${tags.length - 2}</span>` : ""}</div>`
+                : ""
+            }
+          </div>
+        </button>
+        <button type="button" class="photo-album-more-btn" data-action="photo-album-menu" data-album-id="${esc(a.id)}" aria-label="置顶与标签" title="置顶与标签" aria-haspopup="menu" aria-expanded="${menuOpen ? "true" : "false"}">${pinBusy ? `<span class="btn-spinner" aria-hidden="true"></span>` : icon("moreHorizontal", 16)}</button>
+        ${
+          menuOpen
+            ? `<div class="photo-album-menu" role="menu" aria-label="整理相册">
+                 <button type="button" role="menuitem" class="photo-album-menu-item" data-action="photo-album-toggle-pin" data-album-id="${esc(a.id)}" ${pinBusy ? "disabled" : ""}>${icon("pin", 14)}<span>${a.pinned ? "取消置顶" : "置顶"}</span></button>
+                 <button type="button" role="menuitem" class="photo-album-menu-item" data-action="photo-album-edit-tags" data-album-id="${esc(a.id)}">${icon("tag", 14)}<span>标签</span></button>
+               </div>`
+            : ""
+        }
+      </div>`;
+  }
+
+  function renderPhotoAlbumResultsInner(albums, org) {
+    const list = sortAlbumsForOrg(filterAlbumsForOrg(albums, org), org.sort);
+    if (list.length === 0) {
+      return `<div class="photo-state-box album-org-empty" role="status">
+        <div class="photo-state-msg">没有符合条件的相册</div>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="photo-albums-reset-filter">${icon("rotateCcw", 14)}<span>重置筛选</span></button>
+      </div>`;
+    }
+    const hint = isAlbumOrgFiltered(org)
+      ? `<div class="album-org-result-line"><span>筛选出 <b>${list.length}</b> / ${albums.length} 本</span><button type="button" class="btn btn-ghost btn-sm" data-action="photo-albums-reset-filter">${icon("rotateCcw", 13)}<span>重置</span></button></div>`
+      : "";
+    if (!org.group) {
+      return `${hint}<div class="photo-albums-grid">${list.map(renderPhotoAlbumCard).join("")}</div>`;
+    }
+    const groups = [];
+    const byKey = new Map();
+    for (const a of list) {
+      const key = a.pinned ? "pinned" : albumYear(a) || "other";
+      if (!byKey.has(key)) {
+        const g = { key, items: [] };
+        byKey.set(key, g);
+        groups.push(g);
+      }
+      byKey.get(key).items.push(a);
+    }
+    const rank = (k) => (k === "pinned" ? 0 : k === "other" ? 2 : 1);
+    groups.sort((x, y) => rank(x.key) - rank(y.key) || y.key.localeCompare(x.key));
+    const collapsed = new Set(org.collapsed || []);
+    return `${hint}${groups
+      .map((g) => {
+        const isCollapsed = collapsed.has(g.key);
+        const label = g.key === "pinned" ? "置顶" : g.key === "other" ? "未知年份" : `${g.key} 年`;
+        return `<section class="album-year-group">
+          <button type="button" class="album-year-head ${isCollapsed ? "is-collapsed" : ""}" data-action="photo-albums-toggle-year" data-year="${esc(g.key)}" aria-expanded="${isCollapsed ? "false" : "true"}">
+            ${icon(g.key === "pinned" ? "pin" : "chevronDown", 14)}<span class="album-year-label">${label}</span><span class="album-year-count">${g.items.length} 本</span>
+          </button>
+          ${isCollapsed ? "" : `<div class="photo-albums-grid">${g.items.map(renderPhotoAlbumCard).join("")}</div>`}
+        </section>`;
+      })
+      .join("")}`;
+  }
+
+  function updatePhotoAlbumResultsOnly() {
+    const org = getAlbumOrg();
+    const wrap = document.getElementById("photo-albums-results");
+    if (wrap) wrap.innerHTML = renderPhotoAlbumResultsInner(state.photoAlbums || [], org);
+    const clr = document.getElementById("album-org-clear-btn");
+    if (clr) clr.hidden = !org.q;
+  }
+
+  function syncAlbumListSwr() {
+    const uid = getCurrentAccountKey();
+    if (!uid || !state.photoAlbumsLoaded) return;
+    const entry = readSwrCacheEntry("photos:albums");
+    writeSwrCache(uid, "photos:albums", state.photoAlbums || [], swrAccountEpoch, entry ? entry.rev : "");
+  }
+
+  function applyAlbumMetaLocally(albumId, patch) {
+    const upd = (list) => (Array.isArray(list) ? list.map((a) => (a && a.id === albumId ? Object.assign({}, a, patch) : a)) : list);
+    state.photoAlbums = upd(state.photoAlbums);
+    state.uploadPhotoAlbums = upd(state.uploadPhotoAlbums);
+    syncAlbumListSwr();
+  }
+
+  async function patchAlbumMeta(albumId, body) {
+    const uid = getCurrentAccountKey();
+    const bindEpoch = photoBindingEpoch;
+    const res = await apiFetch(`/api/family/photos/albums/${encodeURIComponent(albumId)}/meta`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    const stale = photoBindingEpoch !== bindEpoch || getCurrentAccountKey() !== uid;
+    return { ok: Boolean(res.ok && data && data.ok === true), stale, data: data || {} };
+  }
+
+  async function toggleAlbumPinned(albumId) {
+    const busyKey = `album-pin:${albumId}`;
+    const alb = (state.photoAlbums || []).find((a) => a && a.id === albumId);
+    if (!alb || isActionBusy(busyKey)) return;
+    setActionBusy(busyKey, true);
+    try {
+      const out = await patchAlbumMeta(albumId, { pinned: !alb.pinned });
+      if (out.stale) return;
+      if (!out.ok) {
+        showToast(out.data.message || "操作失败，请稍后重试");
+        return;
+      }
+      applyAlbumMetaLocally(albumId, { pinned: Boolean(out.data.pinned), tags: Array.isArray(out.data.tags) ? out.data.tags : [] });
+      showToast(out.data.pinned ? "已置顶" : "已取消置顶");
+    } catch (_e) {
+      showToast("网络异常，请稍后重试");
+    } finally {
+      setActionBusy(busyKey, false);
+    }
+  }
+
+  function focusAlbumTagInput() {
+    setTimeout(() => {
+      const el = document.getElementById("photo-album-tag-input");
+      if (el) {
+        try {
+          el.focus();
+        } catch (_e) {}
+      }
+    }, 0);
+  }
+
+  function openAlbumTagEditor(albumId) {
+    const alb = (state.photoAlbums || []).find((a) => a && a.id === albumId);
+    if (!alb) return;
+    const baseTags = Array.isArray(alb.tags) ? alb.tags.slice() : [];
+    state.photoAlbumMenuId = "";
+    state.photoAlbumTagModal = {
+      mode: "album",
+      albumId,
+      albumName: alb.albumName || "相册",
+      initialTags: baseTags.slice(),
+      tags: baseTags,
+      draft: "",
+      busy: false,
+      error: "",
+    };
+    render();
+  }
+
+  function openAlbumTagManager() {
+    state.photoAlbumMenuId = "";
+    state.photoAlbumTagModal = { mode: "manage", busy: false, error: "" };
+    render();
+  }
+
+  function addTagToAlbumTagModal(rawTag) {
+    const m = state.photoAlbumTagModal;
+    if (!m || m.mode !== "album" || m.busy) return false;
+    const r = normalizeAlbumTagInput(rawTag);
+    if (r.error) {
+      m.error = r.error;
+      return false;
+    }
+    if (m.tags.some((t) => albumTagKey(t) === albumTagKey(r.tag))) {
+      m.error = "已添加这个标签";
+      return false;
+    }
+    if (m.tags.length >= ALBUM_TAG_MAX) {
+      m.error = `每本相册最多 ${ALBUM_TAG_MAX} 个标签`;
+      return false;
+    }
+    m.tags.push(r.tag);
+    m.error = "";
+    return true;
+  }
+
+  function addAlbumTagDraft() {
+    const m = state.photoAlbumTagModal;
+    if (!m || m.mode !== "album" || m.busy) return;
+    const inputEl = document.getElementById("photo-album-tag-input");
+    const raw = inputEl ? inputEl.value : m.draft || "";
+    if (addTagToAlbumTagModal(raw)) m.draft = "";
+    else m.draft = raw;
+    render();
+    focusAlbumTagInput();
+  }
+
+  async function saveAlbumTags() {
+    const m = state.photoAlbumTagModal;
+    if (!m || m.mode !== "album" || m.busy) return;
+    const inputEl = document.getElementById("photo-album-tag-input");
+    const pending = inputEl ? inputEl.value.trim() : String(m.draft || "").trim();
+    if (pending && !addTagToAlbumTagModal(pending)) {
+      m.draft = pending;
+      render();
+      focusAlbumTagInput();
+      return;
+    }
+    m.draft = "";
+    const initTags = Array.isArray(m.initialTags) ? m.initialTags : [];
+    const initKeys = new Set(initTags.map(albumTagKey));
+    const curKeys = new Set(m.tags.map(albumTagKey));
+    const addTags = m.tags.filter((t) => !initKeys.has(albumTagKey(t)));
+    const removeTags = initTags.filter((t) => !curKeys.has(albumTagKey(t)));
+    if (addTags.length === 0 && removeTags.length === 0) {
+      if (state.photoAlbumTagModal === m) state.photoAlbumTagModal = null;
+      render();
+      return;
+    }
+    const patchBody = {};
+    if (addTags.length > 0) patchBody.addTags = addTags;
+    if (removeTags.length > 0) patchBody.removeTags = removeTags;
+    m.busy = true;
+    m.error = "";
+    render();
+    try {
+      const out = await patchAlbumMeta(m.albumId, patchBody);
+      if (out.stale) return;
+      if (!out.ok) {
+        m.busy = false;
+        m.error = out.data.message || "保存失败，请稍后重试";
+        render();
+        return;
+      }
+      applyAlbumMetaLocally(m.albumId, { pinned: Boolean(out.data.pinned), tags: Array.isArray(out.data.tags) ? out.data.tags : [] });
+      if (state.photoAlbumTagModal === m) state.photoAlbumTagModal = null;
+      showToast("标签已保存");
+      render();
+    } catch (_e) {
+      m.busy = false;
+      m.error = "网络异常，请稍后重试";
+      render();
+    }
+  }
+
+  async function renameAlbumTagEverywhere(from, to) {
+    const m = state.photoAlbumTagModal;
+    const uid = getCurrentAccountKey();
+    const bindEpoch = photoBindingEpoch;
+    if (m) {
+      m.busy = true;
+      m.error = "";
+      render();
+    }
+    try {
+      const res = await apiFetch("/api/family/photos/album-tags", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ from, to }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (photoBindingEpoch !== bindEpoch || getCurrentAccountKey() !== uid) return;
+      if (!res.ok || !data || data.ok !== true) {
+        if (m) m.error = (data && data.message) || "保存失败，请稍后重试";
+        return;
+      }
+      const fromKey = albumTagKey(from);
+      const remap = (a) => {
+        if (!a || !Array.isArray(a.tags) || !a.tags.some((t) => albumTagKey(t) === fromKey)) return a;
+        const seen = new Set();
+        const tags = [];
+        for (const t of a.tags) {
+          const v = albumTagKey(t) === fromKey ? data.to : t;
+          if (v == null || seen.has(albumTagKey(v))) continue;
+          seen.add(albumTagKey(v));
+          tags.push(v);
+        }
+        return Object.assign({}, a, { tags });
+      };
+      state.photoAlbums = (state.photoAlbums || []).map(remap);
+      if (Array.isArray(state.uploadPhotoAlbums)) state.uploadPhotoAlbums = state.uploadPhotoAlbums.map(remap);
+      syncAlbumListSwr();
+      const org = getAlbumOrg();
+      if (org.chip === "tag" && albumTagKey(org.tag) === fromKey) {
+        saveAlbumOrg(data.to ? { tag: data.to } : { chip: "all", tag: "" });
+      }
+      showToast(data.to ? "标签已重命名" : "标签已删除");
+    } catch (_e) {
+      if (m) m.error = "网络异常，请稍后重试";
+    } finally {
+      if (m) m.busy = false;
+      render();
+    }
+  }
+
+  function promptRenameAlbumTag(tag) {
+    const bindEpoch = photoBindingEpoch;
+    showPromptDialog({
+      title: "重命名标签",
+      message: "会同步修改所有带这个标签的相册",
+      defaultValue: tag,
+      placeholder: "新的标签名",
+      confirmLabel: "保存",
+    }).then((next) => {
+      if (next == null || photoBindingEpoch !== bindEpoch) return;
+      const r = normalizeAlbumTagInput(next);
+      if (r.error) {
+        showToast(r.error);
+        return;
+      }
+      if (r.tag === tag) return;
+      renameAlbumTagEverywhere(tag, r.tag);
+    });
+  }
+
+  function confirmDeleteAlbumTag(tag) {
+    const bindEpoch = photoBindingEpoch;
+    const hit = getAlbumTagLibrary(state.photoAlbums || []).find((t) => albumTagKey(t.name) === albumTagKey(tag));
+    showConfirmDialog({
+      title: "删除标签",
+      message: `将从 ${hit ? hit.count : 0} 本相册中移除这个标签，相册和照片不受影响`,
+      confirmLabel: "删除",
+      danger: true,
+    }).then((ok) => {
+      if (!ok || photoBindingEpoch !== bindEpoch) return;
+      renameAlbumTagEverywhere(tag, null);
+    });
+  }
+
+  function renderPhotoAlbumTagModal() {
+    const m = state.photoAlbumTagModal;
+    if (!m) return "";
+    const library = getAlbumTagLibrary(state.photoAlbums || []);
+    if (m.mode === "manage") {
+      return `
+      <div class="modal-backdrop" data-action="close-photo-album-tags-backdrop">
+        <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="管理相册标签" data-modal-id="album-tags-manage">
+          <div class="modal-header">
+            <h2 class="modal-title" style="display:inline-flex;align-items:center;gap:7px">${icon("tag", 17)}<span>管理标签</span></h2>
+            <button type="button" class="btn btn-ghost btn-icon" data-action="close-photo-album-tags" aria-label="关闭">${icon("x", 18)}</button>
+          </div>
+          <div class="modal-body album-tag-body">
+            ${m.error ? `<div class="album-tag-error" role="alert">${esc(m.error)}</div>` : ""}
+            ${
+              library.length === 0
+                ? `<p class="album-tag-empty">还没有自定义标签。点相册封面右上角的「…」，即可为相册置顶或打标签。</p>`
+                : `<div class="album-tag-manage-list">
+                     ${library
+                       .map(
+                         (t) => `<div class="album-tag-manage-row">
+                           <span class="album-tag-manage-name">#${esc(t.name)}</span>
+                           <span class="album-tag-manage-count">${t.count} 本</span>
+                           <button type="button" class="btn btn-ghost btn-icon" data-action="photo-album-tag-rename" data-tag="${esc(t.name)}" aria-label="重命名标签" title="重命名" ${m.busy ? "disabled" : ""}>${icon("edit", 15)}</button>
+                           <button type="button" class="btn btn-ghost btn-icon album-tag-danger" data-action="photo-album-tag-delete" data-tag="${esc(t.name)}" aria-label="删除标签" title="删除" ${m.busy ? "disabled" : ""}>${icon("trash", 15)}</button>
+                         </div>`
+                       )
+                       .join("")}
+                   </div>`
+            }
+          </div>
+        </div>
+      </div>`;
+    }
+    const chosen = new Set(m.tags.map(albumTagKey));
+    const suggestions = library.filter((t) => !chosen.has(albumTagKey(t.name))).slice(0, 24);
+    const full = m.tags.length >= ALBUM_TAG_MAX;
+    return `
+      <div class="modal-backdrop" data-action="close-photo-album-tags-backdrop">
+        <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="相册标签" data-modal-id="album-tags">
+          <div class="modal-header">
+            <h2 class="modal-title album-tag-title">${icon("tag", 17)}<span class="album-tag-title-text">标签 · ${esc(m.albumName)}</span></h2>
+            <button type="button" class="btn btn-ghost btn-icon" data-action="close-photo-album-tags" aria-label="关闭">${icon("x", 18)}</button>
+          </div>
+          <div class="modal-body album-tag-body">
+            <div class="album-tag-section-label"><span>已添加</span><span class="album-tag-counter">${m.tags.length}/${ALBUM_TAG_MAX}</span></div>
+            <div class="album-tag-list" id="album-tag-selected">
+              ${
+                m.tags.length
+                  ? m.tags
+                      .map(
+                        (t) =>
+                          `<button type="button" class="album-tag-pill is-selected" data-action="photo-album-tag-remove" data-tag="${esc(t)}" aria-label="移除标签 ${esc(t)}" ${m.busy ? "disabled" : ""}><span class="album-tag-pill-text">#${esc(t)}</span>${icon("x", 12)}</button>`
+                      )
+                      .join("")
+                  : `<span class="album-tag-empty">还没有标签，输入后按回车添加</span>`
+              }
+            </div>
+            <div class="album-tag-input-row">
+              <input type="text" class="form-input" id="photo-album-tag-input" maxlength="${ALBUM_TAG_MAX_LEN}" placeholder="${full ? "已达 8 个上限" : "输入新标签，回车添加"}" aria-label="新标签" autocomplete="off" enterkeyhint="done" value="${esc(m.draft || "")}" ${m.busy || full ? "disabled" : ""} />
+              <button type="button" class="btn btn-secondary" data-action="photo-album-tag-add" ${m.busy || full ? "disabled" : ""}>${icon("plus", 14)}<span>添加</span></button>
+            </div>
+            ${m.error ? `<div class="album-tag-error" role="alert">${esc(m.error)}</div>` : ""}
+            ${
+              suggestions.length
+                ? `<div class="album-tag-section-label"><span>点选已有标签</span></div>
+                   <div class="album-tag-list">
+                     ${suggestions
+                       .map(
+                         (t) =>
+                           `<button type="button" class="album-tag-pill" data-action="photo-album-tag-pick" data-tag="${esc(t.name)}" ${m.busy || full ? "disabled" : ""}>${icon("plus", 12)}<span class="album-tag-pill-text">#${esc(t.name)}</span></button>`
+                       )
+                       .join("")}
+                   </div>`
+                : ""
+            }
+          </div>
+          <div class="modal-footer album-tag-footer action-grid-2">
+            <button type="button" class="btn btn-secondary" data-action="close-photo-album-tags">取消</button>
+            <button type="button" class="btn btn-primary" data-action="photo-album-tags-save" ${m.busy ? "disabled" : ""}>${m.busy ? `<span class="btn-spinner" aria-hidden="true"></span><span>保存中…</span>` : `<span>保存</span>`}</button>
+          </div>
+        </div>
+      </div>`;
   }
 
   function renderPhotoSharedSection() {
@@ -19693,6 +20390,7 @@
           renderPhotoAlbumMembersModal() +
           renderPhotoPersonMergeModal() +
           renderPhotoSmartRuleModal() +
+          renderPhotoAlbumTagModal() +
           renderSubjectSetupModal() +
           renderSubjectPreviewModal() +
           renderPhotoQrUrlModal() +
@@ -19891,6 +20589,83 @@
       });
     }
 
+    const albumSearchEl = document.getElementById("album-org-search");
+    if (albumSearchEl) {
+      let albumSearchComposing = false;
+      const applyAlbumSearch = (val) => {
+        saveAlbumOrg({ q: String(val || "").slice(0, 60) });
+        updatePhotoAlbumResultsOnly();
+      };
+      albumSearchEl.addEventListener("compositionstart", () => { albumSearchComposing = true; });
+      albumSearchEl.addEventListener("compositionend", (e) => {
+        albumSearchComposing = false;
+        applyAlbumSearch(e.target.value);
+      });
+      albumSearchEl.addEventListener("input", (e) => {
+        if (albumSearchComposing || e.isComposing) return;
+        applyAlbumSearch(e.target.value);
+      });
+      albumSearchEl.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && albumSearchEl.value) {
+          e.preventDefault();
+          e.stopPropagation();
+          albumSearchEl.value = "";
+          applyAlbumSearch("");
+        }
+      });
+    }
+    const albumSortEl = document.getElementById("album-org-sort");
+    if (albumSortEl) {
+      albumSortEl.addEventListener("change", (e) => {
+        saveAlbumOrg({ sort: e.target.value });
+        render();
+      });
+    }
+    const albumYearEl = document.getElementById("album-org-year");
+    if (albumYearEl) {
+      albumYearEl.addEventListener("change", (e) => {
+        saveAlbumOrg({ year: e.target.value });
+        render();
+      });
+    }
+    const albumChipsEl = document.getElementById("album-org-chips");
+    if (albumChipsEl) {
+      if (albumChipsScrollLeft > 0) {
+        albumChipsEl.scrollLeft = albumChipsScrollLeft;
+      } else {
+        const activeChip = albumChipsEl.querySelector(".album-org-chip.active");
+        if (activeChip && activeChip.offsetLeft + activeChip.offsetWidth > albumChipsEl.clientWidth) {
+          albumChipsEl.scrollLeft = Math.max(0, activeChip.offsetLeft - 16);
+        }
+      }
+      const syncAlbumChipsFade = () => {
+        albumChipsScrollLeft = albumChipsEl.scrollLeft;
+        const maxLeft = albumChipsEl.scrollWidth - albumChipsEl.clientWidth;
+        albumChipsEl.classList.toggle("fade-left", albumChipsEl.scrollLeft > 2);
+        albumChipsEl.classList.toggle("fade-right", maxLeft - albumChipsEl.scrollLeft > 2);
+      };
+      albumChipsEl.addEventListener("scroll", syncAlbumChipsFade, { passive: true });
+      syncAlbumChipsFade();
+    }
+    const albumTagInputEl = document.getElementById("photo-album-tag-input");
+    if (albumTagInputEl) {
+      let albumTagComposing = false;
+      albumTagInputEl.addEventListener("compositionstart", () => { albumTagComposing = true; });
+      albumTagInputEl.addEventListener("compositionend", (e) => {
+        albumTagComposing = false;
+        if (state.photoAlbumTagModal) state.photoAlbumTagModal.draft = e.target.value;
+      });
+      albumTagInputEl.addEventListener("input", (e) => {
+        if (state.photoAlbumTagModal) state.photoAlbumTagModal.draft = e.target.value;
+      });
+      albumTagInputEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !albumTagComposing && !e.isComposing) {
+          e.preventDefault();
+          addAlbumTagDraft();
+        }
+      });
+    }
+
     const unlockForm = document.getElementById("unlock-form");
     if (unlockForm && state.detailItem) {
       unlockForm.addEventListener("submit", (e) => {
@@ -19902,6 +20677,12 @@
   }
 
   document.addEventListener("click", (e) => {
+    // 相册整理菜单打开时，点菜单以外的任何位置只关闭菜单（避免误进相册）。
+    if (state.photoAlbumMenuId && !(e.target.closest && e.target.closest(".photo-album-menu, .photo-album-more-btn"))) {
+      state.photoAlbumMenuId = "";
+      render();
+      return;
+    }
     const el = e.target.closest("[data-action]");
     if (!el) return;
     const action = el.getAttribute("data-action");
@@ -20850,6 +21631,80 @@
       render();
     } else if (action === "photo-create-album") {
       createNewPhotoAlbumPrompt();
+    } else if (action === "photo-albums-chip") {
+      const chip = el.getAttribute("data-chip") || "all";
+      const org = getAlbumOrg();
+      const next = org.chip === chip && chip !== "all" ? "all" : chip;
+      saveAlbumOrg({ chip: next, tag: "", scope: next === "shared" ? org.scope : "all" });
+      render();
+    } else if (action === "photo-albums-tag-chip") {
+      const tag = el.getAttribute("data-tag") || "";
+      const org = getAlbumOrg();
+      const same = org.chip === "tag" && albumTagKey(org.tag) === albumTagKey(tag);
+      saveAlbumOrg(same || !tag ? { chip: "all", tag: "" } : { chip: "tag", tag, scope: "all" });
+      render();
+    } else if (action === "photo-albums-share-scope") {
+      const scope = el.getAttribute("data-scope") || "all";
+      saveAlbumOrg({ scope: ALBUM_SHARE_SCOPES.some((x) => x.id === scope) ? scope : "all" });
+      render();
+    } else if (action === "photo-albums-toggle-group") {
+      saveAlbumOrg({ group: !getAlbumOrg().group });
+      render();
+    } else if (action === "photo-albums-toggle-year") {
+      const key = el.getAttribute("data-year") || "";
+      const collapsed = new Set(getAlbumOrg().collapsed || []);
+      if (collapsed.has(key)) collapsed.delete(key);
+      else collapsed.add(key);
+      saveAlbumOrg({ collapsed: Array.from(collapsed) });
+      render();
+    } else if (action === "photo-albums-clear-search") {
+      saveAlbumOrg({ q: "" });
+      render();
+      const searchEl = document.getElementById("album-org-search");
+      if (searchEl) searchEl.focus();
+    } else if (action === "photo-albums-reset-filter") {
+      saveAlbumOrg({ q: "", chip: "all", tag: "", scope: "all", year: "" });
+      render();
+    } else if (action === "photo-albums-manage-tags") {
+      openAlbumTagManager();
+    } else if (action === "photo-album-menu") {
+      const albumId = el.getAttribute("data-album-id") || "";
+      state.photoAlbumMenuId = state.photoAlbumMenuId === albumId ? "" : albumId;
+      render();
+    } else if (action === "photo-album-toggle-pin") {
+      const albumId = el.getAttribute("data-album-id") || "";
+      state.photoAlbumMenuId = "";
+      if (albumId) toggleAlbumPinned(albumId);
+      else render();
+    } else if (action === "photo-album-edit-tags") {
+      const albumId = el.getAttribute("data-album-id") || "";
+      if (albumId) {
+        openAlbumTagEditor(albumId);
+        focusAlbumTagInput();
+      }
+    } else if (action === "photo-album-tag-remove") {
+      const m = state.photoAlbumTagModal;
+      const tag = el.getAttribute("data-tag") || "";
+      if (m && m.mode === "album" && !m.busy) {
+        m.tags = m.tags.filter((t) => albumTagKey(t) !== albumTagKey(tag));
+        m.error = "";
+        render();
+      }
+    } else if (action === "photo-album-tag-pick") {
+      if (addTagToAlbumTagModal(el.getAttribute("data-tag") || "") || state.photoAlbumTagModal) render();
+    } else if (action === "photo-album-tag-add") {
+      addAlbumTagDraft();
+    } else if (action === "photo-album-tags-save") {
+      saveAlbumTags();
+    } else if (action === "close-photo-album-tags" || (action === "close-photo-album-tags-backdrop" && e.target === el)) {
+      state.photoAlbumTagModal = null;
+      render();
+    } else if (action === "photo-album-tag-rename") {
+      const tag = el.getAttribute("data-tag") || "";
+      if (tag) promptRenameAlbumTag(tag);
+    } else if (action === "photo-album-tag-delete") {
+      const tag = el.getAttribute("data-tag") || "";
+      if (tag) confirmDeleteAlbumTag(tag);
     } else if (action === "photo-albums-refresh") {
       loadPhotoAlbumsList(true);
     } else if (action === "photo-shared-refresh") {

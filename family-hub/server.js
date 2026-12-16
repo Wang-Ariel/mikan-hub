@@ -40,6 +40,7 @@ const { DatabaseSync } = require("node:sqlite");
 const albumReview = require("./album-review");
 const duplicateReview = require("./duplicate-review");
 const { atomicWrite: writeDuplicateHistory } = require("./duplicate-worker");
+const albumMeta = require("./album-meta");
 const familyShare = require("./family-share");
 
 const PORT = parseInt(process.env.PORT || "3100", 10);
@@ -160,6 +161,10 @@ const PINGVIN_DB_PATH = process.env.PINGVIN_DB_PATH || "/data/pingvin/pingvin-sh
 const PINGVIN_UPLOADS_DIR = process.env.PINGVIN_UPLOADS_DIR || "/data/pingvin/uploads/shares";
 const PINGVIN_INTERNAL_URL = (process.env.PINGVIN_INTERNAL_URL || "http://pingvin-share:3000").replace(/\/+$/, "");
 const HUB_DB_PATH = process.env.HUB_DB_PATH || "/data/hub/family-hub.db";
+// 相册置顶与自定义标签（按登录账号隔离），与数据库同目录持久化。
+const albumMetaStore = albumMeta.createAlbumMetaStore(
+  process.env.ALBUM_META_PATH || path.join(path.dirname(HUB_DB_PATH), "album-meta.json")
+);
 const ARTIFACTS_DIR = process.env.ARTIFACTS_DIR || "/data/artifacts";
 const DEFAULT_APP_URL = (process.env.APP_URL || "http://localhost:3100").replace(/\/+$/, "");
 const CANONICAL_APP_NAME = (process.env.APP_NAME || "Orange Hub").trim() || "Orange Hub";
@@ -5834,18 +5839,22 @@ function normalizeImmichAlbumAsset(asset, albumId, expectedOwnerId) {
   };
 }
 
+function strictNonEmptyId(v) {
+  return typeof v === "string" ? v.trim() : "";
+}
+
 function parseAlbumOwnership(album, expectedOwnerId) {
-  const expected = String(expectedOwnerId || "").trim();
+  const expected = strictNonEmptyId(expectedOwnerId);
   const rawUsers = Array.isArray(album && album.albumUsers) ? album.albumUsers : [];
   const ownerEntry = rawUsers.find((u) => u && String(u.role || "").toLowerCase() === "owner");
   const ownerUser = (ownerEntry && ownerEntry.user) || (album && album.owner) || null;
-  const ownerId = String((ownerUser && ownerUser.id) || (album && album.ownerId) || "").trim();
+  const ownerId = strictNonEmptyId(ownerUser && ownerUser.id) || strictNonEmptyId(album && album.ownerId);
   const ownerName = String((ownerUser && (ownerUser.name || ownerUser.email)) || "").trim();
   const isOwned = Boolean(expected && ownerId && ownerId === expected);
   const members = rawUsers
-    .filter((u) => u && u.user && u.user.id && String(u.role || "").toLowerCase() !== "owner")
+    .filter((u) => u && typeof u === "object" && u.user && typeof u.user === "object" && strictNonEmptyId(u.user.id) && String(u.role || "").toLowerCase() !== "owner")
     .map((u) => ({
-      userId: String(u.user.id).trim(),
+      userId: strictNonEmptyId(u.user.id),
       name: String(u.user.name || u.user.email || "家庭成员"),
       email: String(u.user.email || ""),
       role: String(u.role || "").toLowerCase() === "editor" ? "editor" : "viewer",
@@ -6668,11 +6677,12 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
   if (bypass === null) return;
 
   const mapAlbumItem = (a, expectedOwner) => {
+    const normId = strictNonEmptyId(a.id);
     const thumbId = a.albumThumbnailAssetId && UUID_RE.test(String(a.albumThumbnailAssetId)) ? String(a.albumThumbnailAssetId) : "";
     const own = parseAlbumOwnership(a, expectedOwner);
     const canAddAssets = Boolean(own.isOwned || (own.isMember && own.role === "editor"));
     return {
-      id: a.id,
+      id: normId,
       albumName: a.albumName || "未命名相册",
       description: a.description || "",
       assetCount: Number(a.assetCount || 0),
@@ -6686,7 +6696,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
       startDate: typeof a.startDate === "string" ? a.startDate : "",
       endDate: typeof a.endDate === "string" ? a.endDate : "",
       updatedAt: a.updatedAt || a.createdAt || "",
-      thumbUrl: thumbId ? `/api/family/photos/assets/${thumbId}/thumbnail?albumId=${encodeURIComponent(a.id)}` : null,
+      thumbUrl: thumbId ? `/api/family/photos/assets/${thumbId}/thumbnail?albumId=${encodeURIComponent(normId)}` : null,
     };
   };
 
@@ -6722,7 +6732,23 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
               payload: { statusCode: 502, error: "immich_error", message: `读取云相册列表失败 (${ownRes.status})` },
             };
           }
-          const ownList = await ownRes.json();
+          let ownList;
+          try {
+            ownList = await ownRes.json();
+          } catch {
+            return {
+              status: 502,
+              cacheable: false,
+              payload: { statusCode: 502, error: "immich_error", message: "读取云相册列表失败 (响应格式异常)" },
+            };
+          }
+          if (!Array.isArray(ownList)) {
+            return {
+              status: 502,
+              cacheable: false,
+              payload: { statusCode: 502, error: "immich_error", message: "读取云相册列表失败 (响应格式异常)" },
+            };
+          }
           let containsFailed = Boolean(filterAssetId) && (!containsRes || !containsRes.ok);
           let containsList = [];
           if (filterAssetId && !containsFailed) {
@@ -6734,18 +6760,25 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
               containsFailed = true;
             }
           }
-          const containingAlbumIds = (Array.isArray(containsList) ? containsList : []).map((a) => a && a.id).filter(Boolean);
-          const ownedAlbums = (Array.isArray(ownList) ? ownList : [])
-            .filter((a) => a && a.id)
+          const containingAlbumIds = (Array.isArray(containsList) ? containsList : []).map((a) => strictNonEmptyId(a && a.id)).filter(Boolean);
+          const ownHadInvalidEntry = ownList.some((a) => {
+            if (!a || typeof a !== "object" || Array.isArray(a) || typeof a.id !== "string" || !a.id || a.id !== a.id.trim()) return true;
+            const own = parseAlbumOwnership(a, expectedOwner);
+            return !own.ownerId;
+          });
+          const ownedAlbums = ownList
+            .filter((a) => a && typeof a === "object" && !Array.isArray(a) && strictNonEmptyId(a.id))
             .map((a) => mapAlbumItem(a, expectedOwner))
             .filter((a) => a.isOwned);
           const payload = containsFailed
-            ? { albums: ownedAlbums, containingAlbumIds, ready: true, degraded: true, rev: startRev }
-            : { albums: ownedAlbums, containingAlbumIds, ready: true, rev: startRev };
-          return { status: 200, cacheable: !containsFailed, payload };
+            ? { albums: ownedAlbums, containingAlbumIds, ready: true, degraded: true, ownHadInvalidEntry, rev: startRev }
+            : { albums: ownedAlbums, containingAlbumIds, ready: true, ownHadInvalidEntry, rev: startRev };
+          return { status: 200, cacheable: !containsFailed && !ownHadInvalidEntry, payload };
         },
       });
 
+    // 清理截止时间锚定在首次快照开始之前，绝不晚于参与合并的最早数据源快照。
+    const listFetchStartedAt = Date.now();
     let ownedOut = await fetchOwnedAlbums(bypass);
     if (res.writableEnded) return;
     if (ownedOut.status !== 200 || !ownedOut.payload || ownedOut.payload.ready === false) {
@@ -6808,6 +6841,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
     // If an owned-album mutation/deletion occurred during the await window, re-fetch fresh owned-albums from upstream before merging!
     const MAX_OWNED_RECHECK_RETRIES = 2;
     let ownedConsistent = false;
+    let ownedRetried = false;
     for (let retry = 0; retry <= MAX_OWNED_RECHECK_RETRIES; retry++) {
       const postAwaitEpoch = hubReadCache.getEpoch("photos:albums", user.id);
       const postAwaitAttempt = resolveLiveImmichBindingAttempt(user, `a=${filterAssetId}`, unboundAlbums, getAlbumsAuthRev);
@@ -6819,6 +6853,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
         break;
       }
       if (retry === MAX_OWNED_RECHECK_RETRIES) break;
+      ownedRetried = true;
       ownedOut = await fetchOwnedAlbums(true);
       if (res.writableEnded) return;
       if (ownedOut.status !== 200 || !ownedOut.payload || ownedOut.payload.ready === false) {
@@ -6841,16 +6876,54 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
     for (const a of Array.isArray(ownedOut.payload.albums) ? ownedOut.payload.albums : []) {
       if (a && a.id && !byId.has(a.id)) byId.set(a.id, a);
     }
+    let sharedHadInvalidEntry = false;
     for (const rawShared of sharedList) {
-      if (!rawShared || !rawShared.id || byId.has(rawShared.id)) continue;
+      if (!rawShared || typeof rawShared !== "object" || Array.isArray(rawShared) || !strictNonEmptyId(rawShared.id)) {
+        sharedHadInvalidEntry = true;
+        continue;
+      }
+      const normSharedId = strictNonEmptyId(rawShared.id);
+      if (rawShared.id !== normSharedId) {
+        sharedHadInvalidEntry = true;
+      }
       const sharedOwn = parseAlbumOwnership(rawShared, sharedOwner);
+      const hasInvalidMemberRow =
+        !Array.isArray(rawShared.albumUsers) ||
+        rawShared.albumUsers.some(
+          (u) => !u || typeof u !== "object" || !u.user || typeof u.user !== "object" || !strictNonEmptyId(u.user.id)
+        );
+      if (!sharedOwn.ownerId || hasInvalidMemberRow) {
+        sharedHadInvalidEntry = true;
+      }
+      if (byId.has(normSharedId)) continue;
       if (!sharedOwn.isOwned && sharedOwn.isMember) {
-        byId.set(rawShared.id, mapAlbumItem(rawShared, sharedOwner));
+        byId.set(normSharedId, mapAlbumItem(rawShared, sharedOwner));
       }
     }
     const allAlbums = Array.from(byId.values()).sort((x, y) => String(y.updatedAt || "").localeCompare(String(x.updatedAt || "")));
-    const albums = onlyWritable ? allAlbums.filter((a) => Boolean(a && a.canAddAssets)) : allAlbums;
     const degraded = Boolean(ownedOut.payload.degraded || sharedFailed);
+    // 只有实时直查（非短缓存命中、未发生重试）且自有/共享列表均完整有效时，才清理已不可见的过期记录；
+    // 同时以首次查询开始时间 listFetchStartedAt 保护期间并发写入的新记录。
+    const ownedWasFresh = ownedOut.cacheStatus === "BYPASS" || ownedOut.cacheStatus === "MISS";
+    const listCompleteForPrune =
+      !degraded &&
+      !ownedRetried &&
+      !ownedOut.payload.ownHadInvalidEntry &&
+      !sharedHadInvalidEntry &&
+      ownedWasFresh &&
+      !filterAssetId &&
+      !onlyWritable &&
+      allAlbums.length > 0;
+    if (listCompleteForPrune) {
+      try {
+        albumMetaStore.prune(user.id, allAlbums.map((a) => a.id), { beforeTs: listFetchStartedAt });
+      } catch {}
+    }
+    const albums = decorateAlbumsWithMeta(
+      user.id,
+      sharedOwner,
+      onlyWritable ? allAlbums.filter((a) => Boolean(a && a.canAddAssets)) : allAlbums
+    );
     const mergedPayload = degraded
       ? {
           albums,
@@ -7421,9 +7494,151 @@ app.delete("/api/family/photos/albums/:albumId", asyncHandler(async (req, res) =
       return res.status(r.status).json({ statusCode: r.status, error: "immich_album_delete_failed", message: b.message || "删除相册失败" });
     }
     invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true });
+    try {
+      albumMetaStore.remove(user.id, albumId);
+    } catch {}
     return res.json({ ok: true });
   } catch (err) {
     return res.status(502).json({ statusCode: 502, error: "immich_unreachable", message: `删除相册失败：${err.message}` });
+  }
+}));
+
+// 为相册列表补齐当前账号自己的置顶与标签，以及只读的自动分类标识（宠物/人物相册、智能规则）。
+// 置顶与标签只按 userId 读取，绝不读取其他账号的记录。
+function decorateAlbumsWithMeta(userId, viewerOwner, list) {
+  let metas = new Map();
+  let rules = new Map();
+  const kinds = new Map();
+  try {
+    metas = albumMetaStore.forUser(userId);
+  } catch {}
+  try {
+    rules = getAllAlbumSmartRules(userId);
+  } catch {}
+  try {
+    const owner = String(viewerOwner || "").trim();
+    if (owner) {
+      for (const pair of albumReview.pairs(hubDb, owner)) {
+        for (const id of Array.isArray(pair.albums) ? pair.albums : []) kinds.set(id, pair.kind);
+      }
+    }
+    const byOwner = new Map();
+    for (const a of list) {
+      if (!a || a.isOwned || !a.ownerId || kinds.has(a.id)) continue;
+      if (!byOwner.has(a.ownerId)) byOwner.set(a.ownerId, []);
+      byOwner.get(a.ownerId).push(a.id);
+    }
+    for (const [otherOwner, ids] of byOwner) {
+      for (const [id, kind] of albumReview.kindsAmong(hubDb, otherOwner, ids)) {
+        if (!kinds.has(id)) kinds.set(id, kind);
+      }
+    }
+  } catch {}
+  return list.map((a) => {
+    const meta = metas.get(a.id);
+    const kind = kinds.get(a.id);
+    const rule = rules.get(a.id);
+    return {
+      ...a,
+      pinned: Boolean(meta && meta.pinned),
+      tags: meta ? meta.tags.slice() : [],
+      subjectType: kind === "pets" ? "pet" : kind === "people" ? "person" : null,
+      hasSmartRule: Boolean(rule && rule.matchMode !== "off"),
+    };
+  });
+}
+
+// 整理相册（置顶 / 标签）前确认当前账号确实能看到这本相册：自有或已被共享为成员。
+async function verifyAlbumVisibleForMeta(albumId, row) {
+  const expectedOwner = String((row && row.immich_user_id) || "").trim();
+  if (!expectedOwner) return { ok: false, status: 403, error: "album_forbidden", message: "无权整理该相册" };
+  try {
+    const r = await fetchImmichNoRedirect(
+      `${IMMICH_INTERNAL_URL}/api/albums/${encodeURIComponent(albumId)}?withoutAssets=true`,
+      row.api_key,
+      { method: "GET", timeoutMs: 15000 }
+    );
+    if (r.status === 404 || r.status === 400) {
+      try { await r.body?.cancel(); } catch {}
+      return { ok: false, status: 404, error: "album_not_found", message: "相册不存在" };
+    }
+    if (r.status === 401 || r.status === 403) {
+      try { await r.body?.cancel(); } catch {}
+      return { ok: false, status: 403, error: "album_forbidden", message: "无权整理该相册" };
+    }
+    if (!r.ok) {
+      try { await r.body?.cancel(); } catch {}
+      return { ok: false, status: 502, error: "immich_album_failed", message: `校验相册失败 (${r.status})` };
+    }
+    const album = await r.json().catch(() => null);
+    if (!album || typeof album !== "object" || Array.isArray(album) || String(album.id || "") !== albumId) {
+      return { ok: false, status: 502, error: "immich_album_failed", message: "相册信息异常" };
+    }
+    const own = parseAlbumOwnership(album, expectedOwner);
+    if (!own.isMember) return { ok: false, status: 403, error: "album_forbidden", message: "无权整理该相册" };
+    return { ok: true, own };
+  } catch (err) {
+    if (err && err.code === "IMMICH_REDIRECT") {
+      return { ok: false, status: 502, error: "immich_redirect_blocked", message: "云相册响应异常" };
+    }
+    return { ok: false, status: 502, error: "immich_unreachable", message: `校验相册失败：${err.message}` };
+  }
+}
+
+app.patch("/api/family/photos/albums/:albumId/meta", asyncHandler(async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
+  const row = getUserImmichKeyRow(user);
+  if (!row) return res.status(400).json({ statusCode: 400, error: "immich_not_linked", message: "当前账号尚未绑定云相册" });
+  const albumId = String(req.params.albumId || "").trim();
+  if (!UUID_RE.test(albumId)) return res.status(400).json({ statusCode: 400, error: "invalid_album_id", message: "无效的相册 ID" });
+  const parsed = albumMeta.parseMetaPatch(req.body);
+  if (parsed.error) return res.status(400).json({ statusCode: 400, error: "invalid_album_meta", message: parsed.error });
+  const check = await verifyAlbumVisibleForMeta(albumId, row);
+  if (!check.ok) return res.status(check.status).json({ statusCode: check.status, error: check.error, message: check.message });
+  const live = getUserImmichKeyRow(user);
+  if (!live || live.api_key !== row.api_key || live.immich_user_id !== row.immich_user_id) {
+    return res.status(503).json({ statusCode: 503, error: "concurrent_update_retry", message: "云相册绑定已变更，请重试" });
+  }
+  try {
+    const saved = albumMetaStore.update(user.id, albumId, parsed.patch);
+    return res.json({ ok: true, albumId, pinned: saved.pinned, tags: saved.tags });
+  } catch (err) {
+    if (err && err.code === "ALBUM_META_LIMIT") {
+      return res.status(400).json({ statusCode: 400, error: "album_meta_limit", message: "整理过的相册数量已达上限" });
+    }
+    if (err && err.code === "ALBUM_TAG_LIMIT") {
+      return res.status(400).json({ statusCode: 400, error: "invalid_album_meta", message: err.message });
+    }
+    return res.status(500).json({ statusCode: 500, error: "album_meta_write_failed", message: "保存失败，请稍后重试" });
+  }
+}));
+
+// 在当前账号的全部相册里重命名或删除一个自定义标签（只影响自己的标签）。
+app.patch("/api/family/photos/album-tags", asyncHandler(async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
+  const body = req.body;
+  const bad = (message) => res.status(400).json({ statusCode: 400, error: "invalid_album_tag", message });
+  if (!body || typeof body !== "object" || Array.isArray(body)) return bad("请求格式无效");
+  if (Object.keys(body).some((k) => k !== "from" && k !== "to") || !Object.prototype.hasOwnProperty.call(body, "to")) {
+    return bad("请求格式无效");
+  }
+  const from = albumMeta.normalizeTag(body.from);
+  if (from.error) return bad(from.error);
+  let to = null;
+  if (body.to !== null) {
+    const r = albumMeta.normalizeTag(body.to);
+    if (r.error) return bad(r.error);
+    to = r.tag;
+  }
+  try {
+    const out = albumMetaStore.renameTag(user.id, from.tag, to);
+    return res.json({ ok: true, changed: out.changed, from: from.tag, to });
+  } catch {
+    return res.status(500).json({ statusCode: 500, error: "album_meta_write_failed", message: "保存失败，请稍后重试" });
   }
 }));
 

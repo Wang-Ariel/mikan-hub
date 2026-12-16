@@ -24,6 +24,7 @@ const DIRECT_UI_FILES = new Set([
   "tests/fixture-server.mjs",
   "tests/shared-family-ui.mjs",
   "tests/duplicate-review-ui.mjs",
+  "tests/album-organize-ui.mjs",
   "tests/ui-static-guard.mjs",
   "tests/package.json",
   "tests/package-lock.json",
