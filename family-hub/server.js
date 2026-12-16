@@ -6756,7 +6756,11 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
             }
           }
           const containingAlbumIds = (Array.isArray(containsList) ? containsList : []).map((a) => a && a.id).filter(Boolean);
-          const ownHadInvalidEntry = ownList.some((a) => !a || typeof a !== "object" || Array.isArray(a) || !a.id);
+          const ownHadInvalidEntry = ownList.some((a) => {
+            if (!a || typeof a !== "object" || Array.isArray(a) || !a.id) return true;
+            const own = parseAlbumOwnership(a, expectedOwner);
+            return !own.ownerId;
+          });
           const ownedAlbums = ownList
             .filter((a) => a && typeof a === "object" && !Array.isArray(a) && a.id)
             .map((a) => mapAlbumItem(a, expectedOwner))
@@ -6873,8 +6877,12 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
         sharedHadInvalidEntry = true;
         continue;
       }
-      if (byId.has(rawShared.id)) continue;
       const sharedOwn = parseAlbumOwnership(rawShared, sharedOwner);
+      if (!sharedOwn.ownerId) {
+        sharedHadInvalidEntry = true;
+        continue;
+      }
+      if (byId.has(rawShared.id)) continue;
       if (!sharedOwn.isOwned && sharedOwn.isMember) {
         byId.set(rawShared.id, mapAlbumItem(rawShared, sharedOwner));
       }

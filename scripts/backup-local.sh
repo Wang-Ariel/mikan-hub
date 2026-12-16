@@ -59,64 +59,77 @@ def sqlite_backup(src_path: pathlib.Path, dst_path: pathlib.Path) -> None:
     dst.close()
     src.close()
 
-with tarfile.open(archive_path, "w:gz") as tar:
-    pingvin_db = base_dir / "data/pingvin/data/pingvin-share.db"
-    if pingvin_db.is_file():
-        snap = tmp_dir / "pingvin-share.db"
-        sqlite_backup(pingvin_db, snap)
-        tar.add(snap, arcname="pingvin-share.db")
+explicit_meta = os.environ.get("ALBUM_META_PATH", "").strip()
+album_meta = pathlib.Path(explicit_meta) if explicit_meta else (base_dir / "data/family-hub/album-meta.json")
+if explicit_meta and not album_meta.is_file():
+    sys.exit(f"ERROR: Configured ALBUM_META_PATH not found: {album_meta}")
 
-    hub_db = base_dir / "data/family-hub/family-hub.db"
-    if hub_db.is_file():
-        snap = tmp_dir / "family-hub.db"
-        sqlite_backup(hub_db, snap)
-        tar.add(snap, arcname="family-hub.db")
+meta_snap = None
+if album_meta.is_file():
+    with open(album_meta, "rb") as f:
+        raw_meta = f.read()
+    json.loads(raw_meta.decode("utf-8"))
+    meta_snap = tmp_dir / "album-meta.json"
+    meta_snap.write_bytes(raw_meta)
 
-    explicit_meta = os.environ.get("ALBUM_META_PATH", "").strip()
-    album_meta = pathlib.Path(explicit_meta) if explicit_meta else (base_dir / "data/family-hub/album-meta.json")
-    if explicit_meta and not album_meta.is_file():
-        sys.exit(f"ERROR: Configured ALBUM_META_PATH not found: {album_meta}")
-    if album_meta.is_file():
-        with open(album_meta, "rb") as f:
-            raw_meta = f.read()
-        json.loads(raw_meta.decode("utf-8"))
-        meta_snap = tmp_dir / "album-meta.json"
-        meta_snap.write_bytes(raw_meta)
-        tar.add(meta_snap, arcname="album-meta.json")
+tmp_archive = archive_path.parent / f".{archive_path.name}.{os.getpid()}.tmp"
+try:
+    with tarfile.open(tmp_archive, "w:gz") as tar:
+        pingvin_db = base_dir / "data/pingvin/data/pingvin-share.db"
+        if pingvin_db.is_file():
+            snap = tmp_dir / "pingvin-share.db"
+            sqlite_backup(pingvin_db, snap)
+            tar.add(snap, arcname="pingvin-share.db")
 
-    pg_check = (
-        subprocess.run(
-            ["docker", "inspect", "-f", "{{.State.Running}}", "immich_postgres"],
-            capture_output=True, text=True,
+        hub_db = base_dir / "data/family-hub/family-hub.db"
+        if hub_db.is_file():
+            snap = tmp_dir / "family-hub.db"
+            sqlite_backup(hub_db, snap)
+            tar.add(snap, arcname="family-hub.db")
+
+        if meta_snap is not None:
+            tar.add(meta_snap, arcname="album-meta.json")
+
+        pg_check = (
+            subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", "immich_postgres"],
+                capture_output=True, text=True,
+            )
+            if shutil.which("docker")
+            else None
         )
-        if shutil.which("docker")
-        else None
-    )
-    if pg_check and pg_check.returncode == 0 and pg_check.stdout.strip() == "true":
-        dump = subprocess.run(
-            ["docker", "exec", "immich_postgres", "pg_dumpall", "--clean", "--if-exists", "--username=postgres"],
-            capture_output=True, check=True,
-        )
-        pg_sql = tmp_dir / "immich-postgres.sql.gz"
-        pg_sql.write_bytes(gzip.compress(dump.stdout))
-        tar.add(pg_sql, arcname="immich-postgres.sql.gz")
+        if pg_check and pg_check.returncode == 0 and pg_check.stdout.strip() == "true":
+            dump = subprocess.run(
+                ["docker", "exec", "immich_postgres", "pg_dumpall", "--clean", "--if-exists", "--username=postgres"],
+                capture_output=True, check=True,
+            )
+            pg_sql = tmp_dir / "immich-postgres.sql.gz"
+            pg_sql.write_bytes(gzip.compress(dump.stdout))
+            tar.add(pg_sql, arcname="immich-postgres.sql.gz")
 
-    for rel in (
-        "docker-compose.yml",
-        "Caddyfile",
-        "immich/docker-compose.yml",
-        "caddy-conf.d",
-        "caddy-site-addons",
-    ):
-        p = base_dir / rel
-        if p.exists():
-            tar.add(p, arcname=rel)
+        for rel in (
+            "docker-compose.yml",
+            "Caddyfile",
+            "immich/docker-compose.yml",
+            "caddy-conf.d",
+            "caddy-site-addons",
+        ):
+            p = base_dir / rel
+            if p.exists():
+                tar.add(p, arcname=rel)
 
-    uploads_dir = base_dir / "data/pingvin/data/uploads"
-    if uploads_dir.exists():
-        tar.add(uploads_dir, arcname="uploads")
+        uploads_dir = base_dir / "data/pingvin/data/uploads"
+        if uploads_dir.exists():
+            tar.add(uploads_dir, arcname="uploads")
 
-os.chmod(archive_path, 0o600)
+    os.chmod(tmp_archive, 0o600)
+    os.replace(tmp_archive, archive_path)
+except BaseException:
+    try:
+        tmp_archive.unlink()
+    except OSError:
+        pass
+    raise
 size_mb = archive_path.stat().st_size / (1024 * 1024)
 print(f"[backup-local] Created {archive_path} ({size_mb:.2f} MB)")
 PYEOF

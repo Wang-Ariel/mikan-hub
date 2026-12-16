@@ -236,15 +236,43 @@ await test("backup scripts archive album-meta.json safely (default path, custom 
   try {
     const hubDir = path.join(tmpDeploy, "data", "family-hub");
     const backupDir = path.join(tmpDeploy, "backups");
+    const fakeBinDir = path.join(tmpDeploy, "fake-bin");
     fs.mkdirSync(hubDir, { recursive: true });
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    // Isolate from host Docker so backup test NEVER touches any running immich_postgres
+    let isolatedPath;
+    if (process.platform === "win32") {
+      isolatedPath = String(process.env.PATH || "")
+        .split(path.delimiter)
+        .filter((dir) => {
+          if (!dir) return false;
+          try {
+            return !fs.existsSync(path.join(dir, "docker.exe")) && !fs.existsSync(path.join(dir, "docker"));
+          } catch {
+            return true;
+          }
+        })
+        .join(path.delimiter);
+    } else {
+      const dockerStub = path.join(fakeBinDir, "docker");
+      fs.writeFileSync(dockerStub, "#!/usr/bin/env bash\nexit 1\n", { mode: 0o755 });
+      isolatedPath = `${fakeBinDir}${path.delimiter}${process.env.PATH || ""}`;
+    }
     const defaultMeta = { version: 1, users: { u1: { albums: { a1: { pinned: true, tags: ["默认备份"] } } } } };
     fs.writeFileSync(path.join(hubDir, "album-meta.json"), JSON.stringify(defaultMeta));
 
-    const runBackup = (extraEnv) =>
-      spawnSync(bashBin, [path.join(REPO_ROOT, "scripts", "backup-local.sh")], {
-        env: { ...process.env, DEPLOY_DIR: tmpDeploy, BACKUP_DIR: backupDir, ...extraEnv },
+    const runBackup = (extraEnv) => {
+      const env = { ...process.env };
+      delete env.ALBUM_META_PATH;
+      env.PATH = isolatedPath;
+      env.DEPLOY_DIR = tmpDeploy;
+      env.BACKUP_DIR = backupDir;
+      Object.assign(env, extraEnv);
+      return spawnSync(bashBin, [path.join(REPO_ROOT, "scripts", "backup-local.sh")], {
+        env,
         encoding: "utf8",
       });
+    };
     const readArchivedMeta = (archivePath) => {
       const r = spawnSync(
         pyBin,
@@ -270,8 +298,11 @@ await test("backup scripts archive album-meta.json safely (default path, custom 
     const archives2 = fs.readdirSync(backupDir2).filter((f) => f.endsWith(".tar.gz")).sort();
     assert.deepEqual(readArchivedMeta(path.join(backupDir2, archives2[archives2.length - 1])), customMeta);
 
-    const r3 = runBackup({ BACKUP_DIR: path.join(tmpDeploy, "backups-missing"), ALBUM_META_PATH: path.join(tmpDeploy, "does-not-exist.json") });
+    const missingBackupDir = path.join(tmpDeploy, "backups-missing");
+    const r3 = runBackup({ BACKUP_DIR: missingBackupDir, ALBUM_META_PATH: path.join(tmpDeploy, "does-not-exist.json") });
     assert.notEqual(r3.status, 0, "explicit missing ALBUM_META_PATH must fail closed");
+    const leftoverEntries = fs.existsSync(missingBackupDir) ? fs.readdirSync(missingBackupDir) : [];
+    assert.deepEqual(leftoverEntries, [], "failed backup must leave zero partial archive or temp files");
   } finally {
     fs.rmSync(tmpDeploy, { recursive: true, force: true });
   }
@@ -588,6 +619,38 @@ try {
       assert.equal(incRes.status, 200);
       const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
       assert.ok(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id], "invalid entry in owned list skips prune");
+    } finally {
+      ctx.mockImmich.setAlbumsGetHook(null);
+    }
+
+    // 2b. Upstream album entry with valid ID but missing owner metadata -> filtered from display, MUST NOT prune its tags
+    const ownerlessTarget = extraAlbums[5];
+    assert.ok(
+      JSON.parse(fs.readFileSync(metaFile, "utf8")).users[ctx.owner.id].albums[ownerlessTarget.id],
+      "precondition: ownerlessTarget has existing meta"
+    );
+    ctx.mockImmich.setAlbumsGetHook(({ urlObj, res, keyOwnerId }) => {
+      if (keyOwnerId === "immich-u-1" && urlObj.searchParams.get("shared") !== "true") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            { ...familyAlbum },
+            { id: ownerlessTarget.id, albumName: "缺少归属字段相册", assetCount: 1, updatedAt: "2026-06-01T10:00:00.000Z" },
+          ])
+        );
+        return true;
+      }
+      return false;
+    });
+    try {
+      const r = await req(ctx.ownerCookie, "GET", "/api/family/photos/albums?refresh=1");
+      assert.equal(r.status, 200);
+      const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+      assert.ok(
+        parsed.users[ctx.owner.id].albums[ownerlessTarget.id],
+        "album with valid ID but missing owner info must NOT be pruned"
+      );
+      assert.ok(parsed.users[ctx.owner.id].albums[privateAlbum], "other owned album meta must NOT be pruned either");
     } finally {
       ctx.mockImmich.setAlbumsGetHook(null);
     }
