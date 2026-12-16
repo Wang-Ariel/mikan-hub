@@ -6677,11 +6677,12 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
   if (bypass === null) return;
 
   const mapAlbumItem = (a, expectedOwner) => {
+    const normId = strictNonEmptyId(a.id);
     const thumbId = a.albumThumbnailAssetId && UUID_RE.test(String(a.albumThumbnailAssetId)) ? String(a.albumThumbnailAssetId) : "";
     const own = parseAlbumOwnership(a, expectedOwner);
     const canAddAssets = Boolean(own.isOwned || (own.isMember && own.role === "editor"));
     return {
-      id: a.id,
+      id: normId,
       albumName: a.albumName || "未命名相册",
       description: a.description || "",
       assetCount: Number(a.assetCount || 0),
@@ -6695,7 +6696,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
       startDate: typeof a.startDate === "string" ? a.startDate : "",
       endDate: typeof a.endDate === "string" ? a.endDate : "",
       updatedAt: a.updatedAt || a.createdAt || "",
-      thumbUrl: thumbId ? `/api/family/photos/assets/${thumbId}/thumbnail?albumId=${encodeURIComponent(a.id)}` : null,
+      thumbUrl: thumbId ? `/api/family/photos/assets/${thumbId}/thumbnail?albumId=${encodeURIComponent(normId)}` : null,
     };
   };
 
@@ -6761,7 +6762,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
           }
           const containingAlbumIds = (Array.isArray(containsList) ? containsList : []).map((a) => a && a.id).filter(Boolean);
           const ownHadInvalidEntry = ownList.some((a) => {
-            if (!a || typeof a !== "object" || Array.isArray(a) || !strictNonEmptyId(a.id)) return true;
+            if (!a || typeof a !== "object" || Array.isArray(a) || typeof a.id !== "string" || !a.id || a.id !== a.id.trim()) return true;
             const own = parseAlbumOwnership(a, expectedOwner);
             return !own.ownerId;
           });
@@ -6881,6 +6882,10 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
         sharedHadInvalidEntry = true;
         continue;
       }
+      const normSharedId = strictNonEmptyId(rawShared.id);
+      if (rawShared.id !== normSharedId) {
+        sharedHadInvalidEntry = true;
+      }
       const sharedOwn = parseAlbumOwnership(rawShared, sharedOwner);
       const hasInvalidMemberRow =
         !Array.isArray(rawShared.albumUsers) ||
@@ -6890,9 +6895,9 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
       if (!sharedOwn.ownerId || hasInvalidMemberRow) {
         sharedHadInvalidEntry = true;
       }
-      if (byId.has(rawShared.id)) continue;
+      if (byId.has(normSharedId)) continue;
       if (!sharedOwn.isOwned && sharedOwn.isMember) {
-        byId.set(rawShared.id, mapAlbumItem(rawShared, sharedOwner));
+        byId.set(normSharedId, mapAlbumItem(rawShared, sharedOwner));
       }
     }
     const allAlbums = Array.from(byId.values()).sort((x, y) => String(y.updatedAt || "").localeCompare(String(x.updatedAt || "")));
