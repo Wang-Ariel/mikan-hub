@@ -662,7 +662,7 @@ function install(app, deps) {
         if ((job.state==='ready' && !members) || (!change && referenceVersion(live)!==job.referenceVersion)) {
           discard(job,{purgeSharedRefs:true});
           if (change) return null; // 已确认的操作保留回执；剩余票据和快照立即作废。
-          fail('参考相册已变化，请重新扫描。');
+          throw Object.assign(new Error('参考相册已变化，请重新扫描。'), {reviewStatus:409, referenceChanged:true});
         }
         if (change) {
           job.referenceMembers=members;
@@ -1333,6 +1333,8 @@ function install(app, deps) {
       recordCompletedRequest(job,reqKey,payload);
       return payload;
     } catch(e) {
+      // 仅参考换版可保留已确认的回执，不吞掉撤权、换绑或其他冲突。
+      if (applied>0 && e.reviewStatus===409 && e.referenceChanged===true) return stoppedReceipt();
       if (ambiguousWrite) { job.state='error';job.items=[];job.message='部分操作可能已生效，请重新扫描核对。'; }
       throw e;
     } finally {

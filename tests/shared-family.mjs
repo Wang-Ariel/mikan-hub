@@ -188,7 +188,7 @@ function assetJson(a, user) {
     people: a.ownerId === user ? a.people : [] };
 }
 
-let clipMode = 'empty', onMembership = null, onAdded = null, albumWrites = 0;
+let clipMode = 'empty', onMembership = null, onAdded = null, onDetail = null, albumWrites = 0;
 const clipUsers = [];
 const upstream = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -274,6 +274,7 @@ const upstream = http.createServer(async (req, res) => {
       if (thumbHold && (!thumbHold.id || thumbHold.id === a.id)) { const h = thumbHold; h.arrived(); await h.wait; }
       res.writeHead(200, { 'Content-Type': 'image/jpeg' }); return res.end(Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
     }
+    if (onDetail) { const mutate = onDetail; onDetail = null; mutate(a.id); }
     if (user === OWNER) ownerAssetReads.push(a.id);
     return send(assetJson(a, user));
   }
@@ -826,6 +827,32 @@ try {
   assert.deepEqual(violations, []);
   ok('两本均共享：两本互相区分，成员照片推荐加入对应的已有共享宠物相册');
 
+  // P 已核验记账；在读取 Q 详情时修改参考册，覆盖下一写入组和纯反馈两条路径。
+  for (const action of ['add', 'keep']) {
+    const extra = addAsset(MEMBER, '2026-05-09');
+    await auto(true);
+    const ready = await waitReady();
+    const p = ready.json.items.find(x => x.id === extra);
+    const q = ready.json.items.find(x => x.id === P2);
+    assert.notEqual(p.to, q.to);
+    const before = albumWrites;
+    onAdded = al => { onDetail = id => { assert.equal(id, P2); al.updatedAt = randomUUID(); }; };
+    const result = await review(member, '/family/batch-decide', { decisions: [
+      {ticket:p.ticket, action:'add'}, {ticket:q.ticket, action},
+    ] });
+    assert.equal(result.status, 200, result.text);
+    const {ok, partial, applied, kept, rescanRequired, failed} = result.json;
+    assert.deepEqual([ok, partial, applied, kept, rescanRequired], [true, true, 1, 0, true]);
+    assert.deepEqual(failed.map(x => x.ticket), [q.ticket]);
+    assert.ok(albums.get(p.to).assets.has(extra));
+    assert.equal((await review(member, '/family/decide', {ticket:q.ticket, action:'add'})).status, 409);
+    assert.equal(albumWrites, before + 1);
+    albums.get(p.to).assets.delete(extra);
+    assets.delete(extra);
+  }
+  ok('批内首组已完成，后续写入或反馈前参考换版：保留一笔回执并拒绝其余旧票');
+  await auto(true);
+  status = await waitReady();
   const item = status.json.items.find((x) => x.id === P4);
   const decided = await review(member, '/family/decide', { ticket: item.ticket, action: 'add' });
   assert.equal(decided.status, 200, decided.text);
