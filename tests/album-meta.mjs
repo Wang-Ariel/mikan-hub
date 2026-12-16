@@ -261,9 +261,12 @@ await test("backup scripts archive album-meta.json safely (default path, custom 
     const defaultMeta = { version: 1, users: { u1: { albums: { a1: { pinned: true, tags: ["默认备份"] } } } } };
     fs.writeFileSync(path.join(hubDir, "album-meta.json"), JSON.stringify(defaultMeta));
 
-    const runBackup = (extraEnv) => {
-      const env = { ...process.env };
-      delete env.ALBUM_META_PATH;
+    const runBackup = (extraEnv, baseEnv = process.env) => {
+      const env = {};
+      for (const [k, v] of Object.entries(baseEnv)) {
+        if (k.toUpperCase() === "ALBUM_META_PATH") continue;
+        env[k] = v;
+      }
       env.PATH = isolatedPath;
       env.DEPLOY_DIR = tmpDeploy;
       env.BACKUP_DIR = backupDir;
@@ -283,7 +286,9 @@ await test("backup scripts archive album-meta.json safely (default path, custom 
       return JSON.parse(r.stdout);
     };
 
-    const r1 = runBackup({});
+    const mixedCaseDecoy = path.join(tmpDeploy, "mixed-case-decoy.json");
+    fs.writeFileSync(mixedCaseDecoy, JSON.stringify({ version: 1, users: { decoy: { albums: { d1: { pinned: true, tags: ["串味"] } } } } }));
+    const r1 = runBackup({}, { ...process.env, album_meta_path: mixedCaseDecoy });
     assert.equal(r1.status, 0, `default backup failed: ${r1.stderr}`);
     const archives1 = fs.readdirSync(backupDir).filter((f) => f.endsWith(".tar.gz")).sort();
     assert.ok(archives1.length >= 1, "backup archive created");
@@ -651,6 +656,36 @@ try {
         "album with valid ID but missing owner info must NOT be pruned"
       );
       assert.ok(parsed.users[ctx.owner.id].albums[privateAlbum], "other owned album meta must NOT be pruned either");
+    } finally {
+      ctx.mockImmich.setAlbumsGetHook(null);
+    }
+
+    // 2c. Shared album with valid ID & ownerId but missing albumUsers -> NOT pruned;
+    //     shared album missing ownerId but confirming B in albumUsers -> STILL visible to B and NOT pruned
+    assert.equal((await patchMeta(ctx.restrictedCookie, familyAlbum.id, { pinned: true, tags: ["B共享保留"] })).status, 200);
+    ctx.mockImmich.setAlbumsGetHook(({ urlObj, res, keyOwnerId }) => {
+      if (keyOwnerId === "immich-u-2" && urlObj.searchParams.get("shared") === "true") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            // Valid ID & ownerId, but missing albumUsers (membership unknown)
+            { id: familyAlbum.id, albumName: familyAlbum.albumName, ownerId: "immich-u-1", shared: true, assetCount: 3, updatedAt: "2026-06-01T10:00:00.000Z" },
+            // Missing ownerId, but albumUsers explicitly confirms B as viewer
+            { id: sharedAlbum, albumName: "仅含成员列表共享相册", shared: true, assetCount: 2, updatedAt: "2026-06-01T10:00:00.000Z", albumUsers: [{ user: { id: "immich-u-2", name: "Restricted Guest" }, role: "viewer" }] },
+          ])
+        );
+        return true;
+      }
+      return false;
+    });
+    try {
+      const r = await req(ctx.restrictedCookie, "GET", "/api/family/photos/albums?refresh=1");
+      assert.equal(r.status, 200);
+      const body = await r.json();
+      assert.ok(body.albums.some((a) => a.id === sharedAlbum), "confirmed shared member still sees album even when ownerId is absent");
+      const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+      assert.equal(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].pinned, true, "pinned preserved when shared albumUsers missing");
+      assert.deepEqual(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].tags, ["B共享保留"], "tags preserved when shared albumUsers missing");
     } finally {
       ctx.mockImmich.setAlbumsGetHook(null);
     }

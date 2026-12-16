@@ -61,13 +61,14 @@ def sqlite_backup(src_path: pathlib.Path, dst_path: pathlib.Path) -> None:
 
 explicit_meta = os.environ.get("ALBUM_META_PATH", "").strip()
 album_meta = pathlib.Path(explicit_meta) if explicit_meta else (base_dir / "data/family-hub/album-meta.json")
-if explicit_meta and not album_meta.is_file():
-    sys.exit(f"ERROR: Configured ALBUM_META_PATH not found: {album_meta}")
-
 meta_snap = None
-if album_meta.is_file():
+try:
     with open(album_meta, "rb") as f:
         raw_meta = f.read()
+except FileNotFoundError:
+    if explicit_meta:
+        sys.exit(f"ERROR: Configured ALBUM_META_PATH not found: {album_meta}")
+else:
     json.loads(raw_meta.decode("utf-8"))
     meta_snap = tmp_dir / "album-meta.json"
     meta_snap.write_bytes(raw_meta)

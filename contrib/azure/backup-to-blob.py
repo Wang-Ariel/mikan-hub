@@ -89,6 +89,18 @@ def main() -> None:
         tmp_dir = pathlib.Path(tmp)
         archive_path = tmp_dir / f"orange-hub-{ts}.tar.gz"
 
+        meta_snap = None
+        try:
+            with open(ALBUM_META_PATH, "rb") as f:
+                raw_meta = f.read()
+        except FileNotFoundError:
+            if EXPLICIT_ALBUM_META_PATH:
+                sys.exit(f"ERROR: Configured ALBUM_META_PATH not found: {ALBUM_META_PATH}")
+        else:
+            json.loads(raw_meta.decode("utf-8"))
+            meta_snap = tmp_dir / "album-meta.json"
+            meta_snap.write_bytes(raw_meta)
+
         with tarfile.open(archive_path, "w:gz") as tar:
             if DB_PATH.exists():
                 db_snap = tmp_dir / "pingvin-share.db"
@@ -100,14 +112,7 @@ def main() -> None:
                 sqlite_backup(FAMILY_HUB_DB, hub_snap)
                 tar.add(hub_snap, arcname="family-hub.db")
 
-            if EXPLICIT_ALBUM_META_PATH and not ALBUM_META_PATH.is_file():
-                sys.exit(f"ERROR: Configured ALBUM_META_PATH not found: {ALBUM_META_PATH}")
-            if ALBUM_META_PATH.is_file():
-                with open(ALBUM_META_PATH, "rb") as f:
-                    raw_meta = f.read()
-                json.loads(raw_meta.decode("utf-8"))
-                meta_snap = tmp_dir / "album-meta.json"
-                meta_snap.write_bytes(raw_meta)
+            if meta_snap is not None:
                 tar.add(meta_snap, arcname="album-meta.json")
 
             # Dump Immich Postgres database if container is running
