@@ -5839,18 +5839,22 @@ function normalizeImmichAlbumAsset(asset, albumId, expectedOwnerId) {
   };
 }
 
+function strictNonEmptyId(v) {
+  return typeof v === "string" ? v.trim() : "";
+}
+
 function parseAlbumOwnership(album, expectedOwnerId) {
-  const expected = String(expectedOwnerId || "").trim();
+  const expected = strictNonEmptyId(expectedOwnerId);
   const rawUsers = Array.isArray(album && album.albumUsers) ? album.albumUsers : [];
   const ownerEntry = rawUsers.find((u) => u && String(u.role || "").toLowerCase() === "owner");
   const ownerUser = (ownerEntry && ownerEntry.user) || (album && album.owner) || null;
-  const ownerId = String((ownerUser && ownerUser.id) || (album && album.ownerId) || "").trim();
+  const ownerId = strictNonEmptyId(ownerUser && ownerUser.id) || strictNonEmptyId(album && album.ownerId);
   const ownerName = String((ownerUser && (ownerUser.name || ownerUser.email)) || "").trim();
   const isOwned = Boolean(expected && ownerId && ownerId === expected);
   const members = rawUsers
-    .filter((u) => u && u.user && u.user.id && String(u.role || "").toLowerCase() !== "owner")
+    .filter((u) => u && typeof u === "object" && u.user && typeof u.user === "object" && strictNonEmptyId(u.user.id) && String(u.role || "").toLowerCase() !== "owner")
     .map((u) => ({
-      userId: String(u.user.id).trim(),
+      userId: strictNonEmptyId(u.user.id),
       name: String(u.user.name || u.user.email || "家庭成员"),
       email: String(u.user.email || ""),
       role: String(u.role || "").toLowerCase() === "editor" ? "editor" : "viewer",
@@ -6757,12 +6761,12 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
           }
           const containingAlbumIds = (Array.isArray(containsList) ? containsList : []).map((a) => a && a.id).filter(Boolean);
           const ownHadInvalidEntry = ownList.some((a) => {
-            if (!a || typeof a !== "object" || Array.isArray(a) || !a.id) return true;
+            if (!a || typeof a !== "object" || Array.isArray(a) || !strictNonEmptyId(a.id)) return true;
             const own = parseAlbumOwnership(a, expectedOwner);
             return !own.ownerId;
           });
           const ownedAlbums = ownList
-            .filter((a) => a && typeof a === "object" && !Array.isArray(a) && a.id)
+            .filter((a) => a && typeof a === "object" && !Array.isArray(a) && strictNonEmptyId(a.id))
             .map((a) => mapAlbumItem(a, expectedOwner))
             .filter((a) => a.isOwned);
           const payload = containsFailed
@@ -6873,7 +6877,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
     }
     let sharedHadInvalidEntry = false;
     for (const rawShared of sharedList) {
-      if (!rawShared || typeof rawShared !== "object" || Array.isArray(rawShared) || !rawShared.id) {
+      if (!rawShared || typeof rawShared !== "object" || Array.isArray(rawShared) || !strictNonEmptyId(rawShared.id)) {
         sharedHadInvalidEntry = true;
         continue;
       }
@@ -6881,7 +6885,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
       const hasInvalidMemberRow =
         !Array.isArray(rawShared.albumUsers) ||
         rawShared.albumUsers.some(
-          (u) => !u || typeof u !== "object" || !u.user || typeof u.user !== "object" || !String(u.user.id || "").trim()
+          (u) => !u || typeof u !== "object" || !u.user || typeof u.user !== "object" || !strictNonEmptyId(u.user.id)
         );
       if (!sharedOwn.ownerId || hasInvalidMemberRow) {
         sharedHadInvalidEntry = true;

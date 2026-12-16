@@ -767,6 +767,41 @@ try {
       ctx.mockImmich.setAlbumsGetHook(null);
     }
 
+    // (iv) non-string member user.id (e.g. {}) alongside valid anchor -> must NOT prune familyAlbum.id
+    ctx.mockImmich.setAlbumsGetHook(({ urlObj, res, keyOwnerId }) => {
+      if (keyOwnerId === "immich-u-2" && urlObj.searchParams.get("shared") === "true") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            validSharedAnchor,
+            {
+              id: familyAlbum.id,
+              albumName: familyAlbum.albumName,
+              ownerId: "immich-u-1",
+              shared: true,
+              assetCount: 3,
+              updatedAt: "2026-06-01T10:00:00.000Z",
+              albumUsers: [
+                { user: { id: "immich-u-1", name: "Owner User" }, role: "owner" },
+                { role: "viewer", user: { id: {} } },
+              ],
+            },
+          ])
+        );
+        return true;
+      }
+      return false;
+    });
+    try {
+      const r = await req(ctx.restrictedCookie, "GET", "/api/family/photos/albums?refresh=1");
+      assert.equal(r.status, 200);
+      const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+      assert.equal(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].pinned, true, "(iv) pinned preserved on non-string member id");
+      assert.deepEqual(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].tags, ["B共享保留"], "(iv) tags preserved on non-string member id");
+    } finally {
+      ctx.mockImmich.setAlbumsGetHook(null);
+    }
+
     // 3. Owned-recheck retry while holding older shared snapshot must NOT prune a newly pinned shared album
     const newSharedForB = ownerOnly("并发新共享相册", {
       shared: true,
