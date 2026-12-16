@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from zipfile import BadZipFile
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -15,6 +16,21 @@ MODELS = ('yolov10n/onnx/model.onnx', 'dinov2-small/onnx/model.onnx')
 def digest(path):
     with path.open('rb') as src:
         return hashlib.file_digest(src, 'sha256').hexdigest()
+
+
+def cache_write(target, write):
+    """不可写时跳过缓存，不留下半份索引、向量或判定。"""
+    tmp = None
+    try:
+        with NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+            write(tmp)
+        os.replace(tmp.name, target)
+    except OSError:
+        if tmp is not None:
+            try:
+                Path(tmp.name).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def image(path):
@@ -54,7 +70,11 @@ class Encoder:
     def __init__(self, models, cache):
         self.paths = [models / x for x in MODELS]
         self.cache = cache / SCHEMA / ('-'.join(digest(x) for x in self.paths))
-        self.cache.mkdir(parents=True, exist_ok=True)
+        self.shared_cache = cache / 'shared-refs' / SCHEMA / self.cache.name
+        try:
+            self.cache.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # 可完全不落盘运行。
         self.sessions = None
         self.hits = self.misses = 0
 
@@ -80,20 +100,21 @@ class Encoder:
         return dict(features=z / norms, prob=prob, screen=screen, multiple=multiple,
                     fingerprint=np.uint64(dhash(im)))
 
-    def get(self, path, key, *, decoded=None):
-        target = self.cache / (key + '.npz')
-        if target.is_file():
-            try:
-                with np.load(target, allow_pickle=False) as data:
-                    rec = {k: data[k] for k in ('features', 'prob', 'screen', 'multiple', 'fingerprint')}
-                    if rec['features'].shape == (2, 384) and np.isfinite(rec['features']).all():
-                        self.hits += 1
-                        return rec
-            except (OSError, KeyError, ValueError, EOFError):
-                pass
+    def get(self, path, key, *, decoded=None, cache=None):
+        target = (cache or self.cache) / (key + '.npz')
+        try:
+            with np.load(target, allow_pickle=False) as data:
+                rec = {k: data[k] for k in ('features', 'prob', 'screen', 'multiple', 'fingerprint')}
+                if (rec['features'].shape == (2, 384) and np.isfinite(rec['features']).all()
+                        and all(rec[k].shape == () for k in ('prob', 'screen', 'multiple', 'fingerprint'))
+                        and np.isfinite(rec['prob'])):
+                    self.hits += 1
+                    return rec
+        except (OSError, KeyError, ValueError, EOFError, TypeError, BadZipFile):
+            pass
+        if decoded is None and path is None:
+            return None  # 索引命中但文件缺失或损坏，向 Hub 重取缩略图。
         rec = self.extract(decoded if decoded is not None else image(path))
-        with NamedTemporaryFile(dir=self.cache, delete=False) as tmp:
-            np.savez(tmp, **rec)
-        os.replace(tmp.name, target)
+        cache_write(target, lambda tmp: np.savez(tmp, **rec))
         self.misses += 1
         return rec

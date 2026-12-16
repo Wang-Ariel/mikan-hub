@@ -9966,7 +9966,7 @@ async function currentSharedFingerprint(row, onShared) {
     retries: 1,
     validate: isValidImmichAlbumList,
   });
-  if (res.ok && onShared) onShared(res.data);
+  if (res.ok && onShared) await onShared(res.data);
   return res.ok ? familyShare.sharedScopeFingerprint(res.data, String(row.immich_user_id || "").trim(), extractStrictAlbumOwnerId) : null;
 }
 
@@ -10095,10 +10095,10 @@ app.get("/api/family/photos/recommendations", asyncHandler(async (req, res) => {
   const retrySince = Number.isFinite(rawRetrySince) && rawRetrySince > 0 ? rawRetrySince : 0;
   try {
     // 共享相册被撤销或权限变化后，旧缓存可能仍含已撤销的相册：范围不一致（或无法确认）时不复用缓存。
-    const fpBefore = await currentSharedFingerprint(row, list => {
+    const fpBefore = await currentSharedFingerprint(row, async list => {
       // Web 并行请求独立的身份推荐流，避免被普通建议的长计算阻塞或重复强刷。
       if (req.get('X-Subject-Feed') === 'separate') return;
-      try { scheduleSubjectReviews(user, row, list, forceRefresh); }
+      try { await scheduleSubjectReviews(user, row, list, forceRefresh); }
       catch { console.warn('身份相册自动扫描暂不可用'); }
     });
     const cachedRec = photoRecCache.get(String(user.id));

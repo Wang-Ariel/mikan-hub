@@ -5,12 +5,13 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 import numpy as np
 from PIL import Image, ImageOps
 
-from features import Encoder
+from features import Encoder, cache_write
 from recognition import folds, make_groups, near_duplicate, predict, reject_unfamiliar, support_threshold
 
 
@@ -29,24 +30,57 @@ def receive_image():
         return rgb.resize(tuple(max(1, round(d * scale)) for d in rgb.size), Image.Resampling.LANCZOS)
 
 
-def extract(encoder, row):
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def asset_index(row):
+    return 'asset-v1-' + fingerprint([row['id'], row['stamp']])
+
+
+def prune_features(cache, live, known=()):
+    """仅清理本隔离目录的资产索引和孤立向量。无票据、无判定基线也执行。"""
+    try:
+        names = set(os.listdir(cache))
+        indices = {s for s in names if re.fullmatch(r'asset-v1-[0-9a-f]{64}', s)}
+        vectors = {s for s in names if re.fullmatch(r'[0-9a-f]{64}\.npz', s)}
+        for name in indices - live:
+            (cache / name).unlink(missing_ok=True)
+        # 无待回收向量时不打开逐张索引；真要删除时必须以全部存活索引为准。
+        if not vectors or (indices <= live and vectors.issubset(known)):
+            return
+        for name in indices & live:
+            digest = (cache / name).read_bytes().strip()
+            if re.fullmatch(rb'[0-9a-f]{64}', digest):
+                vectors.discard(digest.decode('ascii') + '.npz')
+        for name in vectors:
+            (cache / name).unlink(missing_ok=True)
+    except OSError:
+        # 读不到存活索引时不能断言其向量孤立，下次完整枚举再试。
+        return
+
+
+def extract(encoder, row, cache):
     # 先按资产版本查找内容摘要；缺少版本时重读缩略图，不盲信旧缓存。
-    key = hashlib.sha256(json.dumps([row['id'], row['stamp']]).encode()).hexdigest()
-    index = encoder.cache / ('asset-v1-' + key)
-    if row['stamp'] and index.is_file():
-        digest = index.read_text('ascii').strip()
-        if len(digest) == 64 and all(c in '0123456789abcdef' for c in digest):
-            if (encoder.cache / (digest + '.npz')).is_file():
-                return encoder.get(None, digest)
+    index = cache / asset_index(row)
+    if row['stamp']:
+        try:
+            digest = index.read_text('ascii').strip()
+            if len(digest) == 64 and all(c in '0123456789abcdef' for c in digest):
+                cached = encoder.get(None, digest, cache=cache)
+                if cached is not None:
+                    return cached, digest
+        except (OSError, UnicodeError):
+            pass
     im = receive_image()
     digest = hashlib.sha256(str(im.size).encode() + im.tobytes()).hexdigest()
-    result = encoder.get(None, digest, decoded=im)
+    result = encoder.get(None, digest, decoded=im, cache=cache)
     if row['stamp']:
-        index.write_text(digest, encoding='ascii')
-    return result
+        cache_write(index, lambda tmp: tmp.write(digest.encode('ascii')))
+    return result, digest
 
 
-def classify(rows, features):
+def classify(rows, features, *, queries_only=False):
     labels = np.array([r['label'] for r in rows])
     known = np.flatnonzero((labels == 0) | (labels == 1))
     if len(known) < 15 or len(set(labels[known])) != 2:
@@ -65,7 +99,7 @@ def classify(rows, features):
     data = y, groups, whole, crop, probs, blocked
     result = np.full(len(rows), -1, dtype=int)
     # 已入册的照片必须是折外预测，绝不能用自己的相册标签证明自己。
-    for tr, te in folds(y, groups, known):
+    for tr, te in (() if queries_only else folds(y, groups, known)):
         tr = tr[days[tr] != '']
         pred, _ = predict(data, tr, te)
         neg = negative[~np.isin(groups[negative], groups[te])]
@@ -119,14 +153,14 @@ def classify_single(rows, features):
     for vectors in (whole, crop):
         centers = []
         for g in np.unique(groups[good]):
-            avg = vectors[good[groups[good] == g]].mean(axis=0)
-            centers.append(avg / max(np.linalg.norm(avg), 1e-8))
+            centers.append(vectors[good[groups[good] == g]].mean(axis=0, dtype=np.float64))
         centers = np.stack(centers)
+        centers /= np.maximum(np.linalg.norm(centers, axis=1, keepdims=True), 1e-8)
         threshold = support_threshold(centers)
-        for start in range(0, len(query), 256):
-            part = slice(start, start + 256)
-            near = np.sort(vectors[query[part]] @ centers.T, axis=1)[:, -3:].mean(axis=1)
-            accept[part] &= near >= threshold
+        # 固定每行的归约路径；不能让单张增量和批量查询走不同的 BLAS 内核。
+        for pos, i in enumerate(query):
+            scores = np.einsum('ij,j->i', centers, vectors[i], dtype=np.float64, optimize=False)
+            accept[pos] &= np.sort(scores)[-3:].mean() >= threshold
     result[query[accept]] = 0
     y = np.where(labels == 2, -1, np.where(labels == 0, 0, -1))
     data = y, groups, whole, crop, probs, blocked
@@ -140,23 +174,130 @@ def classify_single(rows, features):
     return [[rows[i]['id'], 0] for i in np.flatnonzero(result >= 0)]
 
 
+class Scan:
+    """模型摘要目录内的判定基线；负结果也缓存，不保存照片、明文 ID 或操作票据。"""
+    def __init__(self, encoder, rows, config, single=False, full=False, family=False):
+        self.encoder, self.rows, self.single = encoder, rows, single
+        # 同一模型会话，两套独立文件。共享判定与他人样本一起撤销，本人已入册的图仍走自有缓存。
+        self.live = {encoder.cache: set()}
+        if family:
+            self.live[encoder.shared_cache] = set()
+            try:
+                encoder.shared_cache.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+        self.path = (encoder.shared_cache if family else encoder.cache) / 'decisions-v1.json'
+        self.caches = [encoder.shared_cache if family and row.get('sharedRef') else encoder.cache for row in rows]
+        self.keys = [fingerprint(row) for row in rows]
+        self.refs = [i for i, row in enumerate(rows) if row['label'] >= 0]
+        # 双册重叠项也影响参考范围，但不进入训练集。保留折外纠错的原始顺序。
+        members = [key for key, row in zip(self.keys, rows) if row['label'] >= 0 or row['both']]
+        self.scope = fingerprint([config, single, members])
+        self.pruned = False
+        self.decisions = {}
+        self.features = {}
+        self.digests = {}
+        if not full and self.refs and all(rows[i]['stamp'] for i in self.refs):
+            try:
+                self.decisions = self.restore()
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                pass  # 基线不存在、不完整或损坏：回到完整比对。
+        # Hub 在完整枚举并复核权限后才发送清单。先回收，样本被清空导致训练失败也不留旧向量。
+        known = {cache: set() for cache in self.live}
+        for row, key, cache in zip(rows, self.keys, self.caches):
+            if row['stamp']:
+                self.live[cache].add(asset_index(row))
+            if key in self.decisions:
+                known[cache].add(self.decisions[key][1] + '.npz')
+        for cache, live in self.live.items():
+            prune_features(cache, live, known[cache])
+            # 模型升级不应让旧摘要目录成为撤图后的永久副本；不跨账号、来源或相册集合。
+            try:
+                for previous in cache.parent.iterdir():
+                    if (not re.fullmatch(r'[0-9a-f]{64}-[0-9a-f]{64}', previous.name)
+                            or previous.is_symlink() or not previous.is_dir()):
+                        continue
+                    if previous != cache:
+                        prune_features(previous, live)
+                    if family and cache == encoder.cache:
+                        # 旧版共享任务的判定曾与本人向量混放；迁移时只删判定。
+                        (previous / 'decisions-v1.json').unlink(missing_ok=True)
+            except OSError:
+                pass
+        self.incremental = bool(self.decisions)
+        missing = [i for i, key in enumerate(self.keys) if key not in self.decisions]
+        self.work = sorted(set(missing).union(self.refs)) if missing else []
+
+    def restore(self):
+        data = json.loads(self.path.read_text('ascii'))
+        saved = data['decisions']
+        if not isinstance(saved, dict) or data['check'] != fingerprint([self.scope, saved]):
+            return {}
+        # 一次枚举代替逐张打开索引和解包 npz。特征被清理后仍能自动补算。
+        files = {cache: set(os.listdir(cache)) for cache in self.live}
+        hits = {}
+        for i, key in enumerate(self.keys):
+            row = self.rows[i]
+            names = files[self.caches[i]]
+            if row['stamp'] and key in saved:
+                label, digest = saved[key]
+                if (label in (-1, 0, 1) and asset_index(row) in names and digest + '.npz' in names):
+                    hits[key] = [label, digest]
+        if not all(self.keys[i] in hits for i in self.refs):
+            return {}
+        self.pruned = len(saved) != len(hits)
+        return hits
+
+    def load(self, i):
+        self.features[i], self.digests[i] = extract(self.encoder, self.rows[i], self.caches[i])
+
+    def predict(self, indices, preview=False):
+        # CLIP 只改变提取顺序，永不改变训练顺序、阈值或最终候选集合。
+        rows = [self.rows[i] for i in indices]
+        features = [self.features[i] for i in indices]
+        if self.single:
+            return classify_single(rows, features)
+        return classify(rows, features, queries_only=preview or self.incremental)
+
+    def finish(self):
+        for cache in {self.caches[i] for i in self.work if not self.rows[i]['stamp']}:
+            prune_features(cache, self.live[cache])
+        if self.work or not self.incremental:
+            matches = dict(self.predict(self.work))
+            for i in self.work:
+                key = self.keys[i]
+                if key not in self.decisions:
+                    self.decisions[key] = [matches.get(self.rows[i]['id'], -1), self.digests[i]]
+        if self.work or self.pruned:
+            data = dict(decisions=self.decisions, check=fingerprint([self.scope, self.decisions]))
+            cache_write(self.path, lambda tmp: tmp.write(json.dumps(data).encode('ascii')))
+        return [[row['id'], self.decisions[key][0]] for row, key in zip(self.rows, self.keys)
+                if self.decisions[key][0] >= 0]
+
+
 def main():
     if hasattr(os, 'nice') and os.nice(0) < 10:
         os.nice(10 - os.nice(0))
     os.umask(0o077)
     models, cache = map(Path, sys.argv[1:])
     encoder = Encoder(models, cache)
-    rows, features = [], []
+    scan = Scan(encoder, **json.loads(input()))
+    send(work=scan.work, incremental=scan.incremental)
     for line in sys.stdin:
-        row = json.loads(line)
-        if row.get('finish'):
+        msg = json.loads(line)
+        if msg.get('finish'):
             try:
-                send(matches=(classify_single if row.get('single') else classify)(rows, features))
+                send(matches=scan.finish())
             except ValueError:
                 send(error='training')
             return
-        features.append(extract(encoder, row))
-        rows.append(row)
+        if msg.get('preview'):
+            try:
+                send(matches=scan.predict(sorted(scan.features), preview=True))
+            except Exception:
+                send(matches=[])  # 预览是可选项，完整比对仍须继续。
+            continue
+        scan.load(msg['index'])
         send(ok=True)
 
 

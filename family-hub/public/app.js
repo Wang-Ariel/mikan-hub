@@ -14281,7 +14281,7 @@
       resetSubjectFeed();
       feed = null;
     }
-    // 每次进入都向服务端确认 TTL 和实时授权；仅「刷新建议」强制重扫。
+    // 进入探索时核验实时授权；「刷新建议」跳过节流，宠物仍按增量比对。
     if (feed && feed.loading && !force && (!auto || feed.auto)) return;
     if (!feed) {
       feed = state.subjectFeed = {
@@ -14759,6 +14759,10 @@
     }</div>`;
   }
 
+  function subjectScanMode(s) {
+    return s.mode === "full" ? "全库" : s.mode === "incremental" ? "增量" : "";
+  }
+
   function renderSubjectLaneCard(lane) {
     const s = lane.status;
     if (!s) return "";
@@ -14766,14 +14770,16 @@
     const k = esc(lane.key);
     if (s.state === "scanning") {
       if (lane.view !== "add") return "";
+      const previews = Array.isArray(s.previewIds) ? s.previewIds.slice(0, 4) : [];
       return `<article class="photo-rec-card subject-scan-card" data-subject-lane="${k}" role="status">
         <div class="photo-rec-card-head">
           <div style="min-width:0;flex:1">
-            <div class="photo-rec-card-title"><span>${esc(label)}相册识别中</span></div>
+            <div class="photo-rec-card-title"><span>${esc(label)}相册${subjectScanMode(s)}识别中</span></div>
             <div class="photo-rec-card-sub">${s.queued ? "等待扫描…" : s.total ? `已检查 ${Number(s.processed) || 0} / ${Number(s.total) || 0} 张` : "正在核对相册索引…"}</div>
           </div>
           <span class="btn-spinner" aria-hidden="true"></span>
         </div>
+        ${previews.length ? `<div class="photo-rec-thumbs">${previews.map((id) => `<div class="photo-rec-thumb"><img src="/api/family/photos/assets/${esc(id)}/thumbnail" alt="初步匹配"></div>`).join("")}</div>` : ""}
       </article>`;
     }
     if (s.state === "error") {
@@ -15026,6 +15032,7 @@
     const feed = state.subjectFeed;
     if (!subjectFeedCurrent(feed) || !feed.setup || feed.scanBusy) return;
     const body = {};
+    if (op === "scan" && subjectPetLike(kind)) body.mode = "full";
     if (kind === "family") {
       const familyLane = Object.values(feed.lanes).find((lane) => lane.source === source);
       body.source = source;
@@ -15067,7 +15074,7 @@
         lane.warning = "";
         if (kind === "family" && op === "scan") lane.source = body.source;
         if (op === "scan") {
-          lane.status = { state: "scanning", processed: 0, total: 0, ...(kind === "family" ? { source: body.source } : {}) };
+          lane.status = { state: "scanning", mode: body.mode, processed: 0, total: 0, ...(kind === "family" ? { source: body.source } : {}) };
         } else if (op === "stop") {
           lane.status = { state: "idle" };
         }
@@ -15105,7 +15112,7 @@
         const statusText = !pair
           ? kind === "pets" && !setup.petReady ? "宠物模型未就绪" : "未设置"
           : scanning
-          ? `识别中${s.total ? ` ${Number(s.processed) || 0}/${Number(s.total) || 0}` : "…"}`
+          ? `${subjectScanMode(s)}识别中${s.total ? ` ${Number(s.processed) || 0}/${Number(s.total) || 0}` : "…"}`
           : !s || s.state === "idle"
           ? "未扫描"
           : s.state === "error"
@@ -15114,12 +15121,12 @@
         const scanBtn = pair
           ? scanning
             ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-stop" data-kind="${kind}" ${busy}><span>停止</span></button>`
-            : `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-scan" data-kind="${kind}" ${busy || (kind === "pets" && !setup.petReady) ? "disabled" : ""}>${icon("refresh", 13)}<span>重扫</span></button>`
+            : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-scan" data-kind="${kind}" ${busy || (kind === "pets" && !setup.petReady) ? "disabled" : ""}><span>${kind === "pets" ? "全库重扫" : "重扫"}</span></button>`
           : "";
         return `<div class="subject-settings-row">
           <div class="subject-settings-info">
             <strong>${kind === "pets" ? "宠物相册" : "人物相册"}</strong>
-            <span title="${esc(names)}">${esc(names ? `${names} · ${statusText}` : statusText)}</span>
+            <span title="${esc(names)}">${esc(names && !scanning ? `${names} · ${statusText}` : statusText)}</span>
           </div>
           <div class="subject-settings-actions">${scanBtn}<button type="button" class="btn btn-secondary btn-sm" data-action="subject-setup-open" data-kind="${kind}" ${busy}><span>${pair ? "设置" : "绑定"}</span></button></div>
         </div>`;
@@ -15135,12 +15142,12 @@
           const names = p.albums.map((a) => canAdd && !a.canAdd ? `${a.name}（仅查看）` : a.name).join(" · ");
           const failed = (s && s.state === "error") || (lane && lane.error);
           const stamp = s && s.scannedAt ? new Date(s.scannedAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "";
-          const note = !canAdd ? "仅查看权限，需编辑权限才能加入" : scanning ? (s.queued ? "等待扫描" : "正在识别")
+          const note = !canAdd ? "仅查看权限，需编辑权限才能加入" : scanning ? (s.queued ? "等待扫描" : `${subjectScanMode(s)}识别中`)
             : failed ? "扫描失败，可重试" : s && s.state === "ready" ? `已自动同步${stamp ? ` · 上次扫描 ${stamp}` : ""}`
             : !setup.petReady ? "宠物模型未就绪" : "打开探索后自动同步";
           const familyBtn = scanning
             ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-stop" data-kind="family" data-source="${esc(p.source)}" ${busy}><span>停止</span></button>`
-            : !canAdd ? "" : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || anyFamilyScanning || !setup.petReady ? "disabled" : ""}><span>${failed ? "重试" : "重扫"}</span></button>`;
+            : !canAdd ? "" : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || anyFamilyScanning || !setup.petReady ? "disabled" : ""}><span>全库重扫</span></button>`;
           return `<div class="subject-settings-row">
             <div class="subject-settings-info">
               <strong>家人共享宠物</strong>
