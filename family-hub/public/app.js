@@ -11744,6 +11744,19 @@
     return state.photoDupKeepMap[group.duplicateId] ?? [group.recommendedKeepId];
   }
 
+  function renderPhotoDuplicatesSlot() {
+    if (state.photoDuplicatesOpen) {
+      render();
+      return;
+    }
+    const slot = document.getElementById("photo-rec-slot");
+    if (slot) {
+      slot.innerHTML = renderPhotoRecommendationsBlock();
+      return;
+    }
+    render();
+  }
+
   async function loadPhotoDuplicates(force) {
     if (!state.photoDuplicates) {
       state.photoDuplicates = { loading: false, loaded: false, groups: [], totalGroups: 0, totalSavingsBytes: 0 };
@@ -11770,7 +11783,7 @@
       (typeof getCurrentAccountKey !== "function" || getCurrentAccountKey() === uid) &&
       !(typeof signOutInProgress === "boolean" && signOutInProgress);
     state.photoDuplicates.loading = true;
-    if (isDupViewActive()) render();
+    if (isDupViewActive()) renderPhotoDuplicatesSlot();
     try {
       const res = await apiFetch("/api/family/photos/duplicates", {
         headers: { "X-Photo-Review": "v2" }, timeoutMs: 210000,
@@ -11807,7 +11820,7 @@
     } finally {
       if (isMyDupGenCurrent()) {
         state.photoDuplicates.loading = false;
-        if (isDupViewActive()) render();
+        if (isDupViewActive()) renderPhotoDuplicatesSlot();
       }
     }
   }
@@ -15105,7 +15118,7 @@
     return `
       <section class="photo-gallery" style="display:flex;flex-direction:column;gap:16px">
         <div>${searchBarHtml}</div>
-        ${renderPhotoRecommendationsBlock()}
+        <div id="photo-rec-slot">${renderPhotoRecommendationsBlock()}</div>
 
         <div>
           <div class="photo-gallery-head">
