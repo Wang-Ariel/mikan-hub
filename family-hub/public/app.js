@@ -11744,19 +11744,6 @@
     return state.photoDupKeepMap[group.duplicateId] ?? [group.recommendedKeepId];
   }
 
-  function renderPhotoDuplicatesSlot() {
-    if (state.photoDuplicatesOpen) {
-      render();
-      return;
-    }
-    const slot = document.getElementById("photo-rec-slot");
-    if (slot) {
-      slot.innerHTML = renderPhotoRecommendationsBlock();
-      return;
-    }
-    render();
-  }
-
   async function loadPhotoDuplicates(force) {
     if (!state.photoDuplicates) {
       state.photoDuplicates = { loading: false, loaded: false, groups: [], totalGroups: 0, totalSavingsBytes: 0 };
@@ -11770,6 +11757,16 @@
     const isDupViewActive = () =>
       (!state.tab || state.tab === "photos") && state.photoSubTab === "explore" &&
       (!state.photoSearchActive || state.photoDuplicatesOpen);
+    const renderDupView = () => {
+      if (!state.photoDuplicatesOpen && typeof document !== "undefined" && typeof renderPhotoRecommendationsBlock === "function") {
+        const slot = document.getElementById("photo-rec-slot");
+        if (slot) {
+          slot.innerHTML = renderPhotoRecommendationsBlock();
+          return;
+        }
+      }
+      render();
+    };
     const myDupGen =
       typeof photoDuplicatesLoadGen === "number"
         ? ++photoDuplicatesLoadGen
@@ -11783,7 +11780,7 @@
       (typeof getCurrentAccountKey !== "function" || getCurrentAccountKey() === uid) &&
       !(typeof signOutInProgress === "boolean" && signOutInProgress);
     state.photoDuplicates.loading = true;
-    if (isDupViewActive()) renderPhotoDuplicatesSlot();
+    if (isDupViewActive()) renderDupView();
     try {
       const res = await apiFetch("/api/family/photos/duplicates", {
         headers: { "X-Photo-Review": "v2" }, timeoutMs: 210000,
@@ -11820,7 +11817,7 @@
     } finally {
       if (isMyDupGenCurrent()) {
         state.photoDuplicates.loading = false;
-        if (isDupViewActive()) renderPhotoDuplicatesSlot();
+        if (isDupViewActive()) renderDupView();
       }
     }
   }
