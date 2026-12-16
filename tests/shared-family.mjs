@@ -188,7 +188,7 @@ function assetJson(a, user) {
     people: a.ownerId === user ? a.people : [] };
 }
 
-let clipMode = 'empty', onMembership = null, albumWrites = 0;
+let clipMode = 'empty', onMembership = null, onAdded = null, albumWrites = 0;
 const clipUsers = [];
 const upstream = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -286,7 +286,9 @@ const upstream = http.createServer(async (req, res) => {
     return send(body.ids.map((id) => {
       if (!visibleAsset(id, user)) return { id, success: false, error: 'no_permission' };
       if (al.assets.has(id)) return { id, success: false, error: 'duplicate' };
-      al.assets.add(id); al.updatedAt = new Date().toISOString(); return { id, success: true };
+      al.assets.add(id); al.updatedAt = new Date().toISOString();
+      if (onAdded) { const mutate = onAdded; onAdded = null; mutate(al); }
+      return { id, success: true };
     }));
   }
   return send({ message: `unhandled ${req.method} ${p}` }, 404);
@@ -297,11 +299,15 @@ const petDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-family-'));
 fs.writeFileSync(path.join(petDir, 'worker.py'), [
   'import json, os, sys',
   'cache_dir = sys.argv[2] if len(sys.argv) > 2 else ""',
-  'if cache_dir:',
-  '    os.makedirs(cache_dir, exist_ok=True)',
-  "    with open(os.path.join(cache_dir, 'ref.npz'), 'wb') as f: f.write(b'ok')",
   'rows = []',
   'header = json.loads(input())',
+  "shared = os.path.join(cache_dir, 'shared-refs') if header['family'] else cache_dir",
+  'os.makedirs(shared, exist_ok=True)',
+  "for row in header['rows']:",
+  "    directory = shared if row.get('sharedRef') else cache_dir",
+  "    for name in ['asset-v1-' + row['id'], row['id'] + '.npz']:",
+  "        with open(os.path.join(directory, name), 'wb') as f: f.write(b'ok')",
+  "with open(os.path.join(shared, 'decisions-v1.json'), 'w') as f: f.write('{}')",
   "print(json.dumps({'work': list(range(len(header['rows']))), 'incremental': False}), flush=True)",
   'for line in sys.stdin:',
   '    m = json.loads(line)',
@@ -705,6 +711,62 @@ try {
     return ready;
   }
   status = await staleTickets(member, 'family', status);
+
+  const refsDir = path.join(memberFeatureDir, 'shared-refs');
+  const reference = albums.get(PET_A);
+  const ownFiles = [P1, P2, P3, P4].flatMap(id => [`asset-v1-${id}`, `${id}.npz`]);
+  for (const name of [`asset-v1-${petA[0]}`, `${petA[0]}.npz`, 'decisions-v1.json']) {
+    assert.ok(fs.existsSync(path.join(refsDir, name)));
+  }
+  const beforeStatus = thumbRequests.length;
+  reference.assets.delete(petA[0]);
+  assert.equal((await review(member, '/family/status')).status, 409);
+  assert.equal(fs.existsSync(refsDir), false, '409 当场清理共享参考和判定');
+  await ctx.restartHub();
+  assert.equal((await review(member, '/family/status')).json.state, 'idle');
+  assert.equal(thumbRequests.length, beforeStatus);
+  assert.deepEqual(fs.readdirSync(memberFeatureDir).sort(), ownFiles.sort());
+  for (const name of ownFiles) assert.equal(fs.readFileSync(path.join(memberFeatureDir, name), 'utf8'), 'ok');
+  reference.assets.add(petA[0]);
+  ok('共享撤图仅请求状态后重启：参考和判定已清，本人图库（含已入册图）原样保留');
+
+  for (const op of ['decide', 'batch-decide']) {
+    const extra = addAsset(MEMBER, '2026-05-09');
+    const replacement = addAsset(OWNER, '2026-01-25');
+    await auto(true);
+    const ready = await waitReady();
+    const decision = { ticket: ready.json.items.find(x => x.id === extra).ticket, action: 'add' };
+    const second = ready.json.items.find(x => x.id === P2);
+    await ctx.restartHub(); // 写入前也要能从持久化基线精确核对。
+    const before = albumWrites;
+    onAdded = al => { al.assets.delete(petA[0]); al.assets.add(replacement); };
+    const result = await review(member, `/family/${op}`, op === 'decide' ? decision : { decisions: [decision] });
+    assert.equal(result.status, 200, result.text);
+    assert.equal(result.json.ok, true);
+    if (op === 'batch-decide') assert.equal(result.json.applied, 1);
+    assert.equal(result.json.rescanRequired, true);
+    assert.ok(reference.assets.has(extra));
+    assert.equal(fs.existsSync(snapshotFile), false);
+    assert.equal(fs.existsSync(refsDir), false);
+    await ctx.restartHub();
+    assert.equal((await review(member, '/family/decide', {ticket:second.ticket, action:'add'})).status, 409);
+    assert.equal(albumWrites, before + 1);
+    reference.assets.delete(extra); reference.assets.delete(replacement); reference.assets.add(petA[0]);
+    assets.delete(extra); assets.delete(replacement);
+  }
+  ok('单笔和批量写入期间等量替换参考：保留已确认回执，重启后拒绝第二张旧票');
+
+  const negative = addAsset(MEMBER, '2026-05-11');
+  await auto(true);
+  const beforeNegative = await waitReady();
+  const negativeTicket = beforeNegative.json.items.find(x => x.id === negative).ticket;
+  assert.equal((await review(member, '/family/decide', {ticket:negativeTicket, action:'neither'})).status, 200);
+  await ctx.restartHub();
+  await auto();
+  status = await waitReady();
+  assert.notEqual(status.json.jobId, beforeNegative.json.jobId);
+  assets.delete(negative);
+  ok('单独负反馈持久化后立即跳过五分钟节流');
 
   // 批次卡片（PR #4）：同一批内加入 / 保留现状 / 都不是
   const batch = status.json.activeBatch;

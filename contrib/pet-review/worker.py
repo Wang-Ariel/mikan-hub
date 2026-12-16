@@ -60,21 +60,21 @@ def prune_features(cache, live, known=()):
         return
 
 
-def extract(encoder, row):
+def extract(encoder, row, cache):
     # 先按资产版本查找内容摘要；缺少版本时重读缩略图，不盲信旧缓存。
-    index = encoder.cache / asset_index(row)
+    index = cache / asset_index(row)
     if row['stamp']:
         try:
             digest = index.read_text('ascii').strip()
             if len(digest) == 64 and all(c in '0123456789abcdef' for c in digest):
-                cached = encoder.get(None, digest)
+                cached = encoder.get(None, digest, cache=cache)
                 if cached is not None:
                     return cached, digest
         except (OSError, UnicodeError):
             pass
     im = receive_image()
     digest = hashlib.sha256(str(im.size).encode() + im.tobytes()).hexdigest()
-    result = encoder.get(None, digest, decoded=im)
+    result = encoder.get(None, digest, decoded=im, cache=cache)
     if row['stamp']:
         cache_write(index, lambda tmp: tmp.write(digest.encode('ascii')))
     return result, digest
@@ -176,9 +176,18 @@ def classify_single(rows, features):
 
 class Scan:
     """模型摘要目录内的判定基线；负结果也缓存，不保存照片、明文 ID 或操作票据。"""
-    def __init__(self, encoder, rows, config, single=False, full=False):
+    def __init__(self, encoder, rows, config, single=False, full=False, family=False):
         self.encoder, self.rows, self.single = encoder, rows, single
-        self.path = encoder.cache / 'decisions-v1.json'
+        # 同一模型会话，两套独立文件。共享判定与他人样本一起撤销，本人已入册的图仍走自有缓存。
+        self.live = {encoder.cache: set()}
+        if family:
+            self.live[encoder.shared_cache] = set()
+            try:
+                encoder.shared_cache.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+        self.path = (encoder.shared_cache if family else encoder.cache) / 'decisions-v1.json'
+        self.caches = [encoder.shared_cache if family and row.get('sharedRef') else encoder.cache for row in rows]
         self.keys = [fingerprint(row) for row in rows]
         self.refs = [i for i, row in enumerate(rows) if row['label'] >= 0]
         # 双册重叠项也影响参考范围，但不进入训练集。保留折外纠错的原始顺序。
@@ -194,16 +203,27 @@ class Scan:
             except (OSError, ValueError, TypeError, KeyError, RecursionError):
                 pass  # 基线不存在、不完整或损坏：回到完整比对。
         # Hub 在完整枚举并复核权限后才发送清单。先回收，样本被清空导致训练失败也不留旧向量。
-        self.live = {asset_index(row) for row in rows if row['stamp']}
-        prune_features(encoder.cache, self.live, {digest + '.npz' for _, digest in self.decisions.values()})
-        # 模型升级不应让旧摘要目录成为撤图后的永久副本；不跨账号、来源或相册集合。
-        try:
-            for previous in encoder.cache.parent.iterdir():
-                if (previous != encoder.cache and re.fullmatch(r'[0-9a-f]{64}-[0-9a-f]{64}', previous.name)
-                        and not previous.is_symlink() and previous.is_dir()):
-                    prune_features(previous, self.live)
-        except OSError:
-            pass
+        known = {cache: set() for cache in self.live}
+        for row, key, cache in zip(rows, self.keys, self.caches):
+            if row['stamp']:
+                self.live[cache].add(asset_index(row))
+            if key in self.decisions:
+                known[cache].add(self.decisions[key][1] + '.npz')
+        for cache, live in self.live.items():
+            prune_features(cache, live, known[cache])
+            # 模型升级不应让旧摘要目录成为撤图后的永久副本；不跨账号、来源或相册集合。
+            try:
+                for previous in cache.parent.iterdir():
+                    if (not re.fullmatch(r'[0-9a-f]{64}-[0-9a-f]{64}', previous.name)
+                            or previous.is_symlink() or not previous.is_dir()):
+                        continue
+                    if previous != cache:
+                        prune_features(previous, live)
+                    if family and cache == encoder.cache:
+                        # 旧版共享任务的判定曾与本人向量混放；迁移时只删判定。
+                        (previous / 'decisions-v1.json').unlink(missing_ok=True)
+            except OSError:
+                pass
         self.incremental = bool(self.decisions)
         missing = [i for i, key in enumerate(self.keys) if key not in self.decisions]
         self.work = sorted(set(missing).union(self.refs)) if missing else []
@@ -214,10 +234,11 @@ class Scan:
         if not isinstance(saved, dict) or data['check'] != fingerprint([self.scope, saved]):
             return {}
         # 一次枚举代替逐张打开索引和解包 npz。特征被清理后仍能自动补算。
-        names = set(os.listdir(self.encoder.cache))
+        files = {cache: set(os.listdir(cache)) for cache in self.live}
         hits = {}
         for i, key in enumerate(self.keys):
             row = self.rows[i]
+            names = files[self.caches[i]]
             if row['stamp'] and key in saved:
                 label, digest = saved[key]
                 if (label in (-1, 0, 1) and asset_index(row) in names and digest + '.npz' in names):
@@ -228,7 +249,7 @@ class Scan:
         return hits
 
     def load(self, i):
-        self.features[i], self.digests[i] = extract(self.encoder, self.rows[i])
+        self.features[i], self.digests[i] = extract(self.encoder, self.rows[i], self.caches[i])
 
     def predict(self, indices, preview=False):
         # CLIP 只改变提取顺序，永不改变训练顺序、阈值或最终候选集合。
@@ -239,8 +260,8 @@ class Scan:
         return classify(rows, features, queries_only=preview or self.incremental)
 
     def finish(self):
-        if any(not self.rows[i]['stamp'] for i in self.work):
-            prune_features(self.encoder.cache, self.live)
+        for cache in {self.caches[i] for i in self.work if not self.rows[i]['stamp']}:
+            prune_features(cache, self.live[cache])
         if self.work or not self.incremental:
             matches = dict(self.predict(self.work))
             for i in self.work:

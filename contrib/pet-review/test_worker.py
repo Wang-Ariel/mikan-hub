@@ -95,15 +95,59 @@ class WorkerTests(unittest.TestCase):
                     batch = [dict(self.rows[-1], id=str(i)) for i in range(n)]
                     self.assertEqual(len(classify_single(rows + batch, feats + [query] * n)), n if expected else 0)
 
-    def test_shared_reference_gc_without_snapshot(self):
-        rows = [dict(row, stamp='v1') for row in self.rows if row['label'] == 0]
+    def test_separate_shared_vectors_even_for_identical_content(self):
+        rows = [dict(row, stamp='v1', sharedRef=i != 0) for i, row in enumerate(self.rows) if row['label'] == 0]
         with TemporaryDirectory() as root:
             root = Path(root)
             for model in MODELS:
                 (root / model).parent.mkdir(parents=True)
                 (root / model).write_bytes(b'model')
             encoder = Encoder(root, root)
-            cache = encoder.cache
+            def vector(im):
+                rec = self.features[im.getpixel((0, 0))[0]]
+                return dict(rec, features=np.pad(rec['features'], ((0, 0), (0, 352))))
+
+            def run(scan):
+                for i in scan.work:
+                    # 本人的第 0 张与他人的第 1 张内容相同，但缓存生命周期不同。
+                    image = Image.new('RGB', (2, 2), (max(0, i - 1) * 2, 0, 0))
+                    with patch('worker.receive_image', return_value=image):
+                        scan.load(i)
+                scan.finish()
+
+            with patch.object(encoder, 'extract', side_effect=vector):
+                old_baseline = encoder.cache / 'decisions-v1.json'
+                old_baseline.write_text('{}', encoding='ascii')
+                cold = Scan(encoder, rows, 'shared', single=True, family=True)
+                run(cold)
+                self.assertFalse(old_baseline.exists())
+                own_index = encoder.cache / asset_index(rows[0])
+                shared_index = encoder.shared_cache / asset_index(rows[1])
+                self.assertEqual(own_index.read_bytes(), shared_index.read_bytes())
+                name = own_index.read_text('ascii') + '.npz'
+                self.assertTrue((encoder.cache / name).is_file())
+                self.assertTrue((encoder.shared_cache / name).is_file())
+                self.assertFalse((encoder.cache / shared_index.name).exists())
+                self.assertEqual(cold.path.parent, encoder.shared_cache)
+                self.assertEqual(Scan(encoder, rows, 'shared', single=True, family=True).work, [])
+                # 仅清共享侧后，本人向量仍能直接命中，不能再次索取缩略图。
+                encoder.shared_cache.rename(root / 'revoked')
+                retry = Scan(encoder, rows, 'shared', single=True, family=True)
+                self.assertFalse(retry.incremental)
+                with patch('worker.receive_image', side_effect=AssertionError):
+                    retry.load(0)
+                self.assertEqual(encoder.hits, 1)
+
+    def test_shared_reference_gc_without_snapshot(self):
+        rows = [dict(row, stamp='v1', sharedRef=True) for row in self.rows if row['label'] == 0]
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            for model in MODELS:
+                (root / model).parent.mkdir(parents=True)
+                (root / model).write_bytes(b'model')
+            encoder = Encoder(root, root)
+            cache = encoder.shared_cache
+            cache.mkdir(parents=True)
             # 仍可编辑同一本共享相册；两个不同的资产共用同一内容摘要。
             def seed(row, hex_char):
                 index = cache / asset_index(row)
@@ -123,7 +167,7 @@ class WorkerTests(unittest.TestCase):
             prior.mkdir()
             (prior / removed.name).write_bytes(removed.read_bytes())
             (prior / orphan.name).touch()
-            scan = Scan(encoder, rows[2:], 'shared', single=True)
+            scan = Scan(encoder, rows[2:], 'shared', single=True, family=True)
             self.assertEqual(list(prior.iterdir()), [])
             self.assertFalse(scan.path.exists())
             for file in (removed, orphan, duplicate, old, old_vector):
@@ -132,7 +176,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertTrue(file.exists(), file.name)
             # 全部撤图导致无法训练时，特征也应已被回收。
             with self.assertRaises(ValueError):
-                Scan(encoder, [], 'shared', single=True).finish()
+                Scan(encoder, [], 'shared', single=True, family=True).finish()
             self.assertEqual(list(cache.iterdir()), [unrelated])
 
     def test_single_album_preview_and_delta(self):

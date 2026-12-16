@@ -70,6 +70,7 @@ class Encoder:
     def __init__(self, models, cache):
         self.paths = [models / x for x in MODELS]
         self.cache = cache / SCHEMA / ('-'.join(digest(x) for x in self.paths))
+        self.shared_cache = cache / 'shared-refs' / SCHEMA / self.cache.name
         try:
             self.cache.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -99,8 +100,8 @@ class Encoder:
         return dict(features=z / norms, prob=prob, screen=screen, multiple=multiple,
                     fingerprint=np.uint64(dhash(im)))
 
-    def get(self, path, key, *, decoded=None):
-        target = self.cache / (key + '.npz')
+    def get(self, path, key, *, decoded=None, cache=None):
+        target = (cache or self.cache) / (key + '.npz')
         try:
             with np.load(target, allow_pickle=False) as data:
                 rec = {k: data[k] for k in ('features', 'prob', 'screen', 'multiple', 'fingerprint')}
