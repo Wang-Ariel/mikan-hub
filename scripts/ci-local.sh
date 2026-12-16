@@ -150,6 +150,7 @@ echo "=== Gate 4 Playwright E2E ENABLED (${GATE4_REASON}) ==="
 if [ -d "${REPO_ROOT}/tests/node_modules/playwright" ]; then
   E2E_UI_FAST=0 node e2e-layout.mjs --full
   node shared-family-ui.mjs
+  node duplicate-review-ui.mjs
   echo "=== Local CI Summary: Gates 1-4 ALL PASSED ==="
 else
   echo "ERROR: Gate 4 Playwright E2E was selected (${GATE4_REASON}) but playwright is not installed in tests/node_modules." >&2

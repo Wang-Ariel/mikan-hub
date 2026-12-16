@@ -10518,26 +10518,20 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
 
       if (toTrashIds.length > 0) {
         if (bindingChanged()) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
-        // Always move to recoverable Immich trash (force: false); never bypass trash for permanent delete
-        const delRes = await fetchImmichNoRedirect(`${IMMICH_INTERNAL_URL}/api/assets`, row.api_key, {
-          method: "DELETE",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ids: toTrashIds, force: false }),
-          timeoutMs: 20000,
-        });
-        if (!delRes.ok || delRes.status === 207) {
-          await delRes.body?.cancel();
-          return res.status(502).json({ statusCode: 502, error: "immich_dup_trash_failed", message: "未能确认全部移入回收站，请刷新核对" });
+        // 旧客户端也要核对逐项回执，部分成功时保留分组标记并使旧缓存失效。
+        try {
+          trashedIds = await duplicateReview.trash(
+            (route, options) => fetchImmichNoRedirect(IMMICH_INTERNAL_URL + route, row.api_key, options), toTrashIds
+          );
+          trashedCount = trashedIds.length;
+        } catch (err) {
+          if (bindingChanged()) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
+          return res.status(502).json({ ...err.payload, error: "immich_dup_trash_failed" });
+        } finally {
+          invalidateUserPhotosReadCache(user.id, {
+            allUsersAlbums: true, mediaChanged: true, immichUserId: row.immich_user_id, assetIds: toTrashIds,
+          });
         }
-        trashedCount = toTrashIds.length;
-        trashedIds = toTrashIds;
-        // B-02: Advance mediaRev & evict owned asset cache immediately once trash commits upstream
-        invalidateUserPhotosReadCache(user.id, {
-          allUsersAlbums: true,
-          mediaChanged: true,
-          immichUserId: row.immich_user_id,
-          assetIds: trashedIds,
-        });
       }
     }
 
@@ -10548,7 +10542,7 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
         method: "DELETE",
         timeoutMs: 15000,
       }).catch(() => null);
-      if (!clearRes || (!clearRes.ok && clearRes.status !== 404)) {
+      if (!clearRes || clearRes.status === 207 || (!clearRes.ok && clearRes.status !== 404)) {
         return res.status(502).json({ statusCode: 502, error: "immich_dup_clear_failed", partial: trashedCount > 0,
           trashedIds, trashedCount, message: trashedCount ? "已移入回收站，但分组标记未更新，请刷新" : "标记保留失败" });
       }

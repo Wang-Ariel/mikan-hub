@@ -187,10 +187,10 @@ async function scan(ctx, source) {
 }
 
 // Immich 正常回执为 204；兼容逐项回执时仅统计明确成功的成员。
-async function trash(ctx, ids) {
+async function trash(request, ids) {
   let confirmed = [];
   try {
-    const response = await ctx.request('/api/assets', {
+    const response = await request('/api/assets', {
       method: 'DELETE', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids, force: false }), timeoutMs: 20000,
     });
@@ -227,7 +227,7 @@ async function resolve(ctx, id, body) {
   }
   const ids = [...members].filter(member => !keep.has(member));
   if (!ids.length) return [];
-  try { return await trash(ctx, ids); }
+  try { return await trash(ctx.request, ids); }
   finally { ctx.invalidate(ids); }
 }
 
@@ -296,4 +296,4 @@ function install(app, deps) {
     req.params.duplicateId.startsWith('v2-') || req.get('X-Photo-Review') === 'v2' ? handler(req, res, next) : next());
 }
 
-module.exports = { install, candidates, recommend, captureTime, active };
+module.exports = { install, candidates, recommend, captureTime, active, trash };

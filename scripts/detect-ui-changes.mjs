@@ -23,6 +23,7 @@ const DIRECT_UI_FILES = new Set([
   "tests/e2e-layout.mjs",
   "tests/fixture-server.mjs",
   "tests/shared-family-ui.mjs",
+  "tests/duplicate-review-ui.mjs",
   "tests/ui-static-guard.mjs",
   "tests/package.json",
   "tests/package-lock.json",

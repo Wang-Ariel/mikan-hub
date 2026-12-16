@@ -169,6 +169,7 @@ jobs:
         run: |
           node e2e-layout.mjs --full
           node shared-family-ui.mjs
+          node duplicate-review-ui.mjs
 
       - name: Gate 4 — Skipped (+0s, no UI/E2E files changed)
         if: needs.detect-changes.outputs.ui_changed == 'false'
