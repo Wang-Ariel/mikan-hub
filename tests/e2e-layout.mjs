@@ -2083,6 +2083,22 @@ async function runUniversalUiGuardrailsSuite() {
         assert.ok(shortItems.length >= 5, `640x300 short Dock ⋯ must list >= 5 items, got ${shortItems.length}`);
         await pageA.keyboard.press("Escape");
 
+        // Ultra-short 640x210 viewport: explicitly triggers bestSpace < 56 fixed-panel fallback even inside backdrop-filter Dock
+        await pageA.setViewportSize({ width: 640, height: 210 });
+        const ultraShortItems = await openMoreMenu(pageA, ".photo-select-bar-tools", "640x210 Ultra-Short Dock ⋯");
+        assert.ok(ultraShortItems.length >= 5, `640x210 ultra-short Dock ⋯ must list >= 5 items, got ${ultraShortItems.length}`);
+        const ultraBounds = await pageA.evaluate(() => {
+          const menu = document.querySelector(".photo-select-bar-tools .action-more-menu:not([hidden])");
+          const bnav = document.querySelector(".bottom-nav");
+          const mr = menu.getBoundingClientRect();
+          const br = bnav && getComputedStyle(bnav).display !== "none" ? bnav.getBoundingClientRect() : null;
+          return { pos: menu.style.position, top: mr.top, bottom: mr.bottom, bnavTop: br ? br.top : window.innerHeight };
+        });
+        assert.equal(ultraBounds.pos, "fixed", `640x210 must enter bestSpace < 56 fixed-panel fallback, got ${JSON.stringify(ultraBounds)}`);
+        assert.ok(ultraBounds.bottom <= ultraBounds.bnavTop + 0.5, `640x210 fallback panel must stay above bottom-nav: ${JSON.stringify(ultraBounds)}`);
+        await pageA.keyboard.press("Escape");
+        await pageA.setViewportSize({ width: 640, height: 300 });
+
         // Tab B: open Album Detail (normal mobile height) and select 1 photo
         await pageB.setViewportSize({ width: 390, height: 800 });
         await pageB.goto(`${ctx.baseUrl}/#tab=photos&sub=albums`, { waitUntil: "networkidle" });

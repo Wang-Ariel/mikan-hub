@@ -1630,14 +1630,16 @@
     const spaceAbove = Math.max(0, (btnRect.top - 6) - safeTop);
     const bestSpace = Math.max(spaceAbove, spaceBelow);
 
-    if (bestSpace < 48) {
+    if (bestSpace < 56) {
       menu.style.position = "fixed";
-      menu.style.top = `${safeTop}px`;
+      menu.style.top = "0px";
       menu.style.bottom = "auto";
       menu.style.left = "auto";
       menu.style.right = `${pad}px`;
-      menu.style.maxHeight = `${Math.max(48, safeBottom - safeTop)}px`;
+      menu.style.maxHeight = `${Math.max(56, safeBottom - safeTop)}px`;
       menu.style.overflowY = "auto";
+      const originRect = menu.getBoundingClientRect();
+      menu.style.top = `${Math.round(safeTop - originRect.top)}px`;
     } else {
       let openUp = preferUp;
       if (preferUp && menuRect.height > spaceAbove && spaceBelow > spaceAbove) {
