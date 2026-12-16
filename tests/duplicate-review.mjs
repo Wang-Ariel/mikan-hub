@@ -1,0 +1,314 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import http from 'node:http';
+import { startFixtureServer } from './fixture-server.mjs';
+import algorithm from '../family-hub/duplicate-worker.js';
+import review from '../family-hub/duplicate-review.js';
+
+const { createCanvas } = createRequire(new URL('../family-hub/package.json', import.meta.url))('@napi-rs/canvas');
+const { coarse, precise, metrics, statistics, fingerprint, partition, digest } = algorithm;
+const bits = n => n.toString(16).padStart(16, '0');
+const base = { pHash: bits(0), dHash: bits(0), ratio: 1 };
+const limit = { ...base, pHash: bits(15), dHash: bits(15), ratio: 1.02 };
+assert(coarse(base, limit) && coarse(limit, base));
+for (const change of [{ pHash: bits(31) }, { dHash: bits(31) }, { ratio: 1.02001 }]) {
+  assert(!coarse(base, { ...limit, ...change }));
+}
+const equal = { alMAD: 7.5, block: 13, ncc: 0.960 };
+assert(precise(equal, 20, 20));
+for (const change of [{ alMAD: 7.5001 }, { block: 13.0001 }, { ncc: 0.95999 }, { ncc: NaN }]) {
+  assert(!precise({ ...equal, ...change }, 20, 20));
+}
+for (const pair of [[10, 20], [20, 19.999]]) {
+  assert(precise({ ...equal, ncc: 0.994 }, ...pair));
+  assert(!precise({ ...equal, ncc: 0.99399 }, ...pair));
+}
+assert(!precise(equal, 0, 0));
+
+function frame(pixel) {
+  const pixels = Buffer.alloc(128 ** 2);
+  for (let i = 0; i < pixels.length; i++) pixels[i] = pixel(i % 128, i >> 7, i);
+  return { ...base, pixels, ...statistics(pixels) };
+}
+const template = (x, y) => ((x >> 4) + (y >> 4)) % 2 ? 180 : 60;
+const a = frame(template);
+const brighter = frame((x, y) => template(x, y) + 40);
+assert.deepEqual(metrics(a, brighter), { alMAD: 0, block: 0, ncc: 1 });
+const letter = frame((x, y) => template(x, y) + (x >= 16 && x < 32 && y >= 16 && y < 32 && (x < 19 || y < 19) ? 60 : 0));
+const changed = metrics(a, letter);
+assert(coarse(a, letter) && changed.ncc >= 0.96 && changed.alMAD < 7.5 && changed.block > 13);
+assert(!precise(changed, a.std, letter.std));
+const border = frame((x, y) => template(x, y) + (x < 16 && y < 16 ? 60 : 0));
+assert(metrics(a, border).block < 1);
+const night = shift => frame((x, y, i) => 12 + 10 * ((x + y) % 2) + ((i + shift) % 257 === 0 ? 12 : 0));
+const dark = night(0), later = night(1), stars = metrics(dark, later);
+assert(coarse(dark, later) && dark.std < 20 && stars.alMAD < 7.5 && stars.block < 13 && stars.ncc > 0.96 && stars.ncc < 0.994);
+assert(!precise(stars, dark.std, later.std));
+
+const hour = 3600000;
+const item = (i, time, hash) => ({ id: String(i).padStart(3, '0'), time, fp: { ...a, pHash: bits(hash) } });
+const connected = partition([item(1, null, 0), item(2, 0, 15), item(3, 20 * hour, 255), item(4, 0, 65535)]);
+assert.deepEqual(connected.groups.map(g => g.ids), [['001', '002', '003']]);
+const series = Array.from({ length: 26 }, (_, i) => item(i, i * 4 * hour, BigInt(i) * 0x0101010101010101n));
+series[25].time++;
+const chained = partition(series.reverse()).groups;
+assert.deepEqual(chained.map(g => [g.kind, g.batchIndex, g.batchCount, g.ids.length]),
+  [['similar', 1, 3, 9], ['similar', 2, 3, 8], ['similar', 3, 3, 8]]);
+assert.deepEqual(chained.flatMap(g => g.ids), series.slice(1).reverse().map(a => a.id));
+const same = { localDateTime: '2025-03-01T08:00:00.000Z' };
+const times = ['00', '08'].map(h => review.captureTime({ ...same, exifInfo: { dateTimeOriginal: `2025-03-01T${h}:00:00Z` } }));
+assert.equal(times[0], times[1]);
+assert.equal(review.captureTime({ fileCreatedAt: '2025-03-01T00:00:00Z', localOffsetHours: 8 }), times[0]);
+assert.equal(review.captureTime({ localDateTime: '2025-02-30T00:00:00Z' }), null);
+assert.equal(review.captureTime({ exifInfo: { dateTimeOriginal: same.localDateTime } }), null);
+assert.equal(partition([item(1, times[0], 0), item(2, times[1], 255)]).groups[0].kind, 'similar');
+const ranked = [
+  { id: 'e', original: 0, width: 900, height: 900, fileSize: 900 },
+  ...['b', 'a', 'c', 'd'].map(id => ({ id, original: 1, width: id === 'd' ? 10 : 50, height: 50, fileSize: id === 'c' ? 10 : 50 })),
+];
+assert.equal(ranked.sort(review.recommend).map(a => a.id).join(''), 'abcde');
+console.log('[PASS] 阈值、亮度对齐、改字、暗夜、连通分量、墙上时间、均衡切批和推荐');
+
+// 确定性的合成纹理；同时覆盖容器中的 WebP、JPEG、PNG 解码。
+function texture(seed, format = 'png', mark = false) {
+  const context = createCanvas(128, 128).getContext('2d');
+  for (let i = 0; i < 256; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    context.fillStyle = seed >>> 31 ? '#333' : '#ccc';
+    context.fillRect((i % 16) * 8, (i >> 4) * 8, 8, 8);
+  }
+  if (mark) {
+    context.fillStyle = '#808080';
+    context.fillRect(32, 32, 16, 4);
+    context.fillRect(32, 32, 4, 16);
+  }
+  return context.canvas.toBuffer(`image/${format}`);
+}
+const plain = await fingerprint(texture(7)), marked = await fingerprint(texture(7, 'png', true));
+const delta = metrics(plain, marked);
+assert(coarse(plain, marked) && delta.ncc > 0.96 && delta.alMAD < 7.5 && delta.block > 13);
+assert(!precise(delta, plain.std, marked.std));
+assert.equal((await fingerprint(createCanvas(128, 128).toBuffer('image/png'))).std, 0);
+for (const type of ['webp', 'jpeg', 'png']) {
+  const fp = await fingerprint(texture(1, type), 0);
+  assert.equal(fp.pixels.length, 16384);
+  assert(fp.std > 20 && fp.ratio === 1 && fp.pHash.length === 16 && fp.dHash.length === 16);
+}
+const owner = 'immich-u-1', other = 'immich-u-2';
+const images = new Map();
+function asset(seed, extra = {}) {
+  const id = randomUUID();
+  images.set(id, texture(seed));
+  return { id, ownerId: owner, type: 'IMAGE', isTrashed: false, deletedAt: null, checksum: digest(images.get(id)),
+    ...same, width: 100, height: 100, ...extra };
+}
+const group = assets => ({ duplicateId: randomUUID(), assets });
+const exact = [asset(1, { width: 200, height: 200, isEdited: true }), asset(1, { isOriginal: true }), asset(1)];
+const similar = Array.from({ length: 13 }, (_, i) => asset(i + 2, { fileSizeInByte: i + 1 }));
+const videos = [asset(1, { type: 'VIDEO' }), asset(1, { type: 'VIDEO' })];
+const excluded = [asset(1, { deletedAt: same.localDateTime }), asset(1, { isTrashed: true }), asset(1, { ownerId: other }),
+  asset(1, { ownerId: null }), asset(1, { type: 'AUDIO' }), asset(1, { isOffline: true })];
+const source = group([...exact, ...similar, ...videos, ...excluded, exact[0]]);
+const another = group([asset(30), asset(31), asset(32)]);
+const raw = [source, another];
+let ctx, broken, failure, hold, release, changeAt, lists = 0, markerWrites = 0;
+const downloads = [], writes = [], unexpected = [];
+const mock = http.createServer(async (req, res) => {
+  const restricted = ctx && req.headers['x-api-key'] === ctx.mockImmich.restrictedKey;
+  const send = (body, code = 200) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+  if (req.url === '/api/duplicates' && req.method === 'GET') {
+    lists++;
+    if (lists === changeAt) exact[0].isTrashed = true;
+    if (hold) { hold = false; await new Promise(r => { release = r; }); }
+    return send(restricted ? [groupForOther()] : raw);
+  }
+  const match = /^\/api\/assets\/([^/]+)\/thumbnail\?size=thumbnail$/.exec(req.url);
+  if (match && req.method === 'GET') {
+    const id = match[1];
+    downloads.push({ id, restricted });
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    return res.end(id === broken ? Buffer.from('bad') : images.get(id));
+  }
+  if (req.url === '/api/assets' && req.method === 'DELETE') {
+    const data = [];
+    for await (const chunk of req) data.push(chunk);
+    const body = JSON.parse(Buffer.concat(data));
+    writes.push({ body, restricted });
+    if (failure === 'partial') return send(body.ids.map((id, i) => ({ id, success: !i })), 207);
+    if (failure) return send({}, 500);
+    res.writeHead(204); return res.end();
+  }
+  if (req.url.startsWith('/api/duplicates/') && req.method === 'DELETE') {
+    markerWrites++;
+    return send({}, failure ? 500 : 204);
+  }
+  unexpected.push(req.method);
+  return send({}, 404);
+});
+function groupForOther() {
+  return { duplicateId: source.duplicateId, assets: exact.map(a => ({ ...a, ownerId: other })) };
+}
+await new Promise(r => mock.listen(0, 'localhost', r));
+try {
+  ctx = await startFixtureServer({ env: { IMMICH_INTERNAL_URL: `http://localhost:${mock.address().port}` } });
+  const url = ctx.baseUrl + '/api/family/photos/duplicates';
+  async function api(id, body, cookie = ctx.ownerCookie, legacy = false) {
+    const response = await fetch(id ? `${url}/${id}/resolve` : url, {
+      method: id ? 'POST' : 'GET', headers: { Cookie: cookie, 'Content-Type': 'application/json', ...(legacy ? {} : { 'X-Photo-Review': 'v2' }) },
+      body: id ? JSON.stringify(body) : undefined,
+    });
+    const data = await response.json();
+    assert.match(response.headers.get('cache-control'), /no-store/);
+    return { status: response.status, ...data };
+  }
+  const payload = (g, keepIds) => ({ kind: g.kind, version: g.version, action: 'cleanup', keepIds });
+  const cleanup = (g, ids) => api(g.duplicateId, payload(g, ids));
+  const ignore = g => api(g.duplicateId, { kind: g.kind, version: g.version, action: 'ignore' });
+  const ids = g => g.assets.map(a => a.id);
+  const find = (data, member) => data.groups.find(g => ids(g).includes(member.id));
+  assert.equal((await api(null, null, '')).status, 401);
+  assert.equal((await api(null, null, ctx.familyCookie)).ready, false);
+  const [first, concurrent] = await Promise.all([api(), api()]);
+  assert.equal(first.status, 200);
+  assert.deepEqual(first, concurrent);
+  assert.equal(lists, 1);
+  assert.equal(first.partial, false);
+  assert.equal(first.totalGroups, 5);
+  assert.equal(downloads.length, 21);
+  assert(!excluded.some(a => downloads.some(d => d.id === a.id)));
+  assert.equal(new Set(first.groups.flatMap(ids)).size, 21);
+  const ex = find(first, exact[0]);
+  assert.equal(ex.kind, 'exact');
+  assert.equal(ex.recommendedKeepId, exact[1].id);
+  assert.deepEqual(ids(find(first, videos[0])).sort(), videos.map(a => a.id).sort());
+  const batches = first.groups.filter(g => g.batchCount === 2);
+  assert.deepEqual(batches.map(g => [g.kind, g.assets.length]), [['similar', 7], ['similar', 6]]);
+  assert(!JSON.stringify(first).match(/ownerId|checksum|originalFileName|pixels|api_key|downloadUrl/));
+  source.assets.reverse();
+  assert.deepEqual(await api(), first);
+  assert.equal(downloads.length, 21);
+  const cache = path.join(path.dirname(ctx.hubDbPath), 'duplicate-features');
+  const dir = path.join(cache, (await fs.readdir(cache))[0]);
+  const file = path.join(dir, digest(exact[0].id) + '.json');
+  const record = JSON.parse(await fs.readFile(file));
+  assert.equal(Buffer.from(record.pixels, 'base64').length, 16384);
+  assert(record.std > 0 && record.ratio === 1 && record.pHash.length === 16 && record.dHash.length === 16);
+  await fs.writeFile(file, JSON.stringify({ ...record, pHash: bits(0) }));
+  assert.deepEqual(await api(), first);
+  assert.equal(downloads.length, 22);
+  await fs.writeFile(file, '{');
+  broken = exact[0].id;
+  const bad = await api();
+  assert(bad.partial && bad.failedGroups === 1 && !find(bad, exact[0]) && !find(bad, similar[0]));
+  assert.equal((await cleanup(ex, [])).status, 502);
+  broken = null;
+  assert.deepEqual(await api(), first);
+  const before = downloads.length;
+  const isolated = await api(null, null, ctx.restrictedCookie);
+  assert.equal(isolated.totalGroups, 1);
+  assert.equal(downloads.length, before + 3);
+  assert(downloads.slice(-3).every(x => x.restricted));
+  assert.equal((await fs.readdir(cache)).length, 2);
+  assert.equal((await api(ex.duplicateId, payload(ex, []), ctx.restrictedCookie)).status, 409);
+  assert.equal((await api(ex.duplicateId, payload(ex, []), ctx.familyCookie)).status, 412);
+  console.log('[PASS] HTTP 会话隔离、类型、删除过滤、缓存去重、损坏重算、失败暂缓');
+
+  for (const g of [ex, batches[0]]) {
+    for (const keep of [undefined, null, '', 0, {}, [null], [[ids(g)[0]]], [randomUUID()], [ids(g)[0], ids(g)[0]], [excluded[0].id]]) {
+      assert.equal((await cleanup(g, keep)).status, 400);
+    }
+    for (const change of [{ action: 'trash_all' }, { force: true }, { trashIds: [] }, { version: undefined }]) {
+      assert.equal((await api(g.duplicateId, { ...payload(g, []), ...change })).status, 400);
+    }
+    assert.equal((await cleanup(g, ids(g))).trashedCount, 0);
+  }
+  assert.equal((await cleanup(batches[0], [ids(batches[1])[0]])).status, 400);
+  assert.equal((await cleanup(ex, [ids(batches[0])[0]])).status, 400);
+  assert.equal((await api(ex.duplicateId, payload(batches[0], []))).status, 409);
+  assert.equal((await cleanup({ ...ex, version: '0'.repeat(64) }, [])).status, 409);
+  const original = similar[0].checksum;
+  similar[0].checksum = 'revision';
+  const count = downloads.length;
+  assert.equal((await cleanup(batches[0], [])).status, 409);
+  assert.equal(downloads.length, count + 1);
+  similar[0].checksum = original;
+  similar[0].ownerId = other;
+  assert.equal((await ignore(batches[0])).status, 409);
+  similar[0].ownerId = owner;
+  exact[1].deletedAt = same.localDateTime;
+  assert.equal((await cleanup(ex, [])).status, 409);
+  exact[1].deletedAt = null;
+  changeAt = lists + 2;
+  assert.equal((await cleanup(ex, [])).status, 409);
+  exact[0].isTrashed = false;
+  assert.equal(writes.length, 0);
+  assert.equal(markerWrites, 0);
+  for (const member of [exact[0], similar[0]]) {
+    for (const n of [0, 1, 2]) {
+      const g = find(await api(), member);
+      const keep = ids(g).slice(0, n);
+      const receipt = await cleanup(g, keep);
+      assert.equal(receipt.status, 200);
+      assert.deepEqual(receipt.trashedIds, ids(g).slice(n));
+      assert.deepEqual(writes.at(-1), { body: { ids: receipt.trashedIds, force: false }, restricted: false });
+      assert.equal((await cleanup(g, keep)).status, 409);
+    }
+  }
+  assert.equal(writes.length, 6);
+  const target = find(await api(), exact[0]);
+  hold = true;
+  const inFlight = cleanup(target, []);
+  for (let i = 0; i < 100 && !release; i++) await new Promise(r => setTimeout(r, 10));
+  assert(release);
+  assert.equal((await cleanup(target, [])).status, 409);
+  release();
+  assert.equal((await inFlight).status, 200);
+  assert.equal(writes.length, 7);
+  failure = 'partial';
+  const partial = await cleanup(find(await api(), exact[0]), []);
+  assert.equal(partial.status, 502);
+  assert(partial.partial && partial.trashedCount === 1 && partial.message);
+  failure = 'error';
+  assert.equal((await cleanup(find(await api(), similar[0]), [])).status, 502);
+  failure = null;
+  console.log('[PASS] 两类保留 0/1/多张/全部，伪造、缺参、过期、跨组跨批、重入和部分失败');
+
+  const current = await api();
+  const exactGroup = find(current, exact[0]), similarGroup = find(current, similar[0]);
+  for (const g of [exactGroup, similarGroup]) {
+    assert.equal((await ignore(g)).status, 200);
+    assert.equal((await cleanup(g, [])).status, 409);
+  }
+  const after = await api();
+  assert.equal(after.totalGroups, 3);
+  assert(!find(after, exact[0]) && !find(after, similar[0]));
+  assert.equal((await api(null, null, ctx.restrictedCookie)).totalGroups, 1);
+  assert.equal(markerWrites, 0);
+  assert.equal(writes.length, 9);
+  assert((await fs.readdir(dir)).filter(name => name.startsWith('ignore-')).length === 2);
+  const legacy = body => api(another.duplicateId, body, ctx.ownerCookie, true);
+  const all = another.assets.map(a => a.id);
+  assert.equal((await legacy({ action: 'keep_selected', keepIds: all, trashIds: [] })).trashedCount, 0);
+  assert.equal(markerWrites, 0);
+  for (const keepIds of [[], all.slice(0, 2)]) {
+    assert.equal((await legacy({ action: 'keep_selected', keepIds })).status, 200);
+    assert.deepEqual(writes.at(-1).body, { ids: all.slice(keepIds.length), force: false });
+  }
+  assert.equal((await legacy({ action: 'keep_selected', keepIds: [], trashIds: all })).trashedCount, 3);
+  failure = 'error';
+  assert.equal((await legacy({ action: 'keep_all' })).status, 502);
+  const unversioned = another.assets[0];
+  delete unversioned.checksum;
+  const withoutStamp = find(await api(), unversioned);
+  images.set(unversioned.id, texture(88));
+  assert.equal((await cleanup(withoutStamp, [])).status, 409);
+  assert.deepEqual(unexpected, []);
+  console.log('[PASS] 独立持久化忽略、旧接口空保留/多保留及忽略错误');
+} finally {
+  release?.();
+  await ctx?.stop();
+  mock.close();
+}

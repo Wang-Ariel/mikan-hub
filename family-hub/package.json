@@ -5,6 +5,7 @@
   "private": true,
   "main": "server.js",
   "dependencies": {
+    "@napi-rs/canvas": "1.2.1",
     "cookie-parser": "^1.4.7",
     "express": "^4.21.2",
     "jsonwebtoken": "^9.0.2",

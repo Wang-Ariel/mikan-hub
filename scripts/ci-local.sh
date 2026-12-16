@@ -118,6 +118,7 @@ fi
 PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B test_deploy_helpers.py
 PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B test_android_publish_helper.py
 node shared-family.mjs
+node duplicate-review.mjs
 node api-integration.mjs
 
 RUN_GATE4="0"

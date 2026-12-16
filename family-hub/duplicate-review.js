@@ -1,0 +1,299 @@
+'use strict';
+
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { Worker, MessageChannel } = require('node:worker_threads');
+const { atomicWrite, digest } = require('./duplicate-worker');
+
+const hash = value => digest(JSON.stringify(value));
+const validId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
+const active = a => a.deletedAt == null && (a.isTrashed === false || a.isTrashed === undefined) &&
+  a.isOffline !== true && a.isDeleted !== true && ['IMAGE', 'VIDEO'].includes(a.type);
+const positive = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
+
+// localDateTime 是拍摄地墙上时间；保留钟面数值，不按服务端时区换算。
+function captureTime(a) {
+  const fallback = a.localDateTime == null || a.localDateTime === '';
+  const raw = fallback ? a.fileCreatedAt : a.localDateTime;
+  if (typeof raw !== 'string') return null;
+  const match = /^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:?\d\d)?$/.exec(raw);
+  if (!match || (match[4] && match[4] !== 'Z' && !/^[+-](?:0\d|1[0-4]):?[0-5]\d$/.test(match[4]))) return null;
+  const wall = Date.parse(`${match[1]}T${match[2]}${match[3] || ''}Z`);
+  if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0, 10) !== match[1]) return null;
+  if (fallback && match[4] === 'Z') {
+    if (!Number.isFinite(a.localOffsetHours) || Math.abs(a.localOffsetHours) > 14) return null;
+    return wall + a.localOffsetHours * 3600000;
+  }
+  return wall;
+}
+
+function describe(a) {
+  const exif = a.exifInfo || {};
+  const width = positive(a.width) || positive(exif.exifImageWidth);
+  const height = positive(a.height) || positive(exif.exifImageHeight);
+  const fileSize = positive(exif.fileSizeInByte) || positive(a.fileSizeInByte);
+  const time = captureTime(a);
+  const ratio = width && height ? width / height : 0;
+  const type = a.type;
+  const revision = [a.checksum, a.updatedAt, a.fileModifiedAt].some(s => typeof s === 'string' && s.trim())
+    ? hash([type, a.checksum, a.updatedAt, a.fileModifiedAt, a.thumbhash, width, height, fileSize]) : null;
+  const derivative = a.isOriginal === false || a.isEdited === true || a.isResized === true ||
+    /(?:^|[_. -])(?:thumb(?:nail)?|copy|small|edited|resized|compressed|preview|副本|压缩|缩略图)(?:[_. -]|$)/i.test(a.originalFileName || '');
+  const original = a.isOriginal === true ? 2 : derivative ? 0 : 1;
+  return { id: a.id, type, width, height, ratio, fileSize, original, time, revision };
+}
+
+function recommend(a, b) {
+  return b.original - a.original || b.width * b.height - a.width * a.height || b.fileSize - a.fileSize || a.id.localeCompare(b.id);
+}
+
+function candidates(raw, owner, target) {
+  if (!Array.isArray(raw)) throw Error('invalid_candidates');
+  const buckets = new Map(), seen = new Map();
+  for (const g of raw) {
+    if (!validId(g?.duplicateId) || !Array.isArray(g.assets)) throw Error('invalid_group');
+    const sources = { IMAGE: hash([g.duplicateId, 'IMAGE']), VIDEO: hash([g.duplicateId, 'VIDEO']) };
+    for (const a of g.assets) {
+      if (!a || a.ownerId !== owner || !active(a)) continue;
+      if (!validId(a.id)) throw Error('invalid_asset');
+      const source = sources[a.type];
+      // 写入复核仍检查全局唯一性，但只为目标组生成描述、排序和计算版本。
+      const key = a.id.toLowerCase();
+      if (seen.has(key)) {
+        const previous = buckets.get(source)?.get(a.id);
+        if (previous && hash(previous) === hash(describe(a))) continue;
+        if (seen.get(key) === source && target && target !== source) continue;
+        throw Error('ambiguous_membership');
+      }
+      seen.set(key, source);
+      if (target && source !== target) continue;
+      if (!buckets.has(source)) buckets.set(source, new Map());
+      buckets.get(source).set(a.id, describe(a));
+    }
+  }
+  const result = [];
+  for (const [source, members] of buckets) {
+    if (members.size < 2) continue;
+    const assets = [...members.values()].sort((a, b) => a.id.localeCompare(b.id));
+    result.push({ source, assets, stamp: hash(assets) });
+  }
+  return result.sort((a, b) => a.source.localeCompare(b.source));
+}
+
+async function readBounded(response, limit) {
+  if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel();
+    throw Error('bad_response');
+  }
+  const parts = [];
+  let size = 0;
+  for await (const part of response.body) {
+    size += part.length;
+    if (size > limit) throw Error('oversize');
+    parts.push(part);
+  }
+  return Buffer.concat(parts, size);
+}
+
+async function thumbnail(request, id) {
+  const response = await request(`/api/assets/${id}/thumbnail?size=thumbnail`, { headers: { Accept: 'image/*' }, timeoutMs: 12000 });
+  const bytes = await readBounded(response, 3 * 1024 * 1024);
+  const magic = bytes.toString('hex', 0, 8);
+  if (!magic.startsWith('ffd8ff') && magic !== '89504e470d0a1a0a' &&
+      !(magic.startsWith('52494646') && bytes.toString('ascii', 8, 12) === 'WEBP')) throw Error('invalid_thumbnail');
+  return bytes;
+}
+
+// 全局只运行一个计算任务。每个任务有独立消息端口和本次授权的候选白名单。
+let worker, queued = 0, tail = Promise.resolve();
+function compute(dir, buckets, request) {
+  if (queued >= 6) throw problem(503, 'review_busy', '正在整理照片，请稍后再试');
+  queued++;
+  const run = tail.then(() => new Promise((resolve, reject) => {
+    if (!worker) {
+      worker = new Worker(require.resolve('./duplicate-worker'), { resourceLimits: { maxOldGenerationSizeMb: 256 } });
+      worker.unref();
+      worker.on('error', () => { worker = null; });
+      worker.on('exit', function () { if (worker === this) worker = null; });
+    }
+    const thread = worker;
+    const allowed = new Set(buckets.flatMap(b => b.assets.map(a => a.id)));
+    const { port1, port2 } = new MessageChannel();
+    function fail() { finish(); reject(Error('analysis_failed')); }
+    function finish() {
+      clearTimeout(timer);
+      thread.off('exit', fail);
+      port1.close();
+    }
+    const timer = setTimeout(() => { worker = null; thread.terminate(); fail(); }, 180000);
+    thread.once('exit', fail);
+    port1.on('message', async ({ id, done, failed }) => {
+      if (done) { finish(); resolve(done); return; }
+      if (failed || !allowed.has(id)) return fail();
+      const bytes = await thumbnail(request, id).catch(() => null);
+      port1.postMessage({ id, bytes });
+    });
+    thread.postMessage({ dir, buckets, port: port2 }, [port2]);
+  })).finally(() => { queued--; });
+  tail = run.catch(() => {});
+  return run;
+}
+
+function problem(status, error, message, extra = {}) {
+  return Object.assign(Error(error), { status, payload: { statusCode: status, error, message, ...extra } });
+}
+const stale = () => problem(409, 'review_changed', '分组或账号已变化，请刷新后重试');
+const invalid = () => problem(400, 'invalid_review', '请检查分组和保留列表');
+
+function validate(body, id) {
+  if (!/^v2-[a-f0-9]{64}-[a-f0-9]{64}$/.test(id) || !body || !['exact', 'similar'].includes(body.kind) ||
+      typeof body.version !== 'string' || !/^[a-f0-9]{64}$/.test(body.version) ||
+      !['cleanup', 'ignore'].includes(body.action)) throw invalid();
+  const fields = ['kind', 'version', 'action'];
+  if (body.action === 'cleanup') {
+    fields.push('keepIds');
+    if (!Array.isArray(body.keepIds) || !body.keepIds.every(validId) || new Set(body.keepIds).size !== body.keepIds.length) throw invalid();
+  }
+  if (Object.keys(body).some(k => !fields.includes(k))) throw invalid();
+}
+
+async function scan(ctx, source) {
+  const buckets = await ctx.list(source);
+  if (!buckets.length) return { groups: [], failedGroups: 0, missingTime: 0 };
+  const { results, failedGroups, missingTime } = await compute(ctx.dir, buckets, ctx.request);
+  const bySource = new Map(buckets.map(b => [b.source, b]));
+  const byId = new Map();
+  for (const b of buckets) for (const asset of b.assets) byId.set(asset.id, asset);
+  const ignored = new Set(await fs.readdir(ctx.dir));
+  const groups = [];
+  for (const { source, content, kind, batchIndex, batchCount, ids } of results) {
+    const members = ids.map(id => byId.get(id));
+    const recommended = members.slice().sort(recommend)[0];
+    const scope = hash([kind, recommended.type, ids.slice().sort()]);
+    const marker = `ignore-${scope}`;
+    if (ignored.has(marker)) continue;
+    const duplicateId = `v2-${source}-${scope}`;
+    const stamp = bySource.get(source).stamp;
+    const version = hash([ctx.binding, duplicateId, stamp, content, batchIndex, batchCount, ids]);
+    const assets = members.map(({ id, type, width, height, time, fileSize }) => ({
+      id, type, width, height, fileSize, localDateTime: time === null ? null : new Date(time).toISOString().slice(0, -1),
+      thumbUrl: `/api/family/photos/assets/${id}/thumbnail?mr=${encodeURIComponent(ctx.mediaRev)}`,
+    }));
+    const potentialSavingsBytes = assets.reduce((n, a) => n + a.fileSize, 0) - recommended.fileSize;
+    groups.push({ marker, stamp, data: { duplicateId, version, kind, batchIndex, batchCount, assets,
+      recommendedKeepId: recommended.id, potentialSavingsBytes } });
+  }
+  return { groups, failedGroups, missingTime };
+}
+
+// Immich 正常回执为 204；兼容逐项回执时仅统计明确成功的成员。
+async function trash(ctx, ids) {
+  let confirmed = [];
+  try {
+    const response = await ctx.request('/api/assets', {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids, force: false }), timeoutMs: 20000,
+    });
+    if (response.status === 204) return ids;
+    const bytes = await readBounded(response, 1024 * 1024);
+    if (!bytes.length && response.status === 200) return ids;
+    const receipt = JSON.parse(bytes.toString());
+    if (Array.isArray(receipt)) {
+      const success = new Set(receipt.filter(r => r?.success === true).map(r => r.id));
+      confirmed = ids.filter(id => success.has(id));
+      if (confirmed.length === ids.length && receipt.length === ids.length) return confirmed;
+    }
+  } catch { /* 结果不确定时不重试写操作。 */ }
+  throw problem(502, 'review_trash_failed', confirmed.length ? '部分照片未移入回收站，请刷新核对' : '清理未能确认，请刷新核对',
+    { partial: confirmed.length > 0, trashedIds: confirmed, trashedCount: confirmed.length });
+}
+
+async function resolve(ctx, id, body) {
+  const source = id.split('-')[1];
+  const { groups, failedGroups } = await scan(ctx, source);
+  if (failedGroups) throw problem(502, 'review_incomplete', '无法核验缩略图，请稍后重试');
+  const entry = groups.find(g => g.data.duplicateId === id);
+  if (!entry || entry.data.kind !== body.kind || entry.data.version !== body.version) throw stale();
+  const members = new Set(entry.data.assets.map(a => a.id));
+  const keep = new Set(body.keepIds);
+  for (const member of keep) if (!members.has(member)) throw invalid();
+  // 首次解码或排队可能耗时，再查一次完整来源组，核对成员、归属和排序依据。
+  const [current] = await ctx.list(source);
+  if (current?.stamp !== entry.stamp) throw stale();
+  ctx.checkSession();
+  if (body.action === 'ignore') {
+    await atomicWrite(path.join(ctx.dir, entry.marker), '1');
+    return [];
+  }
+  const ids = [...members].filter(member => !keep.has(member));
+  if (!ids.length) return [];
+  try { return await trash(ctx, ids); }
+  finally { ctx.invalidate(ids); }
+}
+
+function install(app, deps) {
+  const reads = new Map(), writes = new Set();
+  const endpoint = '/api/family/photos/duplicates';
+  const handler = deps.wrap(async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    res.set('Vary', 'Cookie, X-Photo-Review');
+    const writing = req.method === 'POST';
+    const user = deps.auth(req);
+    if (!user) return res.status(401).json({ error: 'auth_required', message: '请先登录家庭账号' });
+    const row = deps.binding(user);
+    const snap = deps.snapshot(user, row);
+    if (!snap?.immichUserId) {
+      if (writing) return res.status(412).json({ error: 'immich_not_linked', message: '请先绑定云相册' });
+      return res.json({ ready: false, groups: [], totalGroups: 0, totalSavingsBytes: 0 });
+    }
+    const account = hash([snap.userId, snap.immichUserId]);
+    const binding = hash([account, snap.updatedAt, snap.bindingGen, snap.mediaRev]);
+    const check = () => {
+      if (!deps.verify(user, snap).ok || deps.rev(user) !== snap.mediaRev) throw stale();
+    };
+    const ctx = {
+      binding, mediaRev: snap.mediaRev, dir: path.join(deps.cacheDir, account),
+      checkSession() {
+        check();
+        if (deps.auth(req)?.id !== user.id || res.destroyed) throw stale();
+      },
+      async list(source) {
+        check();
+        const groups = await deps.list(row.api_key);
+        check();
+        return candidates(groups, snap.immichUserId, source);
+      },
+      request(route, options) { check(); return deps.request(route, row.api_key, options); },
+      invalidate(ids) { deps.invalidate(user.id, snap.immichUserId, ids); },
+    };
+    try {
+      if (writes.has(account)) throw stale();
+      if (writing) {
+        const id = req.params.duplicateId;
+        validate(req.body, id);
+        writes.add(account);
+        try {
+          const trashedIds = await resolve(ctx, id, req.body);
+          if (!deps.verify(user, snap).ok) throw stale();
+          return res.json({ ok: true, action: req.body.action, trashedCount: trashedIds.length, trashedIds, mediaRev: deps.rev(user) });
+        } finally { writes.delete(account); }
+      }
+      if (!reads.has(binding)) reads.set(binding, scan(ctx).finally(() => reads.delete(binding)));
+      const { groups, failedGroups, missingTime } = await reads.get(binding);
+      ctx.checkSession();
+      const partial = Boolean(failedGroups || missingTime);
+      return res.json({ ready: true, partial, failedGroups, missingTime,
+        message: partial ? '部分照片无法核验，已暂缓处理，请稍后刷新' : '',
+        groups: groups.map(g => g.data), totalGroups: groups.length,
+        totalSavingsBytes: groups.reduce((sum, g) => sum + g.data.potentialSavingsBytes, 0) });
+    } catch (e) {
+      if (e.payload) return res.status(e.status).json(e.payload);
+      return res.status(502).json({ error: 'review_failed', message: writing ? '处理未完成，请刷新后重试' : '整理照片失败，请稍后重试' });
+    }
+  });
+  app.get(endpoint, (req, res, next) => req.get('X-Photo-Review') === 'v2' ? handler(req, res, next) : next());
+  app.post(`${endpoint}/:duplicateId/resolve`, (req, res, next) =>
+    req.params.duplicateId.startsWith('v2-') || req.get('X-Photo-Review') === 'v2' ? handler(req, res, next) : next());
+}
+
+module.exports = { install, candidates, recommend, captureTime, active };

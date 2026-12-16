@@ -148,7 +148,9 @@ jobs:
 
       - name: Gate 3 — Backend API Integration Tests
         working-directory: tests
-        run: node api-integration.mjs
+        run: |
+          node duplicate-review.mjs
+          node api-integration.mjs
 
       - name: Install Playwright Chromium for Gate 4
         if: needs.detect-changes.outputs.ui_changed != 'false'
