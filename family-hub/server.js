@@ -6878,7 +6878,12 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
         continue;
       }
       const sharedOwn = parseAlbumOwnership(rawShared, sharedOwner);
-      if (!sharedOwn.ownerId || !Array.isArray(rawShared.albumUsers)) {
+      const hasInvalidMemberRow =
+        !Array.isArray(rawShared.albumUsers) ||
+        rawShared.albumUsers.some(
+          (u) => !u || typeof u !== "object" || !u.user || typeof u.user !== "object" || !String(u.user.id || "").trim()
+        );
+      if (!sharedOwn.ownerId || hasInvalidMemberRow) {
         sharedHadInvalidEntry = true;
       }
       if (byId.has(rawShared.id)) continue;

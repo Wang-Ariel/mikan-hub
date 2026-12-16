@@ -660,18 +660,95 @@ try {
       ctx.mockImmich.setAlbumsGetHook(null);
     }
 
-    // 2c. Shared album with valid ID & ownerId but missing albumUsers -> NOT pruned;
-    //     shared album missing ownerId but confirming B in albumUsers -> STILL visible to B and NOT pruned
+    // 2c. Isolated shared-list anomaly checks (each in its own GET alongside a fully valid visible shared album):
+    //   (i) missing albumUsers only, (ii) incomplete member row { role, user: null } only, (iii) missing ownerId with valid member row
     assert.equal((await patchMeta(ctx.restrictedCookie, familyAlbum.id, { pinned: true, tags: ["B共享保留"] })).status, 200);
+    const validSharedAnchor = {
+      id: sharedAlbum,
+      albumName: "有效共享锚点相册",
+      ownerId: "immich-u-1",
+      shared: true,
+      assetCount: 2,
+      updatedAt: "2026-06-01T10:00:00.000Z",
+      albumUsers: [
+        { user: { id: "immich-u-1", name: "Owner User" }, role: "owner" },
+        { user: { id: "immich-u-2", name: "Restricted Guest" }, role: "viewer" },
+      ],
+    };
+
+    // (i) missing albumUsers alone -> must NOT prune familyAlbum.id
     ctx.mockImmich.setAlbumsGetHook(({ urlObj, res, keyOwnerId }) => {
       if (keyOwnerId === "immich-u-2" && urlObj.searchParams.get("shared") === "true") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify([
-            // Valid ID & ownerId, but missing albumUsers (membership unknown)
+            validSharedAnchor,
             { id: familyAlbum.id, albumName: familyAlbum.albumName, ownerId: "immich-u-1", shared: true, assetCount: 3, updatedAt: "2026-06-01T10:00:00.000Z" },
-            // Missing ownerId, but albumUsers explicitly confirms B as viewer
-            { id: sharedAlbum, albumName: "仅含成员列表共享相册", shared: true, assetCount: 2, updatedAt: "2026-06-01T10:00:00.000Z", albumUsers: [{ user: { id: "immich-u-2", name: "Restricted Guest" }, role: "viewer" }] },
+          ])
+        );
+        return true;
+      }
+      return false;
+    });
+    try {
+      const r = await req(ctx.restrictedCookie, "GET", "/api/family/photos/albums?refresh=1");
+      assert.equal(r.status, 200);
+      const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+      assert.equal(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].pinned, true, "(i) pinned preserved when albumUsers missing");
+      assert.deepEqual(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].tags, ["B共享保留"], "(i) tags preserved when albumUsers missing");
+    } finally {
+      ctx.mockImmich.setAlbumsGetHook(null);
+    }
+
+    // (ii) albumUsers present but contains incomplete member row { role: "viewer", user: null } -> must NOT prune familyAlbum.id
+    ctx.mockImmich.setAlbumsGetHook(({ urlObj, res, keyOwnerId }) => {
+      if (keyOwnerId === "immich-u-2" && urlObj.searchParams.get("shared") === "true") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            validSharedAnchor,
+            {
+              id: familyAlbum.id,
+              albumName: familyAlbum.albumName,
+              ownerId: "immich-u-1",
+              shared: true,
+              assetCount: 3,
+              updatedAt: "2026-06-01T10:00:00.000Z",
+              albumUsers: [
+                { user: { id: "immich-u-1", name: "Owner User" }, role: "owner" },
+                { role: "viewer", user: null },
+              ],
+            },
+          ])
+        );
+        return true;
+      }
+      return false;
+    });
+    try {
+      const r = await req(ctx.restrictedCookie, "GET", "/api/family/photos/albums?refresh=1");
+      assert.equal(r.status, 200);
+      const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+      assert.equal(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].pinned, true, "(ii) pinned preserved on incomplete member row");
+      assert.deepEqual(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].tags, ["B共享保留"], "(ii) tags preserved on incomplete member row");
+    } finally {
+      ctx.mockImmich.setAlbumsGetHook(null);
+    }
+
+    // (iii) missing ownerId with valid member row confirming B -> B STILL sees sharedAlbum and meta is preserved
+    ctx.mockImmich.setAlbumsGetHook(({ urlObj, res, keyOwnerId }) => {
+      if (keyOwnerId === "immich-u-2" && urlObj.searchParams.get("shared") === "true") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            {
+              id: sharedAlbum,
+              albumName: "仅含成员列表共享相册",
+              shared: true,
+              assetCount: 2,
+              updatedAt: "2026-06-01T10:00:00.000Z",
+              albumUsers: [{ user: { id: "immich-u-2", name: "Restricted Guest" }, role: "viewer" }],
+            },
           ])
         );
         return true;
@@ -682,10 +759,10 @@ try {
       const r = await req(ctx.restrictedCookie, "GET", "/api/family/photos/albums?refresh=1");
       assert.equal(r.status, 200);
       const body = await r.json();
-      assert.ok(body.albums.some((a) => a.id === sharedAlbum), "confirmed shared member still sees album even when ownerId is absent");
+      assert.ok(body.albums.some((a) => a.id === sharedAlbum), "(iii) confirmed shared member still sees album when ownerId is absent");
       const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
-      assert.equal(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].pinned, true, "pinned preserved when shared albumUsers missing");
-      assert.deepEqual(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].tags, ["B共享保留"], "tags preserved when shared albumUsers missing");
+      assert.equal(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].pinned, true, "(iii) pinned preserved when ownerId absent");
+      assert.deepEqual(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].tags, ["B共享保留"], "(iii) tags preserved when ownerId absent");
     } finally {
       ctx.mockImmich.setAlbumsGetHook(null);
     }
