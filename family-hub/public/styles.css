@@ -7002,6 +7002,13 @@ body:has(#photo-review-info) > .toast { pointer-events: none; }
   .photo-album-detail-head > .photo-album-detail-actions {
     margin-left: auto;
   }
+  /* Compact single-icon review header stays on one row so the first review card remains above the fold */
+  .photo-review .photo-album-detail-head {
+    flex-wrap: nowrap;
+  }
+  .photo-review .photo-album-detail-head > :first-child {
+    flex: 1 1 auto;
+  }
 }
 
 /* Desktop: docks, explore inputs and recommendation cards stop stretching across 1150px */
