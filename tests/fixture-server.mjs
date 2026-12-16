@@ -1759,6 +1759,13 @@ async function startMockImmichServer() {
     setAlbumsGetHook(fn) {
       albumsGetHook = fn || null;
     },
+    addMockAlbum(album) {
+      if (album && album.id && !mockAlbums.some((a) => a.id === album.id)) mockAlbums.push(album);
+    },
+    removeMockAlbum(albumId) {
+      const idx = mockAlbums.findIndex((a) => a.id === albumId);
+      if (idx >= 0) mockAlbums.splice(idx, 1);
+    },
     setMemoriesGetHook(fn) {
       memoriesGetHook = fn || null;
     },

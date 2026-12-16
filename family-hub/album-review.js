@@ -59,6 +59,11 @@ function managedAmong(db, owner, albumIds) {
   return new Set(visibleIn(db, "SELECT DISTINCT j.value AS album FROM subject_pairs p, json_each(p.settings, '$.albums') j " +
     "WHERE p.owner = ? AND j.value IN (%IDS%)", [owner], albumIds).map(x => x.album));
 }
+// 相册列表的自动分类：只按可见相册 ID 投影出它们被所有者设为宠物还是人物相册。
+function kindsAmong(db, owner, albumIds) {
+  return new Map(visibleIn(db, "SELECT j.value AS album, p.kind AS kind FROM subject_pairs p, json_each(p.settings, '$.albums') j " +
+    "WHERE p.owner = ? AND j.value IN (%IDS%)", [owner], albumIds).map(x => [x.album, x.kind]));
+}
 function feedback(db, owner, p) {
   return new Map(db.prepare('SELECT asset,choice FROM subject_feedback WHERE owner=? AND pair=?')
     .all(owner, pairKey(p)).map(x => [x.asset, x.choice]));
@@ -901,4 +906,4 @@ function install(app, deps) {
     }
   });
 }
-module.exports={install,init,managed,managedAmong,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};
+module.exports={install,init,managed,managedAmong,kindsAmong,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};

@@ -1,0 +1,393 @@
+// 相册置顶与自定义标签：账号隔离、越权与字段校验、并发原子写、损坏文件容错、自动分类标识透出。
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { DatabaseSync } from "node:sqlite";
+import { REPO_ROOT, startFixtureServer } from "./fixture-server.mjs";
+
+const require = createRequire(import.meta.url);
+const albumMeta = require(path.join(REPO_ROOT, "family-hub", "album-meta.js"));
+
+console.log("=== Album meta: pin & custom tags ===");
+
+async function test(name, fn) {
+  await fn();
+  console.log(`  [PASS] ${name}`);
+}
+
+// ---------- Unit: store module ----------
+await test("normalizeTag trims, collapses whitespace, strips zero-width chars and rejects unsafe / oversized tags", () => {
+  assert.deepEqual(albumMeta.normalizeTag("  海边   假期 "), { tag: "海边 假期" });
+  assert.deepEqual(albumMeta.normalizeTag("ca\u200bt\u0007"), { tag: "ca t" });
+  for (const bad of ["", "   ", "<script>", "a\"b", "x'y", "`cmd`", "a&b", "back\\slash", 12, null, {}, ["x"]]) {
+    assert.ok(albumMeta.normalizeTag(bad).error, `tag ${JSON.stringify(bad)} must be rejected`);
+  }
+  assert.ok(albumMeta.normalizeTag("一".repeat(20)).tag);
+  assert.ok(albumMeta.normalizeTag("一".repeat(21)).error);
+  // Astral characters count once each
+  assert.ok(albumMeta.normalizeTag("\u{1F431}".repeat(20)).tag);
+});
+
+await test("parseMetaPatch accepts only pinned:boolean and tags:string[] (deduped case-insensitively, max 8)", () => {
+  assert.deepEqual(albumMeta.parseMetaPatch({ pinned: true }), { patch: { pinned: true } });
+  assert.deepEqual(albumMeta.parseMetaPatch({ tags: ["Cat", "cat", " CAT ", "Dog"] }), { patch: { tags: ["Cat", "Dog"] } });
+  assert.deepEqual(albumMeta.parseMetaPatch({ tags: Array.from({ length: 8 }, (_, i) => `t${i}`) }).patch.tags.length, 8);
+  for (const bad of [
+    null,
+    [],
+    "x",
+    {},
+    { pinned: "yes" },
+    { pinned: 1 },
+    { tags: "a" },
+    { tags: [1] },
+    { tags: Array.from({ length: 9 }, (_, i) => `t${i}`) },
+    { tags: ["ok"], owner: "someone-else" },
+    { __proto__: null, userId: "x" },
+  ]) {
+    assert.ok(albumMeta.parseMetaPatch(bad).error, `patch ${JSON.stringify(bad)} must be rejected`);
+  }
+});
+
+await test("store isolates users, supports partial patches, renames/deletes tags, prunes stale albums and writes atomically", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "album-meta-unit-"));
+  try {
+    const file = path.join(dir, "album-meta.json");
+    const store = albumMeta.createAlbumMetaStore(file, { log: () => {} });
+    assert.deepEqual([...store.forUser("user-a")], []);
+    store.update("user-a", "album-1", { pinned: true });
+    store.update("user-a", "album-1", { tags: ["海边", "家人"] });
+    store.update("user-a", "album-2", { tags: ["家人"] });
+    store.update("user-b", "album-1", { tags: ["私人"] });
+    assert.deepEqual(store.forUser("user-a").get("album-1"), { pinned: true, tags: ["海边", "家人"] });
+    assert.deepEqual(store.forUser("user-b").get("album-1"), { pinned: false, tags: ["私人"] });
+    assert.equal(store.forUser("user-b").has("album-2"), false);
+
+    assert.deepEqual(store.renameTag("user-a", "家人", "海边"), { changed: 2 });
+    assert.deepEqual(store.forUser("user-a").get("album-1").tags, ["海边"], "rename into an existing tag must dedupe");
+    assert.deepEqual(store.forUser("user-a").get("album-2").tags, ["海边"]);
+    assert.deepEqual(store.forUser("user-b").get("album-1").tags, ["私人"], "rename never touches other accounts");
+
+    store.renameTag("user-a", "海边", null);
+    assert.equal(store.forUser("user-a").has("album-2"), false, "album without pin or tags is cleaned up");
+    assert.deepEqual(store.forUser("user-a").get("album-1"), { pinned: true, tags: [] });
+
+    store.update("user-a", "album-3", { pinned: true });
+    assert.equal(store.prune("user-a", ["album-1"]), 1);
+    assert.equal(store.forUser("user-a").has("album-3"), false);
+    assert.equal(store.forUser("user-b").has("album-1"), true, "prune is scoped to one account");
+
+    const leftovers = fs.readdirSync(dir).filter((f) => f !== "album-meta.json");
+    assert.deepEqual(leftovers, [], "no temp files left behind");
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(raw.version, 1);
+    assert.deepEqual(Object.keys(raw.users).sort(), ["user-a", "user-b"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("store tolerates corrupt or malformed JSON and keeps the bad file aside", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "album-meta-corrupt-"));
+  try {
+    const file = path.join(dir, "album-meta.json");
+    fs.writeFileSync(file, "{ not json");
+    const logs = [];
+    const store = albumMeta.createAlbumMetaStore(file, { log: (m) => logs.push(m) });
+    assert.deepEqual([...store.forUser("user-a")], []);
+    assert.ok(fs.readdirSync(dir).some((f) => f.startsWith("album-meta.json.corrupt-")), "corrupt file is preserved");
+    assert.ok(logs.length === 1 && !logs[0].includes("not json"), "log never echoes file content");
+    store.update("user-a", "album-1", { pinned: true });
+    assert.equal(store.forUser("user-a").get("album-1").pinned, true);
+
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        users: {
+          "user-a": { albums: { "album-1": { pinned: "yes", tags: ["ok", 5, "<bad>"] }, "album-2": { pinned: true, tags: "x" } } },
+          "../evil": { albums: { a: { pinned: true } } },
+          "user-c": [],
+        },
+      })
+    );
+    const m = store.forUser("user-a");
+    assert.equal(m.has("album-1"), false, "malformed entry without valid pin/tags is dropped");
+    assert.deepEqual(m.get("album-2"), { pinned: true, tags: [] });
+    assert.deepEqual([...store.forUser("../evil")], []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------- Integration: real server + mock Immich ----------
+const ctx = await startFixtureServer();
+try {
+  const base = ctx.baseUrl;
+  const metaFile = path.join(path.dirname(ctx.hubDbPath), "album-meta.json");
+  const privateAlbum = ctx.mockImmich.privateAlbumId; // owned by A, not visible to B
+  const sharedAlbum = ctx.mockImmich.sharedAlbumId; // shared with B (fixture lists it only for members)
+  const ownerOnly = (name, extra) => ({
+    id: randomUUID(),
+    albumName: name,
+    description: "",
+    assetCount: 3,
+    shared: false,
+    albumUsers: [{ user: { id: "immich-u-1", name: "Owner User", email: "owner-photos@example.com" }, role: "owner" }],
+    updatedAt: "2026-06-01T10:00:00.000Z",
+    ...(extra || {}),
+  });
+  // Shared by A with B as a viewer; listed for A as owned and for B as shared-with-me
+  const familyAlbum = ownerOnly("家庭共享合集", {
+    shared: true,
+    albumUsers: [
+      { user: { id: "immich-u-1", name: "Owner User", email: "owner-photos@example.com" }, role: "owner" },
+      { user: { id: "immich-u-2", name: "Restricted Guest", email: "restricted@example.com" }, role: "viewer" },
+    ],
+  });
+  const petAlbum = ownerOnly("猫咪日常", { startDate: "2024-01-01T00:00:00.000Z", endDate: "2026-11-01T00:00:00.000Z" });
+  const petAlbum2 = ownerOnly("狗狗日常");
+  const ruleAlbum = ownerOnly("海边风景");
+  const offRuleAlbum = ownerOnly("关闭规则的相册");
+  const extraAlbums = Array.from({ length: 6 }, (_, i) => ownerOnly(`并发相册 ${i + 1}`));
+  for (const a of [familyAlbum, petAlbum, petAlbum2, ruleAlbum, offRuleAlbum, ...extraAlbums]) ctx.mockImmich.addMockAlbum(a);
+
+  const req = (cookie, method, url, body) =>
+    fetch(`${base}${url}`, {
+      method,
+      headers: { ...(cookie ? { Cookie: cookie } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+      body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+    });
+  const patchMeta = (cookie, albumId, body) => req(cookie, "PATCH", `/api/family/photos/albums/${albumId}/meta`, body);
+  const listAlbums = async (cookie, qs = "refresh=1") => {
+    const r = await req(cookie, "GET", `/api/family/photos/albums?${qs}`);
+    assert.equal(r.status, 200);
+    const data = await r.json();
+    return new Map(data.albums.map((a) => [a.id, a]));
+  };
+
+  await test("PATCH meta requires login and a bound photo account", async () => {
+    assert.equal((await patchMeta("", privateAlbum, { pinned: true })).status, 401);
+    const unbound = await patchMeta(ctx.familyCookie, privateAlbum, { pinned: true });
+    assert.equal(unbound.status, 400);
+    assert.equal((await unbound.json()).error, "immich_not_linked");
+    assert.equal((await req("", "PATCH", "/api/family/photos/album-tags", { from: "a", to: "b" })).status, 401);
+  });
+
+  await test("GET albums exposes pinned/tags/subjectType/hasSmartRule defaults", async () => {
+    const albums = await listAlbums(ctx.ownerCookie);
+    const a = albums.get(privateAlbum);
+    assert.ok(a, "owned album listed");
+    assert.equal(a.pinned, false);
+    assert.deepEqual(a.tags, []);
+    assert.equal(a.subjectType, null);
+    assert.equal(a.hasSmartRule, false);
+    for (const key of ["albumName", "description", "startDate", "endDate", "updatedAt", "assetCount", "shared", "isOwned", "role", "memberCount"]) {
+      assert.ok(Object.prototype.hasOwnProperty.call(a, key), `existing field ${key} kept`);
+    }
+  });
+
+  await test("owner pins and tags an album; tags are normalized and deduped", async () => {
+    const r = await patchMeta(ctx.ownerCookie, privateAlbum, { pinned: true, tags: [" 海边 ", "海边", "Family", "family", "2026  三亚"] });
+    assert.equal(r.status, 200);
+    const body = await r.json();
+    assert.deepEqual(body, { ok: true, albumId: privateAlbum, pinned: true, tags: ["海边", "Family", "2026 三亚"] });
+    assert.equal(r.headers.get("cache-control"), "private, no-store");
+    const a = (await listAlbums(ctx.ownerCookie)).get(privateAlbum);
+    assert.equal(a.pinned, true);
+    assert.deepEqual(a.tags, ["海边", "Family", "2026 三亚"]);
+    // Without refresh=1 (short server cache) the meta must still be current
+    const cached = (await listAlbums(ctx.ownerCookie, "")).get(privateAlbum);
+    assert.equal(cached.pinned, true);
+    // Partial patch keeps the other field
+    await patchMeta(ctx.ownerCookie, privateAlbum, { pinned: false });
+    const after = (await listAlbums(ctx.ownerCookie)).get(privateAlbum);
+    assert.equal(after.pinned, false);
+    assert.deepEqual(after.tags, ["海边", "Family", "2026 三亚"]);
+    await patchMeta(ctx.ownerCookie, privateAlbum, { pinned: true });
+  });
+
+  await test("account isolation: A's pins and tags never leak to B (shared album) and vice versa", async () => {
+    const ra = await patchMeta(ctx.ownerCookie, familyAlbum.id, { pinned: true, tags: ["A 的私密标签"] });
+    assert.equal(ra.status, 200);
+    const bView = await listAlbums(ctx.restrictedCookie);
+    const bShared = bView.get(familyAlbum.id);
+    assert.ok(bShared, "B sees the shared album");
+    assert.equal(bShared.pinned, false, "A's pin must not leak to B");
+    assert.deepEqual(bShared.tags, [], "A's tags must not leak to B");
+    assert.equal(bView.has(privateAlbum), false);
+    assert.ok(!JSON.stringify([...bView.values()]).includes("A 的私密标签"));
+
+    const rb = await patchMeta(ctx.restrictedCookie, familyAlbum.id, { tags: ["B 自己的"] });
+    assert.equal(rb.status, 200, "member of a shared album may organize it for themselves");
+    assert.deepEqual((await listAlbums(ctx.restrictedCookie)).get(familyAlbum.id).tags, ["B 自己的"]);
+    const aShared = (await listAlbums(ctx.ownerCookie)).get(familyAlbum.id);
+    assert.deepEqual(aShared.tags, ["A 的私密标签"], "B's tags must not leak to A");
+    assert.equal(aShared.pinned, true);
+  });
+
+  await test("forged / unauthorized / unknown album IDs are rejected and never persisted", async () => {
+    const before = fs.readFileSync(metaFile, "utf8");
+    const forbidden = await patchMeta(ctx.restrictedCookie, privateAlbum, { pinned: true, tags: ["越权"] });
+    assert.equal(forbidden.status, 403, "B cannot organize A's private album");
+    assert.equal((await forbidden.json()).error, "album_forbidden");
+    const unknown = await patchMeta(ctx.ownerCookie, randomUUID(), { pinned: true });
+    assert.equal(unknown.status, 404);
+    for (const badId of ["not-a-uuid", "..%2F..%2Fetc", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa"]) {
+      assert.equal((await patchMeta(ctx.ownerCookie, badId, { pinned: true })).status, 400, `bad id ${badId}`);
+    }
+    assert.equal(fs.readFileSync(metaFile, "utf8"), before, "rejected requests leave the store untouched");
+    assert.ok(!fs.readFileSync(metaFile, "utf8").includes("越权"));
+  });
+
+  await test("invalid fields, types, counts, lengths and XSS characters are rejected with 400", async () => {
+    const cases = [
+      { pinned: "true" },
+      { tags: "海边" },
+      { tags: [123] },
+      { tags: [null] },
+      { tags: Array.from({ length: 9 }, (_, i) => `标签${i}`) },
+      { tags: ["一".repeat(21)] },
+      { tags: ["<img src=x onerror=alert(1)>"] },
+      { tags: ["a\"><script>"] },
+      { tags: ["ok"], userId: ctx.restrictedUser.id },
+      { owner: "x" },
+      {},
+      [],
+    ];
+    for (const body of cases) {
+      const r = await patchMeta(ctx.ownerCookie, privateAlbum, body);
+      assert.equal(r.status, 400, `body ${JSON.stringify(body)} => ${r.status}`);
+      assert.equal((await r.json()).error, "invalid_album_meta");
+    }
+    const malformed = await patchMeta(ctx.ownerCookie, privateAlbum, "{bad json");
+    assert.ok(malformed.status >= 400 && malformed.status < 500);
+    const a = (await listAlbums(ctx.ownerCookie)).get(privateAlbum);
+    assert.deepEqual(a.tags, ["海边", "Family", "2026 三亚"], "state unchanged after rejected writes");
+    const raw = fs.readFileSync(metaFile, "utf8");
+    assert.ok(!raw.includes("<") && !raw.includes(">"), "no HTML-sensitive characters persisted");
+  });
+
+  await test("concurrent writes from both accounts are atomic: no lost updates, valid JSON, no temp files", async () => {
+    const ops = [];
+    extraAlbums.forEach((alb, i) => {
+      ops.push(patchMeta(ctx.ownerCookie, alb.id, { pinned: i % 2 === 0 }));
+      ops.push(patchMeta(ctx.ownerCookie, alb.id, { tags: [`并发${i}`, "批量"] }));
+    });
+    for (let i = 0; i < 6; i++) ops.push(patchMeta(ctx.restrictedCookie, familyAlbum.id, { pinned: i % 2 === 1 }));
+    const results = await Promise.all(ops);
+    assert.ok(results.every((r) => r.status === 200), `all concurrent writes succeed: ${results.map((r) => r.status)}`);
+    const albums = await listAlbums(ctx.ownerCookie);
+    extraAlbums.forEach((alb, i) => {
+      const a = albums.get(alb.id);
+      assert.equal(a.pinned, i % 2 === 0, `pin kept for ${alb.albumName}`);
+      assert.deepEqual(a.tags, [`并发${i}`, "批量"], `tags kept for ${alb.albumName}`);
+    });
+    const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+    assert.equal(parsed.version, 1);
+    assert.deepEqual(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id].tags, ["B 自己的"]);
+    const dirFiles = fs.readdirSync(path.dirname(metaFile)).filter((f) => f.startsWith("album-meta.json") && f !== "album-meta.json");
+    assert.deepEqual(dirFiles, [], "no temp files left");
+  });
+
+  await test("subjectType and hasSmartRule are derived read-only from pet/person pairs and smart rules", async () => {
+    const db = new DatabaseSync(ctx.hubDbPath);
+    try {
+      db.prepare("INSERT OR REPLACE INTO subject_pairs (owner, kind, rev, settings) VALUES (?, ?, ?, ?)").run(
+        "immich-u-1",
+        "pets",
+        randomUUID(),
+        JSON.stringify({ albums: [petAlbum.id, petAlbum2.id], people: [] })
+      );
+      db.prepare("INSERT OR REPLACE INTO subject_pairs (owner, kind, rev, settings) VALUES (?, ?, ?, ?)").run(
+        "immich-u-1",
+        "people",
+        randomUUID(),
+        JSON.stringify({ albums: [familyAlbum.id, extraAlbums[0].id], people: [randomUUID(), randomUUID()] })
+      );
+    } finally {
+      db.close();
+    }
+    const put = (albumId, matchMode) =>
+      req(ctx.ownerCookie, "PUT", `/api/family/photos/albums/${albumId}/smart-rule`, { matchMode, keywords: "", autoAdd: false });
+    assert.equal((await put(ruleAlbum.id, "visual")).status, 200);
+    assert.equal((await put(offRuleAlbum.id, "off")).status, 200);
+    const albums = await listAlbums(ctx.ownerCookie);
+    assert.equal(albums.get(petAlbum.id).subjectType, "pet");
+    assert.equal(albums.get(petAlbum2.id).subjectType, "pet");
+    assert.equal(albums.get(familyAlbum.id).subjectType, "person");
+    assert.equal(albums.get(ruleAlbum.id).subjectType, null);
+    assert.equal(albums.get(ruleAlbum.id).hasSmartRule, true);
+    assert.equal(albums.get(offRuleAlbum.id).hasSmartRule, false);
+    assert.equal(albums.get(privateAlbum).hasSmartRule, false);
+    // B only learns about the album shared with them; the owner's other pairs stay invisible
+    const bView = await listAlbums(ctx.restrictedCookie);
+    assert.equal(bView.get(familyAlbum.id).subjectType, "person");
+    assert.equal(bView.get(familyAlbum.id).hasSmartRule, false, "owner's smart rules are not exposed to members");
+    assert.deepEqual([...bView.keys()].sort(), [sharedAlbum, familyAlbum.id].sort());
+    // writable=1 picker list carries the same fields
+    const writable = await listAlbums(ctx.ownerCookie, "writable=1");
+    assert.equal(writable.get(petAlbum.id).subjectType, "pet");
+    assert.equal(writable.get(privateAlbum).pinned, true);
+  });
+
+  await test("tag rename / delete applies to the caller's albums only and validates input", async () => {
+    await patchMeta(ctx.restrictedCookie, familyAlbum.id, { tags: ["B 自己的", "批量"] });
+    const bad = [{ from: "批量" }, { from: "", to: "x" }, { from: "批量", to: "<x>" }, { from: 1, to: "x" }, { from: "批量", to: "x", extra: 1 }, []];
+    for (const body of bad) {
+      const r = await req(ctx.ownerCookie, "PATCH", "/api/family/photos/album-tags", body);
+      assert.equal(r.status, 400, `rename body ${JSON.stringify(body)}`);
+    }
+    const rn = await req(ctx.ownerCookie, "PATCH", "/api/family/photos/album-tags", { from: "批量", to: "合集" });
+    assert.equal(rn.status, 200);
+    assert.deepEqual(await rn.json(), { ok: true, changed: 6, from: "批量", to: "合集" });
+    let albums = await listAlbums(ctx.ownerCookie);
+    assert.deepEqual(albums.get(extraAlbums[1].id).tags, ["并发1", "合集"]);
+    assert.deepEqual((await listAlbums(ctx.restrictedCookie)).get(familyAlbum.id).tags, ["B 自己的", "批量"], "B's same-named tag untouched");
+
+    const del = await req(ctx.ownerCookie, "PATCH", "/api/family/photos/album-tags", { from: "合集", to: null });
+    assert.equal((await del.json()).changed, 6);
+    albums = await listAlbums(ctx.ownerCookie);
+    assert.deepEqual(albums.get(extraAlbums[1].id).tags, ["并发1"]);
+    // Removing the last tag from an unpinned album drops its record entirely
+    await patchMeta(ctx.ownerCookie, extraAlbums[1].id, { tags: [] });
+    const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed.users[ctx.owner.id].albums, extraAlbums[1].id), false);
+  });
+
+  await test("deleting an album or losing access prunes its meta on the next full list", async () => {
+    const gone = extraAlbums[2];
+    const del = await req(ctx.ownerCookie, "DELETE", `/api/family/photos/albums/${gone.id}`);
+    assert.equal(del.status, 200);
+    let parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+    assert.equal(Boolean(parsed.users[ctx.owner.id].albums[gone.id]), false, "DELETE removes meta");
+
+    const vanished = extraAlbums[4];
+    assert.ok(parsed.users[ctx.owner.id].albums[vanished.id], "precondition: meta exists");
+    ctx.mockImmich.removeMockAlbum(vanished.id);
+    await listAlbums(ctx.ownerCookie, "writable=1");
+    parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+    assert.ok(parsed.users[ctx.owner.id].albums[vanished.id], "filtered (writable) lists never prune");
+    await listAlbums(ctx.ownerCookie);
+    parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+    assert.equal(Boolean(parsed.users[ctx.owner.id].albums[vanished.id]), false, "full list prunes vanished album");
+    assert.ok(parsed.users[ctx.owner.id].albums[privateAlbum], "visible albums kept");
+    assert.ok(parsed.users[ctx.restrictedUser.id].albums[familyAlbum.id], "other account untouched");
+  });
+
+  await test("a corrupt store never breaks the album list and recovers on the next write", async () => {
+    fs.writeFileSync(metaFile, "\u0000garbage{");
+    const albums = await listAlbums(ctx.ownerCookie);
+    assert.equal(albums.get(privateAlbum).pinned, false);
+    assert.deepEqual(albums.get(privateAlbum).tags, []);
+    assert.ok(fs.readdirSync(path.dirname(metaFile)).some((f) => f.startsWith("album-meta.json.corrupt-")));
+    assert.equal((await patchMeta(ctx.ownerCookie, privateAlbum, { pinned: true })).status, 200);
+    assert.equal((await listAlbums(ctx.ownerCookie)).get(privateAlbum).pinned, true);
+  });
+
+  console.log("ALL album meta tests passed!\n");
+} finally {
+  await ctx.stop();
+}
