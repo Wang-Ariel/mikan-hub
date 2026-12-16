@@ -199,7 +199,8 @@ button, input, select, textarea {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 10px 5px 6px;
+  min-height: 36px;
+  padding: 3px 12px 3px 4px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 999px;
@@ -320,6 +321,7 @@ button, input, select, textarea {
   align-items: center;
   justify-content: center;
   gap: 6px;
+  min-height: 36px;
   touch-action: manipulation;
   transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
   white-space: nowrap;
@@ -374,16 +376,21 @@ button, input, select, textarea {
 }
 
 .btn-sm {
-  padding: 6px 12px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 12px;
   font-size: 12.5px;
+  line-height: 1.2;
   border-radius: 10px;
 }
 
 .btn-icon {
   width: 36px;
   height: 36px;
+  min-height: 36px;
   padding: 0;
   border-radius: 10px;
+  flex-shrink: 0;
 }
 
 /* Standardized equal-width action button grids (UI_PATTERNS.md) */
@@ -1275,23 +1282,11 @@ button, input, select, textarea {
 }
 
 .like-btn {
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text-secondary);
-  border-radius: 10px;
-  padding: 6px 10px;
-  font-size: 12.5px;
-  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
   gap: 5px;
-  touch-action: manipulation;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.like-btn:hover, .like-btn.liked {
+.like-btn:hover:not(:disabled), .like-btn.liked {
   border-color: #fda4af;
   color: #e11d48;
   background: #fff1f2;
@@ -1302,23 +1297,10 @@ button, input, select, textarea {
 }
 
 .pin-btn {
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text-secondary);
-  border-radius: 10px;
-  padding: 6px 10px;
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
   gap: 4px;
-  white-space: nowrap;
-  touch-action: manipulation;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.pin-btn:hover,
+.pin-btn:hover:not(:disabled),
 .pin-btn.pinned {
   border-color: #fcd34d;
   color: #b45309;
@@ -1333,7 +1315,7 @@ button, input, select, textarea {
 .vis-switch {
   display: inline-flex;
   background: var(--bg-accent);
-  padding: 3px;
+  padding: 2px;
   border-radius: 11px;
   border: 1px solid var(--border);
   gap: 2px;
@@ -1348,8 +1330,9 @@ button, input, select, textarea {
 .vis-opt {
   border: none;
   background: transparent;
-  padding: 6px 10px;
-  border-radius: 8px;
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
@@ -1383,7 +1366,7 @@ button, input, select, textarea {
 
 @media (max-width: 440px) {
   .vis-opt {
-    padding: 6px 6px;
+    padding: 0 6px;
     font-size: 11.5px;
   }
 }
@@ -1647,10 +1630,47 @@ button, input, select, textarea {
   word-break: break-word;
 }
 
+.detail-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.detail-primary-action {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.detail-primary-btn {
+  width: 100%;
+  min-height: 42px;
+}
+
+.detail-primary-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
 .detail-action-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 9px;
+  gap: 8px;
+}
+
+.detail-action-row.action-grid-2,
+.detail-action-row.action-grid-3 {
+  display: grid;
+}
+
+.detail-action-single > .btn {
+  width: 100%;
+}
+
+.owner-delete-btn {
+  width: 100%;
 }
 
 .owner-bar {
@@ -3341,6 +3361,7 @@ button, input, select, textarea {
 @media (max-width: 760px) {
   .topbar-upload-btn {
     height: 34px;
+    min-height: 34px;
     padding: 0 11px;
     font-size: 12.5px;
     border-radius: 10px;
@@ -3350,6 +3371,7 @@ button, input, select, textarea {
   .topbar-scan-btn {
     width: 34px;
     height: 34px;
+    min-height: 34px;
     padding: 0;
     border-radius: 10px;
     border-color: var(--border);
@@ -3357,8 +3379,9 @@ button, input, select, textarea {
   .user-chip {
     padding: 0;
     gap: 0;
-    width: 30px;
-    height: 30px;
+    width: 34px;
+    height: 34px;
+    min-height: 34px;
     justify-content: center;
     overflow: hidden;
     border: none;
@@ -4694,13 +4717,6 @@ body.lightbox-open {
   .photo-albums-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
-  }
-  .photo-link-row {
-    flex-wrap: wrap;
-  }
-  .photo-link-actions {
-    width: 100%;
-    justify-content: flex-end;
   }
 }
 
@@ -6151,12 +6167,40 @@ body:has(#photo-review-info) > .toast { pointer-events: none; }
   color: #b91c1c;
 }
 
+/* === Button Polish: unified header tools, "⋯ 更多" overflow menu & compact docks (UI_PATTERNS §6) === */
+.photo-gallery-head {
+  gap: 8px;
+}
 
+.photo-gallery-head-actions,
+.photo-subtoolbar-actions,
+.photo-select-bar-tools,
+.photo-rec-card-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 
+.photo-rec-card-tools {
+  margin: -2px -2px 0 0;
+}
 
+/* Header icon tools (refresh, ...) share the secondary 36px look instead of a bare ghost glyph */
+.photo-album-detail-actions > .btn-ghost.btn-icon {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
 
+.photo-album-detail-actions {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
 
-
+.photo-album-detail-actions:not(:has(> *)) {
+  display: none;
+}
 
 /* === Album list organizer: search, sort, year grouping, filter chips, pin & custom tags === */
 .album-org-bar {
@@ -6773,5 +6817,264 @@ body:has(#photo-review-info) > .toast { pointer-events: none; }
   .album-year-head .ico,
   .photo-album-more-btn {
     transition: none;
+  }
+}
+
+.action-more {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.action-more-btn[aria-expanded="true"] {
+  background: var(--surface-soft);
+  border-color: rgba(15, 23, 42, 0.22);
+}
+
+.action-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 70;
+  min-width: 176px;
+  max-width: min(260px, calc(100vw - 32px));
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
+  overscroll-behavior: contain;
+}
+
+.action-more.is-up .action-more-menu {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.action-more-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.action-more-item > .ico {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.action-more-item > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.action-more-item:hover:not(:disabled),
+.action-more-item:focus-visible {
+  background: var(--surface-soft);
+}
+
+.action-more-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.action-more-item.is-danger,
+.action-more-item.is-danger > .ico {
+  color: var(--danger);
+}
+
+.action-more-item.is-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+}
+
+.action-more-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+/* Multi-select dock: 6-track grid so 4 / 5 buttons fill whole rows (no orphan gap) */
+.photo-select-bar-actions {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.photo-select-bar-actions > .btn {
+  grid-column: span 2;
+  min-width: 0;
+}
+
+.photo-select-bar-actions > .btn:nth-child(3n + 1):nth-last-child(2),
+.photo-select-bar-actions > .btn:nth-child(3n + 2):last-child {
+  grid-column: span 3;
+}
+
+.photo-select-bar-actions > .btn:nth-child(3n + 1):last-child {
+  grid-column: 1 / -1;
+}
+
+/* Recommendation cards: one equal-width action row; 3-col labels drop icons on very narrow phones */
+.photo-rec-actions.action-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+/* Duplicate summary card in the feed: same equal-width 2-col row as the other cards (CSS-only, markup untouched) */
+.photo-dup-summary-card .photo-rec-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.photo-rec-actions > .btn {
+  min-width: 0;
+}
+
+.photo-rec-actions > .btn > .ico,
+.photo-rec-actions > .btn > .btn-spinner {
+  flex-shrink: 0;
+}
+
+.photo-rec-actions > .btn > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 380px) {
+  .photo-rec-actions.action-grid-3 > .btn > .ico {
+    display: none;
+  }
+}
+
+/* Album members: name + email stacked, one 添加 per row */
+.member-invite-row {
+  gap: 10px;
+}
+
+.member-invite-who {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.member-invite-who > strong,
+.member-invite-email {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.member-invite-email {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.member-invite-row > .btn {
+  flex-shrink: 0;
+}
+
+/* Detail / search / album headers on phones: title row, then ONE right-aligned action row */
+@media (max-width: 560px) {
+  .photo-album-detail-head > :first-child {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .photo-album-detail-head > .photo-album-detail-actions {
+    margin-left: auto;
+  }
+  /* Compact single-icon review header stays on one row so the first review card remains above the fold */
+  .photo-review .photo-album-detail-head {
+    flex-wrap: nowrap;
+  }
+  .photo-review .photo-album-detail-head > :first-child {
+    flex: 1 1 auto;
+  }
+}
+
+/* Desktop: docks, explore inputs and recommendation cards stop stretching across 1150px */
+@media (min-width: 761px) {
+  .photo-select-bar {
+    max-width: 720px;
+    margin-left: auto;
+    margin-right: auto;
+  }
+  .photo-ai-search-bar {
+    max-width: 720px;
+  }
+  .photo-date-range-card {
+    max-width: 720px;
+  }
+  .photo-date-input {
+    max-width: 220px;
+  }
+}
+
+@media (min-width: 900px) {
+  .photo-rec-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: 12px;
+  }
+  /* The duplicate summary card sits above the 2-col list: match one column instead of a 1150px slab */
+  .photo-rec-section .photo-dup-summary-card {
+    width: calc(50% - 6px);
+  }
+}
+
+/* === Sticky control bars: frosted, top-down opaque -> transparent backing (no bleed-through) ===
+ * The pill row itself stays transparent; a ::before layer behind it carries a warm-white frosted backing
+ * that covers the gap under the global topbar and feathers out over ~16px at the bottom, so filters and
+ * photos scrolling underneath blur away instead of showing through the gaps between pills. */
+.tab-control-bar.smart-sticky-bar::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  top: -8px;
+  left: -10px;
+  right: -10px;
+  bottom: -16px;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    rgba(250, 248, 244, 0.95) 0%,
+    rgba(250, 248, 244, 0.92) calc(100% - 22px),
+    rgba(250, 248, 244, 0.6) calc(100% - 11px),
+    rgba(250, 248, 244, 0) 100%
+  );
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 18px), transparent 100%);
+}
+
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .tab-control-bar.smart-sticky-bar::before {
+    background: linear-gradient(
+      to bottom,
+      rgba(250, 248, 244, 0.99) 0%,
+      rgba(250, 248, 244, 0.97) calc(100% - 22px),
+      rgba(250, 248, 244, 0) 100%
+    );
   }
 }

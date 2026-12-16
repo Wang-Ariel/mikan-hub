@@ -1,6 +1,6 @@
 # Orange Hub — UI Patterns & Guardrail Enforcement
 
-Companion to [`DESIGN_GUIDELINES.md`](DESIGN_GUIDELINES.md). Every change under `family-hub/public/` must follow these five patterns. Each section distinguishes **design/code-review conventions** from **properties automatically asserted by CI Gates 1 & 4**.
+Companion to [`DESIGN_GUIDELINES.md`](DESIGN_GUIDELINES.md). Every change under `family-hub/public/` must follow these six patterns. Each section distinguishes **design/code-review conventions** from **properties automatically asserted by CI Gates 1 & 4**.
 
 ---
 
@@ -36,3 +36,14 @@ Every change touching `family-hub/public/` (or HTML shell in `family-hub/server.
 2. Pass **Gate 1 (`tests/ui-static-guard.mjs`, `<1s`)**: zero undefined JS symbols across all `family-hub/public/*.js` and 100% closed bidirectional non-noop `data-action` dispatch loop across `family-hub/public/*.{js,html}` and `family-hub/server.js`.
 3. Pass **Gate 4 (`tests/e2e-layout.mjs`)** geometric health checks across the sampled core views: `390×844` Home/Dashboard, Share Modal, Photo Albums List, Album Detail + Back matrix, Smart Organize Recommendations + both preview docks, Photo Shared Links (including real `photo-copy-link` click), extreme long-name fixture, and `1280×800` desktop views.
 4. **Manual visual inspection**: Capture temporary `390px` screenshots outside the repository (e.g. via `UI_GUARD_SCREENSHOT_DIR` in an OS temp folder, never committed) and visually inspect affected views before committing.
+
+## 6. Button Tiers, "⋯ 更多" Overflow Menus & Sticky Frosted Fade
+
+- **Review convention**:
+  - **One size tier per row**: `.btn-sm` and `.btn-icon` are both exactly `36px` tall; never put a self-made button class (`.like-btn` / `.pin-btn` are only state modifiers on `.btn.btn-secondary.btn-sm`) or inline padding hacks next to them.
+  - **One look per group**: an action group holds 1 `btn-primary` + `btn-secondary` buttons. `btn-ghost` is only for a standalone text link / back / close control, never mixed into a pill row. Header icon tools (refresh) are `btn-secondary btn-icon` with `aria-label` + `title`.
+  - **Header budget**: detail / card headers show **at most 2 high-frequency actions + 1 `⋯` menu** on ONE row (e.g. album detail `[选择] [成员] [⋯]`). Rename, rules, public links, merge and every destructive action go into `renderMoreMenu()` (`.action-more-item` rows keep their own `data-action`; the destructive item is `is-danger`, placed last after an `.action-more-sep`). Multi-select mode hides header actions except `完成`; the Dock carries the batch actions.
+  - **Docks**: multi-select batch rows use the 6-track grid so 4 / 5 buttons fill whole rows (no orphan cell); the smart-recommendation preview Dock shows only recommendation actions and moves generic batch ops into its upward `⋯` menu. Desktop Docks / explore inputs are capped (`720px`) and recommendation cards use a 2-column grid.
+  - **Sticky bars**: every `.tab-control-bar.smart-sticky-bar` keeps the frosted top-down opaque → transparent `::before` backing described in `DESIGN_GUIDELINES.md §1`.
+  - **No raw `undefined`**: optional API fields interpolated into copy need a fallback (`(r.reason || "")`).
+- **Automated enforcement**: Gate 1/2 (`tests/static-and-contract.mjs`) asserts the 36px tier, `.btn`-based like/pin, the `⋯` dispatcher, the sticky backing (gradient, `blur(14px) saturate(160%)`, mask, `pointer-events: none`) and the `reason` fallback. Gate 4 (`tests/e2e-layout.mjs` §6) asserts at `360 / 390 / 1280`: same-row button height spread `<= 2px`, every `.btn >= 34px`, album / person headers on ONE row with `<= 3` 36px controls, every `⋯` item reachable and on-screen (Escape / outside click close it), select mode shows only `完成`, Docks fill whole rows (desktop `<= 720px`, centered), equal-width recommendation rows with no ghost buttons, zero literal `undefined`, and a **real pixel probe** that slides a black layer under the sticky bar: the gap between two pills must stay bright (no bleed-through) while the area just past the fade tail shows the probe again. Negative self-checks prove the guards reject a transparent bar, a 30px pill and a wrapped header.

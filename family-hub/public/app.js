@@ -1555,6 +1555,146 @@
     return `${icoName ? icon(icoName, icoSize || 14) : ""}<span>${esc(idleLabel)}</span>`;
   }
 
+  // Shared "⋯ 更多" overflow menu. Headers keep at most 2 visible actions + this menu; low-frequency and
+  // destructive actions go inside. Items are plain `.action-more-item` buttons that keep their own data-action,
+  // so the global click dispatcher handles them unchanged. Open/close is DOM-only (any re-render closes it).
+  function renderMoreMenu(itemsHtml, opts) {
+    const o = opts || {};
+    if (!String(itemsHtml || "").trim()) return "";
+    const label = o.label || "更多操作";
+    return `<div class="action-more${o.up ? " is-up" : ""}">
+      <button type="button" class="btn btn-secondary btn-icon action-more-btn" data-action="action-more-toggle" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(label)}" title="${esc(label)}">${icon("moreHorizontal", 17)}</button>
+      <div class="action-more-menu" role="menu" aria-label="${esc(label)}" hidden>${itemsHtml}</div>
+    </div>`;
+  }
+
+  function resetActionMenuStyle(menu) {
+    if (!menu) return;
+    menu.style.position = "";
+    menu.style.top = "";
+    menu.style.bottom = "";
+    menu.style.left = "";
+    menu.style.right = "";
+    menu.style.maxHeight = "";
+    menu.style.overflowY = "";
+    menu.style.transform = "";
+  }
+
+  function closeActionMenus(exceptWrap) {
+    let closed = false;
+    for (const menu of document.querySelectorAll(".action-more-menu:not([hidden])")) {
+      const wrap = menu.closest(".action-more");
+      if (exceptWrap && wrap === exceptWrap) continue;
+      menu.hidden = true;
+      resetActionMenuStyle(menu);
+      const btn = wrap && wrap.querySelector(".action-more-btn");
+      if (btn) btn.setAttribute("aria-expanded", "false");
+      closed = true;
+    }
+    return closed;
+  }
+
+  function closeTopActionMenu(restoreFocus) {
+    const openMenu = document.querySelector(".action-more-menu:not([hidden])");
+    if (!openMenu) return false;
+    const wrap = openMenu.closest(".action-more");
+    closeActionMenus(null);
+    if (restoreFocus) {
+      const btn = wrap && wrap.querySelector(".action-more-btn");
+      if (btn) {
+        try {
+          btn.focus({ preventScroll: true });
+        } catch (_e) {}
+      }
+    }
+    return true;
+  }
+
+  function positionActionMenu(wrap, menu, btn) {
+    resetActionMenuStyle(menu);
+    const vw = document.documentElement.clientWidth || window.innerWidth || 360;
+    const vh = window.innerHeight || 640;
+    const pad = 8;
+    const topbar = document.querySelector(".topbar");
+    const topbarRect = topbar ? topbar.getBoundingClientRect() : null;
+    const safeTop = Math.max(pad, topbarRect && topbarRect.height > 0 && topbarRect.bottom > 0 ? Math.ceil(topbarRect.bottom) + 4 : pad);
+    const bnav = document.querySelector(".bottom-nav");
+    const bnavRect = bnav ? bnav.getBoundingClientRect() : null;
+    const bnavVisible = bnav && getComputedStyle(bnav).display !== "none" && bnavRect && bnavRect.height > 0 && bnavRect.top < vh;
+    const safeBottom = bnavVisible ? Math.min(vh - pad, Math.floor(bnavRect.top) - 4) : vh - pad;
+
+    const btnRect = btn.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    const preferUp = wrap.classList.contains("is-up");
+    const spaceBelow = Math.max(0, safeBottom - (btnRect.bottom + 6));
+    const spaceAbove = Math.max(0, (btnRect.top - 6) - safeTop);
+    const bestSpace = Math.max(spaceAbove, spaceBelow);
+
+    if (bestSpace < 56) {
+      menu.style.position = "fixed";
+      menu.style.top = "0px";
+      menu.style.bottom = "auto";
+      menu.style.left = "auto";
+      menu.style.right = `${pad}px`;
+      menu.style.maxHeight = `${Math.max(0, safeBottom - safeTop)}px`;
+      menu.style.overflowY = "auto";
+      const originRect = menu.getBoundingClientRect();
+      menu.style.top = `${Math.round(safeTop - originRect.top)}px`;
+    } else {
+      let openUp = preferUp;
+      if (preferUp && menuRect.height > spaceAbove && spaceBelow > spaceAbove) {
+        openUp = false;
+      } else if (!preferUp && menuRect.height > spaceBelow && spaceAbove > spaceBelow) {
+        openUp = true;
+      }
+
+      if (openUp) {
+        menu.style.top = "auto";
+        menu.style.bottom = "calc(100% + 6px)";
+        if (menuRect.height > spaceAbove && spaceAbove > 0) {
+          menu.style.maxHeight = `${Math.floor(spaceAbove)}px`;
+          menu.style.overflowY = "auto";
+        }
+      } else {
+        menu.style.top = "calc(100% + 6px)";
+        menu.style.bottom = "auto";
+        if (menuRect.height > spaceBelow && spaceBelow > 0) {
+          menu.style.maxHeight = `${Math.floor(spaceBelow)}px`;
+          menu.style.overflowY = "auto";
+        }
+      }
+    }
+
+    const r2 = menu.getBoundingClientRect();
+    let dx = 0;
+    if (r2.left < pad) dx = pad - r2.left;
+    else if (r2.right > vw - pad) dx = (vw - pad) - r2.right;
+    if (Math.abs(dx) >= 0.5) {
+      menu.style.transform = `translateX(${Math.round(dx)}px)`;
+    }
+  }
+
+  function toggleActionMenu(btn) {
+    const wrap = btn.closest(".action-more");
+    const menu = wrap && wrap.querySelector(".action-more-menu");
+    if (!menu) return;
+    const willOpen = menu.hidden;
+    closeActionMenus(wrap);
+    menu.hidden = !willOpen;
+    btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    if (!willOpen) {
+      resetActionMenuStyle(menu);
+      return;
+    }
+    positionActionMenu(wrap, menu, btn);
+    const first = menu.querySelector(".action-more-item:not(:disabled)");
+    if (first) {
+      try {
+        first.focus({ preventScroll: true });
+      } catch (_e) {}
+    }
+  }
+
   function findPhotoItemById(id) {
     const pools = [
       state.photoItems,
@@ -3199,7 +3339,7 @@
       } else if (needsServerRefetch && isPhotoMutation && (!state.tab || state.tab === "photos")) {
         // R3-UNCONFIRMED-BULK-DELETE: Refresh active view from server truth without directly deleting rows or closing lightbox
         if (state.photoSubTab === "albums" && state.photoActiveAlbumId && typeof openPhotoAlbumDetail === "function") {
-          openPhotoAlbumDetail(state.photoActiveAlbumId, lbOpen ? { silentRefresh: true } : undefined);
+          openPhotoAlbumDetail(state.photoActiveAlbumId, lbOpen || state.photoSelectMode ? { silentRefresh: true } : undefined);
         } else if (state.photoSubTab === "albums" || state.photoSubTab === "shared") {
           if (typeof loadPhotoAlbumsList === "function") loadPhotoAlbumsList(true);
           if (state.photoSubTab === "shared") {
@@ -5285,6 +5425,9 @@
     }
     if (state.confirmDialog) {
       closeConfirmDialog();
+      return true;
+    }
+    if (closeTopActionMenu(true)) {
       return true;
     }
     if (state.photoLightboxIndex !== null) {
@@ -9815,6 +9958,10 @@
             ? getActiveLightboxAssetId()
             : null;
         state.photoActiveAlbum = data;
+        if (silentRefresh && state.photoSelectMode && Array.isArray(state.photoSelectedIds)) {
+          const validIds = new Set((Array.isArray(data.items) ? data.items : []).map((x) => x && x.id).filter(Boolean));
+          state.photoSelectedIds = state.photoSelectedIds.filter((id) => validIds.has(id));
+        }
         if (typeof reconcileActivePhotoLightbox === "function") {
           reconcileActivePhotoLightbox("album", prevLbAssetId);
         }
@@ -13672,10 +13819,17 @@
     const trashBarHtml = isTrash
       ? `<div class="photo-subtoolbar">
            <span class="photo-trash-note">回收站照片将在 30 天后自动清理</span>
-           <div style="display:flex;gap:6px;flex-wrap:wrap">
-             ${state.photoItems.length > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="photo-trash-restore-all" ${state.photoBatchBusy ? "disabled" : ""}>${icon("rotateCcw", 13)}<span>全部恢复</span></button>` : ""}
-             ${state.photoItems.length > 0 ? `<button type="button" class="btn btn-danger btn-sm" data-action="photo-trash-empty" ${state.photoBatchBusy ? "disabled" : ""}>${icon("trash", 13)}<span>清空</span></button>` : ""}
-           </div>
+           ${
+             !state.photoSelectMode && state.photoItems.length > 0
+               ? `<div class="photo-subtoolbar-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" data-action="photo-trash-restore-all" ${state.photoBatchBusy ? "disabled" : ""}>${icon("rotateCcw", 14)}<span>全部恢复</span></button>
+                    ${renderMoreMenu(
+                      `<button type="button" role="menuitem" class="action-more-item is-danger" data-action="photo-trash-empty" ${state.photoBatchBusy ? "disabled" : ""}>${icon("trash", 15)}<span>清空回收站</span></button>`,
+                      { label: "更多回收站操作" }
+                    )}
+                  </div>`
+               : ""
+           }
          </div>`
       : "";
 
@@ -13710,13 +13864,17 @@
                    <button type="button" role="tab" aria-selected="${f === "archive"}" class="photo-subfilter-tab ${f === "archive" ? "active" : ""}" data-action="photo-timeline-filter" data-val="archive">归档</button>
                  </div>`
           }
-          <div style="display:inline-flex;align-items:center;gap:4px">
+          <div class="photo-gallery-head-actions">
             ${
               state.photoItems.length > 0
-                ? `<button type="button" class="btn ${state.photoSelectMode ? "btn-primary" : "btn-ghost"} btn-sm" data-action="photo-toggle-select">${icon("checkSquare", 14)}<span>${state.photoSelectMode ? "完成" : "选择"}</span></button>`
+                ? `<button type="button" class="btn ${state.photoSelectMode ? "btn-primary" : "btn-secondary"} btn-sm" data-action="photo-toggle-select">${icon("checkSquare", 14)}<span>${state.photoSelectMode ? "完成" : "选择"}</span></button>`
                 : ""
             }
-            <button type="button" class="btn btn-ghost btn-sm ${state.photosLoading ? "is-spinning" : ""}" data-action="photos-refresh" aria-label="刷新相册" ${state.photosLoading ? "disabled" : ""}>${icon("refresh", 14)}</button>
+            ${
+              !state.photoSelectMode
+                ? `<button type="button" class="btn btn-secondary btn-icon ${state.photosLoading ? "is-spinning" : ""}" data-action="photos-refresh" aria-label="刷新相册" title="刷新" ${state.photosLoading ? "disabled" : ""}>${icon("refresh", 15)}</button>`
+                : ""
+            }
           </div>
         </div>
         ${!isTrash ? `<div class="photo-gallery-stats-line" id="photo-gallery-count">${formatPhotoGalleryCountText()}</div>` : ""}
@@ -13770,7 +13928,8 @@
                   .map((g, gIdx) => {
                     const keepSet = new Set(reviewSelection(g));
                     const unit = g.batchCount > 1 ? "批" : "组";
-                    const label = unit === "批" ? `第 ${g.batchIndex}/${g.batchCount} 批` : `第 ${gIdx + 1} 组`;
+                    const batchIdx = Number.isFinite(Number(g.batchIndex)) && Number(g.batchIndex) > 0 ? Number(g.batchIndex) : null;
+                    const label = unit === "批" && batchIdx !== null ? `第 ${batchIdx}/${g.batchCount} 批` : `第 ${gIdx + 1} 组`;
                     const keepCnt = g.assets.filter((a) => keepSet.has(a.id)).length;
                     const trashCnt = g.assets.length - keepCnt;
                     const headSavingsText = `已选保留 ${keepCnt}/${g.assets.length}`;
@@ -14700,7 +14859,7 @@
         <div class="${pets ? "action-grid-3" : "action-grid-2"} subject-viewer-actions">
           ${stateBtn("apply", applyLabel, "btn-primary", "btn-secondary")}
           ${stateBtn("keep", "保留现状", "btn-primary", "btn-secondary")}
-          ${pets ? stateBtn("neither", "都不是", "btn-danger", "btn-ghost") : ""}
+          ${pets ? stateBtn("neither", "都不是", "btn-danger", "btn-secondary") : ""}
         </div>
       </div></div></div></div>`;
   }
@@ -15048,7 +15207,7 @@
       <div class="photo-rec-section">
         <div class="photo-gallery-head">
           <span class="photo-gallery-count" style="display:inline-flex;align-items:center;gap:5px">${icon("sparkles", 14)}<span>智能整理建议</span></span>
-          <button type="button" class="btn btn-ghost btn-sm ${isBusy ? "is-spinning" : ""}" data-action="photo-recs-refresh" aria-label="刷新建议" title="刷新建议" ${isBusy ? "disabled" : ""}>${icon("refresh", 14)}</button>
+          <button type="button" class="btn btn-secondary btn-icon ${isBusy ? "is-spinning" : ""}" data-action="photo-recs-refresh" aria-label="刷新建议" title="刷新建议" ${isBusy ? "disabled" : ""}>${icon("refresh", 15)}</button>
         </div>
 
         ${
@@ -15061,7 +15220,10 @@
           autoAdded.length > 0
             ? `<div class="photo-rec-autoadd-banner">
                  ${icon("check", 14)}
-                 <span>已按智能规则自动归入：${autoAdded.map((a) => `「${esc(a.albumName)}」+${a.addedCount} 张`).join("、")}</span>
+                 <span>已按智能规则自动归入：${autoAdded.map((a) => {
+                   const n = Number(a.addedCount);
+                   return `「${esc(a.albumName || "")}」${Number.isFinite(n) && n > 0 ? `+${n} 张` : ""}`;
+                 }).join("、")}</span>
                </div>`
             : ""
         }
@@ -15076,7 +15238,8 @@
                    ${existing
                      .map((r) => {
                        const hasPending = Boolean(r.pendingAlbumId && Array.isArray(r.pendingFailedIds) && r.pendingFailedIds.length > 0);
-                       const badgeCount = hasPending ? r.pendingFailedIds.length : (getPhotoRecAssetIds(r).length || r.count);
+                       const rawCount = hasPending ? r.pendingFailedIds.length : (getPhotoRecAssetIds(r).length || Number(r.count));
+                       const badgeCount = Number.isFinite(rawCount) && rawCount > 0 ? rawCount : 0;
                        const primaryLabel = hasPending ? `重试补加 (${r.pendingFailedIds.length})` : r.source === "trip" ? "加入已有相册" : "全部加入";
                        const sharedNote = r.shared ? ` · ${r.ownerName || "家人"}共享的相册` : "";
                        const primaryBusyLabel = hasPending ? "补加中…" : "加入中…";
@@ -15086,16 +15249,19 @@
                            <div style="min-width:0;flex:1">
                              <div class="photo-rec-card-title">
                                <span>加入「${esc(r.albumName)}」</span>
-                               <span class="badge badge-family">+${badgeCount} 张${hasPending ? "待补" : ""}</span>
+                               ${badgeCount > 0 ? `<span class="badge badge-family">+${badgeCount} 张${hasPending ? "待补" : ""}</span>` : ""}
                              </div>
-                             <div class="photo-rec-card-sub">${esc(r.reason + sharedNote)}</div>
+                             ${(r.reason || "") + sharedNote ? `<div class="photo-rec-card-sub">${esc((r.reason || "") + sharedNote)}</div>` : ""}
                              ${
                                hasPending
                                  ? `<div class="photo-rec-partial-hint" role="status" style="font-size:12px;color:var(--danger,#d93025);margin-top:4px">${esc(`已加入 ${Number(r.pendingAddedTotal || 0)} 张，剩余 ${r.pendingFailedIds.length} 张失败`)}</div>`
                                  : ""
                              }
                            </div>
-                           ${r.isOwned === false ? "" : `<button type="button" class="btn btn-ghost btn-icon" data-action="photo-open-smart-rule" data-album-id="${esc(r.albumId)}" data-album-name="${esc(r.albumName)}" title="配置智能规则" aria-label="配置智能规则">${icon("sliders", 15)}</button>`}
+                           <div class="photo-rec-card-tools">
+                             ${r.isOwned === false ? "" : `<button type="button" class="btn btn-secondary btn-icon" data-action="photo-open-smart-rule" data-album-id="${esc(r.albumId)}" data-album-name="${esc(r.albumName)}" title="配置智能规则" aria-label="配置智能规则">${icon("sliders", 15)}</button>`}
+                             <button type="button" class="btn btn-secondary btn-icon" data-action="photo-rec-dismiss-existing" data-album-id="${esc(r.albumId)}" title="不再推荐" aria-label="不再推荐" ${isActionBusy(`rec-accept:${r.albumId}`) ? "disabled" : ""}>${icon("x", 15)}</button>
+                           </div>
                          </div>
                          <div class="photo-rec-thumbs">
                            ${(r.previews || [])
@@ -15104,10 +15270,9 @@
                              )
                              .join("")}
                          </div>
-                         <div class="photo-rec-actions">
+                         <div class="photo-rec-actions action-grid-2">
                            <button type="button" class="btn btn-primary btn-sm ${isActionBusy(`rec-accept:${r.albumId}`) ? "is-loading" : ""}" data-action="photo-rec-accept-existing" data-album-id="${esc(r.albumId)}" ${isActionBusy(`rec-accept:${r.albumId}`) ? "disabled" : ""}>${btnBusyHtml(`rec-accept:${r.albumId}`, "check", primaryLabel, primaryBusyLabel, 14)}</button>
-                           <button type="button" class="btn btn-secondary btn-sm" data-action="photo-rec-preview-existing" data-album-id="${esc(r.albumId)}" ${isActionBusy(`rec-accept:${r.albumId}`) ? "disabled" : ""}>${icon("eye", 14)}<span>查看微调</span></button>
-                           <button type="button" class="btn btn-ghost btn-sm" data-action="photo-rec-dismiss-existing" data-album-id="${esc(r.albumId)}" ${isActionBusy(`rec-accept:${r.albumId}`) ? "disabled" : ""}>忽略</button>
+                           <button type="button" class="btn btn-secondary btn-sm" data-action="photo-rec-preview-existing" data-album-id="${esc(r.albumId)}" ${isActionBusy(`rec-accept:${r.albumId}`) ? "disabled" : ""}>${icon("eye", 14)}<span>查看</span></button>
                          </div>
                        </article>`;
                      })
@@ -15125,7 +15290,8 @@
                    ${createNew
                      .map((c) => {
                        const hasPending = Boolean(c.pendingAlbumId && Array.isArray(c.pendingFailedIds) && c.pendingFailedIds.length > 0);
-                       const badgeCount = hasPending ? c.pendingFailedIds.length : (getPhotoRecAssetIds(c).length || c.count);
+                       const rawCount = hasPending ? c.pendingFailedIds.length : (getPhotoRecAssetIds(c).length || Number(c.count));
+                       const badgeCount = Number.isFinite(rawCount) && rawCount > 0 ? rawCount : 0;
                        const primaryLabel = hasPending ? `重试补加 (${c.pendingFailedIds.length})` : "一键建相册";
                        const primaryBusyLabel = hasPending ? "补加中…" : "创建中…";
                        const cardBusy = isActionBusy(`rec-create:${c.clusterKey}`) || isActionBusy(`rec-add-existing:${c.clusterKey}`);
@@ -15140,7 +15306,7 @@
                            <div style="min-width:0;flex:1">
                              <div class="photo-rec-card-title">
                                <span>${esc(c.title)}</span>
-                               <span class="badge badge-private">${badgeCount} 张${hasPending ? "待补" : "未整理"}</span>
+                               ${badgeCount > 0 ? `<span class="badge badge-private">${badgeCount} 张${hasPending ? "待补" : "未整理"}</span>` : ""}
                              </div>
                              <div class="photo-rec-card-sub">集中拍摄于 ${esc(c.startDate)} ~ ${esc(c.endDate)}</div>
                              ${
@@ -15154,6 +15320,9 @@
                                  : ""
                              }
                            </div>
+                           <div class="photo-rec-card-tools">
+                             <button type="button" class="btn btn-secondary btn-icon" data-action="photo-rec-dismiss-new" data-cluster="${esc(c.clusterKey)}" title="不再推荐" aria-label="不再推荐" ${cardBusy ? "disabled" : ""}>${icon("x", 15)}</button>
+                           </div>
                          </div>
                          <div class="photo-rec-thumbs">
                            ${(c.previews || [])
@@ -15162,11 +15331,10 @@
                              )
                              .join("")}
                          </div>
-                         <div class="photo-rec-actions action-grid-2">
+                         <div class="photo-rec-actions action-grid-3">
                            <button type="button" class="btn btn-primary btn-sm ${isActionBusy(`rec-create:${c.clusterKey}`) ? "is-loading" : ""}" data-action="photo-rec-create-new" data-cluster="${esc(c.clusterKey)}" ${cardBusy ? "disabled" : ""}>${btnBusyHtml(`rec-create:${c.clusterKey}`, "folderPlus", primaryLabel, primaryBusyLabel, 14)}</button>
                            <button type="button" class="btn btn-secondary btn-sm" data-action="photo-rec-add-existing-new" data-cluster="${esc(c.clusterKey)}" ${cardBusy || hasPending ? "disabled" : ""}>${icon("folder", 14)}<span>加入已有</span></button>
                            <button type="button" class="btn btn-secondary btn-sm" data-action="photo-rec-preview-new" data-cluster="${esc(c.clusterKey)}" ${cardBusy ? "disabled" : ""}>${icon("eye", 14)}<span>查看</span></button>
-                           <button type="button" class="btn btn-ghost btn-sm" data-action="photo-rec-dismiss-new" data-cluster="${esc(c.clusterKey)}" ${cardBusy ? "disabled" : ""}><span>暂不推荐</span></button>
                          </div>
                        </article>`;
                      })
@@ -15243,7 +15411,7 @@
                 ? ""
                 : `<div class="photo-album-detail-actions">
                      ${
-                       state.photoSearchItems.length > 0
+                       state.photoSearchItems.length > 0 && !state.photoSelectMode
                          ? `<button type="button" class="btn btn-primary btn-sm" data-action="photo-explore-all-to-album">${icon("folderPlus", 14)}<span>一键加入相册</span></button>`
                          : ""
                      }
@@ -15253,10 +15421,14 @@
                          : ""
                      }
                      ${
-                       p
-                         ? `<button type="button" class="btn btn-secondary btn-sm" data-action="photo-rename-person" data-person-id="${esc(p.id)}" data-person-name="${esc(p.name || "")}">${icon("edit", 14)}<span>${p.name ? "改名" : "命名"}</span></button>
-                            <button type="button" class="btn btn-secondary btn-sm" data-action="photo-person-open-merge" data-person-id="${esc(p.id)}">${icon("users", 14)}<span>合并到…</span></button>
-                            <button type="button" class="btn btn-ghost btn-sm" data-action="photo-person-hide-one" data-person-id="${esc(p.id)}">移除</button>`
+                       p && !state.photoSelectMode
+                         ? renderMoreMenu(
+                             `<button type="button" role="menuitem" class="action-more-item" data-action="photo-rename-person" data-person-id="${esc(p.id)}" data-person-name="${esc(p.name || "")}">${icon("edit", 15)}<span>${p.name ? "改名" : "命名"}</span></button>
+                              <button type="button" role="menuitem" class="action-more-item" data-action="photo-person-open-merge" data-person-id="${esc(p.id)}">${icon("users", 15)}<span>合并到…</span></button>
+                              <div class="action-more-sep" role="separator"></div>
+                              <button type="button" role="menuitem" class="action-more-item is-danger" data-action="photo-person-hide-one" data-person-id="${esc(p.id)}">${icon("x", 15)}<span>移除人物</span></button>`,
+                             { label: "更多人物操作" }
+                           )
                          : ""
                      }
                    </div>`
@@ -15434,11 +15606,19 @@
             </div>
             <div class="photo-album-detail-actions">
               ${items.length > 0 ? `<button type="button" class="btn ${state.photoSelectMode ? "btn-primary" : "btn-secondary"} btn-sm" data-action="photo-toggle-select">${icon("checkSquare", 14)}<span>${state.photoSelectMode ? "完成" : "选择"}</span></button>` : ""}
-              ${alb.isOwned ? `<button type="button" class="btn btn-secondary btn-sm" data-action="photo-open-smart-rule" data-album-id="${esc(alb.id)}" data-album-name="${esc(alb.albumName)}">${icon("sparkles", 14)}<span>智能规则</span></button>` : ""}
-              ${alb.isOwned ? `<button type="button" class="btn btn-secondary btn-sm" data-action="photo-open-album-members">${icon("userPlus", 14)}<span>成员</span></button>` : ""}
-              ${alb.isOwned ? `<button type="button" class="btn btn-secondary btn-sm" data-action="photo-share-active-album">${icon("share", 14)}<span>公开链接</span></button>` : ""}
-              ${alb.isOwned ? `<button type="button" class="btn btn-ghost btn-icon" data-action="photo-rename-active-album" title="重命名" aria-label="重命名相册">${icon("edit", 15)}</button>` : ""}
-              ${alb.isOwned ? `<button type="button" class="btn btn-danger btn-icon" data-action="photo-delete-active-album" title="删除相册" aria-label="删除相册">${icon("trash", 15)}</button>` : ""}
+              ${alb.isOwned && !state.photoSelectMode ? `<button type="button" class="btn btn-secondary btn-sm" data-action="photo-open-album-members">${icon("userPlus", 14)}<span>成员</span></button>` : ""}
+              ${
+                alb.isOwned && !state.photoSelectMode
+                  ? renderMoreMenu(
+                      `<button type="button" role="menuitem" class="action-more-item" data-action="photo-open-smart-rule" data-album-id="${esc(alb.id)}" data-album-name="${esc(alb.albumName)}">${icon("sparkles", 15)}<span>智能规则</span></button>
+                       <button type="button" role="menuitem" class="action-more-item" data-action="photo-share-active-album">${icon("share", 15)}<span>公开链接</span></button>
+                       <button type="button" role="menuitem" class="action-more-item" data-action="photo-rename-active-album">${icon("edit", 15)}<span>重命名</span></button>
+                       <div class="action-more-sep" role="separator"></div>
+                       <button type="button" role="menuitem" class="action-more-item is-danger" data-action="photo-delete-active-album">${icon("trash", 15)}<span>删除相册</span></button>`,
+                      { label: "更多相册操作" }
+                    )
+                  : ""
+              }
             </div>
           </div>
           ${
@@ -15466,7 +15646,7 @@
           <span class="photo-gallery-count">共 ${albums.length} 个相册</span>
           <div style="display:inline-flex;align-items:center;gap:6px">
             <button type="button" class="btn btn-primary btn-sm" data-action="photo-create-album">${icon("plus", 14)}<span>新建相册</span></button>
-            <button type="button" class="btn btn-ghost btn-sm" data-action="photo-albums-refresh" aria-label="刷新相册">${icon("refresh", 14)}</button>
+            <button type="button" class="btn btn-secondary btn-icon" data-action="photo-albums-refresh" aria-label="刷新相册" title="刷新">${icon("refresh", 15)}</button>
           </div>
         </div>
         ${
@@ -16261,9 +16441,13 @@
                             </div>
                           </div>
                           <div class="photo-link-actions">
-                            <button type="button" class="btn btn-secondary btn-sm" data-action="photo-copy-link" data-url="${esc(l.url)}">${icon("copy", 13)}<span>复制</span></button>
-                            <button type="button" class="btn btn-ghost btn-icon" data-action="photo-open-link-qr" data-key="${esc(l.key)}" data-url="${esc(l.url)}" data-title="${esc(title)}" aria-label="二维码">${icon("qr", 15)}</button>
-                            <button type="button" class="btn btn-danger btn-icon" data-action="photo-revoke-link" data-link-id="${esc(l.id)}" aria-label="撤销链接" title="撤销">${icon("trash", 15)}</button>
+                            <button type="button" class="btn btn-secondary btn-sm" data-action="photo-copy-link" data-url="${esc(l.url)}">${icon("copy", 14)}<span>复制</span></button>
+                            ${renderMoreMenu(
+                              `<button type="button" role="menuitem" class="action-more-item" data-action="photo-open-link-qr" data-key="${esc(l.key)}" data-url="${esc(l.url)}" data-title="${esc(title)}">${icon("qr", 15)}<span>二维码</span></button>
+                               <div class="action-more-sep" role="separator"></div>
+                               <button type="button" role="menuitem" class="action-more-item is-danger" data-action="photo-revoke-link" data-link-id="${esc(l.id)}">${icon("trash", 15)}<span>撤销链接</span></button>`,
+                              { label: "更多链接操作" }
+                            )}
                           </div>
                         </div>`;
                     })
@@ -16324,18 +16508,31 @@
       <div class="photo-select-bar ${isRecPreview ? "is-rec-dock" : ""}" role="region" aria-label="${isRecPreview ? "智能推荐操作栏" : "批量操作栏"}">
         <div class="photo-select-bar-top">
           <strong>${isRecPreview ? `已选 ${count} / ${totalRec} 项` : `已选 ${count} 项`}</strong>
-          <div style="display:flex;gap:6px">
+          <div class="photo-select-bar-tools">
             ${
               isRecPreview
                 ? `<button type="button" class="btn btn-ghost btn-sm" data-action="${allRecSelected ? "photo-unselect-all" : "photo-select-all"}">${allRecSelected ? "全不选" : "全选"}</button>
-                   <button type="button" class="btn btn-ghost btn-sm" data-action="photo-explore-back">返回</button>`
+                   <button type="button" class="btn btn-ghost btn-sm" data-action="photo-explore-back">返回</button>
+                   ${renderMoreMenu(
+                     `${state.photoRecTargetAlbum ? `<button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-album" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("folderPlus", 15)}<span>加入其他相册</span></button>` : ""}
+                      <button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-download" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("download", 15)}<span>${isActionBusy("batch:download") ? "打包中…" : "下载原件"}</span></button>
+                      <button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-fav" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("star", 15)}<span>${isActionBusy("batch:fav") ? "收藏中…" : "收藏"}</span></button>
+                      <button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-share" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("share", 15)}<span>公开链接</span></button>
+                      <button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-archive" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("archive", 15)}<span>${isActionBusy("batch:archive") ? "处理中…" : "归档"}</span></button>
+                      <div class="action-more-sep" role="separator"></div>
+                      <button type="button" role="menuitem" class="action-more-item is-danger" data-action="photo-batch-delete" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("trash", 15)}<span>${isActionBusy("batch:delete") ? "删除中…" : "删除"}</span></button>`,
+                     { label: "更多批量操作", up: true }
+                   )}`
                 : `<button type="button" class="btn btn-ghost btn-sm" data-action="photo-select-all">全选</button>
                    <button type="button" class="btn btn-ghost btn-sm" data-action="photo-toggle-select">取消</button>`
             }
           </div>
         </div>
         ${recPrimaryRowHtml}
-        <div class="photo-select-bar-actions">
+        ${
+          isRecPreview
+            ? ""
+            : `<div class="photo-select-bar-actions">
           ${
             isTrash
               ? `<button type="button" class="btn btn-primary btn-sm ${isActionBusy("batch:restore") ? "is-loading" : ""}" data-action="photo-batch-restore" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${btnBusyHtml("batch:restore", "rotateCcw", "恢复", "恢复中…", 13)}</button>
@@ -16348,7 +16545,8 @@
                  ${!inAlbum ? `<button type="button" class="btn btn-secondary btn-sm ${isActionBusy("batch:archive") ? "is-loading" : ""}" data-action="photo-batch-archive" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${btnBusyHtml("batch:archive", "archive", isArchiveView ? "取消归档" : "归档", "处理中…", 13)}</button>` : ""}
                  ${inAlbum ? `<button type="button" class="btn btn-danger btn-sm ${isActionBusy("batch:remove-album") ? "is-loading" : ""}" data-action="photo-batch-remove-album" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${btnBusyHtml("batch:remove-album", "x", "移出相册", "移出中…", 13)}</button>` : `<button type="button" class="btn btn-danger btn-sm ${isActionBusy("batch:delete") ? "is-loading" : ""}" data-action="photo-batch-delete" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${btnBusyHtml("batch:delete", "trash", "删除", "删除中…", 13)}</button>`}`
           }
-        </div>
+        </div>`
+        }
       </div>
     `;
   }
@@ -18960,7 +19158,7 @@
     const pinBusyKey = `pin:${item.id}`;
     const pinBusy = isActionBusy(pinBusyKey);
     const pinBtnHtml = canPin
-      ? `<button type="button" class="pin-btn ${item.pinned ? "pinned" : ""} ${pinBusy ? "is-loading" : ""}" data-action="toggle-pin" data-id="${esc(item.id)}" title="${item.pinned ? "取消精选" : "设为精选（置顶展示）"}" aria-label="${item.pinned ? "取消精选" : "设为精选"}" aria-pressed="${item.pinned ? "true" : "false"}" ${pinBusy ? "disabled" : ""}>${btnBusyHtml(pinBusyKey, "pin", item.pinned ? "已精选" : "精选", item.pinned ? "取消中…" : "设置中…", 14)}</button>`
+      ? `<button type="button" class="btn btn-secondary btn-sm pin-btn ${item.pinned ? "pinned" : ""} ${pinBusy ? "is-loading" : ""}" data-action="toggle-pin" data-id="${esc(item.id)}" title="${item.pinned ? "取消精选" : "设为精选（置顶展示）"}" aria-label="${item.pinned ? "取消精选" : "设为精选"}" aria-pressed="${item.pinned ? "true" : "false"}" ${pinBusy ? "disabled" : ""}>${btnBusyHtml(pinBusyKey, "pin", item.pinned ? "已精选" : "精选", item.pinned ? "取消中…" : "设置中…", 14)}</button>`
       : "";
 
     const footerHtml = inMineTab
@@ -18986,12 +19184,12 @@
       : `
         <div class="card-footer">
           <div class="footer-left">
-            <button class="like-btn ${item.likedByMe ? "liked" : ""}" data-action="like" data-id="${esc(item.id)}" title="点赞" aria-label="点赞">
+            <button class="btn btn-secondary btn-sm like-btn ${item.likedByMe ? "liked" : ""}" data-action="like" data-id="${esc(item.id)}" title="点赞" aria-label="点赞">
               ${icon("heart", 14)}
               <span>${item.likesCount}</span>
             </button>
             ${pinBtnHtml}
-            <button class="btn btn-ghost btn-sm" data-action="open-qr" data-id="${esc(item.id)}" title="分享与二维码">${icon("share", 14)}<span>分享</span></button>
+            <button class="btn btn-secondary btn-sm" data-action="open-qr" data-id="${esc(item.id)}" title="分享与二维码">${icon("share", 14)}<span>分享</span></button>
           </div>
           ${previewActionHtml}
         </div>`;
@@ -19265,16 +19463,16 @@
                 .map((c) => `<option value="${c.id}" ${item.category === c.id ? "selected" : ""}>${c.label}</option>`)
                 .join("")}
             </select>
-            <button type="button" class="pin-btn ${item.pinned ? "pinned" : ""} ${isActionBusy(`pin:${item.id}`) ? "is-loading" : ""}" data-action="toggle-pin" data-id="${esc(item.id)}" aria-pressed="${item.pinned ? "true" : "false"}" ${isActionBusy(`pin:${item.id}`) ? "disabled" : ""}>${btnBusyHtml(`pin:${item.id}`, "pin", item.pinned ? "取消精选" : "设为精选", item.pinned ? "取消中…" : "设置中…", 14)}</button>
-            <button class="btn btn-danger btn-sm" data-action="delete-share" data-id="${esc(item.id)}">${icon("trash", 14)}<span>删除</span></button>
+            <button type="button" class="btn btn-secondary btn-sm pin-btn ${item.pinned ? "pinned" : ""} ${isActionBusy(`pin:${item.id}`) ? "is-loading" : ""}" data-action="toggle-pin" data-id="${esc(item.id)}" aria-pressed="${item.pinned ? "true" : "false"}" ${isActionBusy(`pin:${item.id}`) ? "disabled" : ""}>${btnBusyHtml(`pin:${item.id}`, "pin", item.pinned ? "取消精选" : "设为精选", item.pinned ? "取消中…" : "设置中…", 14)}</button>
           </div>
+          <button type="button" class="btn btn-danger btn-sm owner-delete-btn" data-action="delete-share" data-id="${esc(item.id)}">${icon("trash", 14)}<span>删除分享</span></button>
         </div>`
       : state.me && state.me.isAdmin && (item.visibility === "family" || item.visibility === "public")
       ? `
         <div class="owner-bar">
           <div class="owner-bar-row">
             <span style="font-size:12.5px;color:var(--text-secondary)">管理员广场操作</span>
-            <button type="button" class="pin-btn ${item.pinned ? "pinned" : ""} ${isActionBusy(`pin:${item.id}`) ? "is-loading" : ""}" data-action="toggle-pin" data-id="${esc(item.id)}" aria-pressed="${item.pinned ? "true" : "false"}" ${isActionBusy(`pin:${item.id}`) ? "disabled" : ""}>${btnBusyHtml(`pin:${item.id}`, "pin", item.pinned ? "取消精选" : "设为精选", item.pinned ? "取消中…" : "设置中…", 14)}</button>
+            <button type="button" class="btn btn-secondary btn-sm pin-btn ${item.pinned ? "pinned" : ""} ${isActionBusy(`pin:${item.id}`) ? "is-loading" : ""}" data-action="toggle-pin" data-id="${esc(item.id)}" aria-pressed="${item.pinned ? "true" : "false"}" ${isActionBusy(`pin:${item.id}`) ? "disabled" : ""}>${btnBusyHtml(`pin:${item.id}`, "pin", item.pinned ? "取消精选" : "设为精选", item.pinned ? "取消中…" : "设置中…", 14)}</button>
           </div>
         </div>`
       : "";
@@ -19307,13 +19505,22 @@
       .join("");
 
     const apkFile = (item.files || []).find((f) => f.isApk);
-    const primaryDownloadBtn = apkFile
-      ? `<a class="btn btn-primary" href="${esc(fileUrl(item.id, apkFile.id, true))}" download>${icon("download", 16)}<span>下载安装 APK (${formatBytes(apkFile.size)})</span></a>`
+    const primaryDownload = apkFile
+      ? { href: fileUrl(item.id, apkFile.id, true), label: "下载安装", meta: `Android 安装包 · ${formatBytes(apkFile.size)}` }
       : item.isZipReady || item.fileCount > 1
-      ? `<a class="btn btn-primary" href="${esc(zipUrl(item.id))}" download>${icon("download", 16)}<span>打包下载全部 (${formatBytes(item.totalSize)})</span></a>`
+      ? { href: zipUrl(item.id), label: "打包下载", meta: `全部 ${item.fileCount} 个文件 · ${formatBytes(item.totalSize)}` }
       : item.files && item.files[0]
-      ? `<a class="btn btn-primary" href="${esc(fileUrl(item.id, item.files[0].id, true))}" download>${icon("download", 16)}<span>下载文件 (${formatBytes(item.totalSize)})</span></a>`
+      ? { href: fileUrl(item.id, item.files[0].id, true), label: "下载文件", meta: formatBytes(item.totalSize) }
+      : null;
+    const primaryDownloadBtn = primaryDownload
+      ? `<div class="detail-primary-action">
+           <a class="btn btn-primary detail-primary-btn" href="${esc(primaryDownload.href)}" download>${icon("download", 16)}<span>${esc(primaryDownload.label)}</span></a>
+           <div class="detail-primary-meta">${esc(primaryDownload.meta)}</div>
+         </div>`
       : "";
+    const showDetailLike = isAuthed && (item.visibility === "family" || item.visibility === "public");
+    const detailSecondaryCount = 1 + (showDetailLike ? 1 : 0) + (!isPage ? 1 : 0);
+    const detailSecondaryGridClass = detailSecondaryCount === 3 ? "action-grid-3" : detailSecondaryCount === 2 ? "action-grid-2" : "detail-action-single";
 
     return `
       ${stageHtml}
@@ -19330,23 +19537,21 @@
 
         ${petExtras}
 
-        <div class="detail-action-row">
+        <div class="detail-actions">
           ${primaryDownloadBtn}
-          <button class="btn btn-secondary" data-action="open-qr" data-id="${esc(item.id)}">${icon("share", 15)}<span>分享</span></button>
-          ${
-            isAuthed && (item.visibility === "family" || item.visibility === "public")
-              ? `<button class="like-btn ${item.likedByMe ? "liked" : ""}" style="padding:8px 14px;font-size:13.5px" data-action="like" data-id="${esc(item.id)}">
-                   ${icon("heart", 15)}
-                   <span>${item.likedByMe ? "已赞" : "点赞"}</span>
-                   <span>${item.likesCount}</span>
-                 </button>`
-              : ""
-          }
-          ${
-            !isPage
-              ? `<a class="btn btn-ghost" href="/s/${encodeURIComponent(item.id)}">${icon("external", 14)}<span>独立页</span></a>`
-              : ""
-          }
+          <div class="detail-action-row ${detailSecondaryGridClass}">
+            <button class="btn btn-secondary btn-sm" data-action="open-qr" data-id="${esc(item.id)}">${icon("share", 15)}<span>分享</span></button>
+            ${
+              showDetailLike
+                ? `<button class="btn btn-secondary btn-sm like-btn ${item.likedByMe ? "liked" : ""}" data-action="like" data-id="${esc(item.id)}" aria-pressed="${item.likedByMe ? "true" : "false"}">${icon("heart", 15)}<span>${item.likedByMe ? "已赞" : "点赞"} ${item.likesCount}</span></button>`
+                : ""
+            }
+            ${
+              !isPage
+                ? `<a class="btn btn-secondary btn-sm" href="/s/${encodeURIComponent(item.id)}">${icon("external", 14)}<span>独立页</span></a>`
+                : ""
+            }
+          </div>
         </div>
 
         <div>
@@ -19610,8 +19815,8 @@
               <div class="settings-account-actions">
                 ${!IS_ANDROID_APP ? `<a class="btn btn-secondary btn-sm" href="/api/family/photos/desktop-uploader.zip" download="OrangeHub-PhotoUploader.zip">${icon("download", 14)}<span>电脑上传工具</span></a>` : ""}
                 <button type="button" class="btn btn-secondary btn-sm" data-action="open-cloud-photos">${icon("external", 14)}<span>Immich 后台</span></button>
-                ${user.isAdmin ? `<a class="btn btn-secondary btn-sm" href="/admin">Pingvin 后台</a>` : ""}
-                <button type="button" class="btn btn-secondary btn-sm" data-action="switch-account">切换账号</button>
+                ${user.isAdmin ? `<a class="btn btn-secondary btn-sm" href="/admin">${icon("key", 14)}<span>Pingvin 后台</span></a>` : ""}
+                <button type="button" class="btn btn-secondary btn-sm" data-action="switch-account">${icon("users", 14)}<span>切换账号</span></button>
                 <button type="button" class="btn btn-danger btn-sm" data-action="signout">${icon("logout", 14)}<span>退出登录</span></button>
               </div>
             </section>
@@ -19794,6 +19999,7 @@
     const alb = state.photoActiveAlbum;
     const memberIds = new Set((alb.members || []).map((m) => m.userId));
     const candidates = (state.photoImmichUsers || []).filter((u) => !u.isMe && !memberIds.has(u.id));
+    const inviteRole = state.photoAlbumInviteRole === "editor" ? "editor" : "viewer";
     return `
       <div class="modal-backdrop" data-action="close-photo-members-backdrop">
         <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="共享相册成员">
@@ -19813,7 +20019,7 @@
                           (m) => `
                           <div class="notif-device-row">
                             <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(m.name)}</strong> · ${m.role === "editor" ? "可编辑" : "仅查看"}</span>
-                            <button type="button" class="btn btn-ghost btn-sm" data-action="photo-album-remove-user" data-user-id="${esc(m.userId)}">移除</button>
+                            <button type="button" class="btn btn-secondary btn-sm" data-action="photo-album-remove-user" data-user-id="${esc(m.userId)}">移除</button>
                           </div>`
                         )
                         .join("")}
@@ -19825,16 +20031,17 @@
               ${
                 candidates.length === 0
                   ? `<div style="font-size:13px;color:var(--text-secondary)">所有家庭成员均已在该相册中</div>`
-                  : `<div style="display:flex;flex-direction:column;gap:6px">
+                  : `<div style="display:flex;flex-direction:column;gap:8px">
+                      <div class="vis-switch full-width invite-role-switch" role="group" aria-label="新成员权限">
+                        <button type="button" class="vis-opt ${inviteRole === "viewer" ? "active-private" : ""}" data-action="photo-album-invite-role" data-role="viewer" aria-pressed="${inviteRole === "viewer"}">${icon("eye", 13)}<span>仅查看</span></button>
+                        <button type="button" class="vis-opt ${inviteRole === "editor" ? "active-family" : ""}" data-action="photo-album-invite-role" data-role="editor" aria-pressed="${inviteRole === "editor"}">${icon("edit", 13)}<span>可编辑</span></button>
+                      </div>
                       ${candidates
                         .map(
                           (u) => `
-                          <div class="notif-device-row">
-                            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(u.name)}</strong> <span style="opacity:.7">${esc(u.email)}</span></span>
-                            <div style="display:flex;gap:4px;flex-shrink:0">
-                              <button type="button" class="btn btn-secondary btn-sm" data-action="photo-album-add-user" data-user-id="${esc(u.id)}" data-role="viewer">仅查看</button>
-                              <button type="button" class="btn btn-primary btn-sm" data-action="photo-album-add-user" data-user-id="${esc(u.id)}" data-role="editor">可编辑</button>
-                            </div>
+                          <div class="notif-device-row member-invite-row">
+                            <span class="member-invite-who"><strong>${esc(u.name)}</strong><span class="member-invite-email">${esc(u.email)}</span></span>
+                            <button type="button" class="btn btn-primary btn-sm" data-action="photo-album-add-user" data-user-id="${esc(u.id)}" data-role="${inviteRole}">${icon("userPlus", 14)}<span>添加</span></button>
                           </div>`
                         )
                         .join("")}
@@ -20813,6 +21020,7 @@
       return;
     }
     const el = e.target.closest("[data-action]");
+    closeActionMenus(el && el.getAttribute("data-action") === "action-more-toggle" ? el.closest(".action-more") : null);
     if (!el) return;
     const action = el.getAttribute("data-action");
     const id = el.getAttribute("data-id");
@@ -20830,6 +21038,8 @@
       } else {
         window.location.href = nextHref;
       }
+    } else if (action === "action-more-toggle") {
+      toggleActionMenu(el);
     } else if (action === "android-oauth") {
       const provider = el.getAttribute("data-provider") || "microsoft";
       const flowId = markPendingDeepLinkLoginStarted(true);
@@ -21696,10 +21906,22 @@
     } else if (action === "photo-batch-restore") {
       const ids = state.photoSelectedIds.slice();
       if (!ids.length || isActionBusy("batch:restore")) return;
+      const bindEpoch = photoBindingEpoch;
+      const navEpoch = typeof photoNavEpoch === "number" ? photoNavEpoch : 0;
+      const originUid = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
       setActionBusy("batch:restore", true);
       restoreTrashPhotos(ids)
         .then((ok) => {
-          if (!ok) return;
+          if (!ok || photoBindingEpoch !== bindEpoch) return;
+          if (typeof broadcastLocalMutation === "function") {
+            broadcastLocalMutation(
+              { kind: "photo_invalidate", scopes: ["photos:timeline", "photos:albums", "photos:explore"], assetIds: [], refetchOnly: true },
+              originUid
+            );
+          }
+          if ((typeof photoNavEpoch === "number" && photoNavEpoch !== navEpoch) || state.tab !== "photos" || state.photoSubTab !== "trash") {
+            return;
+          }
           const idSet = new Set(ids);
           state.photoItems = state.photoItems.filter((x) => !idSet.has(x.id));
           state.photosTotalCount = Math.max(0, state.photosTotalCount - ids.length);
@@ -21709,14 +21931,26 @@
         .finally(() => setActionBusy("batch:restore", false));
     } else if (action === "photo-trash-restore-all") {
       const bindEpoch = photoBindingEpoch;
+      const navEpoch = typeof photoNavEpoch === "number" ? photoNavEpoch : 0;
+      const originUid = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
       showConfirmDialog({
         title: "全部恢复",
         message: "确定恢复回收站中的全部照片到主时间线吗？",
         confirmLabel: "全部恢复",
       }).then((confirmed) => {
         if (!confirmed || photoBindingEpoch !== bindEpoch) return;
+        if ((typeof photoNavEpoch === "number" && photoNavEpoch !== navEpoch) || state.tab !== "photos" || state.photoSubTab !== "trash") return;
         restoreTrashPhotos(null).then((ok) => {
           if (!ok || photoBindingEpoch !== bindEpoch) return;
+          if (typeof broadcastLocalMutation === "function") {
+            broadcastLocalMutation(
+              { kind: "photo_invalidate", scopes: ["photos:timeline", "photos:albums", "photos:explore"], assetIds: [], refetchOnly: true },
+              originUid
+            );
+          }
+          if ((typeof photoNavEpoch === "number" && photoNavEpoch !== navEpoch) || state.tab !== "photos" || state.photoSubTab !== "trash") {
+            return;
+          }
           state.photoItems = [];
           state.photosTotalCount = 0;
           state.photoLoadedBuckets = [];
@@ -21724,6 +21958,8 @@
           state.photoNextOffset = 0;
           state.__photoTimelineHasLoadedMore = false;
           state.__photoTimelineFirstPageIds = [];
+          state.photoSelectMode = false;
+          state.photoSelectedIds = [];
           render();
         });
       });
@@ -21926,11 +22162,16 @@
         }).catch(() => {});
       });
     } else if (action === "photo-open-album-members") {
+      state.photoAlbumInviteRole = "viewer";
       state.photoAlbumMembersOpen = true;
       loadPhotoImmichUsers();
       render();
     } else if (action === "close-photo-members" || (action === "close-photo-members-backdrop" && e.target === el)) {
       state.photoAlbumMembersOpen = false;
+      state.photoAlbumInviteRole = "viewer";
+      render();
+    } else if (action === "photo-album-invite-role") {
+      state.photoAlbumInviteRole = el.getAttribute("data-role") === "editor" ? "editor" : "viewer";
       render();
     } else if (action === "photo-album-add-user") {
       const uid = el.getAttribute("data-user-id");
@@ -22688,7 +22929,42 @@
     return Boolean(el.closest("video, audio, input, textarea, select"));
   }
 
+  document.addEventListener("focusout", (e) => {
+    const wrap = e.target && typeof e.target.closest === "function" ? e.target.closest(".action-more") : null;
+    if (!wrap) return;
+    const next = e.relatedTarget;
+    if (next && !wrap.contains(next)) {
+      closeActionMenus(null);
+    }
+  });
+
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (closeTopActionMenu(true)) {
+        e.preventDefault();
+        return;
+      }
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
+      const openMenu = document.querySelector(".action-more-menu:not([hidden])");
+      if (openMenu && openMenu.contains(document.activeElement)) {
+        const items = Array.from(openMenu.querySelectorAll(".action-more-item:not(:disabled)"));
+        if (items.length > 0) {
+          e.preventDefault();
+          const curIdx = items.indexOf(document.activeElement);
+          let nextIdx = 0;
+          if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "End") nextIdx = items.length - 1;
+          else if (e.key === "ArrowDown") nextIdx = curIdx >= 0 ? (curIdx + 1) % items.length : 0;
+          else nextIdx = curIdx >= 0 ? (curIdx - 1 + items.length) % items.length : items.length - 1;
+          try {
+            items[nextIdx].scrollIntoView({ block: "nearest" });
+            items[nextIdx].focus({ preventScroll: true });
+          } catch (_e) {}
+          return;
+        }
+      }
+    }
     if (activeDialogResolver) {
       if (e.key === "Escape") {
         e.preventDefault();
