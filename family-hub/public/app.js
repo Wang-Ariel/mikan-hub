@@ -1568,13 +1568,95 @@
     </div>`;
   }
 
+  function resetActionMenuStyle(menu) {
+    if (!menu) return;
+    menu.style.top = "";
+    menu.style.bottom = "";
+    menu.style.left = "";
+    menu.style.right = "";
+    menu.style.maxHeight = "";
+    menu.style.overflowY = "";
+    menu.style.transform = "";
+  }
+
   function closeActionMenus(exceptWrap) {
+    let closed = false;
     for (const menu of document.querySelectorAll(".action-more-menu:not([hidden])")) {
       const wrap = menu.closest(".action-more");
       if (exceptWrap && wrap === exceptWrap) continue;
       menu.hidden = true;
+      resetActionMenuStyle(menu);
       const btn = wrap && wrap.querySelector(".action-more-btn");
       if (btn) btn.setAttribute("aria-expanded", "false");
+      closed = true;
+    }
+    return closed;
+  }
+
+  function closeTopActionMenu(restoreFocus) {
+    const openMenu = document.querySelector(".action-more-menu:not([hidden])");
+    if (!openMenu) return false;
+    const wrap = openMenu.closest(".action-more");
+    closeActionMenus(null);
+    if (restoreFocus) {
+      const btn = wrap && wrap.querySelector(".action-more-btn");
+      if (btn) {
+        try {
+          btn.focus({ preventScroll: true });
+        } catch (_e) {}
+      }
+    }
+    return true;
+  }
+
+  function positionActionMenu(wrap, menu, btn) {
+    resetActionMenuStyle(menu);
+    const vw = document.documentElement.clientWidth || window.innerWidth || 360;
+    const vh = window.innerHeight || 640;
+    const pad = 8;
+    const topbar = document.querySelector(".topbar");
+    const topbarRect = topbar ? topbar.getBoundingClientRect() : null;
+    const safeTop = Math.max(pad, topbarRect && topbarRect.height > 0 && topbarRect.bottom > 0 ? Math.ceil(topbarRect.bottom) + 4 : pad);
+    const bnav = document.querySelector(".bottom-nav");
+    const bnavRect = bnav ? bnav.getBoundingClientRect() : null;
+    const bnavVisible = bnav && getComputedStyle(bnav).display !== "none" && bnavRect && bnavRect.height > 0 && bnavRect.top < vh;
+    const safeBottom = bnavVisible && !wrap.closest(".photo-select-bar") ? Math.min(vh - pad, Math.floor(bnavRect.top) - 4) : vh - pad;
+
+    const btnRect = btn.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    const preferUp = wrap.classList.contains("is-up");
+    const spaceBelow = Math.max(0, safeBottom - (btnRect.bottom + 6));
+    const spaceAbove = Math.max(0, (btnRect.top - 6) - safeTop);
+
+    let openUp = preferUp;
+    if (preferUp && menuRect.height > spaceAbove && spaceBelow > spaceAbove) {
+      openUp = false;
+    } else if (!preferUp && menuRect.height > spaceBelow && spaceAbove > spaceBelow) {
+      openUp = true;
+    }
+
+    if (openUp) {
+      menu.style.top = "auto";
+      menu.style.bottom = "calc(100% + 6px)";
+      if (menuRect.height > spaceAbove && spaceAbove >= 80) {
+        menu.style.maxHeight = `${Math.floor(spaceAbove)}px`;
+        menu.style.overflowY = "auto";
+      }
+    } else {
+      menu.style.top = "calc(100% + 6px)";
+      menu.style.bottom = "auto";
+      if (menuRect.height > spaceBelow && spaceBelow >= 80) {
+        menu.style.maxHeight = `${Math.floor(spaceBelow)}px`;
+        menu.style.overflowY = "auto";
+      }
+    }
+
+    const r2 = menu.getBoundingClientRect();
+    let dx = 0;
+    if (r2.left < pad) dx = pad - r2.left;
+    else if (r2.right > vw - pad) dx = (vw - pad) - r2.right;
+    if (Math.abs(dx) >= 0.5) {
+      menu.style.transform = `translateX(${Math.round(dx)}px)`;
     }
   }
 
@@ -1586,13 +1668,16 @@
     closeActionMenus(wrap);
     menu.hidden = !willOpen;
     btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
-    if (willOpen) {
-      const first = menu.querySelector(".action-more-item:not(:disabled)");
-      if (first) {
-        try {
-          first.focus({ preventScroll: true });
-        } catch (_e) {}
-      }
+    if (!willOpen) {
+      resetActionMenuStyle(menu);
+      return;
+    }
+    positionActionMenu(wrap, menu, btn);
+    const first = menu.querySelector(".action-more-item:not(:disabled)");
+    if (first) {
+      try {
+        first.focus({ preventScroll: true });
+      } catch (_e) {}
     }
   }
 
@@ -5326,6 +5411,9 @@
     }
     if (state.confirmDialog) {
       closeConfirmDialog();
+      return true;
+    }
+    if (closeTopActionMenu(true)) {
       return true;
     }
     if (state.photoLightboxIndex !== null) {
@@ -13714,7 +13802,7 @@
       ? `<div class="photo-subtoolbar">
            <span class="photo-trash-note">回收站照片将在 30 天后自动清理</span>
            ${
-             state.photoItems.length > 0
+             !state.photoSelectMode && state.photoItems.length > 0
                ? `<div class="photo-subtoolbar-actions">
                     <button type="button" class="btn btn-secondary btn-sm" data-action="photo-trash-restore-all" ${state.photoBatchBusy ? "disabled" : ""}>${icon("rotateCcw", 14)}<span>全部恢复</span></button>
                     ${renderMoreMenu(
@@ -13764,7 +13852,11 @@
                 ? `<button type="button" class="btn ${state.photoSelectMode ? "btn-primary" : "btn-secondary"} btn-sm" data-action="photo-toggle-select">${icon("checkSquare", 14)}<span>${state.photoSelectMode ? "完成" : "选择"}</span></button>`
                 : ""
             }
-            <button type="button" class="btn btn-secondary btn-icon ${state.photosLoading ? "is-spinning" : ""}" data-action="photos-refresh" aria-label="刷新相册" title="刷新" ${state.photosLoading ? "disabled" : ""}>${icon("refresh", 15)}</button>
+            ${
+              !state.photoSelectMode
+                ? `<button type="button" class="btn btn-secondary btn-icon ${state.photosLoading ? "is-spinning" : ""}" data-action="photos-refresh" aria-label="刷新相册" title="刷新" ${state.photosLoading ? "disabled" : ""}>${icon("refresh", 15)}</button>`
+                : ""
+            }
           </div>
         </div>
         ${!isTrash ? `<div class="photo-gallery-stats-line" id="photo-gallery-count">${formatPhotoGalleryCountText()}</div>` : ""}
@@ -13818,7 +13910,8 @@
                   .map((g, gIdx) => {
                     const keepSet = new Set(reviewSelection(g));
                     const unit = g.batchCount > 1 ? "批" : "组";
-                    const label = unit === "批" ? `第 ${g.batchIndex}/${g.batchCount} 批` : `第 ${gIdx + 1} 组`;
+                    const batchIdx = Number.isFinite(Number(g.batchIndex)) && Number(g.batchIndex) > 0 ? Number(g.batchIndex) : null;
+                    const label = unit === "批" && batchIdx !== null ? `第 ${batchIdx}/${g.batchCount} 批` : `第 ${gIdx + 1} 组`;
                     const keepCnt = g.assets.filter((a) => keepSet.has(a.id)).length;
                     const trashCnt = g.assets.length - keepCnt;
                     const headSavingsText = `已选保留 ${keepCnt}/${g.assets.length}`;
@@ -15109,7 +15202,10 @@
           autoAdded.length > 0
             ? `<div class="photo-rec-autoadd-banner">
                  ${icon("check", 14)}
-                 <span>已按智能规则自动归入：${autoAdded.map((a) => `「${esc(a.albumName)}」+${a.addedCount} 张`).join("、")}</span>
+                 <span>已按智能规则自动归入：${autoAdded.map((a) => {
+                   const n = Number(a.addedCount);
+                   return `「${esc(a.albumName || "")}」${Number.isFinite(n) && n > 0 ? `+${n} 张` : ""}`;
+                 }).join("、")}</span>
                </div>`
             : ""
         }
@@ -15124,7 +15220,8 @@
                    ${existing
                      .map((r) => {
                        const hasPending = Boolean(r.pendingAlbumId && Array.isArray(r.pendingFailedIds) && r.pendingFailedIds.length > 0);
-                       const badgeCount = hasPending ? r.pendingFailedIds.length : (getPhotoRecAssetIds(r).length || r.count);
+                       const rawCount = hasPending ? r.pendingFailedIds.length : (getPhotoRecAssetIds(r).length || Number(r.count));
+                       const badgeCount = Number.isFinite(rawCount) && rawCount > 0 ? rawCount : 0;
                        const primaryLabel = hasPending ? `重试补加 (${r.pendingFailedIds.length})` : r.source === "trip" ? "加入已有相册" : "全部加入";
                        const sharedNote = r.shared ? ` · ${r.ownerName || "家人"}共享的相册` : "";
                        const primaryBusyLabel = hasPending ? "补加中…" : "加入中…";
@@ -15134,7 +15231,7 @@
                            <div style="min-width:0;flex:1">
                              <div class="photo-rec-card-title">
                                <span>加入「${esc(r.albumName)}」</span>
-                               <span class="badge badge-family">+${badgeCount} 张${hasPending ? "待补" : ""}</span>
+                               ${badgeCount > 0 ? `<span class="badge badge-family">+${badgeCount} 张${hasPending ? "待补" : ""}</span>` : ""}
                              </div>
                              ${(r.reason || "") + sharedNote ? `<div class="photo-rec-card-sub">${esc((r.reason || "") + sharedNote)}</div>` : ""}
                              ${
@@ -15175,7 +15272,8 @@
                    ${createNew
                      .map((c) => {
                        const hasPending = Boolean(c.pendingAlbumId && Array.isArray(c.pendingFailedIds) && c.pendingFailedIds.length > 0);
-                       const badgeCount = hasPending ? c.pendingFailedIds.length : (getPhotoRecAssetIds(c).length || c.count);
+                       const rawCount = hasPending ? c.pendingFailedIds.length : (getPhotoRecAssetIds(c).length || Number(c.count));
+                       const badgeCount = Number.isFinite(rawCount) && rawCount > 0 ? rawCount : 0;
                        const primaryLabel = hasPending ? `重试补加 (${c.pendingFailedIds.length})` : "一键建相册";
                        const primaryBusyLabel = hasPending ? "补加中…" : "创建中…";
                        const cardBusy = isActionBusy(`rec-create:${c.clusterKey}`) || isActionBusy(`rec-add-existing:${c.clusterKey}`);
@@ -15190,7 +15288,7 @@
                            <div style="min-width:0;flex:1">
                              <div class="photo-rec-card-title">
                                <span>${esc(c.title)}</span>
-                               <span class="badge badge-private">${badgeCount} 张${hasPending ? "待补" : "未整理"}</span>
+                               ${badgeCount > 0 ? `<span class="badge badge-private">${badgeCount} 张${hasPending ? "待补" : "未整理"}</span>` : ""}
                              </div>
                              <div class="photo-rec-card-sub">集中拍摄于 ${esc(c.startDate)} ~ ${esc(c.endDate)}</div>
                              ${
@@ -16398,7 +16496,8 @@
                 ? `<button type="button" class="btn btn-ghost btn-sm" data-action="${allRecSelected ? "photo-unselect-all" : "photo-select-all"}">${allRecSelected ? "全不选" : "全选"}</button>
                    <button type="button" class="btn btn-ghost btn-sm" data-action="photo-explore-back">返回</button>
                    ${renderMoreMenu(
-                     `<button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-download" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("download", 15)}<span>${isActionBusy("batch:download") ? "打包中…" : "下载原件"}</span></button>
+                     `${state.photoRecTargetAlbum ? `<button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-album" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("folderPlus", 15)}<span>加入其他相册</span></button>` : ""}
+                      <button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-download" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("download", 15)}<span>${isActionBusy("batch:download") ? "打包中…" : "下载原件"}</span></button>
                       <button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-fav" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("star", 15)}<span>${isActionBusy("batch:fav") ? "收藏中…" : "收藏"}</span></button>
                       <button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-share" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("share", 15)}<span>公开链接</span></button>
                       <button type="button" role="menuitem" class="action-more-item" data-action="photo-batch-archive" ${count === 0 || state.photoBatchBusy ? "disabled" : ""}>${icon("archive", 15)}<span>${isActionBusy("batch:archive") ? "处理中…" : "归档"}</span></button>
@@ -21817,6 +21916,8 @@
           state.photoNextOffset = 0;
           state.__photoTimelineHasLoadedMore = false;
           state.__photoTimelineFirstPageIds = [];
+          state.photoSelectMode = false;
+          state.photoSelectedIds = [];
           render();
         });
       });
@@ -22019,11 +22120,13 @@
         }).catch(() => {});
       });
     } else if (action === "photo-open-album-members") {
+      state.photoAlbumInviteRole = "viewer";
       state.photoAlbumMembersOpen = true;
       loadPhotoImmichUsers();
       render();
     } else if (action === "close-photo-members" || (action === "close-photo-members-backdrop" && e.target === el)) {
       state.photoAlbumMembersOpen = false;
+      state.photoAlbumInviteRole = "viewer";
       render();
     } else if (action === "photo-album-invite-role") {
       state.photoAlbumInviteRole = el.getAttribute("data-role") === "editor" ? "editor" : "viewer";
@@ -22784,20 +22887,39 @@
     return Boolean(el.closest("video, audio, input, textarea, select"));
   }
 
+  document.addEventListener("focusout", (e) => {
+    const wrap = e.target && typeof e.target.closest === "function" ? e.target.closest(".action-more") : null;
+    if (!wrap) return;
+    const next = e.relatedTarget;
+    if (next && !wrap.contains(next)) {
+      closeActionMenus(null);
+    }
+  });
+
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      const openMenu = document.querySelector(".action-more-menu:not([hidden])");
-      if (openMenu) {
+      if (closeTopActionMenu(true)) {
         e.preventDefault();
-        const wrap = openMenu.closest(".action-more");
-        closeActionMenus(null);
-        const btn = wrap && wrap.querySelector(".action-more-btn");
-        if (btn) {
-          try {
-            btn.focus({ preventScroll: true });
-          } catch (_e) {}
-        }
         return;
+      }
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
+      const openMenu = document.querySelector(".action-more-menu:not([hidden])");
+      if (openMenu && openMenu.contains(document.activeElement)) {
+        const items = Array.from(openMenu.querySelectorAll(".action-more-item:not(:disabled)"));
+        if (items.length > 0) {
+          e.preventDefault();
+          const curIdx = items.indexOf(document.activeElement);
+          let nextIdx = 0;
+          if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "End") nextIdx = items.length - 1;
+          else if (e.key === "ArrowDown") nextIdx = curIdx >= 0 ? (curIdx + 1) % items.length : 0;
+          else nextIdx = curIdx >= 0 ? (curIdx - 1 + items.length) % items.length : items.length - 1;
+          try {
+            items[nextIdx].focus({ preventScroll: true });
+          } catch (_e) {}
+          return;
+        }
       }
     }
     if (activeDialogResolver) {

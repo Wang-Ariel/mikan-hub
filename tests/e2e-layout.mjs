@@ -352,7 +352,14 @@ async function assertDockGeometry(page, label, { expectedPrimaryCols = 2, expect
           for (const act of ["photo-batch-download", "photo-batch-fav", "photo-batch-share", "photo-batch-delete"]) {
             if (!menu.querySelector(`[data-action="${act}"]`)) issues.push(`rec_dock_menu_missing_${act}`);
           }
-          if (menu.querySelector('[data-action="photo-batch-album"]')) issues.push("rec_dock_menu_duplicates_album_intent");
+          const isClusterDock = Boolean(dock.querySelector('[data-action="photo-rec-add-selected-existing-cluster"]'));
+          const isExistingTargetDock = Boolean(dock.querySelector('[data-action="photo-rec-add-selected-target"]'));
+          if (isClusterDock && menu.querySelector('[data-action="photo-batch-album"]')) {
+            issues.push("rec_dock_menu_duplicates_album_intent");
+          }
+          if (isExistingTargetDock && !menu.querySelector('[data-action="photo-batch-album"]')) {
+            issues.push("rec_dock_menu_missing_photo-batch-album");
+          }
         }
       }
 
@@ -524,7 +531,15 @@ async function openMoreMenu(page, scopeSel, label) {
       vh: window.innerHeight,
       items: Array.from(menu.querySelectorAll(".action-more-item")).map((it) => {
         const ir = it.getBoundingClientRect();
-        return { action: it.getAttribute("data-action"), text: it.textContent.trim(), danger: it.classList.contains("is-danger"), h: ir.height, w: ir.width };
+        const hitEl = document.elementFromPoint((ir.left + ir.right) / 2, (ir.top + ir.bottom) / 2);
+        return {
+          action: it.getAttribute("data-action"),
+          text: it.textContent.trim(),
+          danger: it.classList.contains("is-danger"),
+          h: ir.height,
+          w: ir.width,
+          hit: Boolean(hitEl && (it.contains(hitEl) || menu.contains(hitEl))),
+        };
       }),
     };
   }, scopeSel);
@@ -532,6 +547,7 @@ async function openMoreMenu(page, scopeSel, label) {
   assert.ok(m.rect.left >= -0.5 && m.rect.right <= m.vw + 0.5 && m.rect.top >= -0.5 && m.rect.bottom <= m.vh + 0.5, `[${label}] ⋯ menu off-screen: ${JSON.stringify(m.rect)} vw=${m.vw} vh=${m.vh}`);
   for (const it of m.items) {
     assert.ok(it.h >= 39.5 && it.w > 0, `[${label}] menu item "${it.text}" must be a >=40px visible row, got ${it.w.toFixed(0)}x${it.h.toFixed(1)}`);
+    assert.ok(it.hit, `[${label}] menu item "${it.text}" center is occluded by another layer`);
   }
   return m.items;
 }
@@ -656,6 +672,11 @@ async function assertStickyFadeBacking(page, label, barSel = ".tab-control-bar.s
     assert.ok(gapLum.min >= 200, `[${label}] content bleeds through the gap between pills (min luminance ${gapLum.min.toFixed(0)} < 200)`);
     const pastTail = await lumOf({ x: Math.max(0, gapX - 1), y: info.rect.bottom + 24, width: 2, height: 6 });
     assert.ok(pastTail.max <= 80, `[${label}] backing must fade out below the bar instead of a hard opaque slab (luminance past tail ${pastTail.max.toFixed(0)})`);
+    const midTail = await lumOf({ x: Math.max(0, gapX - 1), y: info.rect.bottom + 7, width: 2, height: 4 });
+    assert.ok(
+      midTail.min > pastTail.max + 8 && midTail.max < gapLum.min - 8,
+      `[${label}] fade tail interior must transition smoothly between pill gap (${gapLum.min.toFixed(0)}) and past-tail (${pastTail.max.toFixed(0)}), got [${midTail.min.toFixed(0)}, ${midTail.max.toFixed(0)}]`
+    );
   } finally {
     await page.evaluate(() => document.getElementById("__sticky_fade_probe__")?.remove());
   }
@@ -1564,10 +1585,16 @@ async function runUniversalUiGuardrailsSuite() {
         assert.ok(await scrollAndRevealStickyBar(page), `${vw}px timeline must be scrollable for the sticky fade probe`);
         await maybeSaveGuardScreenshot(page, `polish-sticky-scrolled-${vw}.png`);
         await assertStickyFadeBacking(page, `${vw}px Photos Timeline (scrolled)`, ".photos-topbar");
-        // Negative self-checks: the guards must catch a transparent bar and a 30px pill next to a 36px icon
+        // Negative self-checks: the guards must catch a transparent bar, a hard cutoff slab, and a 30px pill next to a 36px icon
         const negStyle = await page.addStyleTag({ content: ".tab-control-bar.smart-sticky-bar::before{background:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}" });
         await assert.rejects(() => assertStickyFadeBacking(page, "Negative Probe Transparent Sticky Bar", ".photos-topbar"), /linear-gradient|bleeds through|blur/, "assertStickyFadeBacking must reject a transparent sticky bar");
         await negStyle.evaluate((n) => n.remove());
+        const negHard = await page.addStyleTag({
+          content:
+            ".tab-control-bar.smart-sticky-bar::before{background:linear-gradient(to bottom,rgba(250,248,244,0.95) 0%,rgba(250,248,244,0.95) 98%,rgba(250,248,244,0) 100%)!important;-webkit-mask-image:linear-gradient(to bottom,#000 0%,#000 99%,transparent 100%)!important;mask-image:linear-gradient(to bottom,#000 0%,#000 99%,transparent 100%)!important}",
+        });
+        await assert.rejects(() => assertStickyFadeBacking(page, "Negative Probe Hard Cutoff Sticky Bar", ".photos-topbar"), /fade tail interior/, "assertStickyFadeBacking must reject a hard opaque cutoff even when blur stays enabled");
+        await negHard.evaluate((n) => n.remove());
         await page.evaluate(() => {
           document.getElementById("__scroll_spacer__")?.remove();
           window.scrollTo(0, 0);
@@ -1597,6 +1624,19 @@ async function runUniversalUiGuardrailsSuite() {
         await maybeSaveGuardScreenshot(page, `polish-album-menu-${vw}.png`);
         await page.keyboard.press("Escape");
         await page.waitForSelector(".photo-album-detail-head .action-more-menu", { state: "hidden" });
+        const afterEsc = await page.evaluate(() => {
+          const btn = document.querySelector('.photo-album-detail-head [data-action="action-more-toggle"]');
+          return { expanded: btn && btn.getAttribute("aria-expanded"), focused: document.activeElement === btn };
+        });
+        assert.equal(afterEsc.expanded, "false", `${vw}px Escape must reset aria-expanded=false`);
+        assert.equal(afterEsc.focused, true, `${vw}px Escape must restore focus to ⋯ toggle`);
+        // Android hardware back must close an open ⋯ menu first without leaving Album Detail
+        await openMoreMenu(page, ".photo-album-detail-head", `${vw}px Album ⋯ (Android back)`);
+        const backHandled = await page.evaluate(() => typeof window.__handleAndroidBack__ === "function" && window.__handleAndroidBack__());
+        assert.equal(backHandled, true, `${vw}px Android back must handle open ⋯ menu`);
+        await page.waitForSelector(".photo-album-detail-head .action-more-menu", { state: "hidden" });
+        assert.equal(await page.locator(".photo-album-detail-head").count(), 1, `${vw}px Android back closing ⋯ must stay on Album Detail`);
+        assert.equal(await page.locator('.photo-album-detail-head [data-action="action-more-toggle"]').getAttribute("aria-expanded"), "false");
         // Every menu action still works: smart rule, public link, rename (cancel), delete (cancel)
         await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
         await page.waitForSelector("#photo-sr-mode");
@@ -1619,6 +1659,55 @@ async function runUniversalUiGuardrailsSuite() {
         await page.waitForSelector(".photo-album-detail-head .action-more-menu:not([hidden])");
         await page.click(".photo-album-detail-title");
         await page.waitForSelector(".photo-album-detail-head .action-more-menu", { state: "hidden" });
+
+        // (c2) Album members invite role must reset to "viewer" on every modal open (no cross-album editor leak)
+        {
+          const invitePayloads = [];
+          const usersRouteHandler = async (route) => {
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                users: [
+                  { id: "u-invite-target", name: "测试家人", email: "member@example.test", isMe: false },
+                ],
+              }),
+            });
+          };
+          const addMemberHandler = async (route) => {
+            if (route.request().method() === "POST") {
+              invitePayloads.push(JSON.parse(route.request().postData() || "{}"));
+              await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true }) });
+              return;
+            }
+            await route.continue();
+          };
+          await page.route("**/api/family/photos/users*", usersRouteHandler);
+          await page.route("**/api/family/photos/albums/*/users", addMemberHandler);
+          try {
+            await page.click('.photo-album-detail-head [data-action="photo-open-album-members"]');
+            await page.waitForSelector('.invite-role-switch [data-role="editor"]');
+            await page.click('.invite-role-switch [data-role="editor"]');
+            assert.equal(await page.locator('.invite-role-switch [data-role="editor"]').getAttribute("aria-pressed"), "true");
+            await page.click('[data-action="close-photo-members"]');
+            await page.waitForSelector(".invite-role-switch", { state: "detached" });
+            // Reopen members modal (simulating opening Album B): role must default back to viewer
+            await page.click('.photo-album-detail-head [data-action="photo-open-album-members"]');
+            await page.waitForSelector('.invite-role-switch [data-role="viewer"]');
+            assert.equal(await page.locator('.invite-role-switch [data-role="viewer"]').getAttribute("aria-pressed"), "true", `${vw}px invite role must reset to viewer on modal open`);
+            assert.equal(await page.locator('[data-action="photo-album-add-user"]').first().getAttribute("data-role"), "viewer");
+            await page.locator('[data-action="photo-album-add-user"]').first().click();
+            await page.waitForFunction(() => true);
+            await page.waitForTimeout(120);
+            assert.ok(invitePayloads.length >= 1, `${vw}px expected album invite POST request`);
+            assert.equal(invitePayloads[0].role, "viewer", `${vw}px first invite after reopening must submit role="viewer", got ${JSON.stringify(invitePayloads[0])}`);
+            await page.click('[data-action="close-photo-members"]');
+            await page.waitForSelector(".invite-role-switch", { state: "detached" });
+          } finally {
+            await page.unroute("**/api/family/photos/users*", usersRouteHandler);
+            await page.unroute("**/api/family/photos/albums/*/users", addMemberHandler);
+          }
+        }
 
         // (d) Multi-select: header keeps ONLY 完成; the dock fills whole rows (5 album actions = 3 + 2, no gap)
         await page.click('.photo-album-detail-head [data-action="photo-toggle-select"]');
@@ -1687,7 +1776,7 @@ async function runUniversalUiGuardrailsSuite() {
         await assertGeometricHealth(page, `${vw}px Explore Recommendations (polished)`);
         await maybeSaveGuardScreenshot(page, `polish-explore-${vw}.png`);
 
-        // (g) Rec preview dock: only recommendation actions visible; batch ops in the upward ⋯ menu
+        // (g) Rec preview docks: cluster preview hides album picker duplicate; existing-album preview keeps "加入其他相册" in ⋯
         await page.click('[data-action="photo-rec-preview-new"]');
         await page.waitForSelector(".photo-select-bar.is-rec-dock");
         await assertDockGeometry(page, `${vw}px Polish Cluster Dock`, { expectedPrimaryCols: 3, expectedBatchCols: 0 });
@@ -1697,6 +1786,41 @@ async function runUniversalUiGuardrailsSuite() {
         await page.keyboard.press("Escape");
         await page.click('.photo-select-bar [data-action="photo-explore-back"]');
         await page.waitForSelector(".photo-select-bar.is-rec-dock", { state: "detached" });
+
+        await page.click('[data-action="photo-rec-preview-existing"]');
+        await page.waitForSelector(".photo-select-bar.is-rec-dock");
+        await assertDockGeometry(page, `${vw}px Polish Existing-Album Rec Dock`, { expectedPrimaryCols: 2, expectedBatchCols: 0 });
+        const exDockItems = await openMoreMenu(page, ".photo-select-bar-tools", `${vw}px Existing Rec Dock ⋯`);
+        assert.ok(exDockItems.some((i) => i.action === "photo-batch-album"), "Existing-album rec preview ⋯ menu must retain 加入其他相册");
+        await page.keyboard.press("Escape");
+        await page.click('.photo-select-bar [data-action="photo-explore-back"]');
+        await page.waitForSelector(".photo-select-bar.is-rec-dock", { state: "detached" });
+
+        // (g2) Missing count & addedCount fields in recommendations must never render literal "undefined"
+        {
+          const sparseRecHandler = async (route) => {
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                ready: true,
+                addToExisting: [{ albumId: MOCK_ALBUM_ID, albumName: "三亚旅行", items: [], previews: [] }],
+                createNew: [{ clusterKey: "2026-10-05..2026-10-05", title: "缺省计数合集", items: [], previews: [] }],
+                autoAdded: [{ albumName: "示例自动归档" }],
+                rules: {},
+              }),
+            });
+          };
+          await page.route("**/api/family/photos/recommendations*", sparseRecHandler);
+          try {
+            await page.click('[data-action="photo-recs-refresh"]');
+            await page.waitForSelector('.photo-rec-card[data-rec-cluster="2026-10-05..2026-10-05"]');
+            const sparseText = await page.locator(".photo-rec-section").first().innerText();
+            assert.ok(!/\bundefined\b/.test(sparseText), `${vw}px missing count/addedCount/reason must never render "undefined": ${sparseText.slice(0, 160)}`);
+          } finally {
+            await page.unroute("**/api/family/photos/recommendations*", sparseRecHandler);
+          }
+        }
 
         // (h) Person detail: [一键加入相册] [选择] [⋯ 改名 / 合并到… / 移除人物]
         await page.locator('[data-action="photo-open-person"]').first().click();
@@ -1710,6 +1834,69 @@ async function runUniversalUiGuardrailsSuite() {
         await page.keyboard.press("Escape");
         await assertButtonPolish(page, `${vw}px Person Detail`);
         await page.click('.photo-album-detail-head [data-action="photo-explore-back"]');
+
+        // (i) Trash multi-select: hides global 全部恢复 / ⋯ 清空回收站 / 刷新; restoring 1 of 2 sends ONLY that selected ID
+        {
+          const TRASH_1 = "33333333-3333-4333-8333-333333333301";
+          const TRASH_2 = "33333333-3333-4333-8333-333333333302";
+          const restorePayloads = [];
+          const trashTimelineHandler = async (route) => {
+            if (!route.request().url().includes("filter=trash")) {
+              await route.continue();
+              return;
+            }
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                connected: true,
+                totalCount: 2,
+                hasMore: false,
+                nextBucket: null,
+                nextOffset: 0,
+                buckets: [{ timeBucket: "2026-10-01", count: 2 }],
+                loadedBuckets: ["2026-10-01"],
+                items: [
+                  { id: TRASH_1, type: "IMAGE", filename: "trash-1.jpg", bucket: "2026-10-01", fileCreatedAt: "2026-10-01T10:00:00Z", thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_1}/thumbnail`, viewUrl: `/api/family/photos/assets/${MOCK_ASSET_1}/preview`, downloadUrl: `/api/family/photos/assets/${MOCK_ASSET_1}/download` },
+                  { id: TRASH_2, type: "IMAGE", filename: "trash-2.jpg", bucket: "2026-10-01", fileCreatedAt: "2026-10-01T09:00:00Z", thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_2}/thumbnail`, viewUrl: `/api/family/photos/assets/${MOCK_ASSET_2}/preview`, downloadUrl: `/api/family/photos/assets/${MOCK_ASSET_2}/download` },
+                ],
+              }),
+            });
+          };
+          const trashRestoreHandler = async (route) => {
+            if (route.request().method() === "POST") {
+              restorePayloads.push(JSON.parse(route.request().postData() || "{}"));
+              await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true }) });
+              return;
+            }
+            await route.continue();
+          };
+          await page.route("**/api/family/photos/timeline*", trashTimelineHandler);
+          await page.route("**/api/family/photos/trash/restore*", trashRestoreHandler);
+          try {
+            await page.click('.photos-subnav-btn[data-sub="trash"]');
+            await page.waitForSelector('.photo-tile[data-id="' + TRASH_1 + '"]');
+            assert.equal(await page.locator('.photo-subtoolbar-actions [data-action="photo-trash-restore-all"]').count(), 1, `${vw}px trash normal mode shows 全部恢复`);
+            assert.equal(await page.locator('.photo-gallery-head-actions [data-action="photos-refresh"]').count(), 1, `${vw}px trash normal mode shows refresh`);
+
+            await page.click('.photo-gallery-head-actions [data-action="photo-toggle-select"]');
+            await page.waitForSelector(".photo-select-bar");
+            assert.equal(await page.locator(".photo-subtoolbar-actions").count(), 0, `${vw}px trash select mode MUST hide global 全部恢复 / ⋯ 清空回收站`);
+            assert.equal(await page.locator('.photo-gallery-head-actions [data-action="photos-refresh"]').count(), 0, `${vw}px trash select mode MUST hide header refresh`);
+            assert.equal(await page.locator('.photo-gallery-head-actions > .btn').count(), 1, `${vw}px trash select mode header keeps only 完成`);
+
+            await page.click('.photo-tile[data-id="' + TRASH_1 + '"]');
+            await page.waitForFunction(() => (document.querySelector(".photo-select-bar")?.textContent || "").includes("已选 1 项"));
+            await page.click('.photo-select-bar [data-action="photo-batch-restore"]');
+            await page.waitForSelector(".photo-select-bar", { state: "detached" });
+            assert.equal(restorePayloads.length, 1, `${vw}px expected 1 restore request for selected trash item`);
+            assert.deepEqual(restorePayloads[0].ids, [TRASH_1], `${vw}px trash batch restore must send ONLY the 1 selected photo ID`);
+            assert.equal(await page.locator('.photo-subtoolbar-actions [data-action="photo-trash-restore-all"]').count(), 1, `${vw}px global trash actions return after exiting select mode`);
+          } finally {
+            await page.unroute("**/api/family/photos/timeline*", trashTimelineHandler);
+            await page.unroute("**/api/family/photos/trash/restore*", trashRestoreHandler);
+          }
+        }
 
         assert.deepEqual(errors, [], `Unexpected JS/console errors in ${vw}px Button Polish suite: ${errors.join("; ")}`);
       } finally {

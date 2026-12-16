@@ -1267,13 +1267,21 @@ step("Button polish contract (36px tier, .btn-based like/pin, ⋯ overflow menus
   assert.ok(!/esc\(\s*r\.reason\s*\+/.test(appSrc), "app.js must not concatenate a possibly-missing r.reason straight into the rec card subtitle");
   assert.ok(appSrc.includes('(r.reason || "") + sharedNote'), "app.js rec card subtitle must fall back to an empty reason");
   // like / pin buttons are part of the shared .btn system (no self-made geometry or inline padding hacks)
-  assert.ok(!/class="(?:like-btn|pin-btn)\b/.test(appSrc), "like-btn / pin-btn must be rendered as .btn.btn-secondary.btn-sm modifiers");
+  for (const m of appSrc.matchAll(/class="([^"]*)"/g)) {
+    const tokens = m[1].split(/\s+/);
+    if (tokens.includes("like-btn") || tokens.includes("pin-btn")) {
+      assert.ok(tokens.includes("btn") && tokens.includes("btn-sm"), `like-btn / pin-btn must include .btn and .btn-sm, got class="${m[1]}"`);
+    }
+  }
   assert.ok(!/like-btn[^>]*style="padding/.test(appSrc), "like-btn must not rely on inline padding overrides");
   // Primary action labels stay short verbs: no file sizes interpolated into the download button
   assert.ok(!/<span>(?:下载安装 APK|打包下载全部|下载文件) \(\$\{formatBytes/.test(appSrc), "Detail download button must not embed the file size in its label (UI_PATTERNS §2)");
   // Low-frequency / destructive header actions live in the shared ⋯ overflow menu
   assert.ok(/function renderMoreMenu\(/.test(appSrc) && (appSrc.match(/renderMoreMenu\(/g) || []).length >= 6, "renderMoreMenu must back album / person / link / trash / dock overflow menus");
   assert.ok(appSrc.includes('action === "action-more-toggle"'), "Global dispatcher must handle the ⋯ toggle");
+  assert.ok(appSrc.includes("closeTopActionMenu(true)"), "Android back / Escape must close open ⋯ menus through closeTopActionMenu");
+  // Album member invite role resets to viewer on open (no cross-album editor leak)
+  assert.ok(/action === "photo-open-album-members"[\s\S]{0,160}state\.photoAlbumInviteRole\s*=\s*"viewer"/.test(appSrc), "Opening album members modal must reset invite role to viewer");
   // 36px tier
   assert.ok(/\.btn-sm\s*\{[^}]*height:\s*36px;[^}]*min-height:\s*36px;/.test(css), ".btn-sm must be the fixed 36px tier shared with .btn-icon");
   assert.ok(/\.vis-opt\s*\{[^}]*min-height:\s*36px;/.test(css), ".vis-opt must keep a >= 36px touch target");
