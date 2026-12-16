@@ -80,6 +80,61 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             classify_single(rows, feats)
 
+    def test_single_score_at_threshold_is_independent_of_query_count(self):
+        self.sample('edge', 0, -1)
+        ids = [i for i, row in enumerate(self.rows) if row['label'] == 0]
+        rows = [self.rows[i] for i in ids]
+        feats = [dict(self.features[i], features=self.features[i]['features'].astype('f')) for i in ids]
+        query = dict(self.features[-1], features=self.features[-1]['features'].astype('f'))
+        centers = np.stack([f['features'][0] for f in feats]).astype('d')
+        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+        boundary = np.sort(np.einsum('ij,j->i', centers, query['features'][0], optimize=False))[-3:].mean()
+        for threshold, expected in [(boundary, True), (np.nextafter(boundary, np.inf), False)]:
+            with patch('worker.support_threshold', return_value=threshold), patch('worker.near_duplicate', return_value=False):
+                for n in (1, 2, 256, 257):
+                    batch = [dict(self.rows[-1], id=str(i)) for i in range(n)]
+                    self.assertEqual(len(classify_single(rows + batch, feats + [query] * n)), n if expected else 0)
+
+    def test_shared_reference_gc_without_snapshot(self):
+        rows = [dict(row, stamp='v1') for row in self.rows if row['label'] == 0]
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            for model in MODELS:
+                (root / model).parent.mkdir(parents=True)
+                (root / model).write_bytes(b'model')
+            encoder = Encoder(root, root)
+            cache = encoder.cache
+            # 仍可编辑同一本共享相册；两个不同的资产共用同一内容摘要。
+            def seed(row, hex_char):
+                index = cache / asset_index(row)
+                index.write_text(hex_char * 64, encoding='ascii')
+                vector = cache / (hex_char * 64 + '.npz')
+                vector.touch()
+                return index, vector
+
+            removed, orphan = seed(rows[0], 'a')
+            duplicate, shared = seed(rows[1], 'b')
+            kept, _ = seed(rows[2], 'b')
+            old, old_vector = seed(dict(rows[3], stamp='v0'), 'c')
+            new, new_vector = seed(rows[3], 'd')
+            unrelated = cache / 'other.npz'
+            unrelated.touch()
+            prior = cache.parent / ('1' * 64 + '-' + '2' * 64)
+            prior.mkdir()
+            (prior / removed.name).write_bytes(removed.read_bytes())
+            (prior / orphan.name).touch()
+            scan = Scan(encoder, rows[2:], 'shared', single=True)
+            self.assertEqual(list(prior.iterdir()), [])
+            self.assertFalse(scan.path.exists())
+            for file in (removed, orphan, duplicate, old, old_vector):
+                self.assertFalse(file.exists(), file.name)
+            for file in (kept, shared, new, new_vector, unrelated):
+                self.assertTrue(file.exists(), file.name)
+            # 全部撤图导致无法训练时，特征也应已被回收。
+            with self.assertRaises(ValueError):
+                Scan(encoder, [], 'shared', single=True).finish()
+            self.assertEqual(list(cache.iterdir()), [unrelated])
+
     def test_single_album_preview_and_delta(self):
         self.sample('candidate', 0, -1)
         self.sample('other', 3, -1)
@@ -161,6 +216,7 @@ class WorkerTests(unittest.TestCase):
                 changed = rows.copy()
                 changed[61] = dict(rows[61], stamp='v2')
                 self.assertIn(61, Scan(encoder, changed, 'pair').work)
+                self.assertEqual(run(Scan(encoder, rows, 'pair')), result)
                 index = encoder.cache / asset_index(rows[61])
                 feature = encoder.cache / (index.read_text('ascii') + '.npz')
                 feature.unlink()

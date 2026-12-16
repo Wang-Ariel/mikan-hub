@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 import numpy as np
@@ -35,6 +36,28 @@ def fingerprint(value):
 
 def asset_index(row):
     return 'asset-v1-' + fingerprint([row['id'], row['stamp']])
+
+
+def prune_features(cache, live, known=()):
+    """仅清理本隔离目录的资产索引和孤立向量。无票据、无判定基线也执行。"""
+    try:
+        names = set(os.listdir(cache))
+        indices = {s for s in names if re.fullmatch(r'asset-v1-[0-9a-f]{64}', s)}
+        vectors = {s for s in names if re.fullmatch(r'[0-9a-f]{64}\.npz', s)}
+        for name in indices - live:
+            (cache / name).unlink(missing_ok=True)
+        # 无待回收向量时不打开逐张索引；真要删除时必须以全部存活索引为准。
+        if not vectors or (indices <= live and vectors.issubset(known)):
+            return
+        for name in indices & live:
+            digest = (cache / name).read_bytes().strip()
+            if re.fullmatch(rb'[0-9a-f]{64}', digest):
+                vectors.discard(digest.decode('ascii') + '.npz')
+        for name in vectors:
+            (cache / name).unlink(missing_ok=True)
+    except OSError:
+        # 读不到存活索引时不能断言其向量孤立，下次完整枚举再试。
+        return
 
 
 def extract(encoder, row):
@@ -130,14 +153,14 @@ def classify_single(rows, features):
     for vectors in (whole, crop):
         centers = []
         for g in np.unique(groups[good]):
-            avg = vectors[good[groups[good] == g]].mean(axis=0)
-            centers.append(avg / max(np.linalg.norm(avg), 1e-8))
+            centers.append(vectors[good[groups[good] == g]].mean(axis=0, dtype=np.float64))
         centers = np.stack(centers)
+        centers /= np.maximum(np.linalg.norm(centers, axis=1, keepdims=True), 1e-8)
         threshold = support_threshold(centers)
-        for start in range(0, len(query), 256):
-            part = slice(start, start + 256)
-            near = np.sort(vectors[query[part]] @ centers.T, axis=1)[:, -3:].mean(axis=1)
-            accept[part] &= near >= threshold
+        # 固定每行的归约路径；不能让单张增量和批量查询走不同的 BLAS 内核。
+        for pos, i in enumerate(query):
+            scores = np.einsum('ij,j->i', centers, vectors[i], dtype=np.float64, optimize=False)
+            accept[pos] &= np.sort(scores)[-3:].mean() >= threshold
     result[query[accept]] = 0
     y = np.where(labels == 2, -1, np.where(labels == 0, 0, -1))
     data = y, groups, whole, crop, probs, blocked
@@ -170,6 +193,17 @@ class Scan:
                 self.decisions = self.restore()
             except (OSError, ValueError, TypeError, KeyError, RecursionError):
                 pass  # 基线不存在、不完整或损坏：回到完整比对。
+        # Hub 在完整枚举并复核权限后才发送清单。先回收，样本被清空导致训练失败也不留旧向量。
+        self.live = {asset_index(row) for row in rows if row['stamp']}
+        prune_features(encoder.cache, self.live, {digest + '.npz' for _, digest in self.decisions.values()})
+        # 模型升级不应让旧摘要目录成为撤图后的永久副本；不跨账号、来源或相册集合。
+        try:
+            for previous in encoder.cache.parent.iterdir():
+                if (previous != encoder.cache and re.fullmatch(r'[0-9a-f]{64}-[0-9a-f]{64}', previous.name)
+                        and not previous.is_symlink() and previous.is_dir()):
+                    prune_features(previous, self.live)
+        except OSError:
+            pass
         self.incremental = bool(self.decisions)
         missing = [i for i, key in enumerate(self.keys) if key not in self.decisions]
         self.work = sorted(set(missing).union(self.refs)) if missing else []
@@ -205,6 +239,8 @@ class Scan:
         return classify(rows, features, queries_only=preview or self.incremental)
 
     def finish(self):
+        if any(not self.rows[i]['stamp'] for i in self.work):
+            prune_features(self.encoder.cache, self.live)
         if self.work or not self.incremental:
             matches = dict(self.predict(self.work))
             for i in self.work:

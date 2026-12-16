@@ -168,7 +168,7 @@ function albumJson(al) {
   const users = [{ user: { id: al.owner, name: 'Account A', email: 'a@example.com' }, role: 'owner' },
     ...[...al.members].map(([id, role]) => ({ user: { id, name: 'Account B', email: 'b@example.com' }, role }))];
   return { id: al.id, albumName: al.name, assetCount: al.assets.size, shared: al.members.size > 0, albumUsers: users,
-    startDate: al.startDate, endDate: al.endDate, updatedAt: '2026-11-01T00:00:00.000Z', albumThumbnailAssetId: [...al.assets][0] || null };
+    startDate: al.startDate, endDate: al.endDate, updatedAt: al.updatedAt || '2026-11-01T00:00:00.000Z', albumThumbnailAssetId: [...al.assets][0] || null };
 }
 function columnar(list) {
   return { id: list.map((a) => a.id), ownerId: list.map((a) => a.ownerId), isImage: list.map(() => true), isTrashed: list.map(() => false),
@@ -188,7 +188,7 @@ function assetJson(a, user) {
     people: a.ownerId === user ? a.people : [] };
 }
 
-let clipMode = 'empty';
+let clipMode = 'empty', onMembership = null, albumWrites = 0;
 const clipUsers = [];
 const upstream = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -203,6 +203,7 @@ const upstream = http.createServer(async (req, res) => {
 
   if (p === '/api/albums' && req.method === 'GET') {
     const filter = url.searchParams.get('assetId');
+    if (filter && onMembership) { const mutate = onMembership; onMembership = null; mutate(); }
     let list = [...albums.values()].filter((al) => canSee(al, user));
     if (filter) list = list.filter((al) => al.assets.has(filter));
     else if (url.searchParams.get('shared') === 'true') list = list.filter((al) => al.members.size > 0);
@@ -278,13 +279,14 @@ const upstream = http.createServer(async (req, res) => {
   }
   const addMatch = /^\/api\/albums\/([^/]+)\/assets$/.exec(p);
   if (addMatch && req.method === 'PUT') {
+    albumWrites++;
     const al = albums.get(addMatch[1]);
     const role = al && (al.owner === user ? 'owner' : al.members.get(user));
     if (!al || (role !== 'owner' && role !== 'editor')) return send({ message: 'Not found or no album.addAsset access' }, 400);
     return send(body.ids.map((id) => {
       if (!visibleAsset(id, user)) return { id, success: false, error: 'no_permission' };
       if (al.assets.has(id)) return { id, success: false, error: 'duplicate' };
-      al.assets.add(id); return { id, success: true };
+      al.assets.add(id); al.updatedAt = new Date().toISOString(); return { id, success: true };
     }));
   }
   return send({ message: `unhandled ${req.method} ${p}` }, 404);
@@ -669,6 +671,41 @@ try {
   }
   ok('撤权即时失效：重新扫描 403 与发布前核验都会作废旧任务，不留 scanning 僵尸态');
 
+  // 没有重新打开探索，也没有先触发自动扫描：直接拿原页面票据复核。
+  async function staleTickets(who, kind, ready) {
+    const album = albums.get(PET_A);
+    const before = albumWrites;
+    for (const op of ['status', 'decide', 'batch-decide']) {
+      const { ticket } = ready.json.items[0];
+      const decision = { ticket, action: 'add' };
+      const original = album.assets;
+      if (op === 'status') album.assets = new Set();
+      if (op === 'decide') {
+        await ctx.restartHub();
+        album.assets = new Set([...original].slice(1));
+      }
+      if (op === 'batch-decide') {
+        // 首次核验通过后、发 PUT 前，参考集变化但计数不变。
+        onMembership = () => { album.updatedAt = randomUUID(); };
+      }
+      const body = op === 'status' ? undefined : op === 'decide' ? decision : { decisions: [decision] };
+      const stale = await review(who, `/${kind}/${op}`, body);
+      assert.equal(stale.status, 409, `${kind}/${op} 必须拒绝失效参考`);
+      assert.match(stale.json.message, /参考相册/);
+      assert.equal(stale.json.items, undefined);
+      assert.equal(onMembership, null);
+      assert.equal(albumWrites, before, '过期票据不得触及远端写入');
+      album.assets = original;
+      await ctx.restartHub();
+      assert.equal((await review(who, `/${kind}/status`)).json.state, 'idle', '失效快照不得复活');
+      await review(who, '?auto=1');
+      ready = await waitReady(who, kind);
+    }
+    ok(`${kind} 清空参考、重启后撤图、批量首写前同数量换版均废弃票据`);
+    return ready;
+  }
+  status = await staleTickets(member, 'family', status);
+
   // 批次卡片（PR #4）：同一批内加入 / 保留现状 / 都不是
   const batch = status.json.activeBatch;
   assert.ok(batch && batch.to === PET_A && batch.action === 'add' && batch.count === 3, '单本共享的建议按批次呈现');
@@ -685,6 +722,7 @@ try {
 
   assert.deepEqual(JSON.parse(fs.readFileSync(snapshotFile, 'utf8')).items, []);
   await ctx.restartHub();
+  assert.equal((await waitReady()).json.jobId, status.json.jobId, '本批写入后的新参考版本应持久化');
   await auto();
   const recalibrated = await waitReady();
   assert.notEqual(recalibrated.json.jobId, status.json.jobId, '加入参考相册后自动重新比对');
@@ -770,6 +808,13 @@ try {
   assert.notEqual(ownRefresh.json.jobId, ownPet.json.jobId);
   assert.deepEqual(ownRefresh.json.items.map(x => x.id), [ownPhoto]);
   assert.equal((await review(member, '/pets/status')).json.state, 'idle');
+  const currentOwn = await staleTickets(owner, 'pets', ownRefresh);
+  albums.get(PET_A).assets.delete(petA[0]);
+  assert.equal((await owner('/api/family/photos/recommendations')).status, 200);
+  const legacyOwn = await waitReady(owner, 'pets');
+  assert.notEqual(legacyOwn.json.jobId, currentOwn.json.jobId, '旧推荐入口也须跳过五分钟内的过期参考');
+  albums.get(PET_A).assets.add(petA[0]);
+  ok('旧推荐入口对本人宠物相册实时核对参考版本');
   fs.appendFileSync(path.join(petDir, 'yolov10n', 'onnx', 'model.onnx'), 'v2');
   assert.equal((await review(owner, '/pets/status')).json.state, 'idle', '模型替换后立即废弃旧快照');
   await review(owner, '?auto=1');
