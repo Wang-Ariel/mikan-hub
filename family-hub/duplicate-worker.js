@@ -250,40 +250,34 @@ async function cached(dir, asset, thumbnail) {
   return { ...fp, checksum };
 }
 
-async function analyze(dir, buckets, thumbnail) {
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  const results = [];
-  let failedGroups = 0, missingTime = 0;
-  for (const { source, assets } of buckets) {
+// 取图前限制最坏情况下的比较次数。不能拆分大组，否则可能切断连通分量。
+function withinPairBudget(size) {
+  return size * (size - 1) / 2 <= 1_000_000 && size * AREA <= 128 * 1024 * 1024;
+}
+
+async function analyze(dir, { source, assets }, thumbnail) {
+  let next = 0;
+  async function load() {
     try {
-      // 仅在内存保留当前组；两个下载通道共用一个计算线程。异常巨组整组报错，不能拆开求连通分量。
-      if (assets.length * AREA > 128 * 1024 * 1024) throw Error('working_set_too_large');
-      let next = 0;
-      async function load() {
-        while (next < assets.length) {
-          const asset = assets[next++];
-          asset.fp = await cached(dir, asset, thumbnail);
-          if (!(asset.fp.std > 0)) throw Error('undefined_correlation');
-        }
+      while (next < assets.length) {
+        const asset = assets[next++];
+        asset.fp = await cached(dir, asset, thumbnail);
+        if (!(asset.fp.std > 0)) throw Error('undefined_correlation');
       }
-      const loads = await Promise.allSettled([load(), load()]);
-      if (loads.some(r => r.status === 'rejected')) throw Error('incomplete');
-      const { groups, missingTime: missing } = partition(assets);
-      missingTime += missing;
-      const content = digest(JSON.stringify(assets.map(a => a.fp.checksum)));
-      for (const group of groups) results.push({ source, content, ...group });
-    } catch {
-      // 缺少一张可能改变连通关系；整组暂缓，不能把计算失败当作相似。
-      failedGroups++;
-    } finally {
-      for (const asset of assets) delete asset.fp;
+    } catch (error) {
+      next = assets.length; // 另一通道完成当前请求后停止，不能拿残组分类。
+      throw error;
     }
   }
-  return { results, failedGroups, missingTime };
+  const loads = await Promise.allSettled([load(), load()]);
+  if (loads.some(r => r.status === 'rejected')) throw Error('incomplete');
+  const { groups, missingTime } = partition(assets);
+  const content = digest(JSON.stringify(assets.map(a => a.fp.checksum)));
+  return { results: groups.map(group => ({ source, content, ...group })), missingTime };
 }
 
 if (!isMainThread && require.main === module) {
-  parentPort.on('message', async ({ dir, buckets, port }) => {
+  parentPort.on('message', async ({ dir, bucket, port }) => {
     const pending = new Map();
     port.on('message', ({ id, bytes }) => {
       const task = pending.get(id);
@@ -295,10 +289,10 @@ if (!isMainThread && require.main === module) {
       pending.set(id, { resolve, reject });
       port.postMessage({ id });
     });
-    try { port.postMessage({ done: await analyze(dir, buckets, thumbnail) }); }
+    try { port.postMessage({ done: await analyze(dir, bucket, thumbnail) }); }
     catch { port.postMessage({ failed: true }); }
     finally { port.close(); }
   });
 }
 
-module.exports = { coarse, precise, metrics, statistics, fingerprint, partition, atomicWrite, digest };
+module.exports = { coarse, precise, metrics, statistics, fingerprint, partition, atomicWrite, digest, withinPairBudget };

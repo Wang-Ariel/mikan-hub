@@ -3,7 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Worker, MessageChannel } = require('node:worker_threads');
-const { atomicWrite, digest } = require('./duplicate-worker');
+const { atomicWrite, digest, withinPairBudget } = require('./duplicate-worker');
 
 const hash = value => digest(JSON.stringify(value));
 const validId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
@@ -106,37 +106,58 @@ async function thumbnail(request, id) {
   return bytes;
 }
 
-// 全局只运行一个计算任务。每个任务有独立消息端口和本次授权的候选白名单。
+// 全局串行复用计算线程，每组独立端口、白名单和硬超时，不丢弃已完成组。
 let worker, queued = 0, tail = Promise.resolve();
-function compute(dir, buckets, request) {
-  if (queued >= 6) throw problem(503, 'review_busy', '正在整理照片，请稍后再试');
-  queued++;
-  const run = tail.then(() => new Promise((resolve, reject) => {
+function computeBucket(dir, bucket, request, timeout) {
+  return new Promise(resolve => {
     if (!worker) {
       worker = new Worker(require.resolve('./duplicate-worker'), { resourceLimits: { maxOldGenerationSizeMb: 256 } });
       worker.unref();
-      worker.on('error', () => { worker = null; });
+      worker.on('error', function () { if (worker === this) worker = null; });
       worker.on('exit', function () { if (worker === this) worker = null; });
     }
     const thread = worker;
-    const allowed = new Set(buckets.flatMap(b => b.assets.map(a => a.id)));
+    const allowed = new Set(bucket.assets.map(a => a.id));
     const { port1, port2 } = new MessageChannel();
-    function fail() { finish(); reject(Error('analysis_failed')); }
-    function finish() {
+    function fail() { finish(null); }
+    function finish(result) {
       clearTimeout(timer);
       thread.off('exit', fail);
       port1.close();
+      resolve(result);
     }
-    const timer = setTimeout(() => { worker = null; thread.terminate(); fail(); }, 180000);
+    const timer = setTimeout(() => { worker = null; thread.terminate(); fail(); }, timeout);
     thread.once('exit', fail);
     port1.on('message', async ({ id, done, failed }) => {
-      if (done) { finish(); resolve(done); return; }
+      if (done) return finish(done);
       if (failed || !allowed.has(id)) return fail();
       const bytes = await thumbnail(request, id).catch(() => null);
       port1.postMessage({ id, bytes });
     });
-    thread.postMessage({ dir, buckets, port: port2 }, [port2]);
-  })).finally(() => { queued--; });
+    thread.postMessage({ dir, bucket, port: port2 }, [port2]);
+  });
+}
+
+function compute(dir, buckets, request) {
+  if (queued >= 6) throw problem(503, 'review_busy', '正在整理照片，请稍后再试');
+  queued++;
+  const run = tail.then(async () => {
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    const deadline = performance.now() + 180000;
+    const complete = new Map();
+    let missingTime = 0;
+    // 先完成小组，返回时保持原排序；超时、超限和缺图均整组暂缓。
+    for (const bucket of buckets.slice().sort((a, b) => a.assets.length - b.assets.length)) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      if (!withinPairBudget(bucket.assets.length)) continue;
+      const done = await computeBucket(dir, bucket, request, Math.min(30000, remaining));
+      if (!done) continue;
+      complete.set(bucket.source, done.results);
+      missingTime += done.missingTime;
+    }
+    return { results: buckets.flatMap(b => complete.get(b.source) || []), failedGroups: buckets.length - complete.size, missingTime };
+  }).finally(() => { queued--; });
   tail = run.catch(() => {});
   return run;
 }

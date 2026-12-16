@@ -135,7 +135,7 @@ const excluded = [asset(1, { deletedAt: same.localDateTime }), asset(1, { isTras
 const source = group([...exact, ...similar, ...videos, ...excluded, exact[0]]);
 const another = group([asset(30), asset(31), asset(32)]);
 const raw = [source, another];
-let ctx, broken, failure, hold, release, changeAt, lists = 0, markerWrites = 0;
+let ctx, broken, failure, hold, release, changeAt, failListAt, lists = 0, markerWrites = 0;
 const downloads = [], writes = [], unexpected = [];
 const mock = http.createServer(async (req, res) => {
   const restricted = ctx && req.headers['x-api-key'] === ctx.mockImmich.restrictedKey;
@@ -143,6 +143,7 @@ const mock = http.createServer(async (req, res) => {
   if (req.url === '/api/duplicates' && req.method === 'GET') {
     lists++;
     if (lists === changeAt) exact[0].isTrashed = true;
+    if (lists === failListAt) return send({}, 503);
     if (hold) { hold = false; await new Promise(r => { release = r; }); }
     return send(restricted ? [groupForOther()] : raw);
   }
@@ -234,6 +235,22 @@ try {
   assert.equal((await cleanup(ex, [])).status, 502);
   images.set(exact[0].id, good);
   assert.deepEqual(await api(), first);
+  // 超过两两比较预算，但远小于原内存上限；不得取图或对残组分类。
+  assert.equal(algorithm.withinPairBudget(1414), true);
+  assert.equal(algorithm.withinPairBudget(1415), false);
+  const big = group(Array.from({ length: 1415 }, () => ({ ...exact[0], id: randomUUID() })));
+  const cachedCount = downloads.length;
+  raw.unshift(big);
+  const mixed = await api();
+  assert.equal(mixed.status, 200);
+  assert(mixed.partial && mixed.failedGroups === 1 && mixed.message);
+  assert.deepEqual(mixed.groups, first.groups);
+  assert.equal(downloads.length, cachedCount);
+  const normal = find(mixed, another.assets[0]);
+  assert.equal((await cleanup(normal, ids(normal))).status, 200);
+  assert.equal(writes.length, 0);
+  raw.shift();
+  console.log('[PASS] 超预算大组整组暂缓、不取图，正常组完整返回且可独立提交');
   const before = downloads.length;
   const isolated = await api(null, null, ctx.restrictedCookie);
   assert.equal(isolated.totalGroups, 1);
@@ -321,6 +338,10 @@ try {
   const all = another.assets.map(a => a.id);
   const empty = { action: 'keep_selected', keepIds: [] };
   assert.equal((await legacy(empty)).status, 409);
+  const mark = { action: 'keep_all' };
+  assert.equal((await legacy(mark)).status, 409);
+  assert.equal((await api(randomUUID(), mark, ctx.ownerCookie, true)).status, 200);
+  assert.equal(markerWrites, 0);
   const shown = await api(null, null, ctx.ownerCookie, true);
   assert.deepEqual(ids(find(shown, another.assets[0])).sort(), [...all].sort());
   const independent = `access_token=${signTestJwt({ id: ctx.owner.id })}`;
@@ -340,6 +361,28 @@ try {
   const reviewSource = body => api(source.duplicateId, body, ctx.ownerCookie, true);
   assert.equal((await reviewSource(empty)).status, 409);
   exact[0].isTrashed = false;
+  const changing = group([asset(35), asset(36)]);
+  raw.push(changing);
+  const listLegacy = (cookie = ctx.ownerCookie) => api(null, null, cookie, true);
+  const submit = body => api(changing.duplicateId, body, ctx.ownerCookie, true);
+  const pageOne = find(await listLegacy(), changing.assets[0]);
+  assert.equal(ids(pageOne).length, 2);
+  const added = asset(37);
+  changing.assets.push(added);
+  const pageTwo = find(await listLegacy(), added);
+  assert.equal(ids(pageTwo).length, 3);
+  assert.notEqual(pageOne.version, pageTwo.version);
+  for (const body of [empty, { action: 'trash_all' }, mark, { ...empty, version: pageOne.version },
+    { ...mark, version: pageOne.version }, { ...empty, version: null }]) {
+    assert.equal((await submit(body)).status, 409);
+  }
+  assert.equal((await legacy({ ...empty, version: pageTwo.version })).status, 409);
+  assert.equal((await submit({ ...empty, version: pageTwo.version, keepIds: ids(pageTwo) })).trashedCount, 0);
+  changing.assets.pop();
+  await listLegacy();
+  assert.equal((await submit(empty)).status, 409);
+  raw.pop();
+  assert.equal((await submit(mark)).status, 200);
   assert.equal(writes.length, 9);
   assert.equal(markerWrites, 0);
   console.log('[PASS] 旧版按会话核对展示快照，扩容、替换与写前变化均零写入');
@@ -352,11 +395,63 @@ try {
   assert.equal((await legacy({ action: 'keep_selected', keepIds: [], trashIds: all })).trashedCount, 3);
   failure = 'error';
   assert.equal((await legacy({ action: 'keep_all' })).status, 502);
+  failure = null;
+  const markersBefore = markerWrites, writesBefore = writes.length;
+  raw.push(changing);
+  changing.assets.push(added);
+  const isolatedGroup = group(exact);
+  raw.splice(0, 1, isolatedGroup);
+  await listLegacy();
+  changeAt = lists + 2;
+  assert.equal((await api(isolatedGroup.duplicateId, mark, ctx.ownerCookie, true)).status, 409);
+  exact[0].isTrashed = false;
+  // 其余登录只读列表，逐出原有有效快照；重读不能清除无版本提交的歧义。
+  for (let i = 0; i < 32; i++) {
+    const cookie = `access_token=${signTestJwt({ id: ctx.owner.id, email: `fixture-${i}@example.com` })}`;
+    assert.equal((await listLegacy(cookie)).status, 200);
+  }
+  assert.equal((await legacy(mark)).status, 409);
+  assert.equal((await submit({ ...mark, version: pageTwo.version })).status, 409);
+  await listLegacy();
+  assert.equal((await submit(empty)).status, 409);
+  assert.equal((await submit(mark)).status, 409);
+  assert.equal(markerWrites, markersBefore);
+  assert.equal(writes.length, writesBefore);
+  assert.equal((await submit({ ...mark, version: pageTwo.version })).status, 200);
+  assert.equal(markerWrites, markersBefore + 1);
+  assert.equal((await legacy(empty)).status, 200);
+  assert.deepEqual(writes.at(-1).body, { ids: all, force: false });
+  const hidden = asset(38, { isTrashed: null });
+  const guarded = group([asset(39), asset(40), hidden]);
+  raw.push(guarded);
+  const guardedSubmit = () => api(guarded.duplicateId, empty, ctx.ownerCookie, true);
+  const displayed = find(await listLegacy(), guarded.assets[0]);
+  assert.equal(ids(displayed).length, 2);
+  const beforeGuard = writes.length, beforeMarker = markerWrites;
+  delete hidden.isTrashed;
+  assert.equal((await guardedSubmit()).status, 409);
+  assert.equal(writes.length, beforeGuard);
+  hidden.isTrashed = null;
+  failListAt = lists + 3;
+  const markerFailure = await legacy(empty);
+  assert.equal(markerFailure.status, 502);
+  assert(markerFailure.partial && markerFailure.trashedCount === all.length);
+  assert.deepEqual(markerFailure.trashedIds, all);
+  assert.equal(writes.length, beforeGuard + 1);
+  assert.equal(markerWrites, beforeMarker);
+  assert(!writes.some(write => write.body.ids.includes(added.id) || write.body.ids.includes(hidden.id)));
+  raw.splice(0, raw.length, source, another);
+  console.log('[PASS] 同会话双页版本歧义、组消失、缺失和淘汰快照、忽略写前变化及未变组零保留');
   const unversioned = another.assets[0];
   delete unversioned.checksum;
   const withoutStamp = find(await api(), unversioned);
   images.set(unversioned.id, texture(88));
   assert.equal((await cleanup(withoutStamp, [])).status, 409);
+  raw.splice(0, raw.length, big, another);
+  const smallOnly = await api();
+  assert(smallOnly.partial && smallOnly.failedGroups === 1 && smallOnly.groups.length === 1);
+  assert.equal((await cleanup(smallOnly.groups[0], [])).status, 200);
+  assert.deepEqual(writes.at(-1).body, { ids: ids(smallOnly.groups[0]), force: false });
   assert.deepEqual(unexpected, []);
   console.log('[PASS] 独立持久化忽略、旧接口空保留/多保留及忽略错误');
 } finally {
