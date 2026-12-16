@@ -342,6 +342,19 @@ async function assertDockGeometry(page, label, { expectedPrimaryCols = 2, expect
 
       if (expPrimary > 0) checkGrid(".photo-rec-dock-primary", expPrimary, "primary", { maxRows: 1 });
       if (expBatch > 0) checkGrid(".photo-select-bar-actions", expBatch, "batch", { maxRows: 2 });
+      if (expBatch === 0) {
+        // Preview docks keep only recommendation actions visible; generic batch ops live in the dock "⋯" menu
+        if (dock.querySelector(".photo-select-bar-actions")) issues.push("rec_dock_exposes_generic_batch_row");
+        const menu = dock.querySelector(".photo-select-bar-tools .action-more-menu");
+        if (!menu) {
+          issues.push("rec_dock_missing_more_menu");
+        } else {
+          for (const act of ["photo-batch-download", "photo-batch-fav", "photo-batch-share", "photo-batch-delete"]) {
+            if (!menu.querySelector(`[data-action="${act}"]`)) issues.push(`rec_dock_menu_missing_${act}`);
+          }
+          if (menu.querySelector('[data-action="photo-batch-album"]')) issues.push("rec_dock_menu_duplicates_album_intent");
+        }
+      }
 
       return { issues, dockTop: Math.round(dr.top), dockBottom: Math.round(dr.bottom), vh };
     },
@@ -372,6 +385,291 @@ async function maybeSaveGuardScreenshot(page, fileName) {
   fs.mkdirSync(dir, { recursive: true });
   const out = path.join(dir, fileName);
   await page.screenshot({ path: out, fullPage: false });
+}
+
+/**
+ * Click an action that may live inside a "⋯ 更多" overflow menu (UI_PATTERNS §6): if the item is not
+ * visible, open its owning `.action-more` menu first, then click the now-visible menu item.
+ */
+async function clickMenuItem(page, itemSel) {
+  const item = page.locator(itemSel).first();
+  await item.waitFor({ state: "attached" });
+  if (!(await item.isVisible())) {
+    await item
+      .locator('xpath=ancestor::div[contains(concat(" ", normalize-space(@class), " "), " action-more ")][1]')
+      .locator('[data-action="action-more-toggle"]')
+      .click();
+    await item.waitFor({ state: "visible" });
+  }
+  await item.click();
+}
+
+/**
+ * Button Polish invariants (UI_PATTERNS §6):
+ *  1. Every visible `.btn` is >= 34px tall (36px tier; topbar pills may use 34px on phones).
+ *  2. Buttons sharing one visual row inside an action container differ by <= 2px in height
+ *     (no 30px pill next to a 36px icon square).
+ *  3. Zero literal "undefined" / "NaN" text inside cards, headers, link rows and modals.
+ */
+async function assertButtonPolish(page, label) {
+  const issues = await page.evaluate(() => {
+    const out = [];
+    const isVis = (el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      return typeof el.checkVisibility === "function"
+        ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+        : getComputedStyle(el).visibility !== "hidden";
+    };
+    for (const b of document.querySelectorAll("main .btn, .modal-card .btn, .topbar .btn")) {
+      if (!isVis(b)) continue;
+      const h = b.getBoundingClientRect().height;
+      if (h < 33.5) out.push(`btn_too_short: "${(b.textContent || b.getAttribute("aria-label") || "").trim().slice(0, 24)}" h=${h.toFixed(1)}`);
+    }
+    const containers = document.querySelectorAll(
+      [
+        ".topbar-right",
+        ".photo-album-detail-actions",
+        ".photo-gallery-head",
+        ".photo-subtoolbar",
+        ".photo-link-row",
+        ".card-footer",
+        ".mine-actions-row",
+        ".photo-rec-card",
+        ".detail-actions",
+        ".owner-bar",
+        ".photo-select-bar",
+        ".settings-account-actions",
+        ".member-invite-row",
+      ].join(",")
+    );
+    for (const c of containers) {
+      if (!isVis(c)) continue;
+      const ctrls = Array.from(c.querySelectorAll(".btn, .user-chip")).filter((b) => !b.closest(".action-more-menu") && isVis(b));
+      const rows = [];
+      for (const b of ctrls) {
+        const r = b.getBoundingClientRect();
+        const cy = r.top + r.height / 2;
+        let row = rows.find((x) => Math.abs(x.cy - cy) <= 4);
+        if (!row) rows.push((row = { cy, items: [] }));
+        row.items.push({ h: r.height, t: (b.textContent || b.getAttribute("aria-label") || "").trim().slice(0, 16) });
+      }
+      for (const row of rows) {
+        if (row.items.length < 2) continue;
+        const hs = row.items.map((i) => i.h);
+        const spread = Math.max(...hs) - Math.min(...hs);
+        if (spread > 2) {
+          out.push(`row_height_mismatch in .${String(c.className).split(" ")[0]}: ${row.items.map((i) => `${i.t}=${i.h.toFixed(1)}`).join(", ")}`);
+        }
+      }
+    }
+    for (const el of document.querySelectorAll(".photo-rec-card, .photo-album-detail-head, .photo-link-row, .store-card, .modal-card")) {
+      if (!isVis(el)) continue;
+      const txt = el.innerText || "";
+      if (/\bundefined\b|\bNaN\b/.test(txt)) out.push(`literal_undefined_text in .${String(el.className).split(" ")[0]}: ${JSON.stringify(txt.slice(0, 80))}`);
+    }
+    return out;
+  });
+  assert.deepEqual(issues, [], `[${label}] Button polish check failed:\n  - ${issues.join("\n  - ")}`);
+}
+
+/**
+ * Detail headers (album / person / search / duplicates): ONE action row, at most `maxControls` visible controls
+ * (2 high-frequency buttons + 1 "⋯"), every control 36px, nothing past the viewport edge.
+ */
+async function assertDetailHeaderRow(page, label, { maxControls = 3, expectMenu = null, minControls = 1 } = {}) {
+  const g = await page.evaluate(() => {
+    const vw = document.documentElement.clientWidth;
+    const actions = document.querySelector(".photo-album-detail-head .photo-album-detail-actions");
+    if (!actions) return { missing: true, vw, scrollW: document.documentElement.scrollWidth };
+    const ctrls = Array.from(actions.children)
+      .map((ch) => (ch.classList.contains("action-more") ? ch.querySelector(".action-more-btn") : ch))
+      .filter((b) => b && b.getBoundingClientRect().width > 0)
+      .map((b) => {
+        const r = b.getBoundingClientRect();
+        return { text: (b.textContent || b.getAttribute("aria-label") || "").trim(), top: r.top, h: r.height, left: r.left, right: r.right, isMenu: b.classList.contains("action-more-btn") };
+      });
+    return { vw, scrollW: document.documentElement.scrollWidth, ctrls };
+  });
+  assert.ok(!g.missing, `[${label}] .photo-album-detail-actions missing`);
+  const c = g.ctrls;
+  assert.ok(c.length >= minControls && c.length <= maxControls, `[${label}] header must show ${minControls}..${maxControls} controls, got ${c.length}: ${c.map((x) => x.text).join(" | ")}`);
+  if (c.length > 0) {
+    const tops = c.map((x) => x.top);
+    assert.ok(Math.max(...tops) - Math.min(...tops) <= 2, `[${label}] header actions wrapped onto several rows: tops=${tops.map(Math.round).join(",")}`);
+    for (const x of c) {
+      assert.ok(Math.abs(x.h - 36) <= 1, `[${label}] header control "${x.text}" must be 36px tall, got ${x.h.toFixed(1)}`);
+      assert.ok(x.left >= -0.5 && x.right <= g.vw + 0.5, `[${label}] header control "${x.text}" clipped (${Math.round(x.left)}..${Math.round(x.right)} vw=${g.vw})`);
+    }
+  }
+  if (expectMenu !== null) {
+    assert.equal(c.some((x) => x.isMenu), expectMenu, `[${label}] header "⋯" menu presence must be ${expectMenu}`);
+  }
+  assert.ok(g.scrollW <= g.vw + 1, `[${label}] horizontal overflow scrollWidth=${g.scrollW} > ${g.vw}`);
+  return c;
+}
+
+/** Open the "⋯" menu inside `scopeSel`, assert it is fully on-screen, and return its item descriptors. */
+async function openMoreMenu(page, scopeSel, label) {
+  await page.click(`${scopeSel} [data-action="action-more-toggle"]`);
+  await page.waitForSelector(`${scopeSel} .action-more-menu:not([hidden])`);
+  const m = await page.evaluate((sel) => {
+    const menu = document.querySelector(`${sel} .action-more-menu:not([hidden])`);
+    const btn = document.querySelector(`${sel} [data-action="action-more-toggle"]`);
+    const r = menu.getBoundingClientRect();
+    return {
+      expanded: btn.getAttribute("aria-expanded"),
+      rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
+      vw: document.documentElement.clientWidth,
+      vh: window.innerHeight,
+      items: Array.from(menu.querySelectorAll(".action-more-item")).map((it) => {
+        const ir = it.getBoundingClientRect();
+        return { action: it.getAttribute("data-action"), text: it.textContent.trim(), danger: it.classList.contains("is-danger"), h: ir.height, w: ir.width };
+      }),
+    };
+  }, scopeSel);
+  assert.equal(m.expanded, "true", `[${label}] ⋯ toggle must expose aria-expanded=true while open`);
+  assert.ok(m.rect.left >= -0.5 && m.rect.right <= m.vw + 0.5 && m.rect.top >= -0.5 && m.rect.bottom <= m.vh + 0.5, `[${label}] ⋯ menu off-screen: ${JSON.stringify(m.rect)} vw=${m.vw} vh=${m.vh}`);
+  for (const it of m.items) {
+    assert.ok(it.h >= 39.5 && it.w > 0, `[${label}] menu item "${it.text}" must be a >=40px visible row, got ${it.w.toFixed(0)}x${it.h.toFixed(1)}`);
+  }
+  return m.items;
+}
+
+/** Multi-select dock: every visual row fills the full dock width (no orphan gap), <= 3 buttons per row. */
+async function assertSelectDockFills(page, label) {
+  const g = await page.evaluate(() => {
+    const row = document.querySelector(".photo-select-bar .photo-select-bar-actions");
+    if (!row) return { missing: true };
+    const rr = row.getBoundingClientRect();
+    const btns = Array.from(row.querySelectorAll(":scope > .btn")).map((b) => b.getBoundingClientRect());
+    const rows = [];
+    for (const r of btns) {
+      let vr = rows.find((x) => Math.abs(x.top - r.top) <= 2.5);
+      if (!vr) rows.push((vr = { top: r.top, items: [] }));
+      vr.items.push(r);
+    }
+    return {
+      width: rr.width,
+      rows: rows.map((vr) => ({ n: vr.items.length, left: Math.min(...vr.items.map((i) => i.left)) - rr.left, right: rr.right - Math.max(...vr.items.map((i) => i.right)), hs: vr.items.map((i) => i.height) })),
+    };
+  });
+  assert.ok(!g.missing, `[${label}] multi-select dock actions row missing`);
+  for (const [i, r] of g.rows.entries()) {
+    assert.ok(r.n <= 3, `[${label}] dock row ${i} has ${r.n} buttons (> 3)`);
+    assert.ok(Math.abs(r.left) <= 1.5 && Math.abs(r.right) <= 1.5, `[${label}] dock row ${i} leaves an orphan gap (left=${r.left.toFixed(1)} right=${r.right.toFixed(1)})`);
+    assert.ok(Math.max(...r.hs) - Math.min(...r.hs) <= 1, `[${label}] dock row ${i} heights differ: ${r.hs.join(",")}`);
+  }
+  return g;
+}
+
+/**
+ * Sticky control bar frosted fade backing:
+ *  - computed ::before carries a top-down opaque -> transparent gradient + blur(14px) saturate(160%) + feathered mask,
+ *    covers the gap under the topbar and ends in a 12–18px fade tail, without leaving the viewport;
+ *  - REAL pixel probe: a black layer is slid underneath the bar; the gap between two pills must stay bright
+ *    (no bleed-through of content scrolling underneath), while the area just past the fade tail shows the probe
+ *    again (it is a soft fade, not a hard opaque slab).
+ */
+async function assertStickyFadeBacking(page, label, barSel = ".tab-control-bar.smart-sticky-bar") {
+  const info = await page.evaluate((sel) => {
+    const bar = document.querySelector(sel);
+    if (!bar) return { missing: true };
+    const cs = getComputedStyle(bar);
+    const ps = getComputedStyle(bar, "::before");
+    const r = bar.getBoundingClientRect();
+    const pills = Array.from(bar.querySelectorAll(".unified-seg-btn"))
+      .map((b) => b.getBoundingClientRect())
+      .filter((p) => p.width > 0 && p.right <= document.documentElement.clientWidth);
+    return {
+      position: cs.position,
+      content: ps.content,
+      bg: ps.backgroundImage,
+      backdrop: ps.backdropFilter || ps.webkitBackdropFilter || "",
+      mask: ps.maskImage || ps.webkitMaskImage || "",
+      top: parseFloat(ps.top),
+      bottom: parseFloat(ps.bottom),
+      left: parseFloat(ps.left),
+      right: parseFloat(ps.right),
+      pointerEvents: ps.pointerEvents,
+      rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height },
+      pills: pills.map((p) => ({ left: p.left, right: p.right, top: p.top, bottom: p.bottom })),
+      vw: document.documentElement.clientWidth,
+      hidden: document.body.classList.contains("smart-bar-hidden"),
+    };
+  }, barSel);
+  assert.ok(!info.missing, `[${label}] sticky bar ${barSel} missing`);
+  assert.equal(info.hidden, false, `[${label}] sticky bar must be revealed for the fade probe`);
+  assert.equal(info.position, "sticky", `[${label}] ${barSel} must stay position: sticky`);
+  assert.ok(info.content && info.content !== "none", `[${label}] sticky bar must render a ::before frosted backing`);
+  assert.ok(/linear-gradient/.test(info.bg), `[${label}] backing must be a linear-gradient, got ${info.bg}`);
+  const alphas = [...info.bg.matchAll(/rgba?\(([^)]+)\)/g)].map((mm) => {
+    const parts = mm[1].split(",").map((s) => parseFloat(s));
+    return parts.length >= 4 ? parts[3] : 1;
+  });
+  assert.ok(alphas.length >= 2 && alphas[0] >= 0.85, `[${label}] backing must start near-opaque (alpha >= 0.85), got ${alphas.join(",")}`);
+  assert.ok(alphas[alphas.length - 1] <= 0.01, `[${label}] backing must fade to transparent at the bottom, got ${alphas.join(",")}`);
+  assert.ok(/blur\(14px\)/.test(info.backdrop) && /saturate\(1\.6\)|saturate\(160%\)/.test(info.backdrop), `[${label}] backing needs backdrop-filter blur(14px) saturate(160%), got "${info.backdrop}"`);
+  assert.ok(/linear-gradient/.test(info.mask), `[${label}] backing needs a feathered mask-image, got "${info.mask}"`);
+  assert.equal(info.pointerEvents, "none", `[${label}] backing must not intercept taps`);
+  assert.ok(info.top <= -6, `[${label}] backing must cover the gap under the topbar (top=${info.top})`);
+  assert.ok(info.bottom <= -12 && info.bottom >= -18, `[${label}] fade tail must be 12–18px (bottom=${info.bottom})`);
+  assert.ok(info.rect.left + info.left >= -0.5 && info.rect.right - info.right <= info.vw + 0.5, `[${label}] backing must stay inside the viewport`);
+  assert.ok(info.pills.length >= 2, `[${label}] need >= 2 visible pills for the gap probe`);
+
+  const p0 = info.pills[0];
+  const p1 = info.pills[1];
+  const gapX = (p0.right + p1.left) / 2;
+  const probeTop = info.rect.top - 10;
+  await page.evaluate(({ top, height }) => {
+    const d = document.createElement("div");
+    d.id = "__sticky_fade_probe__";
+    d.style.cssText = `position:fixed;left:0;right:0;top:${top}px;height:${height}px;background:#000;z-index:1;pointer-events:none`;
+    document.body.appendChild(d);
+  }, { top: probeTop, height: info.rect.height + 70 });
+  try {
+    await page.waitForTimeout(60);
+    const lumOf = async (clip) => {
+      const buf = await page.screenshot({ clip });
+      return page.evaluate(async (b64) => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${b64}`;
+        await img.decode();
+        const cv = document.createElement("canvas");
+        cv.width = img.width;
+        cv.height = img.height;
+        const g = cv.getContext("2d");
+        g.drawImage(img, 0, 0);
+        const d = g.getImageData(0, 0, cv.width, cv.height).data;
+        let min = 255;
+        let max = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          const l = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+          if (l < min) min = l;
+          if (l > max) max = l;
+        }
+        return { min, max };
+      }, buf.toString("base64"));
+    };
+    const midY = (p0.top + p0.bottom) / 2;
+    const gapLum = await lumOf({ x: Math.max(0, gapX - 1), y: Math.max(0, midY - 5), width: 2, height: 10 });
+    assert.ok(gapLum.min >= 200, `[${label}] content bleeds through the gap between pills (min luminance ${gapLum.min.toFixed(0)} < 200)`);
+    const pastTail = await lumOf({ x: Math.max(0, gapX - 1), y: info.rect.bottom + 24, width: 2, height: 6 });
+    assert.ok(pastTail.max <= 80, `[${label}] backing must fade out below the bar instead of a hard opaque slab (luminance past tail ${pastTail.max.toFixed(0)})`);
+  } finally {
+    await page.evaluate(() => document.getElementById("__sticky_fade_probe__")?.remove());
+  }
+}
+
+async function scrollAndRevealStickyBar(page) {
+  const tall = await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight);
+  if (tall < 420) return false;
+  await page.evaluate(() => window.scrollTo(0, 400));
+  await page.waitForTimeout(80);
+  await page.evaluate(() => window.scrollTo(0, 360));
+  await page.waitForFunction(() => !document.body.classList.contains("smart-bar-hidden"));
+  await page.waitForTimeout(320);
+  return true;
 }
 
 async function runUniversalUiGuardrailsSuite() {
@@ -574,7 +872,7 @@ async function runUniversalUiGuardrailsSuite() {
       await page.click('[data-action="photo-rec-preview-new"]');
       await page.waitForSelector(".photo-select-bar.is-rec-dock");
       await assertGeometricHealth(page, "390px Core Smart Organize Cluster Dock");
-      await assertDockGeometry(page, "390px Core Smart Organize Cluster Dock", { expectedPrimaryCols: 3, expectedBatchCols: 3 });
+      await assertDockGeometry(page, "390px Core Smart Organize Cluster Dock", { expectedPrimaryCols: 3, expectedBatchCols: 0 });
       await maybeSaveGuardScreenshot(page, "rec-dock-390.png");
 
       // Negative browser self-check: verify assertDockGeometry rejects off-screen AND wrapped 1-column docks
@@ -602,7 +900,7 @@ async function runUniversalUiGuardrailsSuite() {
         const row = document.querySelector(".photo-select-bar.is-rec-dock .photo-rec-dock-primary");
         if (row) row.style.gridTemplateColumns = "";
       });
-      await assertDockGeometry(page, "390px Restored Cluster Dock", { expectedPrimaryCols: 3, expectedBatchCols: 3 });
+      await assertDockGeometry(page, "390px Restored Cluster Dock", { expectedPrimaryCols: 3, expectedBatchCols: 0 });
 
       await page.click('.photo-select-bar [data-action="photo-explore-back"]');
       await page.waitForSelector('[data-action="photo-rec-preview-existing"]');
@@ -610,7 +908,7 @@ async function runUniversalUiGuardrailsSuite() {
       await page.click('[data-action="photo-rec-preview-existing"]');
       await page.waitForSelector(".photo-select-bar.is-rec-dock");
       await assertGeometricHealth(page, "390px Core Smart Organize Existing Album Dock");
-      await assertDockGeometry(page, "390px Core Smart Organize Existing Album Dock", { expectedPrimaryCols: 2, expectedBatchCols: 3 });
+      await assertDockGeometry(page, "390px Core Smart Organize Existing Album Dock", { expectedPrimaryCols: 2, expectedBatchCols: 0 });
       await page.click('.photo-select-bar [data-action="photo-explore-back"]');
 
       // (e) Focused end-to-end click check on `photo-copy-link` (verifies real clipboard effect + toast)
@@ -806,7 +1104,7 @@ async function runUniversalUiGuardrailsSuite() {
       await page.click('[data-action="photo-rec-preview-new"]');
       await page.waitForSelector(".photo-select-bar.is-rec-dock");
       await assertGeometricHealth(page, "390px Long-Name Cluster Preview Dock");
-      await assertDockGeometry(page, "390px Long-Name Cluster Preview Dock", { expectedPrimaryCols: 3, expectedBatchCols: 3 });
+      await assertDockGeometry(page, "390px Long-Name Cluster Preview Dock", { expectedPrimaryCols: 3, expectedBatchCols: 0 });
       await maybeSaveGuardScreenshot(page, "long-name-dock-390.png");
       await page.click('.photo-select-bar [data-action="photo-explore-back"]');
 
@@ -814,7 +1112,7 @@ async function runUniversalUiGuardrailsSuite() {
       await page.click('[data-action="photo-rec-preview-existing"]');
       await page.waitForSelector(".photo-select-bar.is-rec-dock");
       await assertGeometricHealth(page, "390px Long-Name Existing Album Dock");
-      await assertDockGeometry(page, "390px Long-Name Existing Album Dock", { expectedPrimaryCols: 2, expectedBatchCols: 3 });
+      await assertDockGeometry(page, "390px Long-Name Existing Album Dock", { expectedPrimaryCols: 2, expectedBatchCols: 0 });
 
       assert.deepEqual(errors, [], `Unexpected JS errors in Long-Name Regression Suite: ${errors.join("; ")}`);
     } finally {
@@ -1178,6 +1476,308 @@ async function runUniversalUiGuardrailsSuite() {
     } finally {
       ctx.mockImmich.setSystemConfig(origSysCfg);
     }
+  }
+
+  // 6. Button Polish (36px tier, ≤ 2 actions + "⋯" headers, no-orphan docks) & Sticky Frosted Fade (360 / 390 / 1280)
+  {
+    const routeRecs = (page) =>
+      page.route("**/api/family/photos/recommendations*", async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            ready: true,
+            // `reason` intentionally omitted: the card subtitle must never render the literal string "undefined"
+            addToExisting: [
+              {
+                albumId: MOCK_ALBUM_ID,
+                albumName: "三亚旅行",
+                count: 2,
+                previews: [{ id: MOCK_ASSET_1, thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_1}/thumbnail` }],
+                items: [
+                  { id: MOCK_ASSET_1, thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_1}/thumbnail` },
+                  { id: MOCK_ASSET_2, thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_2}/thumbnail` },
+                ],
+              },
+            ],
+            createNew: [
+              {
+                clusterKey: "2026-10-02..2026-10-03",
+                title: "示例旅拍 · 2026-10-02 ~ 10-03",
+                startDate: "2026-10-02",
+                endDate: "2026-10-03",
+                count: 2,
+                previews: [{ id: MOCK_ASSET_1, thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_1}/thumbnail` }],
+                items: [
+                  { id: MOCK_ASSET_1, thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_1}/thumbnail` },
+                  { id: MOCK_ASSET_2, thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_2}/thumbnail` },
+                ],
+              },
+            ],
+            autoAdded: [],
+            rules: {},
+          }),
+        });
+      });
+
+    for (const vw of [360, 390]) {
+      const bctx = await browser.newContext({ viewport: { width: vw, height: 800 }, hasTouch: true });
+      await mockAvatars(bctx);
+      await bctx.addCookies([ownerCookieObj]);
+      const page = await bctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => {
+        if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
+      });
+      try {
+        await routeRecs(page);
+
+        // (a) Store & Mine: 36px card footers, like/pin/share share one height, vis-switch >= 36px, sticky fade
+        await page.goto(`${ctx.baseUrl}/#tab=store`, { waitUntil: "networkidle" });
+        await page.waitForSelector("#store-results .store-card");
+        await assertButtonPolish(page, `${vw}px Store`);
+        await assertStickyFadeBacking(page, `${vw}px Store`, ".store-topbar");
+        const storeShareCls = await page.locator('.store-card .card-footer [data-action="open-qr"]').first().getAttribute("class");
+        assert.ok(/btn-secondary/.test(storeShareCls), `Store card 分享 must use the same secondary pill as Mine, got "${storeShareCls}"`);
+        assert.ok(/\bbtn\b/.test((await page.locator(".store-card .like-btn").first().getAttribute("class")) || ""), "like-btn must be part of the .btn system");
+
+        await page.goto(`${ctx.baseUrl}/#tab=mine`, { waitUntil: "networkidle" });
+        await page.waitForSelector(".store-card .vis-switch");
+        await assertButtonPolish(page, `${vw}px Mine`);
+        const visMin = await page.locator(".store-card .vis-opt").evaluateAll((els) => Math.min(...els.map((e) => e.getBoundingClientRect().height)));
+        assert.ok(visMin >= 35.5, `vis-switch options must be >= 36px tall, got ${visMin}`);
+        await assertStickyFadeBacking(page, `${vw}px Mine`, ".mine-topbar");
+
+        // (b) Photos timeline: the reported bleed-through case — scroll, reveal, probe the pill gaps
+        await page.goto(`${ctx.baseUrl}/#tab=photos&sub=timeline`, { waitUntil: "networkidle" });
+        await page.waitForSelector(".photo-tile");
+        await assertButtonPolish(page, `${vw}px Photos Timeline`);
+        await assertStickyFadeBacking(page, `${vw}px Photos Timeline (top)`, ".photos-topbar");
+        // Make the fixture timeline tall enough that the filter row + photos really scroll under the bar
+        await page.evaluate(() => {
+          const sp = document.createElement("div");
+          sp.id = "__scroll_spacer__";
+          sp.style.height = "1400px";
+          document.querySelector("main.container").appendChild(sp);
+        });
+        assert.ok(await scrollAndRevealStickyBar(page), `${vw}px timeline must be scrollable for the sticky fade probe`);
+        await maybeSaveGuardScreenshot(page, `polish-sticky-scrolled-${vw}.png`);
+        await assertStickyFadeBacking(page, `${vw}px Photos Timeline (scrolled)`, ".photos-topbar");
+        // Negative self-checks: the guards must catch a transparent bar and a 30px pill next to a 36px icon
+        const negStyle = await page.addStyleTag({ content: ".tab-control-bar.smart-sticky-bar::before{background:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}" });
+        await assert.rejects(() => assertStickyFadeBacking(page, "Negative Probe Transparent Sticky Bar", ".photos-topbar"), /linear-gradient|bleeds through|blur/, "assertStickyFadeBacking must reject a transparent sticky bar");
+        await negStyle.evaluate((n) => n.remove());
+        await page.evaluate(() => {
+          document.getElementById("__scroll_spacer__")?.remove();
+          window.scrollTo(0, 0);
+        });
+        const negBtn = await page.addStyleTag({ content: ".photo-gallery-head-actions .btn-sm{height:30px!important;min-height:30px!important}" });
+        await assert.rejects(() => assertButtonPolish(page, "Negative Probe 30px Pill"), /btn_too_short|row_height_mismatch/, "assertButtonPolish must reject a 30px pill beside a 36px icon");
+        await negBtn.evaluate((n) => n.remove());
+
+        // (c) Album detail (owner): [选择] [成员] [⋯] on ONE row; everything else inside the menu
+        await page.goto(`${ctx.baseUrl}/#tab=photos&sub=albums`, { waitUntil: "networkidle" });
+        await page.waitForSelector(".photo-album-card");
+        await page.click(".photo-album-card");
+        await page.waitForSelector(".photo-album-detail-head");
+        await page.waitForSelector('.photo-month-grid .photo-tile[data-source="album"]');
+        const headCtrls = await assertDetailHeaderRow(page, `${vw}px Album Detail`, { maxControls: 3, expectMenu: true, minControls: 3 });
+        const negWrap = await page.addStyleTag({ content: ".photo-album-detail-actions{flex-wrap:wrap!important;width:90px!important}" });
+        await assert.rejects(() => assertDetailHeaderRow(page, "Negative Probe Wrapped Header", { maxControls: 3 }), /wrapped onto several rows/, "assertDetailHeaderRow must reject a wrapped header");
+        await negWrap.evaluate((n) => n.remove());
+        assert.deepEqual(headCtrls.slice(0, 2).map((x) => x.text), ["选择", "成员"], `${vw}px album header must expose 选择 + 成员 first`);
+        await assertButtonPolish(page, `${vw}px Album Detail`);
+        await assertGeometricHealth(page, `${vw}px Album Detail (polished header)`);
+        await maybeSaveGuardScreenshot(page, `polish-album-detail-${vw}.png`);
+
+        const items = await openMoreMenu(page, ".photo-album-detail-head", `${vw}px Album ⋯`);
+        assert.deepEqual(items.map((i) => i.text), ["智能规则", "公开链接", "重命名", "删除相册"], `${vw}px album ⋯ menu items`);
+        assert.ok(items[items.length - 1].danger && items.slice(0, -1).every((i) => !i.danger), "删除相册 must be the only danger item, placed last");
+        await maybeSaveGuardScreenshot(page, `polish-album-menu-${vw}.png`);
+        await page.keyboard.press("Escape");
+        await page.waitForSelector(".photo-album-detail-head .action-more-menu", { state: "hidden" });
+        // Every menu action still works: smart rule, public link, rename (cancel), delete (cancel)
+        await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
+        await page.waitForSelector("#photo-sr-mode");
+        await page.click('[data-action="close-photo-smart-rule"]');
+        await page.waitForSelector("#photo-sr-mode", { state: "detached" });
+        await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-share-active-album"]');
+        await page.waitForSelector('[data-action="photo-submit-share-link"]');
+        await page.click('[data-action="close-photo-share-link"]');
+        await page.waitForSelector('[data-action="photo-submit-share-link"]', { state: "detached" });
+        await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-rename-active-album"]');
+        await page.waitForSelector("#fh-dialog-input");
+        await page.click("#fh-dialog-cancel");
+        await page.waitForSelector("#fh-dialog-backdrop", { state: "detached" });
+        await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-delete-active-album"]');
+        await page.waitForSelector("#fh-dialog-ok.btn-danger");
+        await page.click("#fh-dialog-cancel");
+        await page.waitForSelector("#fh-dialog-backdrop", { state: "detached" });
+        // Outside click closes an open menu
+        await page.click('.photo-album-detail-head [data-action="action-more-toggle"]');
+        await page.waitForSelector(".photo-album-detail-head .action-more-menu:not([hidden])");
+        await page.click(".photo-album-detail-title");
+        await page.waitForSelector(".photo-album-detail-head .action-more-menu", { state: "hidden" });
+
+        // (d) Multi-select: header keeps ONLY 完成; the dock fills whole rows (5 album actions = 3 + 2, no gap)
+        await page.click('.photo-album-detail-head [data-action="photo-toggle-select"]');
+        await page.waitForSelector(".photo-select-bar");
+        const selCtrls = await assertDetailHeaderRow(page, `${vw}px Album Detail (select)`, { maxControls: 1, expectMenu: false, minControls: 1 });
+        assert.equal(selCtrls[0].text, "完成", "Select mode header must show only 完成");
+        await page.locator('.photo-month-grid .photo-tile[data-source="album"]').first().click();
+        await page.waitForFunction(() => (document.querySelector(".photo-select-bar")?.textContent || "").includes("已选 1 项"));
+        await assertSelectDockFills(page, `${vw}px Album Select Dock`);
+        await assertButtonPolish(page, `${vw}px Album Select Dock`);
+        await assertGeometricHealth(page, `${vw}px Album Select Dock`);
+        await maybeSaveGuardScreenshot(page, `polish-album-select-${vw}.png`);
+        await page.click('.photo-select-bar [data-action="photo-toggle-select"]');
+        await page.waitForSelector(".photo-select-bar", { state: "detached" });
+        await assertDetailHeaderRow(page, `${vw}px Album Detail (after select)`, { maxControls: 3, expectMenu: true, minControls: 3 });
+
+        // (e) Shared links: [复制] + [⋯] on the title row; 二维码 / 撤销 in the menu
+        await page.click('[data-action="photo-album-back"]');
+        await page.waitForSelector(".photo-album-card");
+        await page.click('.photos-subnav-btn[data-sub="shared"]');
+        await page.waitForSelector('.photo-link-row [data-action="photo-copy-link"]');
+        const linkRow = await page.evaluate(() => {
+          const row = document.querySelector(".photo-link-row");
+          const copy = row.querySelector('[data-action="photo-copy-link"]').getBoundingClientRect();
+          const more = row.querySelector('[data-action="action-more-toggle"]').getBoundingClientRect();
+          const title = row.querySelector(".photo-link-title").getBoundingClientRect();
+          return { copyTop: copy.top, moreTop: more.top, copyH: copy.height, moreH: more.height, titleTop: title.top, rowBottom: row.getBoundingClientRect().bottom, copyBottom: copy.bottom };
+        });
+        assert.ok(Math.abs(linkRow.copyTop - linkRow.moreTop) <= 1 && Math.abs(linkRow.copyH - 36) <= 1 && Math.abs(linkRow.moreH - 36) <= 1, `Shared link actions must be two 36px controls on one row: ${JSON.stringify(linkRow)}`);
+        assert.ok(linkRow.copyTop < linkRow.titleTop + 30, "Shared link actions must stay on the title row (no wrap onto a second line)");
+        const linkItems = await openMoreMenu(page, ".photo-link-row", `${vw}px Link ⋯`);
+        assert.deepEqual(linkItems.map((i) => i.action), ["photo-open-link-qr", "photo-revoke-link"], "Link ⋯ menu must hold 二维码 then 撤销");
+        assert.ok(linkItems[1].danger, "撤销链接 must be tinted danger");
+        await page.keyboard.press("Escape");
+        await assertButtonPolish(page, `${vw}px Shared Links`);
+        await maybeSaveGuardScreenshot(page, `polish-shared-${vw}.png`);
+
+        // (f) Explore recommendations: unified [primary][查看] rows, × dismiss in the head, no "undefined"
+        await page.click('.photos-subnav-btn[data-sub="explore"]');
+        await page.waitForSelector('.photo-rec-card[data-rec-cluster="2026-10-02..2026-10-03"]');
+        const recRows = await page.evaluate(() =>
+          Array.from(document.querySelectorAll(".photo-rec-card .photo-rec-actions")).map((row) => {
+            const bs = Array.from(row.querySelectorAll(":scope > .btn")).map((b) => b.getBoundingClientRect());
+            return {
+              n: bs.length,
+              tops: bs.map((b) => Math.round(b.top)),
+              widths: bs.map((b) => b.width),
+              hs: bs.map((b) => b.height),
+              ghost: row.querySelectorAll(".btn-ghost").length,
+              text: row.innerText,
+            };
+          })
+        );
+        assert.ok(recRows.length >= 2, "Expected >= 2 recommendation cards");
+        for (const r of recRows) {
+          assert.equal(new Set(r.tops).size, 1, `Rec card actions must sit on ONE row: ${JSON.stringify(r)}`);
+          assert.ok(Math.max(...r.widths) - Math.min(...r.widths) <= 3.5, `Rec card actions must be equal width: ${r.widths.join(",")}`);
+          assert.ok(r.hs.every((h) => Math.abs(h - 36) <= 1), `Rec card actions must be 36px: ${r.hs.join(",")}`);
+          assert.equal(r.ghost, 0, "Rec card action rows must not mix borderless ghost buttons");
+        }
+        assert.equal(await page.locator('.photo-rec-card .photo-rec-card-tools [data-action="photo-rec-dismiss-existing"][aria-label="不再推荐"]').count(), 1, "Existing-album card exposes × 不再推荐 in its head");
+        assert.equal(await page.locator('.photo-rec-card .photo-rec-card-tools [data-action="photo-rec-dismiss-new"][aria-label="不再推荐"]').count(), 1, "New-album card exposes × 不再推荐 in its head");
+        const recText = await page.locator(".photo-rec-section, .photo-rec-list").first().innerText();
+        assert.ok(!/\bundefined\b/.test(recText), `Recommendation cards must never render "undefined" (missing reason): ${recText.slice(0, 120)}`);
+        await assertButtonPolish(page, `${vw}px Explore Recommendations`);
+        await assertGeometricHealth(page, `${vw}px Explore Recommendations (polished)`);
+        await maybeSaveGuardScreenshot(page, `polish-explore-${vw}.png`);
+
+        // (g) Rec preview dock: only recommendation actions visible; batch ops in the upward ⋯ menu
+        await page.click('[data-action="photo-rec-preview-new"]');
+        await page.waitForSelector(".photo-select-bar.is-rec-dock");
+        await assertDockGeometry(page, `${vw}px Polish Cluster Dock`, { expectedPrimaryCols: 3, expectedBatchCols: 0 });
+        const dockItems = await openMoreMenu(page, ".photo-select-bar-tools", `${vw}px Dock ⋯`);
+        assert.ok(dockItems.length >= 4 && dockItems[dockItems.length - 1].danger, "Dock ⋯ menu must hold batch ops with 删除 last");
+        await maybeSaveGuardScreenshot(page, `polish-rec-dock-menu-${vw}.png`);
+        await page.keyboard.press("Escape");
+        await page.click('.photo-select-bar [data-action="photo-explore-back"]');
+        await page.waitForSelector(".photo-select-bar.is-rec-dock", { state: "detached" });
+
+        // (h) Person detail: [一键加入相册] [选择] [⋯ 改名 / 合并到… / 移除人物]
+        await page.locator('[data-action="photo-open-person"]').first().click();
+        await page.waitForSelector('.photo-album-detail-head [data-action="photo-person-hide-one"]', { state: "attached" });
+        await page.waitForSelector('.photo-album-detail-head [data-action="photo-toggle-select"]');
+        await assertDetailHeaderRow(page, `${vw}px Person Detail`, { maxControls: 3, expectMenu: true, minControls: 3 });
+        const personItems = await openMoreMenu(page, ".photo-album-detail-head", `${vw}px Person ⋯`);
+        assert.deepEqual(personItems.map((i) => i.action), ["photo-rename-person", "photo-person-open-merge", "photo-person-hide-one"], "Person ⋯ menu items");
+        assert.ok(personItems[2].danger, "移除人物 must be the danger item, placed last");
+        await maybeSaveGuardScreenshot(page, `polish-person-menu-${vw}.png`);
+        await page.keyboard.press("Escape");
+        await assertButtonPolish(page, `${vw}px Person Detail`);
+        await page.click('.photo-album-detail-head [data-action="photo-explore-back"]');
+
+        assert.deepEqual(errors, [], `Unexpected JS/console errors in ${vw}px Button Polish suite: ${errors.join("; ")}`);
+      } finally {
+        await bctx.close();
+      }
+    }
+
+    // Desktop 1280x800: same header structure, capped dock / explore widths, 2-col recommendations
+    {
+      const bctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      await mockAvatars(bctx);
+      await bctx.addCookies([ownerCookieObj]);
+      const page = await bctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      try {
+        await routeRecs(page);
+        await page.goto(`${ctx.baseUrl}/#tab=store`, { waitUntil: "networkidle" });
+        await page.waitForSelector("#store-results .store-card");
+        await assertButtonPolish(page, "1280px Store");
+        await assertStickyFadeBacking(page, "1280px Store", ".store-topbar");
+
+        await page.goto(`${ctx.baseUrl}/#tab=photos&sub=timeline`, { waitUntil: "networkidle" });
+        await page.waitForSelector(".photo-tile");
+        await assertStickyFadeBacking(page, "1280px Photos Timeline", ".photos-topbar");
+        await page.click('.photo-gallery-head [data-action="photo-toggle-select"]');
+        await page.waitForSelector(".photo-select-bar");
+        const dock = await page.evaluate(() => {
+          const r = document.querySelector(".photo-select-bar").getBoundingClientRect();
+          return { w: r.width, center: (r.left + r.right) / 2, vw: document.documentElement.clientWidth };
+        });
+        assert.ok(dock.w <= 722, `Desktop multi-select dock must be capped at 720px, got ${Math.round(dock.w)}px`);
+        assert.ok(Math.abs(dock.center - dock.vw / 2) <= 12, `Desktop dock must be centered (center=${Math.round(dock.center)} vw=${dock.vw})`);
+        await assertSelectDockFills(page, "1280px Timeline Select Dock");
+        await assertButtonPolish(page, "1280px Timeline Select Dock");
+        await maybeSaveGuardScreenshot(page, "polish-timeline-select-1280.png");
+        await page.click('.photo-select-bar [data-action="photo-toggle-select"]');
+
+        await page.goto(`${ctx.baseUrl}/#tab=photos&sub=albums`, { waitUntil: "networkidle" });
+        await page.waitForSelector(".photo-album-card");
+        await page.click(".photo-album-card");
+        await page.waitForSelector('.photo-month-grid .photo-tile[data-source="album"]');
+        await assertDetailHeaderRow(page, "1280px Album Detail", { maxControls: 3, expectMenu: true, minControls: 3 });
+        await assertButtonPolish(page, "1280px Album Detail");
+        await maybeSaveGuardScreenshot(page, "polish-album-detail-1280.png");
+
+        await page.click('[data-action="photo-album-back"]');
+        await page.waitForSelector(".photo-album-card");
+        await page.click('.photos-subnav-btn[data-sub="explore"]');
+        await page.waitForSelector('.photo-rec-card[data-rec-cluster="2026-10-02..2026-10-03"]');
+        const ex = await page.evaluate(() => {
+          const list = document.querySelector(".photo-rec-group .photo-rec-list");
+          const inputs = Array.from(document.querySelectorAll(".photo-date-input")).map((i) => i.getBoundingClientRect().width);
+          const search = document.querySelector(".photo-ai-search-bar").getBoundingClientRect().width;
+          return { cols: getComputedStyle(list).gridTemplateColumns.split(" ").filter(Boolean).length, inputs, search };
+        });
+        assert.equal(ex.cols, 2, `Desktop recommendation list must be a 2-column grid, got ${ex.cols}`);
+        assert.ok(ex.inputs.every((w) => w <= 222), `Desktop date inputs must be capped at 220px, got ${ex.inputs.map(Math.round).join(",")}`);
+        assert.ok(ex.search <= 722, `Desktop AI search bar must be capped at 720px, got ${Math.round(ex.search)}`);
+        await assertButtonPolish(page, "1280px Explore");
+        await assertGeometricHealth(page, "1280px Explore (polished)");
+        await maybeSaveGuardScreenshot(page, "polish-explore-1280.png");
+        assert.deepEqual(errors, [], `Unexpected JS errors in 1280px Button Polish suite: ${errors.join("; ")}`);
+      } finally {
+        await bctx.close();
+      }
+    }
+    console.log("  [PASS] [UI Guard] Button polish (36px tier, single-row ≤2+⋯ headers, menus, no-orphan docks, no 'undefined') & sticky frosted fade (pixel probe) at 360/390/1280");
   }
 }
 
@@ -2135,7 +2735,7 @@ try {
     await page.reload({ waitUntil: "networkidle" });
     await page.waitForSelector(".photo-album-detail-head");
     assert.ok((await page.textContent(".photo-album-detail-title")).includes("三亚旅行"), "Reload inside album detail must preserve exact album page!");
-    await page.click('[data-action="photo-open-smart-rule"]');
+    await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
     await page.waitForSelector("#photo-sr-mode");
     await page.waitForSelector("#photo-sr-autoadd");
     assert.equal(
@@ -2151,8 +2751,7 @@ try {
     await page.click('[data-action="photo-save-smart-rule"]');
     await page.waitForSelector("#photo-sr-autoadd", { state: "detached" });
     await page.reload({ waitUntil: "networkidle" });
-    await page.waitForSelector('[data-action="photo-open-smart-rule"]');
-    await page.click('[data-action="photo-open-smart-rule"]');
+    await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
     await page.waitForSelector("#photo-sr-autoadd");
     assert.equal(
       await page.isChecked("#photo-sr-autoadd"),
@@ -2177,7 +2776,7 @@ try {
     await page.route("**/api/family/photos/albums/*/smart-rule", smartRuleFailHandler);
     const errCountBeforeSmartRule500 = errors.length;
     try {
-      await page.click('[data-action="photo-open-smart-rule"]');
+      await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
       await page.waitForSelector('.modal-card [data-action="photo-open-smart-rule"]');
       assert.equal(await page.locator("#photo-sr-autoadd").count(), 0, "GET smart-rule failure must NOT render default-ON switch form");
       assert.equal(await page.locator('[data-action="photo-save-smart-rule"]').count(), 0, "GET smart-rule failure must NOT allow saving over persisted rule");
@@ -2202,8 +2801,7 @@ try {
     await page.click('[data-action="photo-save-smart-rule"]');
     await page.waitForSelector("#photo-sr-autoadd", { state: "detached" });
     await page.reload({ waitUntil: "networkidle" });
-    await page.waitForSelector('[data-action="photo-open-smart-rule"]');
-    await page.click('[data-action="photo-open-smart-rule"]');
+    await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
     await page.waitForSelector("#photo-sr-autoadd");
     assert.equal(
       await page.isChecked("#photo-sr-autoadd"),
@@ -7508,8 +8106,7 @@ try {
       await pageBind.click('[data-action="photo-subtab"][data-sub="albums"]');
       await pageBind.waitForFunction(() => document.body.textContent.includes("旧账号三亚相册"));
       await pageBind.click(`[data-action="photo-open-album"][data-album-id="${oldAlbumId}"]`);
-      await pageBind.waitForSelector(`[data-action="photo-open-smart-rule"][data-album-id="${oldAlbumId}"]`);
-      await pageBind.click(`[data-action="photo-open-smart-rule"][data-album-id="${oldAlbumId}"]`);
+      await clickMenuItem(pageBind, `.photo-album-detail-head [data-action="photo-open-smart-rule"][data-album-id="${oldAlbumId}"]`);
       await pageBind.waitForSelector("#photo-sr-keywords");
       await pageBind.fill("#photo-sr-keywords", "旧绑定敏感规则词");
 
@@ -7532,8 +8129,7 @@ try {
       await pageBind.click('[data-action="photo-subtab"][data-sub="albums"]');
       await pageBind.waitForFunction(() => document.body.textContent.includes("新账号东京相册"));
       await pageBind.click(`[data-action="photo-open-album"][data-album-id="${newAlbumId}"]`);
-      await pageBind.waitForSelector(`[data-action="photo-open-smart-rule"][data-album-id="${newAlbumId}"]`);
-      await pageBind.click(`[data-action="photo-open-smart-rule"][data-album-id="${newAlbumId}"]`);
+      await clickMenuItem(pageBind, `.photo-album-detail-head [data-action="photo-open-smart-rule"][data-album-id="${newAlbumId}"]`);
       await pageBind.waitForSelector("#photo-sr-keywords");
       const newRuleValBefore = await pageBind.inputValue("#photo-sr-keywords");
       assert.equal(newRuleValBefore, "新账号东京规则");
@@ -7563,11 +8159,11 @@ try {
       await pageBind.click('[data-action="photo-subtab"][data-sub="explore"]');
       await pageBind.waitForSelector('[data-action="photo-open-person"][data-person-id="person-old-1"]');
       await pageBind.click('[data-action="photo-open-person"][data-person-id="person-old-1"]');
-      await pageBind.waitForSelector('[data-action="photo-person-hide-one"][data-person-id="person-old-1"]');
+      await pageBind.waitForSelector('[data-action="photo-person-hide-one"][data-person-id="person-old-1"]', { state: "attached" });
 
       holdNextPersonHide = true;
       heldPersonHideHit = new Promise((r) => { heldPersonHideHitResolve = r; });
-      await pageBind.click('[data-action="photo-person-hide-one"][data-person-id="person-old-1"]');
+      await clickMenuItem(pageBind, '[data-action="photo-person-hide-one"][data-person-id="person-old-1"]');
       await heldPersonHideHit;
 
       // Rebind to new account while old single-person hide request is STILL in flight!
@@ -7583,7 +8179,7 @@ try {
       await pageBind.click('[data-action="photo-subtab"][data-sub="explore"]');
       await pageBind.waitForSelector('[data-action="photo-open-person"][data-person-id="person-new-1"]');
       await pageBind.click('[data-action="photo-open-person"][data-person-id="person-new-1"]');
-      await pageBind.waitForSelector('[data-action="photo-person-hide-one"][data-person-id="person-new-1"]');
+      await pageBind.waitForSelector('[data-action="photo-person-hide-one"][data-person-id="person-new-1"]', { state: "attached" });
 
       // Release stale old binding's bulk-hide response -> MUST NOT clear new binding's active person search!
       if (releaseHeldPersonHide) releaseHeldPersonHide();
@@ -11411,7 +12007,7 @@ try {
       // (5) Partial selection in 「查看」 -> add 2 of 3 photos to shared editor album -> NO dismissClusterKey, 1 photo remains, then add last -> closes & dismisses!
       await page.click(`.photo-rec-card[data-rec-cluster="${cluster2Key}"] [data-action="photo-rec-preview-new"]`);
       await page.waitForSelector(".photo-select-bar.is-rec-dock");
-      await assertDockGeometry(page, "390px Scenario 13 Cluster Preview 3-Col Dock", { expectedPrimaryCols: 3, expectedBatchCols: 3 });
+      await assertDockGeometry(page, "390px Scenario 13 Cluster Preview 3-Col Dock", { expectedPrimaryCols: 3, expectedBatchCols: 0 });
 
       // Uncheck 1 of the 3 photos
       await page.locator('.photo-month-grid .photo-tile[data-source="explore"]').last().click();

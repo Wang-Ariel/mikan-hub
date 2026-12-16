@@ -15,7 +15,7 @@ All Web & Android WebView UI work in `family-hub/` **must** comply with these ru
   - **Visibility**: `lock` (`仅自己`), `users` (`家庭组`), `globe` (`公开`)
   - **Navigation**: Pure 3-tab bottom navigation for true top-level destinations only: `home` (`家庭广场`), `cloud` (`云相册`), `user` (`我的`). Never mix action buttons into bottom tabs.
   - **Upload & Utility Actions**: Use the dedicated `upload` icon (tray + upward arrow, paired symmetrically with `download` — never a generic `+` sign) as a single unified sticky topbar action (`上传`, alongside QR scanner `scan` and avatar) across both Mobile and Desktop — never place a permanent floating orange upload FAB over photos/cards or duplicate an extra upload button inside the Photos hero card.
-  - **Smart Sticky Control Bars**: All three tabs (`家庭广场`, `云相册`, `我的`) open with a transparent top control row (`.tab-control-bar.smart-sticky-bar`) holding floating frosted-white round pills (`.unified-seg-btn`, high-contrast `#0f172a` active pill, zero opaque wrapper patch, zero `mask-image` border clipping), paired on `云相册` and `我的` with an identical circular translucent `34–36px` gear button (`.tab-gear-btn`). Auto-hides on downward scroll and reveals on slight upward scroll.
+  - **Smart Sticky Control Bars**: All three tabs (`家庭广场`, `云相册`, `我的`) open with a top control row (`.tab-control-bar.smart-sticky-bar`) holding floating frosted-white round pills (`.unified-seg-btn`, high-contrast `#0f172a` active pill, zero `mask-image` clipping on the pill scroller), paired on `云相册` and `我的` with an identical circular translucent `34–36px` gear button (`.tab-gear-btn`). The row itself stays transparent, but a `::before` **frosted fade backing** sits behind it: warm-white `rgba(250,248,244,≈0.95)` + `backdrop-filter: blur(14px) saturate(160%)` (with `-webkit-` prefix for Android WebView), covering the gap under the global topbar and feathering to `transparent` over the last ~16px (gradient + `mask-image`). Content scrolling underneath must blur away and **never show through the gaps between pills**. Auto-hides on downward scroll and reveals on slight upward scroll.
   - **Back to Top**: Rely on tapping the active bottom-nav tab plus a single subtle frosted-white `顶部` (`arrowUpToLine`) pill in the bottom-right that appears only on deep scroll (`> 560px`).
   - **QR Code**: `qr` (actual QR matrix icon) inside the Share sheet header
 
@@ -49,7 +49,7 @@ All Web & Android WebView UI work in `family-hub/` **must** comply with these ru
 - Every decorative `<svg>` requires `aria-hidden="true"`.
 - Use `<button>` for actions and `<a>` for navigation; never bare clickable `<div>` without semantic semantics where a button/link fits.
 - Visible `:focus-visible` outlines (`2px solid var(--primary)`, `outline-offset: 2px`) on all interactive controls; never remove focus rings without replacement.
-- Minimum touch target `36×36px` (compact card buttons) and `>= 44px` height on mobile bottom navigation.
+- Minimum touch target `36×36px` (compact card buttons) and `>= 44px` height on mobile bottom navigation. `.btn-sm` and `.btn-icon` share one fixed `36px` tier so text pills and icon squares in the same row line up; segmented controls (`.vis-opt`) keep `>= 36px` options.
 - Set `touch-action: manipulation` on controls and `overscroll-behavior: contain` on modals/overlays.
 - Toast notifications use `role="status"` and `aria-live="polite"`.
 

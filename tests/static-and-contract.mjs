@@ -1260,4 +1260,29 @@ step("Android notification click-to-deep-link contract, validator parity & secur
   runAndroidNotificationDeepLinkChecks();
 });
 
+step("Button polish contract (36px tier, .btn-based like/pin, ⋯ overflow menus, sticky frosted fade, no 'undefined' rec reason)", () => {
+  const appSrc = read("family-hub/public/app.js");
+  const css = read("family-hub/public/styles.css");
+  // Regression: a recommendation without `reason` rendered the literal text "undefined" (esc(r.reason + sharedNote))
+  assert.ok(!/esc\(\s*r\.reason\s*\+/.test(appSrc), "app.js must not concatenate a possibly-missing r.reason straight into the rec card subtitle");
+  assert.ok(appSrc.includes('(r.reason || "") + sharedNote'), "app.js rec card subtitle must fall back to an empty reason");
+  // like / pin buttons are part of the shared .btn system (no self-made geometry or inline padding hacks)
+  assert.ok(!/class="(?:like-btn|pin-btn)\b/.test(appSrc), "like-btn / pin-btn must be rendered as .btn.btn-secondary.btn-sm modifiers");
+  assert.ok(!/like-btn[^>]*style="padding/.test(appSrc), "like-btn must not rely on inline padding overrides");
+  // Primary action labels stay short verbs: no file sizes interpolated into the download button
+  assert.ok(!/<span>(?:下载安装 APK|打包下载全部|下载文件) \(\$\{formatBytes/.test(appSrc), "Detail download button must not embed the file size in its label (UI_PATTERNS §2)");
+  // Low-frequency / destructive header actions live in the shared ⋯ overflow menu
+  assert.ok(/function renderMoreMenu\(/.test(appSrc) && (appSrc.match(/renderMoreMenu\(/g) || []).length >= 6, "renderMoreMenu must back album / person / link / trash / dock overflow menus");
+  assert.ok(appSrc.includes('action === "action-more-toggle"'), "Global dispatcher must handle the ⋯ toggle");
+  // 36px tier
+  assert.ok(/\.btn-sm\s*\{[^}]*height:\s*36px;[^}]*min-height:\s*36px;/.test(css), ".btn-sm must be the fixed 36px tier shared with .btn-icon");
+  assert.ok(/\.vis-opt\s*\{[^}]*min-height:\s*36px;/.test(css), ".vis-opt must keep a >= 36px touch target");
+  // Sticky control bars carry a frosted, top-down opaque -> transparent backing (no bleed-through between pills)
+  const fade = /\.tab-control-bar\.smart-sticky-bar::before\s*\{([^}]*)\}/.exec(css);
+  assert.ok(fade, "styles.css must define the .tab-control-bar.smart-sticky-bar::before frosted backing");
+  assert.ok(/linear-gradient\([\s\S]*rgba\(250, 248, 244, 0\.9\d\)[\s\S]*rgba\(250, 248, 244, 0\) 100%/.test(fade[1]), "sticky backing must fade from near-opaque warm white to transparent");
+  assert.ok(/-webkit-backdrop-filter:\s*blur\(14px\) saturate\(160%\);/.test(fade[1]) && /\sbackdrop-filter:\s*blur\(14px\) saturate\(160%\);/.test(fade[1]), "sticky backing needs (-webkit-)backdrop-filter: blur(14px) saturate(160%) for Web + Android WebView");
+  assert.ok(/mask-image:\s*linear-gradient/.test(fade[1]) && /pointer-events:\s*none;/.test(fade[1]), "sticky backing needs a feathered mask and must not intercept taps");
+});
+
 console.log("ALL Gate 1 & 2 checks passed!\n");
