@@ -118,6 +118,7 @@ fi
 PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B test_deploy_helpers.py
 PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B test_android_publish_helper.py
 node shared-family.mjs
+node duplicate-review.mjs
 node api-integration.mjs
 
 RUN_GATE4="0"
@@ -149,6 +150,7 @@ echo "=== Gate 4 Playwright E2E ENABLED (${GATE4_REASON}) ==="
 if [ -d "${REPO_ROOT}/tests/node_modules/playwright" ]; then
   E2E_UI_FAST=0 node e2e-layout.mjs --full
   node shared-family-ui.mjs
+  node duplicate-review-ui.mjs
   echo "=== Local CI Summary: Gates 1-4 ALL PASSED ==="
 else
   echo "ERROR: Gate 4 Playwright E2E was selected (${GATE4_REASON}) but playwright is not installed in tests/node_modules." >&2

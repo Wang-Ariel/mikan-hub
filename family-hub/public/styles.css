@@ -5479,7 +5479,53 @@ body.lightbox-open .scroll-top-btn {
   gap: 6px;
 }
 
-/* === Duplicate Photo Side-by-Side Comparison === */
+/* 相同、相似共用一套保留控件。 */
+.photo-review-tabs {
+  padding: 4px;
+  background: var(--surface-soft, #f1f5f9);
+  border-radius: 16px;
+  margin-bottom: 12px;
+}
+
+.photo-review-tabs .btn, .photo-dup-actions-secondary .btn {
+  min-height: 36px;
+  padding-inline: 6px;
+}
+
+.photo-review-tabs [aria-selected="true"] {
+  background: #0f172a;
+  color: white;
+}
+
+.photo-review-tabs small {
+  font-variant-numeric: tabular-nums;
+  opacity: .85;
+}
+
+.photo-review-notice, .photo-dup-entry {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--danger, #b91c1c);
+  font-size: 13px;
+  margin-bottom: 10px;
+}
+
+body:has(.photo-review) > .toast {
+  top: calc(12px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+  width: max-content;
+  pointer-events: none;
+}
+
+.photo-review-notice .btn { flex-shrink: 0; }
+.photo-dup-summary-card:not(.photo-dup-entry) > .btn { width: 100%; }
+.photo-dup-entry {
+  justify-content: space-between;
+  color: var(--text);
+  margin: 8px 0;
+}
+.photo-dup-entry .btn { flex-shrink: 0; }
 .photo-dup-list {
   display: flex;
   flex-direction: column;
@@ -5524,11 +5570,27 @@ body.lightbox-open .scroll-top-btn {
 
 .photo-dup-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 45%), 1fr));
   gap: 8px;
+  max-height: min(43vh, 420px);
+  overflow-y: auto;
 }
 
+.photo-dup-grid.is-dense { grid-template-columns: repeat(auto-fit, minmax(min(100px, 29%), 1fr)); }
+@media (max-width: 639px) {
+  .photo-dup-grid:has(> :nth-child(3)) .photo-dup-thumb-wrap { max-height: 15vh; }
+  .photo-dup-grid.is-dense .photo-dup-thumb-wrap { max-height: max(76px, 8.8vh); }
+  .photo-dup-grid.is-dense { gap: 5px; }
+  .photo-dup-grid.is-dense .photo-dup-meta { padding-block: 3px; }
+  .photo-dup-grid.is-dense .photo-dup-res { font-size: 11px; }
+  .photo-dup-grid .photo-dup-item.is-expanded .photo-dup-thumb-wrap { max-height: 34vh; }
+}
+.photo-dup-item.is-expanded { grid-column: 1 / -1; }
+.photo-dup-item.is-expanded .photo-dup-thumb-wrap { max-height: 34vh; }
+.photo-dup-item.is-expanded img { object-fit: contain; }
+
 .photo-dup-item {
+  min-width: 0;
   border: 2px solid var(--border, #e7e5e4);
   border-radius: 12px;
   overflow: hidden;
@@ -5544,13 +5606,13 @@ body.lightbox-open .scroll-top-btn {
 }
 
 .photo-dup-item.is-discard {
-  border-color: #fecaca;
-  opacity: 0.82;
+  border-color: var(--border, #e7e5e4);
 }
 
 .photo-dup-thumb-wrap {
   position: relative;
   aspect-ratio: 1 / 1;
+  max-height: 220px;
   overflow: hidden;
   background: #1e293b;
 }
@@ -5568,14 +5630,28 @@ body.lightbox-open .scroll-top-btn {
 .photo-dup-pick-btn img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 
+.photo-dup-pick-btn input {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  width: 21px;
+  height: 21px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: #15803d;
+}
+
+.photo-dup-item:focus-within { border-color: var(--primary); }
+
 .photo-dup-status-pill {
   position: absolute;
-  left: 6px;
-  top: 6px;
+  right: 6px;
+  top: 7px;
+  background: #0f172ad9;
   padding: 2px 7px;
   border-radius: 999px;
   font-size: 11px;
@@ -5583,20 +5659,12 @@ body.lightbox-open .scroll-top-btn {
   color: #fff;
 }
 
-.photo-dup-status-pill.keep {
-  background: #16a34a;
-}
-
-.photo-dup-status-pill.trash {
-  background: rgba(220, 38, 38, 0.88);
-}
-
 .photo-dup-zoom-btn {
   position: absolute;
-  right: 6px;
-  bottom: 6px;
-  width: 28px;
-  height: 28px;
+  right: 4px;
+  bottom: 4px;
+  width: 36px;
+  height: 36px;
   border-radius: 999px;
   border: 0;
   background: rgba(15, 23, 42, 0.72);
@@ -5608,8 +5676,12 @@ body.lightbox-open .scroll-top-btn {
 }
 
 .photo-dup-meta {
-  padding: 6px 8px;
+  padding: 5px 4px;
+  text-align: center;
 }
+
+.photo-dup-item.is-kept .photo-dup-fn { color: #166534; }
+.photo-dup-item.is-discard .photo-dup-fn { color: #b91c1c; }
 
 .photo-dup-res {
   font-size: 11.5px;
@@ -5654,7 +5726,7 @@ body.lightbox-open .scroll-top-btn {
 @media (min-width: 640px) {
   .photo-dup-actions {
     display: grid;
-    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     align-items: center;
     gap: 8px;
   }

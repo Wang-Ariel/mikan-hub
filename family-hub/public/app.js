@@ -1477,7 +1477,7 @@
     photoRecs: { addToExisting: [], createNew: [], autoAdded: [], rules: {}, pendingRetryByKey: {}, createClientReqByKey: {}, loaded: false, loading: false, error: null, lastAttemptStartedAt: 0 },
     photoDuplicates: { groups: [], totalGroups: 0, totalSavingsBytes: 0, loaded: false, loading: false },
     photoDuplicatesOpen: false,
-    photoDupKeepMap: {}, // duplicateId -> array of kept assetIds
+    photoDupKeepMap: {}, // 只记录手动选择（含空数组）；未操作时跟随当前推荐。
     photoDupLightboxItems: [],
     photoDupBusy: false,
     photoDupThreshold: {
@@ -11735,6 +11735,15 @@
     }
   }
 
+  function reviewKind(group) {
+    // 未升级的服务只返回未细分的候选，不把它们宣称为相同照片。
+    return group.kind || "similar";
+  }
+
+  function reviewSelection(group) {
+    return state.photoDupKeepMap[group.duplicateId] ?? [group.recommendedKeepId];
+  }
+
   async function loadPhotoDuplicates(force) {
     if (!state.photoDuplicates) {
       state.photoDuplicates = { loading: false, loaded: false, groups: [], totalGroups: 0, totalSavingsBytes: 0 };
@@ -11743,16 +11752,27 @@
     if (!force && (state.photoDuplicates.loading || state.photoDuplicates.loaded)) return;
     const uid = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
     const capturedAccountEpoch = typeof swrAccountEpoch === "number" ? swrAccountEpoch : 0;
-    const capturedNavEpoch = typeof photoNavEpoch === "number" ? photoNavEpoch : 0;
+    const dup = state.photoDuplicates;
+    const binding = typeof photoBindingEpoch === "number" ? photoBindingEpoch : 0;
     const isDupViewActive = () =>
-      (typeof photoNavEpoch !== "number" || photoNavEpoch === capturedNavEpoch) &&
-      (!state.tab || state.tab === "photos") &&
-      state.photoSubTab === "explore";
+      (!state.tab || state.tab === "photos") && state.photoSubTab === "explore" &&
+      (!state.photoSearchActive || state.photoDuplicatesOpen);
+    const renderDupView = () => {
+      if (!state.photoDuplicatesOpen && typeof document !== "undefined" && typeof renderPhotoRecommendationsBlock === "function") {
+        const slot = document.getElementById("photo-rec-slot");
+        if (slot) {
+          slot.innerHTML = renderPhotoRecommendationsBlock();
+          return;
+        }
+      }
+      render();
+    };
     const myDupGen =
       typeof photoDuplicatesLoadGen === "number"
         ? ++photoDuplicatesLoadGen
         : (state.__photoDuplicatesLoadGen = (Number(state.__photoDuplicatesLoadGen) || 0) + 1);
     const isMyDupGenCurrent = () =>
+      dup === state.photoDuplicates && (typeof photoBindingEpoch !== "number" || binding === photoBindingEpoch) &&
       (typeof photoDuplicatesLoadGen === "number"
         ? photoDuplicatesLoadGen === myDupGen
         : Number(state.__photoDuplicatesLoadGen || 0) === myDupGen) &&
@@ -11760,9 +11780,11 @@
       (typeof getCurrentAccountKey !== "function" || getCurrentAccountKey() === uid) &&
       !(typeof signOutInProgress === "boolean" && signOutInProgress);
     state.photoDuplicates.loading = true;
-    if (isDupViewActive()) render();
+    if (isDupViewActive()) renderDupView();
     try {
-      const res = await apiFetch("/api/family/photos/duplicates");
+      const res = await apiFetch("/api/family/photos/duplicates", {
+        headers: { "X-Photo-Review": "v2" }, timeoutMs: 210000,
+      });
       let data = null;
       try {
         const parsed = await res.json();
@@ -11771,172 +11793,116 @@
         data = null;
       }
       if (!isMyDupGenCurrent()) return;
-      if (res.ok && data) {
-        const groups = Array.isArray(data.groups) ? data.groups : [];
-        state.photoDuplicates.groups = groups;
-        state.photoDuplicates.totalGroups = Number(data.totalGroups || groups.length);
-        state.photoDuplicates.totalSavingsBytes = Number(data.totalSavingsBytes || 0);
-        state.photoDuplicates.loaded = true;
-        const nextMap = {};
-        for (const g of groups) {
-          const validIds = new Set((g.assets || []).map((a) => a.id));
-          const prev = state.photoDupKeepMap[g.duplicateId];
-          nextMap[g.duplicateId] = Array.isArray(prev)
-            ? prev.filter((id) => validIds.has(id))
-            : [g.recommendedKeepId];
-        }
-        state.photoDupKeepMap = nextMap;
+      if (!res.ok || !Array.isArray(data?.groups) || data.ready === false) throw Error();
+      // 回收成功后的首次核对可能仍读到旧索引，不能再次提交已回收的成员。
+      const removed = new Set(dup.justTrashed);
+      delete dup.justTrashed;
+      const groups = data.groups.filter(g => !g.assets.some(a => removed.has(a.id)));
+      const nextMap = data.partial ? { ...state.photoDupKeepMap } : {};
+      for (const g of groups) {
+        const validIds = new Set(g.assets.map(a => a.id));
+        const legacy = g.kind === undefined && g.version === undefined && !g.duplicateId.startsWith("v2-");
+        if (!g.duplicateId || validIds.size < 2 || !validIds.has(g.recommendedKeepId) ||
+            (!legacy && (!["exact", "similar"].includes(g.kind) || !g.version))) throw Error();
+        const previous = state.photoDupKeepMap[g.duplicateId];
+        if (Array.isArray(previous)) nextMap[g.duplicateId] = previous.filter(id => validIds.has(id));
       }
+      state.photoDupKeepMap = nextMap;
+      if (!dup.tab && groups.length) dup.tab = groups.some(g => g.kind === "exact") ? "exact" : "similar";
+      Object.assign(dup, { groups, totalGroups: groups.length, loaded: true, error: "",
+        warning: data.partial ? "部分照片无法核验，请稍后刷新" : "",
+        totalSavingsBytes: groups.reduce((sum, g) => sum + (g.potentialSavingsBytes || 0), 0) });
     } catch (_e) {
+      if (isMyDupGenCurrent()) Object.assign(dup, { loaded: false, error: "整理失败，请检查云相册连接后重试", groups: [], totalGroups: 0, totalSavingsBytes: 0 });
     } finally {
       if (isMyDupGenCurrent()) {
         state.photoDuplicates.loading = false;
-        if (isDupViewActive()) render();
+        if (isDupViewActive()) renderDupView();
       }
     }
+  }
+
+  function reviewKeepPayload(group, keepIds, keepSet) {
+    if (group.kind !== "exact" || keepIds.length < 64) return { keepIds };
+    // 按当前版本返回的成员顺序编码，避免超大组展开保留列表超过请求体上限。
+    const bits = new Uint8Array(Math.ceil(group.assets.length / 8));
+    group.assets.forEach(({ id }, i) => {
+      if (keepSet.has(id)) bits[i >> 3] |= 1 << (i % 8);
+    });
+    return { keepBits: Array.from(bits, b => b.toString(16).padStart(2, "0")).join("") };
   }
 
   async function resolveDuplicateGroup(duplicateId, action) {
     const grp = (state.photoDuplicates.groups || []).find((g) => g.duplicateId === duplicateId);
-    if (!grp || state.photoDupBusy) return;
-    const bindEpoch = photoBindingEpoch;
-    const originUid = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
-    const allAssetIds = (grp.assets || []).map((a) => a.id);
-    const assetIdSet = new Set(allAssetIds);
-    const rawKeepIds =
-      action === "trash_all"
-        ? []
-        : Array.isArray(state.photoDupKeepMap[duplicateId])
-        ? state.photoDupKeepMap[duplicateId]
-        : [grp.recommendedKeepId];
-    const keepIds = rawKeepIds.filter((id) => assetIdSet.has(id));
+    const dup = state.photoDuplicates;
+    if (!grp || state.photoDupBusy || dup.loading || !dup.loaded || dup.tab !== reviewKind(grp)) return;
+    const bindEpoch = photoBindingEpoch, accountEpoch = swrAccountEpoch, originUid = getCurrentAccountKey();
+    const current = () => state.photoDuplicates === dup && photoBindingEpoch === bindEpoch &&
+      swrAccountEpoch === accountEpoch && getCurrentAccountKey() === originUid && !signOutInProgress;
+    const ignore = action === "ignore";
+    const keepIds = action === "trash_all" ? [] : reviewSelection(grp);
     const keepSet = new Set(keepIds);
-    const trashIds = action === "trash_all" ? allAssetIds : allAssetIds.filter((id) => !keepSet.has(id));
-    if (action === "keep_selected" && trashIds.length === 0) {
-      showToast("当前所有照片都已勾选保留，如需全部保留请点「全部保留」");
-      return;
-    }
-    if (action === "trash_all" && trashIds.length === 0) return;
-    const isDeleteAll = action === "trash_all" || (action === "keep_selected" && keepIds.length === 0);
-    if (isDeleteAll) {
-      const ok = await showConfirmDialog({
-        title: `整组移入回收站（${trashIds.length} 张）`,
-        message: `本组全部 ${trashIds.length} 张照片将移入 30 天回收站（不保留任何一张），30 天内可在「回收站」随时恢复。`,
-        confirmLabel: `整组移入回收站（${trashIds.length} 张）`,
-        danger: true,
-      });
-      if (!ok || photoBindingEpoch !== bindEpoch) return;
-      if (state.photoDupBusy || !(state.photoDuplicates.groups || []).some((g) => g.duplicateId === duplicateId)) return;
-    }
+    const trashIds = ignore ? [] : grp.assets.map(a => a.id).filter(id => !keepSet.has(id));
+    if (!ignore && !trashIds.length) return;
+    const isDeleteAll = !ignore && !keepIds.length;
+    const unit = grp.batchCount > 1 ? "批" : "组";
     state.photoDupBusy = true;
+    dup.notice = "";
     render();
     try {
-      const payload =
-        action === "keep_all"
-          ? { action: "keep_all" }
-          : isDeleteAll
-          ? { action: "trash_all", keepIds: [], trashIds }
-          : { action: "keep_selected", keepIds, trashIds };
+      if (isDeleteAll) {
+        const nav = photoNavEpoch;
+        const ok = await showConfirmDialog({
+          title: "不保留任何一张？",
+          message: `本${unit}全部 ${trashIds.length} 张将移入 30 天回收站，可恢复。`,
+          confirmLabel: `整${unit}移入回收站（${trashIds.length} 张）`, danger: true,
+        });
+        if (!ok || !current() || nav !== photoNavEpoch || !state.photoDuplicatesOpen || dup.loading ||
+            dup.tab !== reviewKind(grp) || !dup.groups.includes(grp)) return;
+      }
+      const payload = grp.kind
+        ? { kind: grp.kind, version: grp.version, action: ignore ? "ignore" : "cleanup", ...(ignore ? {} : reviewKeepPayload(grp, keepIds, keepSet)) }
+        : ignore ? { action: "keep_all" } : { action: isDeleteAll ? "trash_all" : "keep_selected", keepIds, trashIds };
       const res = await apiFetch(`/api/family/photos/duplicates/${encodeURIComponent(duplicateId)}/resolve`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        headers: { "Content-Type": "application/json", ...(grp.kind ? { "X-Photo-Review": "v2" } : {}) },
+        timeoutMs: 240000, body: JSON.stringify(payload),
       });
-      const data = await res.json().catch(() => ({}));
-      if (photoBindingEpoch !== bindEpoch) return;
-      if (!res.ok) {
-        showToast(data.message || "处理失败");
+      const data = await res.json().catch(() => null);
+      if (!current()) return;
+      const confirmed = new Set(Array.isArray(data?.trashedIds) ? data.trashedIds : []);
+      const complete = res.status === 200 && data?.ok === true && !data.partial && data.action === payload.action &&
+        data.trashedCount === trashIds.length && (!grp.kind || (confirmed.size === trashIds.length && trashIds.every(id => confirmed.has(id))));
+      const moved = complete ? trashIds : trashIds.filter(id => confirmed.has(id));
+      if (data?.mediaRev) syncMediaRevFromServer(data.mediaRev);
+      if (moved.length) {
+        dup.justTrashed = moved;
+        broadcastLocalMutation({ kind: "photo_delete", assetIds: moved,
+          scopes: ["photos:timeline", "photos:albums", "photos:explore", "photos:people"] }, originUid);
+      }
+      if (!complete) {
+        dup.notice = res.status === 409 ? "分组已变化，请重新核对" : ignore ? "忽略失败，请核对列表" :
+          moved.length ? `部分处理完成，已回收 ${moved.length} 张，请核对` : "清理未能确认，请核对回收站";
+        showToast(dup.notice);
+        await loadPhotoDuplicates(true);
         return;
       }
-      state.photoDuplicates.groups = state.photoDuplicates.groups.filter((g) => g.duplicateId !== duplicateId);
-      state.photoDuplicates.totalGroups = state.photoDuplicates.groups.length;
-      state.photoDuplicates.totalSavingsBytes = state.photoDuplicates.groups.reduce((s, g) => s + (g.potentialSavingsBytes || 0), 0);
-      delete state.photoDupKeepMap[duplicateId];
-      if (action !== "keep_all" && trashIds.length > 0 && typeof broadcastLocalMutation === "function") {
-        broadcastLocalMutation(
-          {
-            kind: "photo_delete",
-            scopes: ["photos:timeline", "photos:albums", "photos:explore", "photos:people"],
-            assetIds: trashIds,
-          },
-          originUid
-        );
+      showToast(ignore ? `已忽略此${unit}` : `已保留 ${keepIds.length} 张，${moved.length} 张移入回收站`);
+      if (grp.kind && !ignore) {
+        await loadPhotoDuplicates(true);
+      } else {
+        dup.groups = dup.groups.filter(g => g.duplicateId !== duplicateId);
+        dup.totalGroups = dup.groups.length;
+        dup.totalSavingsBytes = dup.groups.reduce((s, g) => s + (g.potentialSavingsBytes || 0), 0);
+        delete state.photoDupKeepMap[duplicateId];
       }
-      const actualTrashed = typeof data.trashedCount === "number" ? data.trashedCount : trashIds.length;
-      showToast(
-        action === "keep_all"
-          ? "已标记为非重复，全部保留"
-          : isDeleteAll
-          ? `整组 ${actualTrashed || trashIds.length} 张照片已移入回收站（可恢复）`
-          : `已保留 ${keepIds.length} 张，其余 ${actualTrashed || trashIds.length} 张移入回收站`
-      );
     } catch (_e) {
-      if (photoBindingEpoch !== bindEpoch) return;
-      showToast("网络异常");
+      if (!current()) return;
+      dup.notice = ignore ? "忽略结果未知，请核对列表" : "清理结果未知，请核对回收站";
+      showToast(dup.notice);
+      await loadPhotoDuplicates(true);
     } finally {
-      if (photoBindingEpoch === bindEpoch) {
-        state.photoDupBusy = false;
-        render();
-      }
-    }
-  }
-
-  async function cleanAllDuplicatesByRecommendation() {
-    const groups = (state.photoDuplicates.groups || []).slice();
-    if (!groups.length || state.photoDupBusy) return;
-    const bindEpoch = photoBindingEpoch;
-    const originUid = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
-    const totalTrash = groups.reduce((s, g) => s + Math.max(0, g.assets.length - 1), 0);
-    const ok = await showConfirmDialog({
-      title: `一键清理全部 ${groups.length} 组重复照片`,
-      message: `将按「每组保留分辨率最高/体积最大的原图」清理其余 ${totalTrash} 张重复图，全部移入 30 天回收站（随时可恢复）。`,
-      confirmLabel: `移入回收站 (${totalTrash} 张)`,
-      danger: true,
-    });
-    if (!ok || photoBindingEpoch !== bindEpoch) return;
-    state.photoDupBusy = true;
-    render();
-    let doneGroups = 0;
-    let totalTrashed = 0;
-    const allTrashedIds = [];
-    try {
-      for (const g of groups) {
-        if (photoBindingEpoch !== bindEpoch) return;
-        const keepId = g.recommendedKeepId;
-        const trashIds = g.assets.map((a) => a.id).filter((id) => id !== keepId);
-        if (!trashIds.length) continue;
-        const res = await apiFetch(`/api/family/photos/duplicates/${encodeURIComponent(g.duplicateId)}/resolve`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "keep_selected", keepIds: [keepId], trashIds }),
-        });
-        if (photoBindingEpoch !== bindEpoch) return;
-        if (res.ok) {
-          doneGroups++;
-          totalTrashed += trashIds.length;
-          for (const tid of trashIds) allTrashedIds.push(tid);
-          state.photoDuplicates.groups = state.photoDuplicates.groups.filter((x) => x.duplicateId !== g.duplicateId);
-        }
-      }
-      if (photoBindingEpoch !== bindEpoch) return;
-      state.photoDuplicates.totalGroups = state.photoDuplicates.groups.length;
-      state.photoDuplicates.totalSavingsBytes = state.photoDuplicates.groups.reduce((s, g) => s + (g.potentialSavingsBytes || 0), 0);
-      if (allTrashedIds.length > 0 && typeof broadcastLocalMutation === "function") {
-        broadcastLocalMutation(
-          {
-            kind: "photo_delete",
-            scopes: ["photos:timeline", "photos:albums", "photos:explore", "photos:people"],
-            assetIds: allTrashedIds,
-          },
-          originUid
-        );
-      }
-      showToast(`已清理 ${doneGroups} 组重复照片（${totalTrashed} 张移入回收站）`);
-    } catch (_e) {
-      if (photoBindingEpoch !== bindEpoch) return;
-      showToast("批量清理中断，请稍后重试");
-    } finally {
-      if (photoBindingEpoch === bindEpoch) {
+      if (current()) {
         state.photoDupBusy = false;
         render();
       }
@@ -13603,57 +13569,52 @@
   }
 
   function renderPhotoDuplicatesView() {
-    const dup = state.photoDuplicates || { groups: [], totalGroups: 0, totalSavingsBytes: 0, loading: false, loaded: false };
-    const groups = dup.groups || [];
+    const dup = state.photoDuplicates;
+    const tab = dup.tab || "exact";
+    const groups = dup.groups.filter(g => reviewKind(g) === tab);
+    const locked = state.photoDupBusy || dup.loading || !dup.loaded;
+    const subtitle = dup.loading ? "正在核对照片…" : state.photoDupBusy ? "正在处理…" : dup.error ? "暂时无法整理" : dup.warning ? "部分结果" :
+      !dup.loaded ? "正在加载…" : dup.groups.length ? `共 ${dup.groups.length} 组 · 勾选要保留的照片` : "所有重复照片均已处理";
     return `
-      <section class="photo-gallery">
+      <section class="photo-gallery photo-review">
         <div class="photo-album-detail-head">
           <div style="display:flex;align-items:center;gap:8px;min-width:0">
-            <button type="button" class="btn btn-ghost btn-icon" data-action="photo-dup-back" aria-label="返回探索">${icon("arrowLeft", 17)}</button>
+            <button type="button" class="btn btn-ghost btn-icon" data-action="photo-dup-back" aria-label="返回探索" title="返回探索">${icon("arrowLeft", 17)}</button>
             <div style="min-width:0">
-              <h2 class="photo-album-detail-title">重复照片清理</h2>
-              <div class="photo-album-detail-sub">${groups.length > 0 ? `共 ${groups.length} 组 · 预计可释放 ${formatBytes(dup.totalSavingsBytes)}` : "所有重复照片均已处理"}</div>
+              <h2 class="photo-album-detail-title">照片整理</h2>
+              <div class="photo-album-detail-sub">${subtitle}</div>
             </div>
           </div>
           <div class="photo-album-detail-actions">
-            ${
-              groups.length > 0
-                ? `<button type="button" class="btn btn-primary btn-sm ${state.photoDupBusy ? "is-loading" : ""}" data-action="photo-dup-clean-all" ${state.photoDupBusy ? "disabled" : ""}>${state.photoDupBusy ? `<span class="btn-spinner" aria-hidden="true"></span><span>清理中…</span>` : `${icon("sparkles", 14)}<span>一键按推荐清理</span>`}</button>`
-                : ""
-            }
-            <button type="button" class="btn btn-ghost btn-icon ${dup.loading ? "is-spinning" : ""}" data-action="photo-dup-refresh" aria-label="刷新重复列表" ${dup.loading ? "disabled" : ""}>${icon("refresh", 15)}</button>
+            <button type="button" class="btn btn-ghost btn-icon ${dup.loading ? "is-spinning" : ""}" data-action="photo-dup-refresh" aria-label="刷新重复列表" title="刷新" ${dup.loading || state.photoDupBusy ? "disabled" : ""}>${icon("refresh", 15)}</button>
           </div>
         </div>
+        <div class="action-grid-2 photo-review-tabs" role="tablist" aria-label="照片类型">
+          ${["exact", "similar"].map(kind => `<button type="button" class="btn btn-sm" role="tab" aria-selected="${tab === kind}" data-action="photo-dup-tab" data-kind="${kind}"><span>${kind === "exact" ? "相同照片" : "相似照片"}</span>${dup.loaded ? `<small>${dup.groups.filter(g => reviewKind(g) === kind).length}</small>` : ""}</button>`).join("")}
+        </div>
+        ${dup.notice ? `<div class="photo-review-notice" role="status">${esc(dup.notice)}</div>` : ""}
+        ${dup.error || (dup.loaded && dup.warning) ? `<div class="photo-review-notice" role="status">${esc(dup.error || dup.warning)} <button type="button" class="btn btn-secondary btn-sm" data-action="photo-dup-refresh" ${dup.loading ? "disabled" : ""}>重新加载</button></div>` : ""}
         ${
-          dup.loading && !dup.loaded
-            ? renderPhotoRecSkeleton()
+          !dup.loaded
+            ? dup.error && !dup.loading ? "" : renderPhotoRecSkeleton()
             : groups.length === 0
-            ? `<div class="photo-state-box"><div class="photo-state-msg">太棒了，当前没有待处理的重复照片！</div></div>`
+            ? dup.warning ? "" : `<div class="photo-state-box"><div class="photo-state-msg">${dup.loading ? "正在刷新…" : `暂无待处理的${tab === "exact" ? "相同" : "相似"}照片`}</div></div>`
             : `<div class="photo-dup-list">
                 ${groups
                   .map((g, gIdx) => {
-                    const keepArr = Array.isArray(state.photoDupKeepMap[g.duplicateId])
-                      ? state.photoDupKeepMap[g.duplicateId]
-                      : [g.recommendedKeepId];
-                    const keepSet = new Set(keepArr);
+                    const keepSet = new Set(reviewSelection(g));
+                    const unit = g.batchCount > 1 ? "批" : "组";
+                    const label = unit === "批" ? `第 ${g.batchIndex}/${g.batchCount} 批` : `第 ${gIdx + 1} 组`;
                     const keepCnt = g.assets.filter((a) => keepSet.has(a.id)).length;
                     const trashCnt = g.assets.length - keepCnt;
-                    const selectedSavingsBytes = g.assets
-                      .filter((a) => !keepSet.has(a.id))
-                      .reduce((sum, a) => sum + (a.fileSize || 0), 0);
-                    const headSavingsText =
-                      trashCnt === 0
-                        ? "已全选保留"
-                        : keepCnt === 0
-                        ? `整组 ${formatBytes(selectedSavingsBytes)}`
-                        : `可省 ${formatBytes(selectedSavingsBytes)}`;
+                    const headSavingsText = `已选保留 ${keepCnt}/${g.assets.length}`;
                     return `
                       <article class="photo-dup-card" data-dup-id="${esc(g.duplicateId)}">
                         <div class="photo-dup-head">
-                          <span class="photo-dup-head-title">第 ${gIdx + 1} 组 · ${g.assets.length} 张相似</span>
+                          <span class="photo-dup-head-title">${label} · ${g.assets[0].type === "VIDEO" ? "视频" : "照片"}</span>
                           <span class="photo-dup-head-sub ${keepCnt === 0 ? "is-danger" : ""}">${headSavingsText}</span>
                         </div>
-                        <div class="photo-dup-grid">
+                        <div class="photo-dup-grid ${g.assets.length > 4 ? "is-dense" : ""}">
                           ${g.assets
                             .map((a, aIdx) => {
                               const kept = keepSet.has(a.id);
@@ -13661,29 +13622,29 @@
                               return `
                                 <div class="photo-dup-item ${kept ? "is-kept" : "is-discard"}">
                                   <div class="photo-dup-thumb-wrap">
-                                    <button type="button" class="photo-dup-pick-btn" data-action="photo-dup-toggle-keep" data-dup-id="${esc(g.duplicateId)}" data-asset-id="${esc(a.id)}" aria-label="${kept ? "取消保留" : "选择保留"}">
+                                    <label class="photo-dup-pick-btn">
                                       <img src="${esc(a.thumbUrl)}" alt="" loading="lazy" decoding="async" />
-                                      <span class="photo-dup-status-pill ${kept ? "keep" : "trash"}">${kept ? (isRec ? "推荐保留" : "保留") : "将删"}</span>
-                                    </button>
-                                    <button type="button" class="photo-dup-zoom-btn" data-action="photo-dup-zoom" data-dup-id="${esc(g.duplicateId)}" data-idx="${aIdx}" aria-label="查看大图">${icon("eye", 13)}</button>
+                                      <input type="checkbox" data-action="photo-dup-toggle-keep" data-dup-id="${esc(g.duplicateId)}" data-asset-id="${esc(a.id)}" aria-label="保留第 ${aIdx + 1} 张${isRec ? "（推荐）" : ""}" ${kept ? "checked" : ""} ${state.photoDupBusy ? "disabled" : ""} />
+                                      ${isRec ? `<span class="photo-dup-status-pill">推荐</span>` : ""}
+                                    </label>
+                                    <button type="button" class="photo-dup-zoom-btn" data-action="photo-dup-zoom" aria-label="放大缩略图" title="放大缩略图" aria-expanded="false">${icon("eye", 15)}</button>
                                   </div>
                                   <div class="photo-dup-meta">
-                                    <div class="photo-dup-res">${a.width && a.height ? `${a.width}×${a.height}` : a.type} · ${formatBytes(a.fileSize)}</div>
-                                    <div class="photo-dup-fn" title="${esc(a.filename)}">${esc(a.filename)}</div>
+                                    <div class="photo-dup-res">${a.width && a.height ? `${a.width}×${a.height}` : "尺寸未知"}</div>
+                                    <div class="photo-dup-fn">${kept ? "保留" : "回收"}${a.fileSize ? ` · ${formatBytes(a.fileSize)}` : ""}</div>
                                   </div>
                                 </div>`;
                             })
                             .join("")}
                         </div>
                         <div class="photo-dup-actions">
-                          <button type="button" class="btn ${keepCnt === 0 ? "btn-danger" : "btn-primary"} btn-sm photo-dup-actions-primary" data-action="photo-dup-resolve-selected" data-dup-id="${esc(g.duplicateId)}" ${trashCnt === 0 || state.photoDupBusy ? "disabled" : ""}>${icon("trash", 13)}<span>${keepCnt === 0 ? `整组移入回收站（${trashCnt} 张）` : `保留已选，删其余（${trashCnt} 张）`}</span></button>
-                          <div class="action-grid-2 photo-dup-actions-secondary">
-                            <button type="button" class="btn btn-secondary btn-sm" data-action="photo-dup-keep-all" data-dup-id="${esc(g.duplicateId)}" ${state.photoDupBusy ? "disabled" : ""} aria-label="全部保留（非重复）">${icon("check", 13)}<span>全部保留</span></button>
-                            ${
-                              keepCnt === 0
-                                ? `<button type="button" class="btn btn-secondary btn-sm" data-action="photo-dup-reset-keep" data-dup-id="${esc(g.duplicateId)}" ${state.photoDupBusy ? "disabled" : ""}>${icon("rotateCcw", 13)}<span>恢复推荐</span></button>`
-                                : `<button type="button" class="btn btn-danger btn-sm" data-action="photo-dup-trash-all" data-dup-id="${esc(g.duplicateId)}" ${state.photoDupBusy ? "disabled" : ""}>${icon("trash", 13)}<span>整组全删</span></button>`
-                            }
+                          <button type="button" class="btn ${keepCnt === 0 ? "btn-danger" : "btn-primary"} btn-sm photo-dup-actions-primary" data-action="photo-dup-resolve-selected" data-dup-id="${esc(g.duplicateId)}" ${trashCnt === 0 || locked ? "disabled" : ""}>${icon("trash", 13)}<span>${!trashCnt ? "已全部保留" : keepCnt === 0 ? `整${unit}移入回收站（${trashCnt} 张）` : `保留已选，删其余（${trashCnt} 张）`}</span></button>
+                          <div class="action-grid-3 photo-dup-actions-secondary">
+                            <button type="button" class="btn btn-secondary btn-sm" data-action="photo-dup-keep-all" data-dup-id="${esc(g.duplicateId)}" ${state.photoDupBusy ? "disabled" : ""}><span>${trashCnt ? "全选" : "取消全选"}</span></button>
+                            ${!g.kind && keepCnt > 0
+                              ? `<button type="button" class="btn btn-danger btn-sm" data-action="photo-dup-trash-all" data-dup-id="${esc(g.duplicateId)}" ${locked ? "disabled" : ""}><span>整组全删</span></button>`
+                              : `<button type="button" class="btn btn-secondary btn-sm" data-action="photo-dup-reset-keep" data-dup-id="${esc(g.duplicateId)}" ${state.photoDupBusy ? "disabled" : ""}><span>恢复推荐</span></button>`}
+                            <button type="button" class="btn btn-secondary btn-sm" data-action="photo-dup-ignore" data-dup-id="${esc(g.duplicateId)}" title="忽略此${unit}，不回收照片" ${locked ? "disabled" : ""}><span>${tab === "exact" ? "不是相同" : `忽略此${unit}`}</span></button>
                           </div>
                         </div>
                       </article>`;
@@ -14863,6 +14824,11 @@
     const dupGroups = dup.groups || [];
     const isBusy = Boolean(recs.loading || dup.loading);
     const subjectCards = renderSubjectFeedCards();
+    const reviewEntry = `<button type="button" class="btn btn-secondary btn-sm" data-action="photo-dup-open">${icon("eye", 14)}<span>对比照片</span></button>`;
+    // 探索区其他操作可能使在途扫描失效，整理入口不依赖建议列表或扫描成功。
+    const reviewSummary = `<article class="photo-dup-summary-card photo-dup-entry">
+      <span>${esc(dup.error || dup.warning || (dup.loading ? "正在核对照片…" : "相同与相似照片"))}</span>${reviewEntry}
+    </article>`;
 
     if (recs.loading && !recs.loaded && dupGroups.length === 0 && !subjectCards) {
       return `
@@ -14870,20 +14836,22 @@
           <div class="photo-gallery-head">
             <span class="photo-gallery-count" style="display:inline-flex;align-items:center;gap:5px">${icon("sparkles", 14)}<span>智能整理建议</span></span>
           </div>
+          ${reviewSummary}
           ${renderPhotoRecSkeleton()}
         </div>
       `;
     }
 
     if (existing.length === 0 && createNew.length === 0 && autoAdded.length === 0 && dupGroups.length === 0 && !subjectCards) {
-      if (!recs.loaded && !recs.error) return "";
-      const emptyLabel = recs.error ? "智能整理建议 · 加载失败" : "智能整理建议 · 暂无待整理";
+      if (!recs.loaded && !recs.error) return reviewSummary;
+      const emptyLabel = recs.error || dup.error ? "智能整理建议 · 加载失败" : dup.warning ? "智能整理建议 · 部分未核验" : dup.loading ? "智能整理建议 · 加载中" : "智能整理建议 · 暂无待整理";
       return `
         <div class="photo-rec-section photo-rec-empty">
           <div class="photo-gallery-head" style="margin-bottom:0;gap:8px">
             <span class="photo-gallery-count" style="display:inline-flex;align-items:center;gap:5px;min-width:0">${icon("sparkles", 14)}<span>${esc(emptyLabel)}</span></span>
             <button type="button" class="btn btn-ghost btn-sm ${isBusy ? "is-spinning" : ""}" data-action="photo-recs-refresh" aria-label="刷新建议" title="刷新建议" ${isBusy ? "disabled" : ""}>${icon("refresh", 14)}<span>${isBusy ? "刷新中…" : "刷新"}</span></button>
           </div>
+          ${reviewSummary}
         </div>
       `;
     }
@@ -14894,10 +14862,10 @@
              <div class="photo-rec-card-head">
                <div style="min-width:0;flex:1">
                  <div class="photo-rec-card-title">
-                   <span>重复/相似照片清理</span>
+                   <span>相同与相似照片</span>
                    <span class="badge badge-private">${dupGroups.length} 组</span>
                  </div>
-                 <div class="photo-rec-card-sub">预计可释放 ${formatBytes(dup.totalSavingsBytes)}（删后进 30 天回收站，可随时恢复）</div>
+                 <div class="photo-rec-card-sub">${dup.warning ? esc(dup.warning) : "逐组勾选保留，回收后可恢复"}</div>
                </div>
              </div>
              <div class="photo-rec-thumbs">
@@ -14906,12 +14874,9 @@
                  .map((g) => `<div class="photo-rec-thumb"><img src="${esc(g.assets[0].thumbUrl)}" alt="" loading="lazy" decoding="async" /></div>`)
                  .join("")}
              </div>
-             <div class="photo-rec-actions">
-               <button type="button" class="btn btn-primary btn-sm" data-action="photo-dup-open">${icon("eye", 14)}<span>逐组对比清理</span></button>
-               <button type="button" class="btn btn-secondary btn-sm ${state.photoDupBusy ? "is-loading" : ""}" data-action="photo-dup-clean-all" ${state.photoDupBusy ? "disabled" : ""}>${state.photoDupBusy ? `<span class="btn-spinner" aria-hidden="true"></span><span>清理中…</span>` : `${icon("sparkles", 13)}<span>一键保留最佳图</span>`}</button>
-             </div>
+             ${reviewEntry}
            </article>`
-        : "";
+        : reviewSummary;
 
     return `
       <div class="photo-rec-section">
@@ -15150,7 +15115,7 @@
     return `
       <section class="photo-gallery" style="display:flex;flex-direction:column;gap:16px">
         <div>${searchBarHtml}</div>
-        ${renderPhotoRecommendationsBlock()}
+        <div id="photo-rec-slot">${renderPhotoRecommendationsBlock()}</div>
 
         <div>
           <div class="photo-gallery-head">
@@ -20180,60 +20145,57 @@
       if (typeof pendingExploreRestore !== "undefined") pendingExploreRestore = null;
       if (typeof photoNavEpoch === "number") photoNavEpoch += 1;
       state.photoDuplicatesOpen = true;
-      loadPhotoDuplicates(false);
+      loadPhotoDuplicates(Boolean(state.photoDuplicates.error));
       render();
     } else if (action === "photo-dup-back") {
       if (typeof photoNavEpoch === "number") photoNavEpoch += 1;
       state.photoDuplicatesOpen = false;
       render();
     } else if (action === "photo-dup-refresh") {
+      if (state.photoDupBusy || state.photoDuplicates.loading) return;
+      state.photoDuplicates.notice = "";
       loadPhotoDuplicates(true);
+    } else if (action === "photo-dup-tab") {
+      state.photoDuplicates.tab = el.dataset.kind;
+      render();
+      document.querySelector('.photo-review-tabs [aria-selected="true"]')?.focus({ preventScroll: true });
     } else if (action === "photo-dup-toggle-keep") {
-      const did = el.getAttribute("data-dup-id");
-      const aid = el.getAttribute("data-asset-id");
-      if (did && aid) {
-        const grp = (state.photoDuplicates.groups || []).find((g) => g.duplicateId === did);
-        const base = Array.isArray(state.photoDupKeepMap[did])
-          ? state.photoDupKeepMap[did]
-          : grp && grp.recommendedKeepId
-          ? [grp.recommendedKeepId]
-          : [];
-        const cur = base.slice();
-        const i = cur.indexOf(aid);
-        if (i >= 0) {
-          cur.splice(i, 1);
-        } else {
-          cur.push(aid);
-        }
-        state.photoDupKeepMap[did] = cur;
+      const did = el.dataset.dupId, aid = el.dataset.assetId;
+      const grp = state.photoDuplicates.groups.find(g => g.duplicateId === did);
+      if (!state.photoDupBusy && grp?.assets.some(a => a.id === aid)) {
+        const selected = new Set(reviewSelection(grp));
+        if (el.checked) selected.add(aid);
+        else selected.delete(aid);
+        state.photoDupKeepMap[did] = [...selected];
+        const scroll = el.closest(".photo-dup-grid").scrollTop;
         render();
+        const next = document.querySelector(`.photo-review input[data-asset-id="${CSS.escape(aid)}"]`);
+        if (next) {
+          next.closest(".photo-dup-grid").scrollTop = scroll;
+          next.focus({ preventScroll: true });
+        }
       }
     } else if (action === "photo-dup-zoom") {
-      const did = el.getAttribute("data-dup-id");
-      const idx = parseInt(el.getAttribute("data-idx"), 10) || 0;
-      const grp = (state.photoDuplicates.groups || []).find((g) => g.duplicateId === did);
-      if (grp && grp.assets) {
-        state.photoDupLightboxItems = grp.assets;
-        openPhotoLightbox(idx, el, "dup");
-      }
+      const expanded = el.closest(".photo-dup-item").classList.toggle("is-expanded");
+      el.setAttribute("aria-expanded", String(expanded));
+      el.title = expanded ? "收起缩略图" : "放大缩略图";
+      el.setAttribute("aria-label", el.title);
     } else if (action === "photo-dup-resolve-selected") {
       const did = el.getAttribute("data-dup-id");
       if (did) resolveDuplicateGroup(did, "keep_selected");
     } else if (action === "photo-dup-trash-all") {
       const did = el.getAttribute("data-dup-id");
       if (did) resolveDuplicateGroup(did, "trash_all");
-    } else if (action === "photo-dup-reset-keep") {
-      const did = el.getAttribute("data-dup-id");
-      const grp = did ? (state.photoDuplicates.groups || []).find((g) => g.duplicateId === did) : null;
-      if (did && grp) {
-        state.photoDupKeepMap[did] = grp.recommendedKeepId ? [grp.recommendedKeepId] : [];
+    } else if (action === "photo-dup-reset-keep" || action === "photo-dup-keep-all") {
+      const did = el.dataset.dupId;
+      const grp = state.photoDuplicates.groups.find(g => g.duplicateId === did);
+      if (grp && !state.photoDupBusy) {
+        if (action === "photo-dup-reset-keep") delete state.photoDupKeepMap[did];
+        else state.photoDupKeepMap[did] = reviewSelection(grp).length === grp.assets.length ? [] : grp.assets.map(a => a.id);
         render();
       }
-    } else if (action === "photo-dup-keep-all") {
-      const did = el.getAttribute("data-dup-id");
-      if (did) resolveDuplicateGroup(did, "keep_all");
-    } else if (action === "photo-dup-clean-all") {
-      cleanAllDuplicatesByRecommendation();
+    } else if (action === "photo-dup-ignore") {
+      resolveDuplicateGroup(el.dataset.dupId, "ignore");
     } else if (action === "photo-rec-accept-existing") {
       const albId = el.getAttribute("data-album-id");
       if (albId) acceptExistingAlbumRec(albId);
