@@ -249,6 +249,26 @@ async function run(browser, viewport) {
     assert.equal(result.partial, true);
     assert.equal(result.trashedCount, 1);
     assert.deepEqual(writes.at(-1), { ids: added.assets.map(a => a.id), force: false });
+    partial = false;
+    // 大组全选后仅取消跨字节边界的两项，点击顺序不影响版本内的成员顺序。
+    const many = source(66, true);
+    sources.splice(0, sources.length, many);
+    await refresh.click();
+    await ready();
+    await change('exact');
+    await first.locator(action('keep-all')).click();
+    await selected(66);
+    assert(await submit.isDisabled());
+    const order = await pick.evaluateAll(nodes => nodes.map(n => n.dataset.assetId));
+    await pick.nth(8).click();
+    await pick.nth(7).click();
+    await selected(64);
+    await submit.click();
+    await ready();
+    assert.equal(posts.at(-1).keepBits, '7ffe' + 'ff'.repeat(6) + '03');
+    assert(!Object.hasOwn(posts.at(-1), 'keepIds'));
+    assert.equal(writes.length, 7);
+    assert.deepEqual(writes.at(-1), { ids: order.slice(7, 9), force: false });
     assert.deepEqual(errors, []);
     console.log(`[PASS] ${viewport.width}×${viewport.height} 双标签自由选择、确认、分批回收、忽略、错误及切换`);
   } finally {

@@ -10240,12 +10240,13 @@ app.get("/api/family/photos/desktop-uploader.zip", asyncHandler(async (req, res)
 
 // === Duplicate Photo Detection & Safe Trash Cleanup ===
 const lookupDuplicateStatus = (id, key) => fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/assets/${id}`, key, undefined, 5000);
-async function legacyDuplicateList(key, snap, target) {
-  const groups = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/duplicates`, key, undefined, 20000, 16 * 1024 * 1024);
-  const binding = hashApiKeyForCache(JSON.stringify(snap));
-  await duplicateReview.verifyStatuses(groups, snap.immichUserId, id => lookupDuplicateStatus(id, key), target, binding);
-  return duplicateReview.verifyLegacyContent(groups, snap.immichUserId,
-    (route, options) => fetchImmichNoRedirect(IMMICH_INTERNAL_URL + route, key, options), target, binding);
+async function legacyDuplicateList(key, snap, target, final = false) {
+  return duplicateReview.checkedList({
+    owner: snap.immichUserId, target, final, binding: hashApiKeyForCache(JSON.stringify(snap)),
+    list: () => fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/duplicates`, key, undefined, 20000, 16 * 1024 * 1024),
+    lookup: id => lookupDuplicateStatus(id, key),
+    legacyRequest: (route, options) => fetchImmichNoRedirect(IMMICH_INTERNAL_URL + route, key, options),
+  });
 }
 
 duplicateReview.install(app, {
@@ -10442,8 +10443,8 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
     const changed = () => res.status(409).json({ statusCode: 409, error: "review_changed",
       ...(trashedCount ? { partial: true, trashedCount, trashedIds, message: "已移入回收站，但分组已变化，请刷新核对" }
         : { message: "分组已变化，请刷新后重试" }) });
-    const listCurrent = () => legacyDuplicateList(row.api_key, snap, duplicateId);
-    const listForMarker = () => listCurrent()
+    const listCurrent = final => legacyDuplicateList(row.api_key, snap, duplicateId, final);
+    const listForMarker = final => listCurrent(final)
       .catch(err => { if (err.code === "IMMICH_NOT_FOUND") return []; throw err; });
     let beforeTrash;
     if (action === "keep_all") {
@@ -10623,7 +10624,7 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
       if (toTrashIds.length > 0) {
         if (!shown) return changed();
         // 逐项校验期间上游仍可能发生变化，真正回收前再核对一次。
-        const latest = await listCurrent();
+        const latest = await listCurrent(true);
         if (!matchesView(latest) || res.destroyed || getAuthUser(req)?.id !== user.id) return changed();
         if (bindingChanged()) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
         beforeTrash = group.assets;
@@ -10647,7 +10648,7 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
     if (bindingChanged()) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
     // 删标记是独立写入。只允许本次已确认回收的成员消失或进入回收站。
     if (shouldClearGroupMarker) {
-      const latest = await listForMarker();
+      const latest = await listForMarker(true);
       const matches = latest.filter(g => g?.duplicateId === duplicateId);
       if (!matches.length) shouldClearGroupMarker = false;
       else {
@@ -10685,6 +10686,7 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
       mediaRev: getUserMediaRev(user),
     });
   } catch (err) {
+    if (!trashedCount && err.payload?.error === "review_changed") return res.status(409).json(err.payload);
     if (trashedCount) return res.status(502).json({ statusCode: 502, error: "immich_dup_clear_failed", partial: true,
       trashedIds, trashedCount, message: "已移入回收站，但未能复核分组，请刷新核对" });
     return res.status(502).json({ statusCode: 502, error: "immich_unreachable", message: "处理重复照片失败，请刷新核对" });

@@ -187,6 +187,26 @@ function candidates(raw, owner, target) {
   return result.sort((a, b) => a.source.localeCompare(b.source));
 }
 
+// 末轮若还要逐项补查状态或旧版缩略图，补查结束后再读原始来源。
+// 只将核验结果交给完全相同的目标组，其他组用最新列表检查成员冲突。
+async function checkedList({ list, owner, lookup, target, binding, legacyRequest, final }) {
+  const groups = await list();
+  const matches = g => g?.duplicateId === target || (!legacyRequest &&
+    ['IMAGE', 'VIDEO'].some(type => hash([g?.duplicateId, type]) === target));
+  const selected = final && target ? groups.filter(matches) : [];
+  const supplement = selected.some(g => g.assets.some(a => unknown(a, owner) ||
+    (legacyRequest && a?.ownerId === owner && active(a) && !hasRevision(a))));
+  const proof = g => hash([g.duplicateId, g.assets.map(a => hash([memberDigest(a), a && describe(a)])).sort()]);
+  const before = supplement && selected.map(proof);
+  await verifyStatuses(groups, owner, lookup, target, binding);
+  if (legacyRequest) await verifyLegacyContent(groups, owner, legacyRequest, target, binding);
+  if (!supplement) return groups;
+  const latest = await list();
+  const current = latest.filter(matches);
+  if (current.length !== 1 || before.length !== 1 || proof(current[0]) !== before[0]) throw stale();
+  return latest.map(g => g === current[0] ? selected[0] : g);
+}
+
 async function readBounded(response, limit) {
   if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit) {
     await response.body?.cancel();
@@ -244,7 +264,9 @@ function computeBucket(dir, bucket, request, timeout) {
   });
 }
 
-function compute(dir, buckets, request, writing) {
+// 只保存调度位置，不缓存分组结果。写请求始终独立核验，不消耗展示游标。
+const cursors = new Map();
+function compute(dir, buckets, request, writing, binding) {
   if (queued >= 6) throw problem(503, 'review_busy', '正在整理照片，请稍后再试');
   queued++;
   const run = tail.then(async () => {
@@ -252,11 +274,21 @@ function compute(dir, buckets, request, writing) {
     const deadline = performance.now() + 180000;
     const complete = new Map(), previews = new Map();
     let missingTime = 0, pendingGroups = 0;
-    // 先完成小组，返回时保持原排序；分段未完成或缺图均整组暂缓。
-    for (const bucket of buckets.slice().sort((a, b) => a.assets.length - b.assets.length)) {
+    // 首轮小组优先，后续从未获完整时间片的组继续。输出仍按来源排序。
+    const order = buckets.filter(b => !b.unverified).sort((a, b) => a.assets.length - b.assets.length);
+    const scope = !writing && hash([binding, order.map(b => [b.source, b.stamp])]);
+    const start = writing ? 0 : cursors.get(scope) || 0;
+    if (!writing) cursors.delete(scope);
+    for (let i = 0; i < order.length; i++) {
+      const index = (start + i) % order.length;
+      const bucket = order[index];
       const remaining = deadline - performance.now();
+      if (!writing && remaining < 30000) {
+        if (cursors.size >= 64) cursors.delete(cursors.keys().next().value);
+        cursors.set(scope, index);
+        break;
+      }
       if (remaining <= 0) break;
-      if (bucket.unverified) continue;
       // 写前只计算目标来源组；即使成员不多，独立取图也可能超过展示时限。
       const timeout = writing ? remaining : Math.min(30000, remaining);
       const done = await computeBucket(dir, writing ? { ...bucket, writing } : bucket, request, timeout);
@@ -285,16 +317,34 @@ function validate(body, id) {
       !['cleanup', 'ignore'].includes(body.action)) throw invalid();
   const fields = ['kind', 'version', 'action'];
   if (body.action === 'cleanup') {
-    fields.push('keepIds');
-    if (!Array.isArray(body.keepIds) || !body.keepIds.every(validId) || new Set(body.keepIds).size !== body.keepIds.length) throw invalid();
+    if (Object.hasOwn(body, 'keepBits')) {
+      fields.push('keepBits');
+      if (body.kind !== 'exact' || typeof body.keepBits !== 'string' || !/^(?:[0-9a-f]{2})+$/.test(body.keepBits)) throw invalid();
+    } else {
+      fields.push('keepIds');
+      if (!Array.isArray(body.keepIds) || !body.keepIds.every(validId) || new Set(body.keepIds).size !== body.keepIds.length) throw invalid();
+    }
   }
   if (Object.keys(body).some(k => !fields.includes(k))) throw invalid();
+}
+
+// version 绑定有序成员；每字节低位在前，多余高位必须为零，不能截断或补齐。
+function selection(body, members) {
+  if (!Object.hasOwn(body, 'keepBits')) {
+    const keep = new Set(body.keepIds);
+    for (const member of keep) if (!members.has(member)) throw invalid();
+    return keep;
+  }
+  if (body.keepBits.length !== 2 * Math.ceil(members.size / 8)) throw invalid();
+  const bits = Buffer.from(body.keepBits, 'hex');
+  if (members.size % 8 && bits.at(-1) >> (members.size % 8)) throw invalid();
+  return new Set([...members].filter((_, i) => bits[i >> 3] & (1 << (i % 8))));
 }
 
 async function scan(ctx, source) {
   const buckets = await ctx.list(source);
   if (!buckets.length) return { groups: [], failedGroups: 0, missingTime: 0 };
-  const { results, failedGroups, missingTime, pendingGroups, previews } = await compute(ctx.dir, buckets, ctx.request, Boolean(source));
+  const { results, failedGroups, missingTime, pendingGroups, previews } = await compute(ctx.dir, buckets, ctx.request, Boolean(source), ctx.binding);
   const bySource = new Map(buckets.map(b => [b.source, b]));
   const byId = new Map();
   for (const b of buckets) for (const asset of b.assets) byId.set(asset.id, asset);
@@ -363,12 +413,15 @@ async function resolve(ctx, id, body) {
   const entry = groups.find(g => g.data.duplicateId === id);
   if (!entry || entry.data.kind !== body.kind || entry.data.version !== body.version) throw stale();
   const members = new Set(entry.data.assets.map(a => a.id));
-  const keep = new Set(body.keepIds);
-  for (const member of keep) if (!members.has(member)) throw invalid();
-  // 首次解码或排队可能耗时，再查一次完整来源组，核对成员、归属和排序依据。
-  const [current] = await ctx.list(source);
+  const keep = selection(body, members);
+  // stamp 覆盖同类型整源的成员、版本及分批依据；摘要复核耗时，结束后必须重新确认。
+  const [current] = await ctx.list(source, !previews?.length);
   if (current?.stamp !== entry.stamp) throw stale();
   await recheckContent(ctx, current.assets, previews);
+  if (previews.length) {
+    const [latest] = await ctx.list(source, true);
+    if (latest?.stamp !== entry.stamp) throw stale();
+  }
   ctx.checkSession();
   if (body.action === 'ignore') {
     await atomicWrite(path.join(ctx.dir, entry.marker), '1');
@@ -406,14 +459,12 @@ function install(app, deps) {
         check();
         if (deps.auth(req)?.id !== user.id || res.destroyed) throw stale();
       },
-      async list(source) {
-        check();
-        const groups = await deps.list(row.api_key);
-        check();
-        await verifyStatuses(groups, snap.immichUserId, id => {
-          check();
-          return deps.lookup(id, row.api_key);
-        }, source, binding);
+      async list(source, final) {
+        const groups = await checkedList({
+          owner: snap.immichUserId, target: source, binding, final,
+          list() { check(); return deps.list(row.api_key); },
+          lookup(id) { check(); return deps.lookup(id, row.api_key); },
+        });
         check();
         return candidates(groups, snap.immichUserId, source);
       },
@@ -452,4 +503,4 @@ function install(app, deps) {
     req.params.duplicateId.startsWith('v2-') || req.get('X-Photo-Review') === 'v2' ? handler(req, res, next) : next());
 }
 
-module.exports = { install, candidates, recommend, captureTime, active, unknown, verifyStatuses, verifyLegacyContent, legacyMembers, acquireWrite, trash };
+module.exports = { install, candidates, recommend, captureTime, active, unknown, verifyStatuses, verifyLegacyContent, legacyMembers, acquireWrite, trash, checkedList, compute };

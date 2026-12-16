@@ -185,7 +185,7 @@ const raw = [source, another];
 let ctx, broken, failure, hold, release, changeAt, failListAt, lists = 0, markerWrites = 0;
 const downloads = [], writes = [], unexpected = [];
 const statusChecks = new Map();
-let pauseWrite, replaceAfterDownload, onList;
+let pauseWrite, replaceAfterDownload, onList, onThumbnail;
 function pauseAt(stage) {
   const arrived = Promise.withResolvers(), resume = Promise.withResolvers();
   pauseWrite = async current => {
@@ -211,6 +211,7 @@ const mock = http.createServer(async (req, res) => {
   if (match && req.method === 'GET') {
     const id = match[1];
     downloads.push({ id, restricted });
+    onThumbnail?.(id);
     res.writeHead(200, { 'Content-Type': 'image/png' });
     const bytes = id === broken ? Buffer.from('bad') : images.get(id);
     if (id === replaceAfterDownload) {
@@ -339,6 +340,15 @@ try {
     }
     assert.equal((await cleanup(g, ids(g))).trashedCount, 0);
   }
+  const compact = (g, keepBits, extra = {}) => api(g.duplicateId, { kind: g.kind, action: 'cleanup', version: g.version, keepBits, ...extra });
+  for (const badBits of [null, 0, [], {}, '', '0', 'gg', 'FF', '07\n', '0700', '08', '80']) {
+    assert.equal((await compact(ex, badBits)).status, 400);
+  }
+  assert.equal((await compact(ex, '07', { keepIds: [] })).status, 400);
+  assert.equal((await compact(ex, '07', { action: 'ignore' })).status, 400);
+  assert.equal((await compact(ex, '07', { version: batches[0].version })).status, 409);
+  assert.equal((await compact(batches[0], '01')).status, 400);
+  assert.equal((await compact(ex, '07')).trashedCount, 0);
   assert.equal((await cleanup(batches[0], [ids(batches[1])[0]])).status, 400);
   assert.equal((await cleanup(ex, [ids(batches[0])[0]])).status, 400);
   assert.equal((await api(ex.duplicateId, payload(batches[0], []))).status, 409);
@@ -667,6 +677,16 @@ try {
   assert(incomplete.partial && incomplete.failedGroups === 1 && !find(incomplete, sample) && find(incomplete, stable.assets[0]));
   broken = null;
   const currentView = find(await listLegacy(), sample);
+  for (const action of [empty, mark]) {
+    const peer = fallback.assets[1], saved = peer.checksum;
+    let count = 0;
+    onThumbnail = id => { if (id === sample.id && ++count === 2) peer.checksum = 'changed'; };
+    const blocked = await sendFallback({ ...action, version: currentView.version });
+    onThumbnail = null;
+    peer.checksum = saved;
+    assert.equal(count, 2);
+    assert.equal(blocked.status, 409);
+  }
   assert.equal(writes.length, beforeFallback);
   assert.equal(markerWrites, markersAtFallback);
   console.log('[PASS] 旧版无内容版本时核对缩略图字节与元数据，变化或缺图零写入');
@@ -706,6 +726,68 @@ try {
   }
   assert.deepEqual(await api(), shownModern);
   console.log('[PASS] 两类写前末次候选读取后核对整源缩略图，当前组、跨批变化或缺图均零写入');
+
+  // 末次取图本身成功，但另一成员被移出、换主、改版，或后续来源读取失败。
+  for (const view of [exactView, seriesViews[0]]) {
+    for (const mode of ['remove', 'version', 'owner', 'time', 'unavailable']) {
+      const peer = mode === 'time' ? uncertainSeries.at(-1) : uncertainPair[1];
+      const saved = { ...peer }, start = lists;
+      let changed = false;
+      onThumbnail = id => {
+        if (changed || lists !== start + 2 || id !== uncertainPair[0].id) return;
+        changed = true;
+        if (mode === 'remove') combined.assets = combined.assets.filter(a => a !== peer);
+        if (mode === 'version') peer.checksum = 'revised';
+        if (mode === 'owner') peer.ownerId = other;
+        if (mode === 'time') peer.localDateTime = '2025-03-02T12:00:00';
+        if (mode === 'unavailable') failListAt = lists + 1;
+      };
+      const result = await (mode === 'owner' || mode === 'time' ? ignore(view) : cleanup(view, []));
+      onThumbnail = null;
+      if (mode === 'remove') combined.assets.push(peer);
+      Object.assign(peer, saved);
+      assert(changed);
+      assert.equal(lists, start + 3);
+      assert.equal(result.status, mode === 'unavailable' ? 502 : 409);
+      assert.equal(writes.length, beforeFallback);
+      assert.equal(markerWrites, markersAtFallback);
+    }
+  }
+  assert.deepEqual(await api(), shownModern);
+  console.log('[PASS] 末轮取图期间另一成员移组、改版、换主、分批变化或来源失证，两类零写入且无忽略落盘');
+
+  await withClock(async advance => {
+    const failed = Array.from({ length: 18 }, () => group([noRevision(104), noRevision(105)]));
+    const healthy = group([asset(106), asset(106), asset(106)]);
+    const queue = [...failed, healthy];
+    const attempted = new Set();
+    const request = async route => {
+      const id = route.split('/')[3];
+      if (healthy.assets.some(a => a.id === id)) return new Response(images.get(id));
+      const bad = failed.find(g => g.assets.some(a => a.id === id));
+      if (!attempted.has(bad)) { attempted.add(bad); advance(12000); }
+      throw Error('timeout');
+    };
+    const refresh = binding => {
+      attempted.clear();
+      return review.compute(dir, review.candidates(queue, owner), request, false, binding);
+    };
+    assert.equal((await refresh('one')).results.length, 0);
+    const firstRound = [...attempted];
+    assert(firstRound.length > 1 && firstRound.length < failed.length);
+    queue.reverse();
+    assert.equal((await refresh('two')).results.length, 0);
+    assert.deepEqual([...attempted], firstRound);
+    const original = healthy.assets[0].checksum;
+    healthy.assets[0].checksum = 'revised';
+    assert.equal((await refresh('one')).results.length, 0);
+    healthy.assets[0].checksum = original;
+    const next = await refresh('one');
+    assert.equal(new Set([...firstRound, ...attempted]).size, failed.length);
+    assert.equal(next.failedGroups, failed.length);
+    assert.deepEqual(next.results.map(g => g.ids), [ids(healthy).sort()]);
+  });
+  console.log('[PASS] 18 组模拟慢失败后健康组第二轮可见，乱序不重置，账号与候选版本隔离');
 
   const large = group(Array.from({ length: 1415 }, (_, i) => {
     const id = randomUUID();
@@ -841,6 +923,37 @@ try {
   assert.deepEqual(writes.at(-1).body, { ids: order, force: false });
   assert.deepEqual(unexpected, []);
   console.log('[PASS] 40 张慢缩略图跨轮采集和复核，未完成时旧页不可回收，完成后独立复核及零保留成功');
+
+  const huge = group(Array.from({ length: 7001 }, () => {
+    const id = randomUUID();
+    images.set(id, good);
+    return { ...exact[0], id, checksum: digest(good) };
+  }));
+  raw.splice(0, raw.length, huge);
+  let page;
+  for (let i = 0; i < 64; i++) {
+    page = await advance();
+    if (!page.partial) break;
+  }
+  assert.equal(page.totalGroups, 1);
+  const [whole] = page.groups;
+  assert.equal(whole.kind, 'exact');
+  assert.deepEqual(ids(whole), ids(huge).sort());
+  assert(Buffer.byteLength(JSON.stringify(payload(whole, ids(whole).slice(1)))) > 256 * 1024);
+  const allExceptLast = 'ff'.repeat(875) + '00';
+  const beforeHuge = writes.length;
+  for (const mask of [allExceptLast.slice(2), allExceptLast + '00', 'ff'.repeat(876)]) {
+    assert.equal((await compact(whole, mask)).status, 400);
+  }
+  assert.equal((await compact(whole, allExceptLast, { version: full.version })).status, 409);
+  assert.equal(writes.length, beforeHuge);
+  const resolved = await compact(whole, allExceptLast);
+  assert.equal(resolved.status, 200);
+  assert.deepEqual(resolved.trashedIds, ids(whole).slice(-1));
+  assert.equal(writes.length, beforeHuge + 1);
+  assert.deepEqual(writes.at(-1).body, { ids: ids(whole).slice(-1), force: false });
+  assert.deepEqual(unexpected, []);
+  console.log('[PASS] 7001 张同组真实 HTTP 紧凑保留 7000 张，仅回收最后一张；拒绝截断、填充、越界和过期');
 } finally {
   release?.();
   await ctx?.stop();

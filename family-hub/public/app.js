@@ -11812,6 +11812,16 @@
     }
   }
 
+  function reviewKeepPayload(group, keepIds, keepSet) {
+    if (group.kind !== "exact" || keepIds.length < 64) return { keepIds };
+    // 按当前版本返回的成员顺序编码，避免超大组展开保留列表超过请求体上限。
+    const bits = new Uint8Array(Math.ceil(group.assets.length / 8));
+    group.assets.forEach(({ id }, i) => {
+      if (keepSet.has(id)) bits[i >> 3] |= 1 << (i % 8);
+    });
+    return { keepBits: Array.from(bits, b => b.toString(16).padStart(2, "0")).join("") };
+  }
+
   async function resolveDuplicateGroup(duplicateId, action) {
     const grp = (state.photoDuplicates.groups || []).find((g) => g.duplicateId === duplicateId);
     const dup = state.photoDuplicates;
@@ -11841,7 +11851,7 @@
             dup.tab !== reviewKind(grp) || !dup.groups.includes(grp)) return;
       }
       const payload = grp.kind
-        ? { kind: grp.kind, version: grp.version, action: ignore ? "ignore" : "cleanup", ...(ignore ? {} : { keepIds }) }
+        ? { kind: grp.kind, version: grp.version, action: ignore ? "ignore" : "cleanup", ...(ignore ? {} : reviewKeepPayload(grp, keepIds, keepSet)) }
         : ignore ? { action: "keep_all" } : { action: isDeleteAll ? "trash_all" : "keep_selected", keepIds, trashIds };
       const res = await apiFetch(`/api/family/photos/duplicates/${encodeURIComponent(duplicateId)}/resolve`, {
         method: "POST",
