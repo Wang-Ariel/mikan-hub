@@ -14004,19 +14004,36 @@
     }
   }
 
-  async function loadSubjectLane(lane) {
-    if (!subjectLaneCurrent(lane)) return;
+  function handleFamilyRevoked(lane, message) {
+    lane.pendingCommit = null;
+    lane.overrides = {};
+    lane.batchOverrides = {};
+    lane.batchId = "";
+    lane.status = null;
+    lane.busy = false;
+    lane.error = message || "家人共享的宠物相册已不可用";
+    if (state.subjectPreview && state.subjectPreview.lane === lane.key) closeSubjectPreview();
+    clearSubjectDraft("family");
+    showToast(lane.error);
+    renderSubjectIfVisible();
+    if (!lane.feed.loading) loadSubjectFeed(true);
+  }
+
+  async function loadSubjectLane(lane, requestedBatchId) {
+    if (!subjectLaneCurrent(lane)) return false;
     clearTimeout(lane.timer);
     const seq = (lane.seq = (lane.seq || 0) + 1);
     const active = () => subjectLaneCurrent(lane) && seq === lane.seq;
     const wasScanning = !!lane.status && lane.status.state === "scanning";
     lane.error = "";
     lane.loading = !wasScanning;
+    let ok = false;
     try {
       const qs = new URLSearchParams({ view: lane.view, batchSize: String(SUBJECT_REVIEW_BATCH_SIZE) });
-      if (lane.batchId) qs.set("batch", lane.batchId);
+      const reqBatch = requestedBatchId !== undefined ? requestedBatchId : lane.batchId;
+      if (reqBatch) qs.set("batch", reqBatch);
       const status = await subjectRequest(`/${lane.kind}/status?${qs.toString()}`);
-      if (!active()) return;
+      if (!active()) return false;
       if (
         !["idle", "scanning", "ready", "error"].includes(status.state) ||
         (status.state === "ready" && (!Array.isArray(status.items) || !status.counts || !status.albums))
@@ -14057,16 +14074,14 @@
         const fixLane = lane.feed.lanes[`${lane.kind}:fix`];
         if (fixLane && fixLane !== lane) loadSubjectLane(fixLane);
       }
+      ok = true;
     } catch (e) {
       if (active()) {
-        lane.error = e.message || "加载失败";
-        // 家人收回共享或权限后不再展示旧批次。
+        // 家人收回共享或权限后不再展示旧批次，并刷新共享列表。
         if (lane.kind === "family" && e.status === 403) {
-          lane.status = null;
-          lane.overrides = {};
-          lane.batchOverrides = {};
-          lane.pendingCommit = null;
-          clearSubjectDraft("family");
+          handleFamilyRevoked(lane, e.message);
+        } else {
+          lane.error = e.message || "加载失败";
         }
       }
     } finally {
@@ -14080,6 +14095,7 @@
         renderSubjectIfVisible();
       }
     }
+    return ok;
   }
 
   function applySubjectReadyStatus(lane, status) {
@@ -14219,6 +14235,11 @@
     if (!subjectLaneCurrent(lane) || lane.busy || lane.loading) return;
     const batch = resolveActiveSubjectBatch(lane.status);
     if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) return;
+    if (lane.batchId && batch.id && lane.batchId !== batch.id) {
+      lane.warning = "当前批次已变化，正在刷新核对";
+      await loadSubjectLane(lane);
+      return;
+    }
     const pets = subjectPetLike(lane.kind);
     const decisions = batch.items.map((x) => {
       if (mode === "keep-all") return { ticket: x.ticket, action: "keep" };
@@ -14313,6 +14334,7 @@
         if (lane.batchOverrides) delete lane.batchOverrides[batch.id];
         lane.overrides = {};
         lane.batchId = "";
+        lane.status = null;
         lane.notice =
           doneApplied > 0
             ? `已完成 ${doneApplied} 张${doneFeedback > 0 ? `，另忽略 ${doneFeedback} 张` : ""}`
@@ -14327,20 +14349,12 @@
       await loadSubjectLane(lane);
     } catch (e) {
       if (subjectLaneCurrent(lane)) {
-        lane.warning = e.message || "操作未确认，请刷新核对";
         if (lane.kind === "family" && e.status === 403) {
-          lane.pendingCommit = null;
-          lane.overrides = {};
-          lane.batchOverrides = {};
-          lane.batchId = "";
-          lane.status = null;
-          lane.busy = false;
-          if (state.subjectPreview && state.subjectPreview.lane === lane.key) closeSubjectPreview();
-          clearSubjectDraft("family");
-          showToast(e.message || "家人共享的宠物相册已不可用");
-          renderSubjectIfVisible();
-          loadSubjectFeed(true);
-        } else if (e.status === 400) {
+          handleFamilyRevoked(lane, e.message);
+          return;
+        }
+        lane.warning = e.message || "操作未确认，请刷新核对";
+        if (e.status === 400) {
           lane.pendingCommit = null;
           lane.busy = false;
           renderSubjectIfVisible();
@@ -14373,15 +14387,20 @@
       const currentOverrides = sanitizeSubjectOverrides(lane.kind, lane.overrides);
       if (Object.keys(currentOverrides).length > 0) lane.batchOverrides[batch.id] = currentOverrides;
       else delete lane.batchOverrides[batch.id];
-      const nextBatchId = res.nextBatchId || "";
       lane.pendingCommit = null;
-      lane.batchId = nextBatchId;
-      lane.overrides = nextBatchId && lane.batchOverrides[nextBatchId] ? { ...lane.batchOverrides[nextBatchId] } : {};
-      lane.notice = res.cycled ? "已回到第一批" : "已换一批";
       writeSubjectDraft(lane);
-      await loadSubjectLane(lane);
+      // 保持当前展示批次与草稿一致，待目标批次状态成功返回后再一并切换。
+      const loaded = await loadSubjectLane(lane, res.nextBatchId || "");
+      if (loaded && subjectLaneCurrent(lane)) {
+        lane.notice = res.cycled ? "已回到第一批" : "已换一批";
+        renderSubjectIfVisible();
+      }
     } catch (e) {
       if (subjectLaneCurrent(lane)) {
+        if (lane.kind === "family" && e.status === 403) {
+          handleFamilyRevoked(lane, e.message);
+          return;
+        }
         lane.warning = e.message || "切换批次失败";
         lane.busy = false;
         renderSubjectIfVisible();
@@ -14689,11 +14708,13 @@
     const body = {};
     if (kind === "family") {
       const familyLane = feed.lanes["family:add"];
-      if (op === "scan" && familyLane && familyLane.status && familyLane.status.state === "scanning") return;
-      const shared = feed.setup.shared.find((p) => p.source === source);
-      if (!shared) return;
-      body.source = shared.source;
-      body.rev = shared.rev;
+      if (op === "scan") {
+        if (familyLane && familyLane.status && familyLane.status.state === "scanning") return;
+        const shared = feed.setup.shared.find((p) => p.source === source);
+        if (!shared) return;
+        body.source = shared.source;
+        body.rev = shared.rev;
+      }
     } else {
       const pair = feed.setup.pairs.find((p) => p.kind === kind);
       if (!pair) return;
@@ -14715,7 +14736,12 @@
         lane.pendingCommit = null;
         lane.notice = "";
         lane.warning = "";
-        if (kind === "family") lane.source = body.source;
+        if (kind === "family" && op === "scan") lane.source = body.source;
+        if (op === "scan") {
+          lane.status = { state: "scanning", processed: 0, total: 0, ...(kind === "family" ? { source: body.source } : {}) };
+        } else if (op === "stop") {
+          lane.status = { state: "idle" };
+        }
       }
       showToast(op === "stop" ? "已停止识别" : "已开始识别");
       for (const lane of Object.values(feed.lanes)) if (lane.kind === kind) loadSubjectLane(lane);
@@ -14775,12 +14801,15 @@
           const scanning = anyFamilyScanning && familyLane.source === p.source;
           const canAdd = p.albums.some((a) => a.canAdd);
           const names = p.albums.map((a) => a.name).join(" · ");
+          const familyBtn = scanning
+            ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-stop" data-kind="family" ${busy}><span>停止</span></button>`
+            : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || anyFamilyScanning || !canAdd || !setup.petReady ? "disabled" : ""}><span>识别加入</span></button>`;
           return `<div class="subject-settings-row">
             <div class="subject-settings-info">
               <strong>家人共享宠物</strong>
               <span title="${esc(names)}">${esc(`${names}${scanning ? " · 识别中" : anyFamilyScanning ? " · 等待当前共享识别完成" : !canAdd ? " · 需所有者开启编辑权限" : ""}`)}</span>
             </div>
-            <div class="subject-settings-actions"><button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || anyFamilyScanning || !canAdd || !setup.petReady ? "disabled" : ""}><span>识别加入</span></button></div>
+            <div class="subject-settings-actions">${familyBtn}</div>
           </div>`;
         })
         .join("");

@@ -73,6 +73,7 @@ try {
   let decideDelayMs = 0;
   let failNextTicketOnce = null;
   let dropResponseOnce = false;
+  let failNextStatusOnce = false;
   const batchCalls = [];
 
   function batchMapFor(view, batchSize) {
@@ -133,6 +134,10 @@ try {
     }
     if (url.pathname.endsWith('/status')) {
       if (!scan) return send({ state: 'idle' });
+      if (failNextStatusOnce) {
+        failNextStatusOnce = false;
+        return send({ message: '服务暂不可用' }, 503);
+      }
       return send(buildStatus(url.searchParams.get('view'), url.searchParams.get('batch'), url.searchParams.get('batchSize')));
     }
     if (url.pathname.endsWith('/batch-skip')) {
@@ -344,10 +349,21 @@ try {
   assert.match(await inCard(addCard, 'batch-apply').innerText(), /确认反馈/);
   assert.match(await inCard(addCard, 'batch-keep-all').innerText(), /全部保留/);
 
-  // 再换一批 -> 跳过的批次进队尾，循环回到第 1 批（24 张），且第 1 批原有勾选/都不是选择应完整保留
+  // 换批成功但后续状态查询 503 时，必须保持当前批次与「都不是」选择一致，绝不能在旧卡上翻回 add
+  failNextStatusOnce = true;
+  await inCard(addCard, 'batch-skip').click();
+  await addCard.locator('.subject-warning', { hasText: '服务暂不可用' }).waitFor();
+  assert.match(await addCard.innerText(), /加入「雪团」/);
+  assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 0\/1 张 · 都不是 1 张/, '换批后状态 503 不得清空当前批次的「都不是」');
+  assert.match(await inCard(addCard, 'batch-apply').innerText(), /确认反馈/);
+  await inCard(addCard, 'batch-apply').click();
+  assert.match(await page.innerText('.fh-dialog-msg'), /均不属于这两只宠物/, '状态 503 后在旧卡点确认不得翻回加入相册');
+  await page.click('#fh-dialog-cancel');
+
+  // 再次换批（状态正常）-> 跳过的批次进队尾，循环回到第 1 批（24 张），且第 1 批原有勾选/都不是选择应完整保留
   await inCard(addCard, 'batch-skip').click();
   await waitTiles('pets:add', 24);
-  assert.match(await addCard.innerText(), /已回到第一批/);
+  assert.match(await addCard.innerText(), /已回到第一批|已换一批/);
   assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 22\/24 张 · 保留 1 张 · 都不是 1 张/, '换批回到第 1 批必须保留原选择');
 
   // 6. 确认取消零写入；响应丢失后重试复用同一 requestId（后端幂等）
