@@ -2466,6 +2466,7 @@
     state.photosUnbindBusy = false;
     state.photoBatchBusy = false;
     state.photoDupBusy = false;
+    if (state.photoDuplicates) delete state.photoDuplicates.batch;
     state.__photoCursorAutoRecoveryCount = 0;
     state.__photoCursorResetNeeded = false;
     if (typeof avatarFailedMeta !== "undefined" && avatarFailedMeta && typeof avatarFailedMeta.clear === "function") {
@@ -3799,6 +3800,7 @@
               <div style="min-width:0;flex:1">
                 <h3 class="fh-dialog-title">${esc(title)}</h3>
                 ${message ? `<p class="fh-dialog-msg">${esc(message)}</p>` : ""}
+                ${opts?.warning ? `<p class="fh-dialog-msg fh-dialog-warning">${esc(opts.warning)}</p>` : ""}
               </div>
               <button type="button" class="btn btn-ghost btn-icon" id="fh-dialog-x" aria-label="关闭">${icon("x", 17)}</button>
             </div>
@@ -7884,6 +7886,7 @@
           const list = typeof getActivePhotoList === "function" ? getActivePhotoList() : null;
           if (canQuery && typeof assetId === "string" && assetId) {
             const safeId = safeCssVal(assetId);
+            if (source === "dup") return document.querySelector(`.photo-dup-zoom-btn[data-asset-id="${safeId}"]`);
             let byId = null;
             if (source && source !== "timeline") {
               byId = document.querySelector(`.photo-tile[data-source="${safeCssVal(source)}"][data-id="${safeId}"]`);
@@ -7927,6 +7930,7 @@
           return null;
         };
         const restoreTarget = resolveRestoreTarget(closingAssetId, lastLightboxTriggerEl, lastLightboxTriggerIdx);
+        if (state.photoLightboxSource === "dup") state.photoDupLightboxItems = [];
         lastLightboxTriggerEl = null;
         lastLightboxTriggerIdx = null;
         state.__lastLightboxClosingAssetId = null;
@@ -7946,7 +7950,9 @@
     const total = list.length;
     const dateStr = formatPhotoDateLabel(item);
     const place = [item.city, item.country].filter(Boolean).join(" · ");
-    const metaText = [dateStr, place].filter(Boolean).join(" · ") || item.filename || "";
+    const reviewing = state.photoLightboxSource === "dup";
+    const metaText = reviewing ? (item.reviewKept ? "当前保留" : "待回收") :
+      [dateStr, place].filter(Boolean).join(" · ") || item.filename || "";
     const hasPrev = idx > 0;
     const hasNext = idx < total - 1;
     const isTrashed = Boolean(item.isTrashed || state.photoSubTab === "trash");
@@ -7976,6 +7982,7 @@
             <button type="button" class="lb-nav-arrow lb-nav-next" id="photo-lightbox-next" data-action="photo-lightbox-next" aria-label="下一张">${icon("chevronLeft", 22)}</button>
             <aside class="lb-exif-drawer" id="photo-lightbox-exif" hidden></aside>
           </div>
+          ${reviewing ? `<div class="photo-lightbox-foot" id="photo-review-info" role="status"></div>` : `
           <div class="photo-lightbox-foot">
             <button type="button" class="lb-dock-btn" id="photo-lightbox-fav" data-action="photo-lightbox-fav" aria-label="收藏" title="收藏">${icon("star", 18)}<span>收藏</span></button>
             <button type="button" class="lb-dock-btn" id="photo-lightbox-album" data-action="photo-lightbox-album" aria-label="加入相册" title="加入相册">${icon("folderPlus", 18)}<span>相册</span></button>
@@ -7983,7 +7990,7 @@
             <button type="button" class="lb-dock-btn" id="photo-lightbox-restore" data-action="photo-lightbox-restore" aria-label="恢复照片" title="从回收站恢复" hidden>${icon("rotateCcw", 18)}<span>恢复</span></button>
             <a class="lb-dock-btn" id="photo-lightbox-dl-foot">${icon("download", 18)}<span>下载原件</span></a>
             <button type="button" class="lb-dock-btn lb-dock-danger" id="photo-lightbox-del" data-action="photo-lightbox-delete" aria-label="移入回收站" title="移入回收站">${icon("trash", 18)}<span>删除</span></button>
-          </div>
+          </div>`}
         </div>
       `;
       dialog = document.getElementById("photo-lightbox-dialog");
@@ -8187,6 +8194,11 @@
     if (dateEl) dateEl.textContent = metaText;
     const counterEl = document.getElementById("photo-lightbox-counter");
     if (counterEl) counterEl.textContent = `${idx + 1} / ${total}`;
+    const reviewInfo = document.getElementById("photo-review-info");
+    if (reviewInfo) reviewInfo.textContent = [
+      item.width && item.height ? `${item.width}×${item.height}` : "尺寸未知",
+      item.fileSize ? formatBytes(item.fileSize) : "大小未知",
+    ].join(" · ");
 
     const favBtn = document.getElementById("photo-lightbox-fav");
     if (favBtn) {
@@ -11819,18 +11831,8 @@
     state.photoDuplicates.loading = true;
     if (isDupViewActive()) renderDupView();
     try {
-      const res = await apiFetch("/api/family/photos/duplicates", {
-        headers: { "X-Photo-Review": "v2" }, timeoutMs: 210000,
-      });
-      let data = null;
-      try {
-        const parsed = await res.json();
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed;
-      } catch (_parseErr) {
-        data = null;
-      }
+      const data = await fetchReviewGroups();
       if (!isMyDupGenCurrent()) return;
-      if (!res.ok || !Array.isArray(data?.groups) || data.ready === false) throw Error();
       // 回收成功后的首次核对可能仍读到旧索引，不能再次提交已回收的成员。
       const removed = new Set(dup.justTrashed);
       delete dup.justTrashed;
@@ -11859,6 +11861,15 @@
     }
   }
 
+  async function fetchReviewGroups() {
+    const res = await apiFetch("/api/family/photos/duplicates", {
+      headers: { "X-Photo-Review": "v2" }, timeoutMs: 210000,
+    });
+    const data = await res.json();
+    if (!res.ok || !Array.isArray(data?.groups) || data.ready === false) throw Error();
+    return data;
+  }
+
   function reviewKeepPayload(group, keepIds, keepSet) {
     if (group.kind !== "exact" || keepIds.length < 64) return { keepIds };
     // 按当前版本返回的成员顺序编码，避免超大组展开保留列表超过请求体上限。
@@ -11867,6 +11878,29 @@
       if (keepSet.has(id)) bits[i >> 3] |= 1 << (i % 8);
     });
     return { keepBits: Array.from(bits, b => b.toString(16).padStart(2, "0")).join("") };
+  }
+
+  async function submitReviewGroup(grp, payload, trashIds) {
+    const res = await apiFetch(`/api/family/photos/duplicates/${encodeURIComponent(grp.duplicateId)}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(grp.kind ? { "X-Photo-Review": "v2" } : {}) },
+      timeoutMs: 240000, body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => null);
+    const confirmed = new Set(Array.isArray(data?.trashedIds) ? data.trashedIds : []);
+    const complete = res.status === 200 && data?.ok === true && !data.partial && data.action === payload.action &&
+      data.trashedCount === trashIds.length && (!grp.kind || (confirmed.size === trashIds.length && trashIds.every(id => confirmed.has(id))));
+    const moved = complete ? trashIds : trashIds.filter(id => confirmed.has(id));
+    return { status: res.status, mediaRev: data?.mediaRev, complete, moved };
+  }
+
+  function recordReviewReceipt(dup, originUid, { mediaRev, moved }) {
+    if (mediaRev) syncMediaRevFromServer(mediaRev);
+    if (moved.length) {
+      dup.justTrashed = (dup.justTrashed || []).concat(moved);
+      broadcastLocalMutation({ kind: "photo_delete", assetIds: moved,
+        scopes: ["photos:timeline", "photos:albums", "photos:explore", "photos:people"] }, originUid);
+    }
   }
 
   async function resolveDuplicateGroup(duplicateId, action) {
@@ -11900,25 +11934,12 @@
       const payload = grp.kind
         ? { kind: grp.kind, version: grp.version, action: ignore ? "ignore" : "cleanup", ...(ignore ? {} : reviewKeepPayload(grp, keepIds, keepSet)) }
         : ignore ? { action: "keep_all" } : { action: isDeleteAll ? "trash_all" : "keep_selected", keepIds, trashIds };
-      const res = await apiFetch(`/api/family/photos/duplicates/${encodeURIComponent(duplicateId)}/resolve`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...(grp.kind ? { "X-Photo-Review": "v2" } : {}) },
-        timeoutMs: 240000, body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => null);
+      const receipt = await submitReviewGroup(grp, payload, trashIds);
       if (!current()) return;
-      const confirmed = new Set(Array.isArray(data?.trashedIds) ? data.trashedIds : []);
-      const complete = res.status === 200 && data?.ok === true && !data.partial && data.action === payload.action &&
-        data.trashedCount === trashIds.length && (!grp.kind || (confirmed.size === trashIds.length && trashIds.every(id => confirmed.has(id))));
-      const moved = complete ? trashIds : trashIds.filter(id => confirmed.has(id));
-      if (data?.mediaRev) syncMediaRevFromServer(data.mediaRev);
-      if (moved.length) {
-        dup.justTrashed = moved;
-        broadcastLocalMutation({ kind: "photo_delete", assetIds: moved,
-          scopes: ["photos:timeline", "photos:albums", "photos:explore", "photos:people"] }, originUid);
-      }
+      recordReviewReceipt(dup, originUid, receipt);
+      const { moved, complete, status } = receipt;
       if (!complete) {
-        dup.notice = res.status === 409 ? "分组已变化，请重新核对" : ignore ? "忽略失败，请核对列表" :
+        dup.notice = status === 409 ? "分组已变化，请重新核对" : ignore ? "忽略失败，请核对列表" :
           moved.length ? `部分处理完成，已回收 ${moved.length} 张，请核对` : "清理未能确认，请核对回收站";
         showToast(dup.notice);
         await loadPhotoDuplicates(true);
@@ -11940,6 +11961,105 @@
       await loadPhotoDuplicates(true);
     } finally {
       if (current()) {
+        state.photoDupBusy = false;
+        render();
+      }
+    }
+  }
+
+  function reviewBatchPlan(groups, kind) {
+    const plan = { items: [], count: 0, bytes: 0, unknown: 0, all: 0 };
+    if (kind !== "exact" && kind !== "similar") return plan;
+    for (const group of groups) {
+      // 旧版未分类的候选只允许单组处理。快照保留显式空选，不在执行时改用新推荐。
+      if (group.kind !== kind || !group.version) continue;
+      const keepIds = [...reviewSelection(group)];
+      const keep = new Set(keepIds);
+      const trashIds = [];
+      for (const asset of group.assets) {
+        if (keep.has(asset.id)) continue;
+        trashIds.push(asset.id);
+        if (asset.fileSize > 0) plan.bytes += Number(asset.fileSize);
+        else plan.unknown++;
+      }
+      if (!trashIds.length) continue;
+      if (!keep.size) plan.all++;
+      plan.count += trashIds.length;
+      plan.items.push({ group, trashIds, selection: reviewKeepPayload(group, keepIds, keep) });
+    }
+    return plan;
+  }
+
+  function sameReviewSnapshot(group, next) {
+    return Boolean(next?.version && group.reviewStamp && next.reviewStamp === group.reviewStamp &&
+      next.duplicateId === group.duplicateId && next.kind === group.kind &&
+      next.assets.length === group.assets.length && next.assets.every((a, i) => a.id === group.assets[i].id));
+  }
+
+  async function cleanReviewBatch(kind) {
+    const dup = state.photoDuplicates;
+    if (state.photoDupBusy || !dup.loaded || dup.loading || dup.tab !== kind || !state.photoDuplicatesOpen) return;
+    const groups = dup.groups, plan = reviewBatchPlan(groups, kind), total = plan.items.length;
+    if (!total) return;
+    const originUid = getCurrentAccountKey(), account = swrAccountEpoch, binding = photoBindingEpoch, nav = photoNavEpoch;
+    if (!originUid || signOutInProgress) return;
+    const batch = { total, index: 0, stopped: false };
+    const current = () => dup === state.photoDuplicates && dup.batch === batch && !signOutInProgress &&
+      account === swrAccountEpoch && binding === photoBindingEpoch && originUid === getCurrentAccountKey();
+    const canWrite = () => current() && !batch.stopped && state.photoDuplicatesOpen && nav === photoNavEpoch &&
+      state.tab === "photos" && state.photoSubTab === "explore" && dup.tab === kind &&
+      dup.groups === groups && dup.loaded && !dup.loading && state.photoDupBusy;
+    state.photoDupBusy = true;
+    dup.batch = batch;
+    dup.notice = "";
+    render();
+    let cleaned = 0, moved = 0, uncertain = false;
+    try {
+      const size = plan.unknown === plan.count ? "未知" : `${plan.unknown ? "至少 " : ""}${formatBytes(plan.bytes)}`;
+      const ok = await showConfirmDialog({
+        title: `批量清理${kind === "exact" ? "相同照片" : "相似照片"}？`,
+        message: `仅本页 ${total} 组，共 ${plan.count} 张移入回收站，30 天内可恢复。预计释放空间：${size}。`,
+        warning: plan.all ? `含 ${plan.all} 组全部回收` : "",
+        confirmLabel: "移入回收站", danger: true,
+      });
+      if (!ok || !canWrite()) return;
+      let refreshed = null, expectedRev = null;
+      for (const { group, selection, trashIds } of plan.items) {
+        if (!canWrite()) break;
+        batch.index++;
+        const progress = document.getElementById("photo-review-progress");
+        if (progress) progress.textContent = `正在清理 ${batch.index} / ${total} 组…`;
+        else render();
+        // 每次成功都会轮转账号媒体版本。只读重取完整版本，绝不重放 409 或接纳变更后的分组。
+        if (expectedRev) {
+          const data = await fetchReviewGroups();
+          if (!canWrite() || data.mediaRev !== expectedRev) break;
+          refreshed = new Map(data.groups.map(g => [g.duplicateId, g]));
+          expectedRev = null;
+        }
+        const next = refreshed ? refreshed.get(group.duplicateId) : group;
+        if (refreshed && !sameReviewSnapshot(group, next)) continue;
+        const receipt = await submitReviewGroup(group, { kind, version: next.version, action: "cleanup", ...selection }, trashIds);
+        if (!current()) return;
+        if (receipt.status === 409) continue;
+        recordReviewReceipt(dup, originUid, receipt);
+        moved += receipt.moved.length;
+        if (!receipt.complete) { uncertain = true; break; }
+        cleaned++;
+        expectedRev = receipt.mediaRev;
+      }
+    } catch (_e) {
+      uncertain = true;
+    } finally {
+      if (current() && batch.index) {
+        const summary = `${kind === "exact" ? "相同照片" : "相似照片"}：已清理 ${cleaned} 组，移入回收站 ${moved} 张，跳过 ${total - cleaned} 组`;
+        dup.notice = summary + (uncertain ? "，请核对回收站" : batch.stopped ? "（已停止）" : "");
+        batch.index = 0;
+        showToast(dup.notice);
+        await loadPhotoDuplicates(true);
+      }
+      if (current()) {
+        delete dup.batch;
         state.photoDupBusy = false;
         render();
       }
@@ -13610,6 +13730,8 @@
     const tab = dup.tab || "exact";
     const groups = dup.groups.filter(g => reviewKind(g) === tab);
     const locked = state.photoDupBusy || dup.loading || !dup.loaded;
+    const plan = reviewBatchPlan(groups, tab);
+    const batch = dup.batch;
     const subtitle = dup.loading ? "正在核对照片…" : state.photoDupBusy ? "正在处理…" : dup.error ? "暂时无法整理" : dup.warning ? "部分结果" :
       !dup.loaded ? "正在加载…" : dup.groups.length ? `共 ${dup.groups.length} 组 · 勾选要保留的照片` : "所有重复照片均已处理";
     return `
@@ -13627,8 +13749,15 @@
           </div>
         </div>
         <div class="action-grid-2 photo-review-tabs" role="tablist" aria-label="照片类型">
-          ${["exact", "similar"].map(kind => `<button type="button" class="btn btn-sm" role="tab" aria-selected="${tab === kind}" data-action="photo-dup-tab" data-kind="${kind}"><span>${kind === "exact" ? "相同照片" : "相似照片"}</span>${dup.loaded ? `<small>${dup.groups.filter(g => reviewKind(g) === kind).length}</small>` : ""}</button>`).join("")}
+          ${["exact", "similar"].map(kind => `<button type="button" class="btn btn-sm" role="tab" aria-selected="${tab === kind}" data-action="photo-dup-tab" data-kind="${kind}" ${batch ? "disabled" : ""}><span>${kind === "exact" ? "相同照片" : "相似照片"}</span>${dup.loaded ? `<small>${dup.groups.filter(g => reviewKind(g) === kind).length}</small>` : ""}</button>`).join("")}
         </div>
+        ${batch?.index ? `<div class="photo-review-batch">
+          <span id="photo-review-progress" role="status">正在清理 ${batch.index} / ${batch.total} 组…</span>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="photo-dup-stop" ${batch.stopped ? "disabled" : ""}>${batch.stopped ? "正在停止" : "停止剩余"}</button>
+        </div>` : dup.loaded ? `<div class="photo-review-batch">
+          <span id="photo-review-count">${plan.items.length} 组 · 移入回收站 ${plan.count} 张</span>
+          <button type="button" class="btn btn-danger btn-sm" data-action="photo-dup-batch" data-kind="${tab}" aria-describedby="photo-review-count" ${locked || !plan.count ? "disabled" : ""}>${icon("trash", 14)}<span>批量清理</span></button>
+        </div>` : ""}
         ${dup.notice ? `<div class="photo-review-notice" role="status">${esc(dup.notice)}</div>` : ""}
         ${dup.error || (dup.loaded && dup.warning) ? `<div class="photo-review-notice" role="status">${esc(dup.error || dup.warning)} <button type="button" class="btn btn-secondary btn-sm" data-action="photo-dup-refresh" ${dup.loading ? "disabled" : ""}>重新加载</button></div>` : ""}
         ${
@@ -13664,7 +13793,7 @@
                                       <input type="checkbox" data-action="photo-dup-toggle-keep" data-dup-id="${esc(g.duplicateId)}" data-asset-id="${esc(a.id)}" aria-label="保留第 ${aIdx + 1} 张${isRec ? "（推荐）" : ""}" ${kept ? "checked" : ""} ${state.photoDupBusy ? "disabled" : ""} />
                                       ${isRec ? `<span class="photo-dup-status-pill">推荐</span>` : ""}
                                     </label>
-                                    <button type="button" class="photo-dup-zoom-btn" data-action="photo-dup-zoom" aria-label="放大缩略图" title="放大缩略图" aria-expanded="false">${icon("eye", 15)}</button>
+                                    <button type="button" class="photo-dup-zoom-btn" data-action="photo-dup-zoom" data-asset-id="${esc(a.id)}" aria-label="全屏预览" title="全屏预览" ${state.photoDupBusy ? "disabled" : ""}>${icon("eye", 15)}</button>
                                   </div>
                                   <div class="photo-dup-meta">
                                     <div class="photo-dup-res">${a.width && a.height ? `${a.width}×${a.height}` : "尺寸未知"}</div>
@@ -20936,7 +21065,18 @@
       if (state.photoDupBusy || state.photoDuplicates.loading) return;
       state.photoDuplicates.notice = "";
       loadPhotoDuplicates(true);
+    } else if (action === "photo-dup-batch") {
+      cleanReviewBatch(el.dataset.kind);
+    } else if (action === "photo-dup-stop") {
+      const batch = state.photoDuplicates.batch;
+      if (batch?.index) {
+        batch.stopped = true;
+        el.disabled = true;
+        el.textContent = "正在停止";
+      }
     } else if (action === "photo-dup-tab") {
+      if (state.photoDuplicates.batch) return;
+      if (state.photoDuplicates.tab !== el.dataset.kind) state.photoDuplicates.notice = "";
       state.photoDuplicates.tab = el.dataset.kind;
       render();
       document.querySelector('.photo-review-tabs [aria-selected="true"]')?.focus({ preventScroll: true });
@@ -20957,10 +21097,17 @@
         }
       }
     } else if (action === "photo-dup-zoom") {
-      const expanded = el.closest(".photo-dup-item").classList.toggle("is-expanded");
-      el.setAttribute("aria-expanded", String(expanded));
-      el.title = expanded ? "收起缩略图" : "放大缩略图";
-      el.setAttribute("aria-label", el.title);
+      const dup = state.photoDuplicates;
+      const did = el.closest(".photo-dup-card").dataset.dupId;
+      const group = dup.groups.find(g => g.duplicateId === did && reviewKind(g) === dup.tab);
+      if (!group || state.photoDupBusy || !state.photoDuplicatesOpen) return;
+      const idx = group.assets.findIndex(a => a.id === el.dataset.assetId);
+      if (idx < 0) return;
+      const keep = new Set(reviewSelection(group));
+      state.photoDupLightboxItems = group.assets.map(a => ({ ...a, reviewKept: keep.has(a.id),
+        viewUrl: `/api/family/photos/assets/${encodeURIComponent(a.id)}/view?type=${a.type === "VIDEO" ? "video" : "image"}`,
+      }));
+      openPhotoLightbox(idx, el, "dup");
     } else if (action === "photo-dup-resolve-selected") {
       const did = el.getAttribute("data-dup-id");
       if (did) resolveDuplicateGroup(did, "keep_selected");

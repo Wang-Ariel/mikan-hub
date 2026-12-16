@@ -450,13 +450,16 @@ async function scan(ctx, source) {
     if (ignored.has(marker)) continue;
     const duplicateId = `v2-${source}-${scope}`;
     const stamp = bySource.get(source).stamp;
-    const version = hash([ctx.binding, duplicateId, stamp, content, batchIndex, batchCount, ids]);
+    const proof = [duplicateId, stamp, content, batchIndex, batchCount, ids];
+    const version = hash([ctx.binding, ...proof]);
+    // 仅供列表比较：区分本次清理导致的媒体版本轮转和实际成员/指纹变化。写入仍只接受完整 version。
+    const reviewStamp = hash([ctx.reviewBinding, ...proof]);
     const assets = members.map(({ id, type, width, height, time, fileSize }) => ({
       id, type, width, height, fileSize, localDateTime: time === null ? null : new Date(time).toISOString().slice(0, -1),
       thumbUrl: `/api/family/photos/assets/${id}/thumbnail?mr=${encodeURIComponent(ctx.mediaRev)}`,
     }));
     const potentialSavingsBytes = assets.reduce((n, a) => n + a.fileSize, 0) - recommended.fileSize;
-    groups.push({ marker, stamp, data: { duplicateId, version, kind, batchIndex, batchCount, assets,
+    groups.push({ marker, stamp, data: { duplicateId, version, reviewStamp, kind, batchIndex, batchCount, assets,
       recommendedKeepId: recommended.id, potentialSavingsBytes } });
   }
   return { groups, failedGroups, missingTime, pendingGroups, previews: previews.get(source) };
@@ -548,7 +551,8 @@ function install(app, deps) {
       if (!deps.verify(user, snap).ok || deps.rev(user) !== snap.mediaRev) throw stale();
     };
     const ctx = {
-      binding, mediaRev: snap.mediaRev, dir: path.join(deps.cacheDir, account),
+      binding, reviewBinding: hash([account, snap.updatedAt, snap.bindingGen]),
+      mediaRev: snap.mediaRev, dir: path.join(deps.cacheDir, account),
       checkSession() {
         check();
         if (deps.auth(req)?.id !== user.id || res.destroyed) throw stale();
@@ -582,7 +586,7 @@ function install(app, deps) {
       const { groups, failedGroups, missingTime, pendingGroups = 0 } = await reads.get(binding);
       ctx.checkSession();
       const partial = Boolean(failedGroups || missingTime);
-      return res.json({ ready: true, partial, failedGroups, missingTime, pendingGroups,
+      return res.json({ ready: true, mediaRev: snap.mediaRev, partial, failedGroups, missingTime, pendingGroups,
         message: pendingGroups ? '大组正在分段核验，请刷新继续；未核验完成的组已暂缓' :
           partial ? '部分照片无法核验，已暂缓处理，请稍后刷新' : '',
         groups: groups.map(g => g.data), totalGroups: groups.length,

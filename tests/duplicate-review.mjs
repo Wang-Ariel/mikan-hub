@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -10,6 +11,37 @@ import { fileURLToPath } from 'node:url';
 import { signTestJwt, startFixtureServer } from './fixture-server.mjs';
 import algorithm from '../family-hub/duplicate-worker.js';
 import review from '../family-hub/duplicate-review.js';
+
+// 用实际页面的纯计划逻辑核对确认数、请求快照和版本轮转边界。
+{
+  const js = await fs.readFile(new URL('../family-hub/public/app.js', import.meta.url), 'utf8');
+  const section = (start, end) => js.slice(js.indexOf(start), js.indexOf(end, js.indexOf(start)));
+  const choices = { skip: ['u', 'v'], none: [], many: ['a', 'c'] };
+  const { reviewBatchPlan, sameReviewSnapshot } = runInNewContext([
+    section('function reviewSelection(', 'async function loadPhotoDuplicates('),
+    section('function reviewKeepPayload(', 'async function submitReviewGroup('),
+    section('function reviewBatchPlan(', 'async function cleanReviewBatch('),
+    '({ reviewBatchPlan, sameReviewSnapshot })',
+  ].join('\n'), { state: { photoDupKeepMap: choices } });
+  const make = (duplicateId, kind, members) => ({ duplicateId, kind, version: 'v1', reviewStamp: 'initial',
+    recommendedKeepId: members[0], assets: [...members].map((id, i) => ({ id, fileSize: 10 * (i + 1) })) });
+  const groups = [make('skip', 'exact', 'uv'), make('none', 'exact', 'xy'), make('many', 'exact', 'abc'),
+    make('default', 'similar', 'efg'), make('legacy', undefined, 'hi')];
+  const exact = reviewBatchPlan(groups, 'exact');
+  const similar = reviewBatchPlan(groups, 'similar');
+  choices.many.length = 0;
+  assert.deepEqual([exact.count, exact.bytes, exact.all, exact.items.length], [3, 50, 1, 2]);
+  assert.deepEqual(Array.from(exact.items, i => [...i.selection.keepIds]), [[], ['a', 'c']]);
+  assert.deepEqual(Array.from(exact.items, i => [...i.trashIds]), [['x', 'y'], ['b']]);
+  assert.deepEqual([similar.count, similar.bytes, similar.all, similar.items.length], [2, 50, 0, 1]);
+  assert.deepEqual([...similar.items[0].selection.keepIds], ['e']);
+  assert.equal(reviewBatchPlan(groups, 'unknown').count, 0);
+  const g = groups[3];
+  assert(sameReviewSnapshot(g, { ...g, version: 'v2' }));
+  for (const diff of [{ reviewStamp: 'changed' }, { reviewStamp: undefined }, { assets: [...g.assets].reverse() },
+    { duplicateId: 'other' }, { kind: 'exact' }, { version: '' }]) assert(!sameReviewSnapshot(g, { ...g, ...diff }));
+  console.log('[PASS] 批量计划按分类隔离，保留选择、空间与分组快照核验');
+}
 
 const { createCanvas } = createRequire(new URL('../family-hub/package.json', import.meta.url))('@napi-rs/canvas');
 const { coarse, precise, metrics, statistics, fingerprint, partition, digest } = algorithm;
@@ -274,6 +306,8 @@ try {
   assert.equal(new Set(first.groups.flatMap(ids)).size, 21);
   const ex = find(first, exact[0]);
   assert.equal(ex.kind, 'exact');
+  assert.match(ex.reviewStamp, /^[a-f0-9]{64}$/);
+  assert.notEqual(ex.reviewStamp, ex.version);
   assert.equal(ex.recommendedKeepId, exact[1].id);
   assert.deepEqual(ids(find(first, videos[0])).sort(), videos.map(a => a.id).sort());
   const batches = first.groups.filter(g => g.batchCount === 2);
@@ -353,6 +387,7 @@ try {
   assert.equal((await cleanup(ex, [ids(batches[0])[0]])).status, 400);
   assert.equal((await api(ex.duplicateId, payload(batches[0], []))).status, 409);
   assert.equal((await cleanup({ ...ex, version: '0'.repeat(64) }, [])).status, 409);
+  assert.equal((await cleanup({ ...ex, version: ex.reviewStamp }, [])).status, 409);
   const original = similar[0].checksum;
   similar[0].checksum = 'revision';
   const count = downloads.length;
