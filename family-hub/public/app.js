@@ -13727,6 +13727,16 @@
     }
   }
 
+  function sanitizeSubjectOverrides(kind, raw) {
+    const out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    const allowNeither = subjectPetLike(kind);
+    for (const [ticket, val] of Object.entries(raw)) {
+      if (val === "keep" || (allowNeither && val === "neither")) out[ticket] = val;
+    }
+    return out;
+  }
+
   function readSubjectDraft(lane, expectedJobId) {
     const parsed = readSubjectDrafts()[lane.key];
     if (!parsed || typeof parsed !== "object") return null;
@@ -13734,11 +13744,18 @@
     if (lane.kind === "family" && lane.source && parsed.source !== lane.source) return null;
     if (expectedJobId && parsed.jobId && parsed.jobId !== expectedJobId) return null;
     const allowed = ["add", "move", "unlink", "keep", ...(subjectPetLike(lane.kind) ? ["neither"] : [])];
-    const overrides = {};
-    if (parsed.overrides && typeof parsed.overrides === "object") {
-      for (const [ticket, val] of Object.entries(parsed.overrides)) {
-        if (val === "keep" || (subjectPetLike(lane.kind) && val === "neither")) overrides[ticket] = val;
+    const batchId = typeof parsed.batchId === "string" ? parsed.batchId : "";
+    const overrides = sanitizeSubjectOverrides(lane.kind, parsed.overrides);
+    const batchOverrides = {};
+    if (parsed.batchOverrides && typeof parsed.batchOverrides === "object" && !Array.isArray(parsed.batchOverrides)) {
+      for (const [bid, rawMap] of Object.entries(parsed.batchOverrides)) {
+        if (!bid || typeof bid !== "string") continue;
+        const clean = sanitizeSubjectOverrides(lane.kind, rawMap);
+        if (Object.keys(clean).length > 0) batchOverrides[bid] = clean;
       }
+    }
+    if (batchId && Object.keys(overrides).length > 0 && !batchOverrides[batchId]) {
+      batchOverrides[batchId] = { ...overrides };
     }
     let pendingCommit = null;
     const pc = parsed.pendingCommit;
@@ -13761,9 +13778,10 @@
       };
     }
     return {
-      batchId: typeof parsed.batchId === "string" ? parsed.batchId : "",
+      batchId,
       jobId: typeof parsed.jobId === "string" ? parsed.jobId : "",
-      overrides,
+      overrides: batchId && batchOverrides[batchId] ? { ...batchOverrides[batchId] } : overrides,
+      batchOverrides,
       pendingCommit,
     };
   }
@@ -13771,6 +13789,14 @@
   function writeSubjectDraft(lane) {
     if (!lane) return;
     try {
+      const batchOverrides =
+        lane.batchOverrides && typeof lane.batchOverrides === "object" ? { ...lane.batchOverrides } : {};
+      if (lane.batchId) {
+        const current = sanitizeSubjectOverrides(lane.kind, lane.overrides);
+        if (Object.keys(current).length > 0) batchOverrides[lane.batchId] = current;
+        else delete batchOverrides[lane.batchId];
+      }
+      lane.batchOverrides = batchOverrides;
       const all = readSubjectDrafts();
       all[lane.key] = {
         owner: lane.owner,
@@ -13778,6 +13804,7 @@
         jobId: lane.jobId || "",
         batchId: lane.batchId || "",
         overrides: lane.overrides || {},
+        batchOverrides,
         pendingCommit: lane.pendingCommit || null,
       };
       sessionStorage.setItem(SUBJECT_REVIEW_DRAFT_KEY, JSON.stringify(all));
@@ -13895,6 +13922,7 @@
         jobId: "",
         batchId: "",
         overrides: {},
+        batchOverrides: {},
         pendingCommit: null,
         preserveOverridesOnLoad: false,
         status: null,
@@ -14006,6 +14034,7 @@
           lane.batchId = saved ? saved.batchId : "";
           lane.jobId = saved ? saved.jobId : "";
           lane.overrides = saved ? saved.overrides : {};
+          lane.batchOverrides = saved ? saved.batchOverrides : {};
           lane.pendingCommit = saved ? saved.pendingCommit : null;
         }
       }
@@ -14015,6 +14044,7 @@
         lane.batchId = "";
         lane.jobId = "";
         lane.overrides = {};
+        lane.batchOverrides = {};
         lane.pendingCommit = null;
         lane.preserveOverridesOnLoad = false;
         writeSubjectDraft(lane);
@@ -14031,7 +14061,13 @@
       if (active()) {
         lane.error = e.message || "加载失败";
         // 家人收回共享或权限后不再展示旧批次。
-        if (lane.kind === "family" && e.status === 403) lane.status = null;
+        if (lane.kind === "family" && e.status === 403) {
+          lane.status = null;
+          lane.overrides = {};
+          lane.batchOverrides = {};
+          lane.pendingCommit = null;
+          clearSubjectDraft("family");
+        }
       }
     } finally {
       if (active()) {
@@ -14050,14 +14086,31 @@
     const nextJobId = typeof status.jobId === "string" ? status.jobId : "";
     if (nextJobId && lane.jobId && nextJobId !== lane.jobId) {
       lane.overrides = {};
+      lane.batchOverrides = {};
       lane.pendingCommit = null;
     }
+    if (!lane.batchOverrides || typeof lane.batchOverrides !== "object") lane.batchOverrides = {};
     lane.jobId = nextJobId;
     const batch = resolveActiveSubjectBatch(status);
     const nextBatchId = batch ? batch.id : "";
+    if (Array.isArray(status.batches) && status.batches.length > 0) {
+      const liveBatches = new Set(status.batches.map((b) => b && b.id).filter(Boolean));
+      if (nextBatchId) liveBatches.add(nextBatchId);
+      for (const bid of Object.keys(lane.batchOverrides)) {
+        if (!liveBatches.has(bid)) delete lane.batchOverrides[bid];
+      }
+    }
     const keepOverrides = lane.preserveOverridesOnLoad === true;
     lane.preserveOverridesOnLoad = false;
     const validTickets = new Set(batch ? batch.items.map((x) => x.ticket) : []);
+    const restoreBatchOverrides = (bid) => {
+      if (!bid) return {};
+      if (lane.batchOverrides[bid]) return { ...lane.batchOverrides[bid] };
+      const saved = nextJobId ? readSubjectDraft(lane, nextJobId) : null;
+      if (saved && saved.batchOverrides && saved.batchOverrides[bid]) return { ...saved.batchOverrides[bid] };
+      if (saved && saved.batchId === bid) return { ...saved.overrides };
+      return {};
+    };
 
     if (lane.pendingCommit) {
       const pc = lane.pendingCommit;
@@ -14070,6 +14123,7 @@
           if (validTickets.has(d.ticket) && (d.action === "keep" || d.action === "neither")) restored[d.ticket] = d.action;
         }
         if (presentCount === 0) {
+          delete lane.batchOverrides[pc.batchId];
           lane.pendingCommit = null;
           if (!lane.notice) lane.notice = "上次提交已完成";
         } else if (presentCount < pc.decisions.length) {
@@ -14083,11 +14137,14 @@
         }
       } else {
         lane.pendingCommit = null;
-        if (!batchStillExists && !lane.notice) lane.notice = "上次提交已完成";
+        if (!batchStillExists) {
+          delete lane.batchOverrides[pc.batchId];
+          if (!lane.notice) lane.notice = "上次提交已完成";
+        }
+        lane.overrides = restoreBatchOverrides(nextBatchId);
       }
     } else if (nextBatchId !== lane.batchId && !keepOverrides) {
-      const saved = nextJobId ? readSubjectDraft(lane, nextJobId) : null;
-      lane.overrides = saved && saved.batchId === nextBatchId ? saved.overrides : {};
+      lane.overrides = restoreBatchOverrides(nextBatchId);
     }
     lane.batchId = nextBatchId;
     const pruned = {};
@@ -14243,11 +14300,17 @@
         for (const d of decisions) {
           if (failedSet.has(d.ticket) && (d.action === "keep" || d.action === "neither")) preserved[d.ticket] = d.action;
         }
+        const retryBatchId = res.retryBatchId || batch.id;
+        if (!lane.batchOverrides || typeof lane.batchOverrides !== "object") lane.batchOverrides = {};
+        if (retryBatchId !== batch.id) delete lane.batchOverrides[batch.id];
+        if (Object.keys(preserved).length > 0) lane.batchOverrides[retryBatchId] = { ...preserved };
+        else delete lane.batchOverrides[retryBatchId];
         lane.overrides = preserved;
-        lane.batchId = res.retryBatchId || batch.id;
+        lane.batchId = retryBatchId;
         lane.preserveOverridesOnLoad = true;
         lane.warning = `已处理 ${doneApplied + doneFeedback} 张，${failedList.length} 张未完成，已保留在当前批次`;
       } else {
+        if (lane.batchOverrides) delete lane.batchOverrides[batch.id];
         lane.overrides = {};
         lane.batchId = "";
         lane.notice =
@@ -14265,7 +14328,19 @@
     } catch (e) {
       if (subjectLaneCurrent(lane)) {
         lane.warning = e.message || "操作未确认，请刷新核对";
-        if (e.status === 400) {
+        if (lane.kind === "family" && e.status === 403) {
+          lane.pendingCommit = null;
+          lane.overrides = {};
+          lane.batchOverrides = {};
+          lane.batchId = "";
+          lane.status = null;
+          lane.busy = false;
+          if (state.subjectPreview && state.subjectPreview.lane === lane.key) closeSubjectPreview();
+          clearSubjectDraft("family");
+          showToast(e.message || "家人共享的宠物相册已不可用");
+          renderSubjectIfVisible();
+          loadSubjectFeed(true);
+        } else if (e.status === 400) {
           lane.pendingCommit = null;
           lane.busy = false;
           renderSubjectIfVisible();
@@ -14294,9 +14369,14 @@
       });
       if (!subjectLaneCurrent(lane)) return;
       if (!res.ok) throw new Error("切换批次失败");
-      lane.overrides = {};
+      if (!lane.batchOverrides || typeof lane.batchOverrides !== "object") lane.batchOverrides = {};
+      const currentOverrides = sanitizeSubjectOverrides(lane.kind, lane.overrides);
+      if (Object.keys(currentOverrides).length > 0) lane.batchOverrides[batch.id] = currentOverrides;
+      else delete lane.batchOverrides[batch.id];
+      const nextBatchId = res.nextBatchId || "";
       lane.pendingCommit = null;
-      lane.batchId = res.nextBatchId || "";
+      lane.batchId = nextBatchId;
+      lane.overrides = nextBatchId && lane.batchOverrides[nextBatchId] ? { ...lane.batchOverrides[nextBatchId] } : {};
       lane.notice = res.cycled ? "已回到第一批" : "已换一批";
       writeSubjectDraft(lane);
       await loadSubjectLane(lane);
@@ -14565,12 +14645,14 @@
       danger: !!disable,
     });
     if (!ok || !subjectSetupCurrent(m) || m.busy) return;
+    const accountAlive = () =>
+      m.owner === getCurrentAccountKey() && m.binding === photoBindingEpoch && !signOutInProgress;
     m.busy = true;
     m.error = "";
     render();
     try {
       const res = await subjectRequest(`/${m.kind}`, "PUT", body);
-      if (!subjectSetupCurrent(m)) return;
+      if (!accountAlive()) return;
       if (!res.ok) throw new Error("操作未确认，请刷新核对");
       state.photoRecs.loaded = false;
       const affected = new Set([...(m.pair ? m.pair.albums : []), ...m.draft.albums]);
@@ -14586,7 +14668,8 @@
           message = `已保存，${scanErr.message || "识别未开始"}`;
         }
       }
-      closeSubjectSetup();
+      if (!accountAlive()) return;
+      if (subjectSetupCurrent(m)) closeSubjectSetup();
       showToast(message);
       loadSubjectFeed(true);
     } catch (e) {
@@ -14594,6 +14677,8 @@
         m.error = e.message || "操作未确认，请刷新核对";
         m.busy = false;
         render();
+      } else if (accountAlive()) {
+        showToast(e.message || "操作未确认，请刷新核对");
       }
     }
   }
@@ -14603,6 +14688,8 @@
     if (!subjectFeedCurrent(feed) || !feed.setup || feed.scanBusy) return;
     const body = {};
     if (kind === "family") {
+      const familyLane = feed.lanes["family:add"];
+      if (op === "scan" && familyLane && familyLane.status && familyLane.status.state === "scanning") return;
       const shared = feed.setup.shared.find((p) => p.source === source);
       if (!shared) return;
       body.source = shared.source;
@@ -14624,6 +14711,7 @@
         lane.batchId = "";
         lane.jobId = "";
         lane.overrides = {};
+        lane.batchOverrides = {};
         lane.pendingCommit = null;
         lane.notice = "";
         lane.warning = "";
@@ -14681,17 +14769,18 @@
       };
       const familyLane = feed.lanes["family:add"];
       const familyStatus = familyLane && familyLane.status;
+      const anyFamilyScanning = !!familyStatus && familyStatus.state === "scanning";
       const familyRows = setup.shared
         .map((p) => {
-          const scanning = !!familyStatus && familyStatus.state === "scanning" && familyLane.source === p.source;
+          const scanning = anyFamilyScanning && familyLane.source === p.source;
           const canAdd = p.albums.some((a) => a.canAdd);
           const names = p.albums.map((a) => a.name).join(" · ");
           return `<div class="subject-settings-row">
             <div class="subject-settings-info">
               <strong>家人共享宠物</strong>
-              <span title="${esc(names)}">${esc(`${names}${scanning ? " · 识别中" : !canAdd ? " · 需所有者开启编辑权限" : ""}`)}</span>
+              <span title="${esc(names)}">${esc(`${names}${scanning ? " · 识别中" : anyFamilyScanning ? " · 等待当前共享识别完成" : !canAdd ? " · 需所有者开启编辑权限" : ""}`)}</span>
             </div>
-            <div class="subject-settings-actions"><button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || scanning || !canAdd || !setup.petReady ? "disabled" : ""}><span>识别加入</span></button></div>
+            <div class="subject-settings-actions"><button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || anyFamilyScanning || !canAdd || !setup.petReady ? "disabled" : ""}><span>识别加入</span></button></div>
           </div>`;
         })
         .join("");

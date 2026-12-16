@@ -344,17 +344,13 @@ try {
   assert.match(await inCard(addCard, 'batch-apply').innerText(), /确认反馈/);
   assert.match(await inCard(addCard, 'batch-keep-all').innerText(), /全部保留/);
 
-  // 再换一批 -> 跳过的批次进队尾，循环回到第 1 批（24 张）
+  // 再换一批 -> 跳过的批次进队尾，循环回到第 1 批（24 张），且第 1 批原有勾选/都不是选择应完整保留
   await inCard(addCard, 'batch-skip').click();
   await waitTiles('pets:add', 24);
   assert.match(await addCard.innerText(), /已回到第一批/);
+  assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 22\/24 张 · 保留 1 张 · 都不是 1 张/, '换批回到第 1 批必须保留原选择');
 
   // 6. 确认取消零写入；响应丢失后重试复用同一 requestId（后端幂等）
-  await tiles(addCard).nth(0).locator('[data-action="subject-toggle"]').click();
-  await tiles(addCard).nth(1).locator('[data-action="subject-preview"]').click();
-  await page.locator('[data-action="subject-item-state"][data-state="neither"]').click();
-  await action('preview-back').click();
-
   const callsBeforeB1 = batchCalls.length;
   await inCard(addCard, 'batch-apply').click();
   assert.match(await page.innerText('.fh-dialog-msg'), /将 22 张照片加入「暖阳」.*1 张保留现状.*1 张标为都不是.*不会删除原件.*共享/);
@@ -373,6 +369,8 @@ try {
   await inCard(addCard, 'batch-apply').click();
   await page.click('#fh-dialog-ok');
   await waitTiles('pets:add', 1);
+  assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 0\/1 张 · 都不是 1 张/, '第 1 批提交后回到第 2 批失败项，必须保留「都不是」而不是翻回加入');
+  assert.match(await inCard(addCard, 'batch-apply').innerText(), /确认反馈/);
 
   assert.equal(batchCalls.length, callsBeforeB1 + 2);
   const firstTry = batchCalls[callsBeforeB1];
@@ -412,11 +410,23 @@ try {
   assert.equal(batchCalls.length, callsBeforeFix + 1);
   assert.equal(await tiles(addCard).count(), 1, '补充卡仍在推荐流中');
 
-  // 8. 浏览器返回关闭预览
+  // 8. 浏览器返回关闭预览，并确认第 2 批失败项经换批 + 刷新后提交仍发出 neither（绝不翻回 add）
   await tiles(addCard).first().locator('[data-action="subject-preview"]').click();
   await page.locator('.subject-viewer-wrap').waitFor();
   await page.goBack();
   await page.locator('.subject-viewer-wrap').waitFor({ state: 'detached' });
+
+  const callsBeforeB2Retry = batchCalls.length;
+  await inCard(addCard, 'batch-apply').click();
+  assert.match(await page.innerText('.fh-dialog-msg'), /均不属于这两只宠物/);
+  await page.click('#fh-dialog-ok');
+  await addCard.waitFor({ state: 'detached' });
+  assert.equal(batchCalls.length, callsBeforeB2Retry + 1);
+  assert.deepEqual(
+    batchCalls[callsBeforeB2Retry].decisions,
+    [{ ticket: b2Tile1Ticket, action: 'neither' }],
+    '失败项经换批返回并刷新后再次确认，发送给后端的动作必须仍是 neither'
+  );
 
   // 9. 超长相册名（250 字）390px + 二级设置重扫 + Android 返回关闭预览
   albums[0].name = '超长相册名'.repeat(50);
