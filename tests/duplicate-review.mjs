@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -10,6 +11,37 @@ import { fileURLToPath } from 'node:url';
 import { signTestJwt, startFixtureServer } from './fixture-server.mjs';
 import algorithm from '../family-hub/duplicate-worker.js';
 import review from '../family-hub/duplicate-review.js';
+
+// 用实际页面的纯计划逻辑核对确认数、请求快照和版本轮转边界。
+{
+  const js = await fs.readFile(new URL('../family-hub/public/app.js', import.meta.url), 'utf8');
+  const section = (start, end) => js.slice(js.indexOf(start), js.indexOf(end, js.indexOf(start)));
+  const choices = { skip: ['u', 'v'], none: [], many: ['a', 'c'] };
+  const { reviewBatchPlan, sameReviewSnapshot } = runInNewContext([
+    section('function reviewSelection(', 'async function loadPhotoDuplicates('),
+    section('function reviewKeepPayload(', 'async function submitReviewGroup('),
+    section('function reviewBatchPlan(', 'async function cleanReviewBatch('),
+    '({ reviewBatchPlan, sameReviewSnapshot })',
+  ].join('\n'), { state: { photoDupKeepMap: choices } });
+  const make = (duplicateId, kind, members) => ({ duplicateId, kind, version: 'v1', reviewStamp: 'initial',
+    recommendedKeepId: members[0], assets: [...members].map((id, i) => ({ id, fileSize: 10 * (i + 1) })) });
+  const groups = [make('skip', 'exact', 'uv'), make('none', 'exact', 'xy'), make('many', 'exact', 'abc'),
+    make('default', 'similar', 'efg'), make('legacy', undefined, 'hi')];
+  const exact = reviewBatchPlan(groups, 'exact');
+  const similar = reviewBatchPlan(groups, 'similar');
+  choices.many.length = 0;
+  assert.deepEqual([exact.count, exact.bytes, exact.all, exact.items.length], [3, 50, 1, 2]);
+  assert.deepEqual(Array.from(exact.items, i => [...i.selection.keepIds]), [[], ['a', 'c']]);
+  assert.deepEqual(Array.from(exact.items, i => [...i.trashIds]), [['x', 'y'], ['b']]);
+  assert.deepEqual([similar.count, similar.bytes, similar.all, similar.items.length], [2, 50, 0, 1]);
+  assert.deepEqual([...similar.items[0].selection.keepIds], ['e']);
+  assert.equal(reviewBatchPlan(groups, 'unknown').count, 0);
+  const g = groups[3];
+  assert(sameReviewSnapshot(g, { ...g, version: 'v2' }));
+  for (const diff of [{ reviewStamp: 'changed' }, { reviewStamp: undefined }, { assets: [...g.assets].reverse() },
+    { duplicateId: 'other' }, { kind: 'exact' }, { version: '' }]) assert(!sameReviewSnapshot(g, { ...g, ...diff }));
+  console.log('[PASS] 批量计划按分类隔离，保留选择、空间与分组快照核验');
+}
 
 const { createCanvas } = createRequire(new URL('../family-hub/package.json', import.meta.url))('@napi-rs/canvas');
 const { coarse, precise, metrics, statistics, fingerprint, partition, digest } = algorithm;
@@ -274,6 +306,8 @@ try {
   assert.equal(new Set(first.groups.flatMap(ids)).size, 21);
   const ex = find(first, exact[0]);
   assert.equal(ex.kind, 'exact');
+  assert.match(ex.reviewStamp, /^[a-f0-9]{64}$/);
+  assert.notEqual(ex.reviewStamp, ex.version);
   assert.equal(ex.recommendedKeepId, exact[1].id);
   assert.deepEqual(ids(find(first, videos[0])).sort(), videos.map(a => a.id).sort());
   const batches = first.groups.filter(g => g.batchCount === 2);
@@ -353,6 +387,7 @@ try {
   assert.equal((await cleanup(ex, [ids(batches[0])[0]])).status, 400);
   assert.equal((await api(ex.duplicateId, payload(batches[0], []))).status, 409);
   assert.equal((await cleanup({ ...ex, version: '0'.repeat(64) }, [])).status, 409);
+  assert.equal((await cleanup({ ...ex, version: ex.reviewStamp }, [])).status, 409);
   const original = similar[0].checksum;
   similar[0].checksum = 'revision';
   const count = downloads.length;
@@ -1172,6 +1207,44 @@ try {
       images.set(order[0], savedFirst);
     });
     console.log('[PASS] P2 慢速大组写前复核：带 checksum 复用落盘增量缓存安全续算，无 checksum 8 路有界并发两遍合计 <240s 且绝不跳过已核验前缀篡改');
+  }
+
+  // === 同源多子组 reviewStamp 粒度回归：清理第一子组不误伤未变第二子组，成员指纹或无 checksum 缩略图变化必变更戳 ===
+  {
+    const pairA = [asset(141, { isOriginal: true }), asset(141)];
+    const pairB = [asset(142, { isOriginal: true }), asset(142)];
+    const pairC = [asset(143, { isOriginal: true }), asset(143)];
+    const pairD = [noRevision(144), noRevision(144)];
+    const shared = group([...pairA, ...pairB, ...pairC, ...pairD]);
+    raw.splice(0, raw.length, shared);
+    const before = await api();
+    const gA = find(before, pairA[0]), gB = find(before, pairB[0]), gC = find(before, pairC[0]), gD = find(before, pairD[0]);
+    assert.equal(gA.kind, 'exact');
+    assert.equal(gB.kind, 'exact');
+    assert.equal(gC.kind, 'exact');
+    assert.equal(gD.kind, 'exact');
+    // 清理第一子组并模拟上游标记已回收，触发桶级 stamp/content 与 mediaRev 同步轮转
+    const rA = await cleanup(gA, [pairA[0].id]);
+    assert.equal(rA.status, 200);
+    pairA[1].isTrashed = true;
+    // 修改第三子组成员 checksum，并将无 checksum 第四子组双成员替换为新图（保持 exact/ID/元数据全不变，仅缩略图内容变）
+    pairC[0].checksum = 'mutated-in-batch';
+    const nextImg = texture(145);
+    images.set(pairD[0].id, nextImg);
+    images.set(pairD[1].id, nextImg);
+    const after = await api();
+    const gB2 = find(after, pairB[0]), gC2 = find(after, pairC[0]), gD2 = find(after, pairD[0]);
+    assert.notEqual(gB2.version, gB.version);
+    assert.equal(gB2.reviewStamp, gB.reviewStamp);
+    assert.notEqual(gC2.version, gC.version);
+    assert.notEqual(gC2.reviewStamp, gC.reviewStamp);
+    assert.equal(gD2.duplicateId, gD.duplicateId);
+    assert.notEqual(gD2.version, gD.version);
+    assert.notEqual(gD2.reviewStamp, gD.reviewStamp);
+    // reviewStamp 绝不可冒充写入 version；用最新 version 提交未变第二子组必须成功
+    assert.equal((await cleanup({ ...gB2, version: gB2.reviewStamp }, [pairB[0].id])).status, 409);
+    assert.equal((await cleanup(gB2, [pairB[0].id])).status, 200);
+    console.log('[PASS] 同源多子组 reviewStamp 仅随本子组变化：邻组清理不误跳过未变子组，成员/无 checksum 缩略图变更仍严格拦截');
   }
 } finally {
   release?.();

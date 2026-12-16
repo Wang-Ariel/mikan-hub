@@ -294,9 +294,17 @@ async function loadFingerprints(dir, assets, thumbnail, deadline = Infinity) {
   return next === assets.length;
 }
 
-function result(source, checksums, { groups, missingTime }) {
+function result(source, assets, checksums, { groups, missingTime }) {
   const content = digest(JSON.stringify(checksums));
-  return { results: groups.map(group => ({ source, content, ...group })), missingTime };
+  const byId = new Map(assets.map((a, i) => [a.id, checksums[i]]));
+  return {
+    results: groups.map(group => ({
+      source, content,
+      memberContent: digest(JSON.stringify(group.ids.map(id => byId.get(id)))),
+      ...group,
+    })),
+    missingTime,
+  };
 }
 
 // 按时间和比较量双重预算续算。只保留两块像素和全组并查集，跨块的边也参与同一次聚类。
@@ -477,7 +485,7 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
     await save(true);
   }
   if (writing) await clearWrite();
-  const done = result(source, checksums, finishPartition(assets, parents));
+  const done = result(source, assets, checksums, finishPartition(assets, parents));
   // 仅内部写前复核使用，顺序与来源组中无版本成员一致。
   if (writing) done.previews = previews;
   return done;

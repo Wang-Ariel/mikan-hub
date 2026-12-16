@@ -14,8 +14,9 @@ const card = '.photo-dup-card';
 const tab = kind => `${action('tab')}[data-kind="${kind}"]`;
 
 // 使用真实应用与 HTTP 接口，只替换本地上游。合成色块无拍摄来源。
-function texture(seed) {
-  const c = createCanvas(128, 128).getContext('2d');
+function texture(seed, size = 128) {
+  const c = createCanvas(size, size).getContext('2d');
+  c.scale(size / 128, size / 128);
   for (let i = 0; i < 64; i++) {
     seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
     c.fillStyle = ['#16354a', '#fdb98d', '#85b6bf', '#fff4c2'][seed >>> 30];
@@ -25,7 +26,7 @@ function texture(seed) {
 }
 
 async function run(browser, viewport) {
-  const textures = new Map(), assets = new Map();
+  const textures = new Map(), assets = new Map(), seeds = new Map();
   function source(count, exact) {
     return { duplicateId: randomUUID(), assets: Array.from({ length: count }, (_, index) => {
       const id = randomUUID();
@@ -33,7 +34,8 @@ async function run(browser, viewport) {
         width: 600, height: 600, fileSizeInByte: 320000 + index * 1000, isOriginal: index === 1,
         localDateTime: `2026-01-02T09:${String(index).padStart(2, '0')}:00`, checksum: randomUUID() };
       assets.set(id, asset);
-      textures.set(id, texture(exact ? 1 : index + 2));
+      seeds.set(id, exact ? 1 : index + 2);
+      textures.set(id, texture(seeds.get(id)));
       return asset;
     }) };
   }
@@ -60,8 +62,9 @@ async function run(browser, viewport) {
     const id = url.pathname.split('/')[3];
     if (assets.has(id)) {
       if (url.pathname === `/api/assets/${id}`) return send(assets.get(id));
-      if (url.pathname === `/api/assets/${id}/thumbnail` && url.searchParams.get('size') === 'thumbnail') {
-        res.writeHead(200, { 'Content-Type': 'image/png' }); return res.end(textures.get(id));
+      if (url.pathname === `/api/assets/${id}/thumbnail` && ['thumbnail', 'preview'].includes(url.searchParams.get('size'))) {
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        return res.end(url.searchParams.get('size') === 'preview' ? texture(seeds.get(id), 600) : textures.get(id));
       }
       errors.push('请求了非缩略图内容');
     }
@@ -128,9 +131,53 @@ async function run(browser, viewport) {
       await shot(index ? '相似' : '相同');
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       assert((await submit.boundingBox()).y + (await submit.boundingBox()).height < viewport.height - 55);
-      await first.locator(action('zoom')).first().click();
-      await first.locator('.is-expanded').waitFor();
-      await first.locator(action('zoom')).first().click();
+      // 复用普通照片的全屏框架，列表只限本卡片。全屏里没有绕过整理确认的删除操作。
+      const previews = first.locator(action('zoom'));
+      const members = await pick.evaluateAll(nodes => nodes.map(n => ({ id: n.dataset.assetId, keep: n.checked })));
+      const dialog = page.locator('#photo-lightbox-dialog');
+      const slide = async n => {
+        assert.equal(await dialog.locator('#photo-lightbox-counter').textContent(), `${n + 1} / ${members.length}`);
+        assert.equal(await dialog.locator('#photo-lightbox-date').textContent(), members[n].keep ? '当前保留' : '待回收');
+        assert.match(await dialog.locator('#photo-review-info').textContent(), /600×600 · .+ KB/);
+        const img = dialog.locator('img.photo-lightbox-media');
+        assert.equal(new URL(await img.evaluate(el => el.src)).pathname, `/api/family/photos/assets/${members[n].id}/view`);
+        await img.evaluate(el => el.decode());
+        assert.equal(await img.evaluate(el => el.naturalWidth), 600);
+      };
+      await previews.first().click();
+      await dialog.waitFor();
+      assert.deepEqual(await dialog.boundingBox(), { x: 0, y: 0, ...viewport });
+      assert.equal(await dialog.locator('#photo-lightbox-del').count(), 0);
+      assert(await dialog.locator('#photo-lightbox-prev').isDisabled());
+      await slide(0);
+      await page.keyboard.press('ArrowRight');
+      await slide(1);
+      await page.keyboard.press('ArrowLeft');
+      await slide(0);
+      await page.click('#photo-lightbox-next');
+      await slide(1);
+      await page.click('#photo-lightbox-prev');
+      if (viewport.width === 390) {
+        await page.locator('#photo-lightbox-stage').evaluate(stage => {
+          const point = clientX => new Touch({ target: stage, identifier: 1, clientX, clientY: 260 });
+          stage.dispatchEvent(new TouchEvent('touchstart', { touches: [point(300)] }));
+          stage.dispatchEvent(new TouchEvent('touchend', { changedTouches: [point(100)] }));
+        });
+        await slide(1);
+      }
+      await shot(index ? '相似全屏' : '相同全屏');
+      await dialog.locator('img.photo-lightbox-media').dblclick();
+      await page.locator('#photo-lightbox-dialog.is-zoomed').waitFor();
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'detached' });
+      await previews.last().click();
+      await slide(members.length - 1);
+      assert(await dialog.locator('#photo-lightbox-next').isDisabled());
+      await page.evaluate(() => history.back());
+      await dialog.waitFor({ state: 'detached' });
+      assert(await previews.last().evaluate(el => document.activeElement === el));
+      await active(kind);
+      await selected(1);
       const before = posts.length;
       await first.locator(`${boxes}:checked`).click();
       await selected(0);
@@ -269,8 +316,148 @@ async function run(browser, viewport) {
     assert(!Object.hasOwn(posts.at(-1), 'keepIds'));
     assert.equal(writes.length, 7);
     assert.deepEqual(writes.at(-1), { ids: order.slice(7, 9), force: false });
+    // 两个方向都走真实 V2 服务。每组来自不同源，写入导致账号媒体版本轮转。
+    const batch = page.locator(action('batch'));
+    const stats = page.locator('.photo-review-batch > span');
+    const rows = page.locator(card);
+    const memberIds = row => row.locator(boxes).evaluateAll(nodes => nodes.map(n => n.dataset.assetId));
+    const untouched = ids => assert(ids.every(id => !assets.get(id).isTrashed));
+    for (const kind of ['exact', 'similar']) {
+      const other = source(3, kind !== 'exact');
+      sources.splice(0, sources.length, other, ...Array.from({ length: 5 }, () => source(3, kind === 'exact')));
+      await refresh.click();
+      await ready();
+      await change(kind);
+      assert.equal(await rows.count(), 5);
+      const ids = await Promise.all((await rows.all()).map(memberIds));
+      const before = posts.length, removed = writes.length;
+      assert.equal(await stats.innerText(), '5 组 · 移入回收站 10 张');
+      assert.equal(await batch.getAttribute('data-kind'), kind);
+      assert.equal((await batch.boundingBox()).height, 36);
+      assert(await page.evaluate(() => {
+        const bar = document.querySelector('.photo-review-batch');
+        const [label, btn] = [...bar.children].map(el => el.getBoundingClientRect());
+        return document.documentElement.scrollWidth <= innerWidth && bar.scrollWidth <= bar.clientWidth &&
+          label.right < btn.left && btn.right <= innerWidth && Math.abs(label.top + label.height / 2 - btn.top - 18) < 1;
+      }));
+      await rows.nth(0).locator(action('keep-all')).click();
+      await rows.nth(2).locator(`${boxes}:checked`).click();
+      await rows.nth(3).locator(`${boxes}:not(:checked)`).first().click();
+      const keep = await rows.nth(3).locator(`${boxes}:checked`).evaluateAll(nodes => nodes.map(n => n.dataset.assetId));
+      await change(kind === 'exact' ? 'similar' : 'exact');
+      assert.equal(await stats.innerText(), '1 组 · 移入回收站 2 张');
+      await change(kind);
+      assert.equal(await stats.innerText(), '4 组 · 移入回收站 8 张');
+      await batch.click();
+      const confirmation = page.locator('.fh-dialog-card');
+      assert.match(await confirmation.innerText(), kind === 'exact' ? /相同照片/ : /相似照片/);
+      assert.match(await confirmation.innerText(), /4 组.*8 张.*预计释放空间：2\.4 MB/);
+      assert.equal(await confirmation.locator('.fh-dialog-warning').innerText(), '含 1 组全部回收');
+      await shot('批量确认');
+      await page.click('#fh-dialog-cancel');
+      await ready();
+      assert.equal(posts.length, before);
+      await batch.click();
+      // 第一笔因实时指纹版本变化真实返回 409；后续成功后再变更最后一组，不能套用新版本误删。
+      assets.get(ids[1][0]).checksum = randomUUID();
+      const conflict = page.waitForResponse(r => r.url().endsWith('/resolve') && r.status() === 409);
+      await page.route(resolveUrl, async route => {
+        if (route.request().postDataJSON().keepIds.length === 0) assets.get(ids[4][0]).checksum = randomUUID();
+        await route.continue();
+      }, { times: 2 });
+      await page.click('#fh-dialog-ok');
+      await conflict;
+      await ready();
+      await notice('已清理 2 组，移入回收站 4 张，跳过 2 组');
+      assert.equal(posts.length, before + 3);
+      assert(posts.slice(before).every(body => body.kind === kind && body.action === 'cleanup' && body.version));
+      assert.deepEqual(writes.slice(removed), [
+        { ids: ids[2], force: false }, { ids: ids[3].filter(id => !keep.includes(id)), force: false },
+      ]);
+      untouched([...ids[0], ...ids[1], ...keep, ...ids[4], ...other.assets.map(a => a.id)]);
+      // 仅保留另一类的唯一一组，清理入口必须禁用。
+      await change(kind === 'exact' ? 'similar' : 'exact');
+      await first.locator(action('keep-all')).click();
+      assert(await batch.isDisabled());
+      assert.equal(await stats.innerText(), '0 组 · 移入回收站 0 张');
+      await change(kind);
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      await page.route(resolveUrl, async route => { await gate; await route.continue(); }, { times: 1 });
+      const started = page.waitForRequest(resolveUrl);
+      await batch.click();
+      await page.click('#fh-dialog-ok');
+      await started;
+      try {
+        assert.match(await stats.innerText(), /正在清理 1 \/ 3 组/);
+        assert(await page.locator(tab('exact')).isDisabled() && await page.locator(tab('similar')).isDisabled());
+        await shot('批量进度');
+        await page.click(action('stop'));
+      } finally { release(); }
+      await ready();
+      await notice('已清理 1 组，移入回收站 2 张，跳过 2 组（已停止）');
+      assert.equal(posts.length, before + 4);
+      assert.equal(writes.length, removed + 3);
+      untouched([...ids[0], ...other.assets.map(a => a.id)]);
+      // 余下两组无冲突，跨版本逐组成功；全选保留的组始终不提交。
+      await batch.click();
+      await page.click('#fh-dialog-ok');
+      await ready();
+      await notice('已清理 2 组，移入回收站 3 张，跳过 0 组');
+      assert.equal(posts.length, before + 6);
+      assert.equal(writes.length, removed + 5);
+      assert(await batch.isDisabled());
+      untouched([...ids[0], ...other.assets.map(a => a.id)]);
+    }
+    // 同一 Immich 来源拆出 3 组独立相同照片：清理第 1 组后，未变的第 2 组继续清理，指纹变化的第 3 组必须跳过。
+    {
+      const mkPair = seed => Array.from({ length: 2 }, (_, index) => {
+        const id = randomUUID();
+        const asset = { id, ownerId: 'immich-u-1', type: 'IMAGE', isTrashed: false, deletedAt: null,
+          width: 600, height: 600, fileSizeInByte: 320000 + index * 1000, isOriginal: index === 1,
+          localDateTime: `2026-01-03T09:${String(index).padStart(2, '0')}:00`, checksum: randomUUID() };
+        assets.set(id, asset);
+        seeds.set(id, seed);
+        textures.set(id, texture(seed));
+        return asset;
+      });
+      sources.splice(0, sources.length, { duplicateId: randomUUID(), assets: [...mkPair(21), ...mkPair(22), ...mkPair(23)] });
+      await refresh.click();
+      await ready();
+      await change('exact');
+      assert.equal(await rows.count(), 3);
+      const sameSrcIds = await Promise.all((await rows.all()).map(memberIds));
+      const beforeSameSrc = posts.length, removedSameSrc = writes.length;
+      await page.route(resolveUrl, async route => {
+        const response = await route.fetch();
+        assets.get(sameSrcIds[2][0]).checksum = randomUUID();
+        await route.fulfill({ response });
+      }, { times: 1 });
+      await batch.click();
+      await page.click('#fh-dialog-ok');
+      await ready();
+      await notice('已清理 2 组，移入回收站 2 张，跳过 1 组');
+      assert.equal(posts.length, beforeSameSrc + 2);
+      assert.equal(writes.length, removedSameSrc + 2);
+      untouched(sameSrcIds[2]);
+    }
+    // 同一页面回到普通照片流，不能残留整理组的列表、状态或受限操作栏。
+    const items = source(2, true).assets.map(({ id }) => ({ id, type: 'IMAGE', bucket: '2026-01-01',
+      thumbUrl: `/api/family/photos/assets/${id}/thumbnail`, viewUrl: `/api/family/photos/assets/${id}/view?type=image`,
+      downloadUrl: `/api/family/photos/assets/${id}/download?type=image` }));
+    await page.route('**/api/family/photos/timeline*', route => route.fulfill({ json: { connected: true, items,
+      loadedBuckets: ['2026-01-01'], buckets: ['2026-01-01'], totalCount: 2, hasMore: false, nextBucket: null, nextOffset: 0 } }));
+    await page.click(action('back'));
+    await page.click('.photos-subnav-btn[data-sub="timeline"]');
+    await page.click('.photo-tile[data-idx="0"]');
+    await page.locator('#photo-lightbox-del').waitFor();
+    assert.equal(await page.locator('#photo-review-info').count(), 0);
+    await page.click('#photo-lightbox-next');
+    assert.equal(await page.locator('#photo-lightbox-counter').textContent(), '2 / 2');
+    await page.click('[data-action="photo-lightbox-close"]');
+    await page.locator('#photo-lightbox-dialog').waitFor({ state: 'detached' });
     assert.deepEqual(errors, []);
-    console.log(`[PASS] ${viewport.width}×${viewport.height} 双标签自由选择、确认、分批回收、忽略、错误及切换`);
+    console.log(`[PASS] ${viewport.width}×${viewport.height} 双标签自由选择、批量隔离、冲突、停止、全屏与普通照片流`);
   } finally {
     await context?.close();
     await ctx?.stop();
