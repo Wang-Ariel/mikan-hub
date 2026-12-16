@@ -409,6 +409,37 @@ async function run(browser, viewport) {
       assert(await batch.isDisabled());
       untouched([...ids[0], ...other.assets.map(a => a.id)]);
     }
+    // 同一 Immich 来源拆出 3 组独立相同照片：清理第 1 组后，未变的第 2 组继续清理，指纹变化的第 3 组必须跳过。
+    {
+      const mkPair = seed => Array.from({ length: 2 }, (_, index) => {
+        const id = randomUUID();
+        const asset = { id, ownerId: 'owner', type: 'IMAGE', isTrashed: false, deletedAt: null,
+          width: 600, height: 600, fileSizeInByte: 320000 + index * 1000, isOriginal: index === 1,
+          localDateTime: `2026-01-03T09:${String(index).padStart(2, '0')}:00`, checksum: randomUUID() };
+        assets.set(id, asset);
+        seeds.set(id, seed);
+        textures.set(id, texture(seed));
+        return asset;
+      });
+      sources.splice(0, sources.length, { duplicateId: randomUUID(), assets: [...mkPair(21), ...mkPair(22), ...mkPair(23)] });
+      await refresh.click();
+      await ready();
+      await change('exact');
+      assert.equal(await rows.count(), 3);
+      const sameSrcIds = await Promise.all((await rows.all()).map(memberIds));
+      const beforeSameSrc = posts.length, removedSameSrc = writes.length;
+      await page.route(resolveUrl, async route => {
+        assets.get(sameSrcIds[2][0]).checksum = randomUUID();
+        await route.continue();
+      }, { times: 1 });
+      await batch.click();
+      await page.click('#fh-dialog-ok');
+      await ready();
+      await notice('已清理 2 组，移入回收站 2 张，跳过 1 组');
+      assert.equal(posts.length, beforeSameSrc + 2);
+      assert.equal(writes.length, removedSameSrc + 2);
+      untouched(sameSrcIds[2]);
+    }
     // 同一页面回到普通照片流，不能残留整理组的列表、状态或受限操作栏。
     const items = source(2, true).assets.map(({ id }) => ({ id, type: 'IMAGE', bucket: '2026-01-01',
       thumbUrl: `/api/family/photos/assets/${id}/thumbnail`, viewUrl: `/api/family/photos/assets/${id}/view?type=image`,

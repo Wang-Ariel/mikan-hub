@@ -1208,6 +1208,44 @@ try {
     });
     console.log('[PASS] P2 慢速大组写前复核：带 checksum 复用落盘增量缓存安全续算，无 checksum 8 路有界并发两遍合计 <240s 且绝不跳过已核验前缀篡改');
   }
+
+  // === 同源多子组 reviewStamp 粒度回归：清理第一子组不误伤未变第二子组，成员指纹或无 checksum 缩略图变化必变更戳 ===
+  {
+    const pairA = [asset(141, { isOriginal: true }), asset(141)];
+    const pairB = [asset(142, { isOriginal: true }), asset(142)];
+    const pairC = [asset(143, { isOriginal: true }), asset(143)];
+    const pairD = [noRevision(144), noRevision(144)];
+    const shared = group([...pairA, ...pairB, ...pairC, ...pairD]);
+    raw.splice(0, raw.length, shared);
+    const before = await api();
+    const gA = find(before, pairA[0]), gB = find(before, pairB[0]), gC = find(before, pairC[0]), gD = find(before, pairD[0]);
+    assert.equal(gA.kind, 'exact');
+    assert.equal(gB.kind, 'exact');
+    assert.equal(gC.kind, 'exact');
+    assert.equal(gD.kind, 'exact');
+    // 清理第一子组并模拟上游标记已回收，触发桶级 stamp/content 与 mediaRev 同步轮转
+    const rA = await cleanup(gA, [pairA[0].id]);
+    assert.equal(rA.status, 200);
+    pairA[1].isTrashed = true;
+    // 修改第三子组成员 checksum，并将无 checksum 第四子组双成员替换为新图（保持 exact/ID/元数据全不变，仅缩略图内容变）
+    pairC[0].checksum = 'mutated-in-batch';
+    const nextImg = texture(145);
+    images.set(pairD[0].id, nextImg);
+    images.set(pairD[1].id, nextImg);
+    const after = await api();
+    const gB2 = find(after, pairB[0]), gC2 = find(after, pairC[0]), gD2 = find(after, pairD[0]);
+    assert.notEqual(gB2.version, gB.version);
+    assert.equal(gB2.reviewStamp, gB.reviewStamp);
+    assert.notEqual(gC2.version, gC.version);
+    assert.notEqual(gC2.reviewStamp, gC.reviewStamp);
+    assert.equal(gD2.duplicateId, gD.duplicateId);
+    assert.notEqual(gD2.version, gD.version);
+    assert.notEqual(gD2.reviewStamp, gD.reviewStamp);
+    // reviewStamp 绝不可冒充写入 version；用最新 version 提交未变第二子组必须成功
+    assert.equal((await cleanup({ ...gB2, version: gB2.reviewStamp }, [pairB[0].id])).status, 409);
+    assert.equal((await cleanup(gB2, [pairB[0].id])).status, 200);
+    console.log('[PASS] 同源多子组 reviewStamp 仅随本子组变化：邻组清理不误跳过未变子组，成员/无 checksum 缩略图变更仍严格拦截');
+  }
 } finally {
   release?.();
   await ctx?.stop();

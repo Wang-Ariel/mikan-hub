@@ -442,7 +442,7 @@ async function scan(ctx, source) {
   for (const b of buckets) for (const asset of b.assets) byId.set(asset.id, asset);
   const ignored = new Set(await fs.readdir(ctx.dir));
   const groups = [];
-  for (const { source, content, kind, batchIndex, batchCount, ids } of results) {
+  for (const { source, content, memberContent, kind, batchIndex, batchCount, ids } of results) {
     const members = ids.map(id => byId.get(id));
     const recommended = members.slice().sort(recommend)[0];
     const scope = hash([kind, recommended.type, ids.slice().sort()]);
@@ -450,10 +450,9 @@ async function scan(ctx, source) {
     if (ignored.has(marker)) continue;
     const duplicateId = `v2-${source}-${scope}`;
     const stamp = bySource.get(source).stamp;
-    const proof = [duplicateId, stamp, content, batchIndex, batchCount, ids];
-    const version = hash([ctx.binding, ...proof]);
-    // 仅供列表比较：区分本次清理导致的媒体版本轮转和实际成员/指纹变化。写入仍只接受完整 version。
-    const reviewStamp = hash([ctx.reviewBinding, ...proof]);
+    const version = hash([ctx.binding, duplicateId, stamp, content, batchIndex, batchCount, ids]);
+    // 仅供列表比较：按子组粒度绑定账号、有序成员元数据与成员指纹，区分同源邻组清理导致的版本轮转和本组实际变化。写入仍只接受完整 version。
+    const reviewStamp = hash([ctx.reviewBinding, duplicateId, kind, batchIndex, batchCount, members, memberContent]);
     const assets = members.map(({ id, type, width, height, time, fileSize }) => ({
       id, type, width, height, fileSize, localDateTime: time === null ? null : new Date(time).toISOString().slice(0, -1),
       thumbUrl: `/api/family/photos/assets/${id}/thumbnail?mr=${encodeURIComponent(ctx.mediaRev)}`,
