@@ -413,7 +413,7 @@ async function run(browser, viewport) {
     {
       const mkPair = seed => Array.from({ length: 2 }, (_, index) => {
         const id = randomUUID();
-        const asset = { id, ownerId: 'owner', type: 'IMAGE', isTrashed: false, deletedAt: null,
+        const asset = { id, ownerId: 'immich-u-1', type: 'IMAGE', isTrashed: false, deletedAt: null,
           width: 600, height: 600, fileSizeInByte: 320000 + index * 1000, isOriginal: index === 1,
           localDateTime: `2026-01-03T09:${String(index).padStart(2, '0')}:00`, checksum: randomUUID() };
         assets.set(id, asset);
@@ -429,8 +429,9 @@ async function run(browser, viewport) {
       const sameSrcIds = await Promise.all((await rows.all()).map(memberIds));
       const beforeSameSrc = posts.length, removedSameSrc = writes.length;
       await page.route(resolveUrl, async route => {
+        const response = await route.fetch();
         assets.get(sameSrcIds[2][0]).checksum = randomUUID();
-        await route.continue();
+        await route.fulfill({ response });
       }, { times: 1 });
       await batch.click();
       await page.click('#fh-dialog-ok');
