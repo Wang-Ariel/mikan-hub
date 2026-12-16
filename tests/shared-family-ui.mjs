@@ -1,4 +1,4 @@
-// 390px：家庭共享建议卡（加入已有相册 / 仅可查看提示）、共享人物名称、家人共享宠物相册入口。
+// 390px：家庭共享建议卡（加入已有相册 / 仅可查看提示）、共享人物名称、家人共享宠物相册（设置入口 + 推荐流批次卡）。
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -88,7 +88,7 @@ try {
     const bad = await page.evaluate(() => {
       const out = [];
       if (document.documentElement.scrollWidth > innerWidth + 1) out.push('page overflow');
-      for (const el of document.querySelectorAll('.photo-rec-card button, .subject-dialog button, .photo-person-card')) {
+      for (const el of document.querySelectorAll('.photo-rec-card button, .subject-dialog button, .subject-settings-card button, .photo-person-card')) {
         const r = el.getBoundingClientRect();
         if (r.width && (r.right > innerWidth + 1 || r.left < -1)) out.push(el.className);
       }
@@ -124,20 +124,27 @@ try {
   for (let i = 0; i < 50 && !renamed; i++) await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(renamed, { name: 'User A' }, '确认后才写入本人的人物名称');
 
-  await page.locator('[data-action="subject-open"][data-kind="pets"]').click();
-  await page.getByText('家人共享的宠物相册').waitFor();
-  assert.equal(await page.locator('[data-action="subject-family"]').count(), 2, '单本共享的宠物相册同样可用');
+  // 家人共享的宠物相册：识别入口在「云相册设置」，成员不能改共享设置；结果并入「智能整理建议」，只有补充没有纠错。
+  assert.equal(await page.locator('[data-action="subject-open"]').count(), 0, '首屏没有独立的整理入口');
+  await page.locator('[data-action="open-photos-settings"]').first().click();
+  await page.locator('.subject-settings-card', { hasText: '家人共享宠物' }).waitFor();
+  assert.equal(await page.locator('[data-action="subject-family-scan"]').count(), 2, '单本共享的宠物相册同样可用');
+  assert.equal(await page.locator('.subject-settings-row', { hasText: '家人共享宠物' }).locator('[data-action="subject-setup-open"]').count(), 0, '成员不能修改共享设置');
+  assert.match(await page.locator('.subject-settings-row', { hasText: '家人共享宠物' }).first().innerText(), /Pet A · 超长/, '显示共享相册名称');
   await geometry('pets-shared');
-  await page.locator(`[data-action="subject-family"][data-source="${shared.source}"]`).click();
-  await page.locator('.modal-title', { hasText: '家庭宠物相册' }).waitFor();
-  assert.equal(await page.locator('[data-action="subject-edit"]').count(), 0, '成员不能修改共享设置');
-  assert.match(await page.locator('.subject-names').innerText(), /^Pet A · 超长/, '摘要显示共享相册名称');
-  await page.locator('[data-action="subject-scan"]').click();
-  await page.locator('[data-action="subject-batch-apply"]').first().waitFor();
-  assert.match(await page.locator('.subject-dialog').innerText(), /加入「超长/, '批次卡片显示加入的共享相册');
+  await page.locator(`[data-action="subject-family-scan"][data-source="${shared.source}"]`).click();
+  for (let i = 0; i < 100 && !familyScan; i++) await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(familyScan, { rev: shared.rev, source: shared.source });
-  assert.equal(await page.locator('.subject-tabs').count(), 0, '共享宠物不显示纠错页签');
+  await page.locator('[data-action="close-photos-settings"]').click();
+  const familyCard = page.locator('.photo-rec-section .subject-batch-card[data-subject-lane="family:add"]');
+  await familyCard.waitFor();
+  assert.match(await familyCard.innerText(), /加入「超长/, '批次卡片显示加入的共享相册');
+  assert.match(await familyCard.innerText(), /家人共享宠物 · 智能补充/);
+  assert.equal(await page.locator('[data-subject-lane="family:fix"]').count(), 0, '共享宠物不显示纠错');
   await geometry('pets-family');
+  await familyCard.locator('[data-action="subject-preview"]').first().click();
+  await page.locator('.subject-viewer-wrap').waitFor();
+  assert.equal(await page.locator('[data-action="subject-item-state"][data-state="neither"]').count(), 1, '共享宠物可标「都不是」');
   await page.evaluate(() => window.__handleAndroidBack__());
   assert.equal(await page.locator('.subject-dialog').count(), 0);
 
@@ -157,7 +164,7 @@ try {
   assert.equal((await page.locator(`[data-action="photo-rename-person"][data-person-id="${personA}"]`).innerText()).trim(), '待命名', '迟到的旧响应不能覆盖');
   assert.equal(await page.getByText('家人共享的人物 (1)').count(), 0);
   assert.deepEqual(errors, []);
-  console.log('PASS 390px 共享相册加入/只读提示/失败保留、共享人物名称确认保存与请求代次、家人共享宠物相册批次卡片与系统返回');
+  console.log('PASS 390px 共享相册加入/只读提示/失败保留、共享人物名称确认保存与请求代次、家人共享宠物相册设置入口、批次卡并入推荐流与系统返回');
 } finally {
   if (browser) await browser.close();
   await ctx.stop();

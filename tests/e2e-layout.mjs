@@ -1085,6 +1085,9 @@ async function runUniversalUiGuardrailsSuite() {
         await adminPage.waitForSelector('[data-modal-id="photos-settings"] [data-admin-section="duplicate-threshold"] #dup-threshold-input');
 
         await assertGeometricHealth(adminPage, "390px Admin Cloud Photos Settings (Duplicate Threshold)");
+        // 宠物与人物相册的最小设置收在云相册设置里（绑定 + 重扫）
+        await adminPage.waitForSelector('[data-modal-id="photos-settings"] .subject-settings-card [data-action="subject-setup-open"][data-kind="pets"]');
+        assert.equal(await adminPage.locator('[data-modal-id="photos-settings"] .subject-settings-card [data-action="subject-setup-open"]').count(), 2, "Subject settings card must expose pets & people setup");
 
         const presetGeom = await adminPage.evaluate(() => {
           const btns = Array.from(document.querySelectorAll('[data-admin-section="duplicate-threshold"] [data-action="dup-threshold-preset"]'));
@@ -7718,6 +7721,10 @@ try {
       assert.equal(await refreshBtn.isVisible(), true, "Manual refresh button must be visible");
       const overflowEmpty = await pageRec.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       assert.ok(overflowEmpty <= 0, `Mobile 390px empty recommendations row must not overflow (got +${overflowEmpty}px)`);
+      // 宠物/人物整理已并入「智能整理建议」推荐流：首屏不再有独立的「智能补充与纠错」区块或入口按钮
+      assert.equal(await pageRec.locator(".subject-entry-section").count(), 0, "Explore must not render a standalone subject review section");
+      assert.equal(await pageRec.locator('[data-action="subject-open"]').count(), 0, "Explore must not render standalone subject review entry buttons");
+      assert.ok(!((await pageRec.textContent("main")) || "").includes("智能补充与纠错"), "Explore must not show the legacy 智能补充与纠错 heading");
 
       // (2) Click manual refresh -> triggers ?refresh=1 & duplicates reload -> transitions to populated card
       const beforeReqCount = recRequestUrls.length;
