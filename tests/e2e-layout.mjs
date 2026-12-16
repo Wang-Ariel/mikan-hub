@@ -530,6 +530,9 @@ async function openMoreMenu(page, scopeSel, label) {
       vw: document.documentElement.clientWidth,
       vh: window.innerHeight,
       items: Array.from(menu.querySelectorAll(".action-more-item")).map((it) => {
+        try {
+          it.scrollIntoView({ block: "nearest" });
+        } catch (_e) {}
         const ir = it.getBoundingClientRect();
         const hitEl = document.elementFromPoint((ir.left + ir.right) / 2, (ir.top + ir.bottom) / 2);
         return {
@@ -538,7 +541,7 @@ async function openMoreMenu(page, scopeSel, label) {
           danger: it.classList.contains("is-danger"),
           h: ir.height,
           w: ir.width,
-          hit: Boolean(hitEl && (it.contains(hitEl) || menu.contains(hitEl))),
+          hit: Boolean(hitEl && it.contains(hitEl)),
         };
       }),
     };
@@ -1660,9 +1663,11 @@ async function runUniversalUiGuardrailsSuite() {
         await page.click(".photo-album-detail-title");
         await page.waitForSelector(".photo-album-detail-head .action-more-menu", { state: "hidden" });
 
-        // (c2) Album members invite role must reset to "viewer" on every modal open (no cross-album editor leak)
+        // (c2) Album members invite role must reset to "viewer" across Album A -> Album B switch (no cross-album editor leak)
         {
-          const invitePayloads = [];
+          const MOCK_ALBUM_B_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+          let resolveInvitePost;
+          const invitePostPromise = new Promise((res) => { resolveInvitePost = res; });
           const usersRouteHandler = async (route) => {
             await route.fulfill({
               status: 200,
@@ -1674,37 +1679,102 @@ async function runUniversalUiGuardrailsSuite() {
               }),
             });
           };
+          const albumsListRouteHandler = async (route) => {
+            if (route.request().method() === "GET" && new URL(route.request().url()).pathname === "/api/family/photos/albums") {
+              const resp = await route.fetch();
+              const json = await resp.json();
+              const albums = Array.isArray(json.albums) ? json.albums.slice() : [];
+              if (!albums.some((a) => a && a.id === MOCK_ALBUM_B_ID)) {
+                albums.push({
+                  id: MOCK_ALBUM_B_ID,
+                  albumName: "周末露营",
+                  assetCount: 1,
+                  shared: false,
+                  isOwned: true,
+                  canEdit: true,
+                  members: [],
+                  thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_2}/thumbnail`,
+                });
+              }
+              await route.fulfill({ response: resp, contentType: "application/json", body: JSON.stringify({ ...json, albums }) });
+              return;
+            }
+            await route.continue();
+          };
+          const albumBDetailHandler = async (route) => {
+            if (route.request().method() === "GET") {
+              await route.fulfill({
+                status: 200,
+                contentType: "application/json",
+                body: JSON.stringify({
+                  id: MOCK_ALBUM_B_ID,
+                  albumName: "周末露营",
+                  assetCount: 1,
+                  shared: false,
+                  isOwned: true,
+                  canEdit: true,
+                  members: [],
+                  items: [
+                    { id: MOCK_ASSET_2, type: "IMAGE", filename: "camp.jpg", fileCreatedAt: "2026-10-02T10:00:00Z", thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_2}/thumbnail`, viewUrl: `/api/family/photos/assets/${MOCK_ASSET_2}/preview`, downloadUrl: `/api/family/photos/assets/${MOCK_ASSET_2}/download` },
+                  ],
+                }),
+              });
+              return;
+            }
+            await route.continue();
+          };
           const addMemberHandler = async (route) => {
             if (route.request().method() === "POST") {
-              invitePayloads.push(JSON.parse(route.request().postData() || "{}"));
+              const url = new URL(route.request().url());
+              const parts = url.pathname.split("/");
+              const albumId = parts[parts.length - 2];
+              const body = JSON.parse(route.request().postData() || "{}");
+              resolveInvitePost({ albumId, body });
               await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true }) });
               return;
             }
             await route.continue();
           };
           await page.route("**/api/family/photos/users*", usersRouteHandler);
+          await page.route("**/api/family/photos/albums*", albumsListRouteHandler);
+          await page.route(`**/api/family/photos/albums/${MOCK_ALBUM_B_ID}*`, albumBDetailHandler);
           await page.route("**/api/family/photos/albums/*/users", addMemberHandler);
           try {
+            // In Album A: select "editor", then close
             await page.click('.photo-album-detail-head [data-action="photo-open-album-members"]');
             await page.waitForSelector('.invite-role-switch [data-role="editor"]');
             await page.click('.invite-role-switch [data-role="editor"]');
             assert.equal(await page.locator('.invite-role-switch [data-role="editor"]').getAttribute("aria-pressed"), "true");
             await page.click('[data-action="close-photo-members"]');
             await page.waitForSelector(".invite-role-switch", { state: "detached" });
-            // Reopen members modal (simulating opening Album B): role must default back to viewer
+
+            // Switch to Album B and open its members modal: role must default back to viewer
+            await page.click('[data-action="photo-album-back"]');
+            await page.waitForSelector('[data-action="photo-albums-refresh"]');
+            await page.click('[data-action="photo-albums-refresh"]');
+            await page.waitForSelector(`[data-action="photo-open-album"][data-album-id="${MOCK_ALBUM_B_ID}"]`);
+            await page.click(`[data-action="photo-open-album"][data-album-id="${MOCK_ALBUM_B_ID}"]`);
+            await page.waitForFunction(() => (document.querySelector(".photo-album-detail-title")?.textContent || "").includes("周末露营"));
             await page.click('.photo-album-detail-head [data-action="photo-open-album-members"]');
             await page.waitForSelector('.invite-role-switch [data-role="viewer"]');
-            assert.equal(await page.locator('.invite-role-switch [data-role="viewer"]').getAttribute("aria-pressed"), "true", `${vw}px invite role must reset to viewer on modal open`);
+            assert.equal(await page.locator('.invite-role-switch [data-role="viewer"]').getAttribute("aria-pressed"), "true", `${vw}px invite role must reset to viewer in Album B`);
             assert.equal(await page.locator('[data-action="photo-album-add-user"]').first().getAttribute("data-role"), "viewer");
             await page.locator('[data-action="photo-album-add-user"]').first().click();
-            await page.waitForFunction(() => true);
-            await page.waitForTimeout(120);
-            assert.ok(invitePayloads.length >= 1, `${vw}px expected album invite POST request`);
-            assert.equal(invitePayloads[0].role, "viewer", `${vw}px first invite after reopening must submit role="viewer", got ${JSON.stringify(invitePayloads[0])}`);
+            const sent = await waitWithTimeout(invitePostPromise, 5000, `${vw}px Album B invite POST`);
+            assert.equal(sent.albumId, MOCK_ALBUM_B_ID, `${vw}px invite POST must target Album B`);
+            assert.equal(sent.body.role, "viewer", `${vw}px first invite in Album B must submit role="viewer", got ${JSON.stringify(sent.body)}`);
             await page.click('[data-action="close-photo-members"]');
             await page.waitForSelector(".invite-role-switch", { state: "detached" });
+
+            // Return to Album A for subsequent (d) Album Select Dock assertions
+            await page.click('[data-action="photo-album-back"]');
+            await page.waitForSelector(`[data-action="photo-open-album"][data-album-id="${MOCK_ALBUM_ID}"]`);
+            await page.click(`[data-action="photo-open-album"][data-album-id="${MOCK_ALBUM_ID}"]`);
+            await page.waitForSelector('.photo-month-grid .photo-tile[data-source="album"]');
           } finally {
             await page.unroute("**/api/family/photos/users*", usersRouteHandler);
+            await page.unroute("**/api/family/photos/albums*", albumsListRouteHandler);
+            await page.unroute(`**/api/family/photos/albums/${MOCK_ALBUM_B_ID}*`, albumBDetailHandler);
             await page.unroute("**/api/family/photos/albums/*/users", addMemberHandler);
           }
         }
@@ -1863,9 +1933,17 @@ async function runUniversalUiGuardrailsSuite() {
               }),
             });
           };
+          let holdRestoreAll = false;
+          let releaseRestoreAll = null;
+          let restoreAllStarted = null;
+          const restoreAllStartedPromise = new Promise((res) => { restoreAllStarted = res; });
           const trashRestoreHandler = async (route) => {
             if (route.request().method() === "POST") {
               restorePayloads.push(JSON.parse(route.request().postData() || "{}"));
+              if (holdRestoreAll) {
+                restoreAllStarted();
+                await new Promise((res) => { releaseRestoreAll = res; });
+              }
               await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true }) });
               return;
             }
@@ -1892,6 +1970,25 @@ async function runUniversalUiGuardrailsSuite() {
             assert.equal(restorePayloads.length, 1, `${vw}px expected 1 restore request for selected trash item`);
             assert.deepEqual(restorePayloads[0].ids, [TRASH_1], `${vw}px trash batch restore must send ONLY the 1 selected photo ID`);
             assert.equal(await page.locator('.photo-subtoolbar-actions [data-action="photo-trash-restore-all"]').count(), 1, `${vw}px global trash actions return after exiting select mode`);
+
+            // Late restore-all response after switching to Timeline must NOT clear Timeline photos or selection
+            holdRestoreAll = true;
+            await page.click('.photo-subtoolbar-actions [data-action="photo-trash-restore-all"]');
+            await page.waitForSelector("#fh-dialog-ok");
+            await page.click("#fh-dialog-ok");
+            await waitWithTimeout(restoreAllStartedPromise, 5000, `${vw}px restore-all request`);
+            await page.click('.photos-subnav-btn[data-sub="timeline"]');
+            await page.waitForSelector(".photo-tile");
+            await page.click('.photo-gallery-head-actions [data-action="photo-toggle-select"]');
+            await page.waitForSelector(".photo-select-bar");
+            await page.locator(".photo-tile").first().click();
+            await page.waitForFunction(() => (document.querySelector(".photo-select-bar")?.textContent || "").includes("已选 1 项"));
+            releaseRestoreAll();
+            await page.waitForTimeout(150);
+            assert.ok((await page.locator(".photo-tile").count()) >= 1, `${vw}px late trash restore-all MUST NOT wipe Timeline items`);
+            assert.ok(((await page.locator(".photo-select-bar").innerText()) || "").includes("已选 1 项"), `${vw}px late trash restore-all MUST NOT clear Timeline selection`);
+            await page.click('.photo-select-bar [data-action="photo-toggle-select"]');
+            await page.waitForSelector(".photo-select-bar", { state: "detached" });
           } finally {
             await page.unroute("**/api/family/photos/timeline*", trashTimelineHandler);
             await page.unroute("**/api/family/photos/trash/restore*", trashRestoreHandler);

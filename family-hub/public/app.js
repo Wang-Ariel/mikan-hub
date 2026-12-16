@@ -1620,7 +1620,7 @@
     const bnav = document.querySelector(".bottom-nav");
     const bnavRect = bnav ? bnav.getBoundingClientRect() : null;
     const bnavVisible = bnav && getComputedStyle(bnav).display !== "none" && bnavRect && bnavRect.height > 0 && bnavRect.top < vh;
-    const safeBottom = bnavVisible && !wrap.closest(".photo-select-bar") ? Math.min(vh - pad, Math.floor(bnavRect.top) - 4) : vh - pad;
+    const safeBottom = bnavVisible ? Math.min(vh - pad, Math.floor(bnavRect.top) - 4) : vh - pad;
 
     const btnRect = btn.getBoundingClientRect();
     const menuRect = menu.getBoundingClientRect();
@@ -21888,10 +21888,22 @@
     } else if (action === "photo-batch-restore") {
       const ids = state.photoSelectedIds.slice();
       if (!ids.length || isActionBusy("batch:restore")) return;
+      const bindEpoch = photoBindingEpoch;
+      const navEpoch = typeof photoNavEpoch === "number" ? photoNavEpoch : 0;
+      const originUid = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
       setActionBusy("batch:restore", true);
       restoreTrashPhotos(ids)
         .then((ok) => {
-          if (!ok) return;
+          if (!ok || photoBindingEpoch !== bindEpoch) return;
+          if (typeof broadcastLocalMutation === "function") {
+            broadcastLocalMutation(
+              { kind: "photo_invalidate", scopes: ["photos:timeline", "photos:albums", "photos:explore"], assetIds: [], refetchOnly: true },
+              originUid
+            );
+          }
+          if ((typeof photoNavEpoch === "number" && photoNavEpoch !== navEpoch) || state.tab !== "photos" || state.photoSubTab !== "trash") {
+            return;
+          }
           const idSet = new Set(ids);
           state.photoItems = state.photoItems.filter((x) => !idSet.has(x.id));
           state.photosTotalCount = Math.max(0, state.photosTotalCount - ids.length);
@@ -21901,14 +21913,26 @@
         .finally(() => setActionBusy("batch:restore", false));
     } else if (action === "photo-trash-restore-all") {
       const bindEpoch = photoBindingEpoch;
+      const navEpoch = typeof photoNavEpoch === "number" ? photoNavEpoch : 0;
+      const originUid = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
       showConfirmDialog({
         title: "全部恢复",
         message: "确定恢复回收站中的全部照片到主时间线吗？",
         confirmLabel: "全部恢复",
       }).then((confirmed) => {
         if (!confirmed || photoBindingEpoch !== bindEpoch) return;
+        if ((typeof photoNavEpoch === "number" && photoNavEpoch !== navEpoch) || state.tab !== "photos" || state.photoSubTab !== "trash") return;
         restoreTrashPhotos(null).then((ok) => {
           if (!ok || photoBindingEpoch !== bindEpoch) return;
+          if (typeof broadcastLocalMutation === "function") {
+            broadcastLocalMutation(
+              { kind: "photo_invalidate", scopes: ["photos:timeline", "photos:albums", "photos:explore"], assetIds: [], refetchOnly: true },
+              originUid
+            );
+          }
+          if ((typeof photoNavEpoch === "number" && photoNavEpoch !== navEpoch) || state.tab !== "photos" || state.photoSubTab !== "trash") {
+            return;
+          }
           state.photoItems = [];
           state.photosTotalCount = 0;
           state.photoLoadedBuckets = [];
@@ -22916,6 +22940,7 @@
           else if (e.key === "ArrowDown") nextIdx = curIdx >= 0 ? (curIdx + 1) % items.length : 0;
           else nextIdx = curIdx >= 0 ? (curIdx - 1 + items.length) % items.length : items.length - 1;
           try {
+            items[nextIdx].scrollIntoView({ block: "nearest" });
             items[nextIdx].focus({ preventScroll: true });
           } catch (_e) {}
           return;
