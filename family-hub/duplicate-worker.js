@@ -398,7 +398,7 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
       await cached(dir, { ...asset, revision }, async () => bytes);
       previews[i] = revision;
       expected.set(asset.id, revision);
-    }, writing ? 4 : 2);
+    }, writing ? 8 : 2);
     if (next < missing.length) return saveProgress();
   }
   let changed = false;
@@ -454,13 +454,13 @@ async function segmented(dir, { source, assets, stamp, writing }, thumbnail, tim
     state.col = 0;
   }
   if (pairs && !small) await save();
-  // 跨轮结果必须再核验；写请求始终从 0 实时核验全部无 checksum 成员（提高至 4 路有界并发），
-  // 绝不复用展示核验游标或跳过已核验前缀，确保任何前缀内容变更都能被拦截。
+  // 跨轮结果必须再核验；写请求始终从 0 实时核验全部无 checksum 成员（8 路有界并发，单账号串行写锁保护），
+  // 绝不复用展示核验游标或跳过已核验前缀，确保任何前缀内容变更都能被拦截且整次 POST 在 240s 内完成。
   // 未跨轮的普通组已在当前请求中逐个取图，无需在此处重复下载。
   if (resumed && missing.length) {
     let next;
     try {
-      next = await loadUntil(writing ? 0 : state.verified, missing.length, deadline, i => reload(missing[i].id), writing ? 4 : 2);
+      next = await loadUntil(writing ? 0 : state.verified, missing.length, deadline, i => reload(missing[i].id), writing ? 8 : 2);
     } catch (error) {
       if (changed) await initialize();
       throw error;

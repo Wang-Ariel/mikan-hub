@@ -24,13 +24,14 @@ const unknown = (a, owner) => a?.ownerId === owner && ['IMAGE', 'VIDEO'].include
   a.isOffline !== true && a.isDeleted !== true && a.deletedAt === undefined && a.isTrashed === undefined;
 
 const ownerMissing = a => typeof a?.ownerId !== 'string' || !a.ownerId.trim();
+const typeMissing = a => typeof a?.type !== 'string' || !a.type.trim();
 
-// 同资产在其它候选组中若缺少 ownerId / type / 删除状态，同样视为归属未明，写前严禁忽略。
+// 同资产在其它候选组中若缺少 ownerId / type（含空串）/ 删除状态，同样视为归属未明，写前严禁忽略。
 const possiblyActive = (a, owner) => Boolean(a) && (a.ownerId === owner || ownerMissing(a)) &&
-  (a.type == null || ['IMAGE', 'VIDEO'].includes(a.type)) &&
+  (typeMissing(a) || ['IMAGE', 'VIDEO'].includes(a.type)) &&
   a.isOffline !== true && a.isDeleted !== true && a.isTrashed !== true && a.deletedAt == null;
 
-const needsCrossStatusCheck = (a, owner) => unknown(a, owner) || (ownerMissing(a) && possiblyActive(a, owner));
+const needsCrossStatusCheck = (a, owner) => unknown(a, owner) || ((ownerMissing(a) || typeMissing(a)) && possiblyActive(a, owner));
 
 // 不能仅凭文件修改时间或更新时间作为内容版本键，必须具备 Immich 内容 checksum；
 // 缺失可信内容标识时走缩略图 SHA-256 摘要核验，防止复用过期视觉指纹。
@@ -50,7 +51,7 @@ function crossGroupAssetIds(groups, owner) {
     for (const a of g.assets) {
       if (!a || !validId(a.id) || !possiblyActive(a, owner)) continue;
       const key = a.id.toLowerCase();
-      const source = hash([g.duplicateId, a.type || '*']);
+      const source = hash([g.duplicateId, typeMissing(a) ? '*' : a.type]);
       const prev = seen.get(key);
       if (prev && prev !== source) shared.add(key);
       else if (!prev) seen.set(key, source);
@@ -96,7 +97,7 @@ async function verifyCandidates(groups, owner, binding, target, kind, needs, loo
     if (!members.length) continue;
     const version = hash([g.duplicateId, g.assets.map(memberDigest).sort()]);
     for (const a of members) {
-      const key = hash([version, a.id, a.type || '*']);
+      const key = hash([version, a.id, typeMissing(a) ? '*' : a.type]);
       if (!jobs.has(key)) jobs.set(key, { key, assets: [] });
       jobs.get(key).assets.push(a);
     }
@@ -138,12 +139,12 @@ async function verifyCandidates(groups, owner, binding, target, kind, needs, loo
     // 跨组重复资产若已查实为已删除/回收，同步更新各组同资产，防止陈旧组掩盖冲突。
     const assetKey = assets[0].id.toLowerCase();
     if (target && kind === 'status' && sharedIds.has(assetKey)) {
-      const resolvedType = value.type || assets[0].type;
+      const resolvedType = value.type || (typeMissing(assets[0]) ? null : assets[0].type);
       for (const g of groups) {
         if (!Array.isArray(g?.assets)) continue;
         for (const a of g.assets) {
           if (a && (a.ownerId === owner || ownerMissing(a)) && typeof a.id === 'string' && a.id.toLowerCase() === assetKey &&
-              (!resolvedType || !a.type || a.type === resolvedType || value.isTrashed === true || value.deletedAt != null)) {
+              (!resolvedType || typeMissing(a) || a.type === resolvedType || value.isTrashed === true || value.deletedAt != null)) {
             Object.assign(a, value);
           }
         }
@@ -158,7 +159,7 @@ function verifyStatuses(groups, owner, lookup, target, binding) {
   return verifyCandidates(groups, owner, binding, target, 'status', a => unknown(a, owner), async a => {
     const meta = await lookup(a.id);
     if (meta?.id !== a.id || meta.ownerId !== owner) return null;
-    if (a.type != null ? meta.type !== a.type : !['IMAGE', 'VIDEO'].includes(meta.type)) return null;
+    if (typeMissing(a) ? !['IMAGE', 'VIDEO'].includes(meta.type) : meta.type !== a.type) return null;
     if (active(meta) || meta.isTrashed === true || meta.deletedAt != null) {
       return { ownerId: meta.ownerId, type: meta.type, deletedAt: meta.deletedAt, isTrashed: meta.isTrashed };
     }
@@ -235,7 +236,7 @@ function candidates(raw, owner, target) {
       const maybe = !isActive && !isUnknown && possiblyActive(a, owner);
       if (!isActive && !isUnknown && !maybe) continue;
       if (!validId(a.id)) throw Error('invalid_asset');
-      const source = sources[a.type] || hash([g.duplicateId, a.type || '*']);
+      const source = sources[a.type] || hash([g.duplicateId, typeMissing(a) ? '*' : a.type]);
       const key = a.id.toLowerCase();
       if (isUnknown && (!target || target === source)) deferred.add(source);
       if (isUnknown || maybe) {
@@ -486,7 +487,7 @@ async function trash(request, ids) {
 const incomplete = () => problem(502, 'review_incomplete', '无法核验缩略图，请稍后重试');
 
 // stamp 已核对整组及其稳定顺序。未携带可靠版本的成员即使在另一批，也可能改变当前分组。
-// 每次写入始终从 0 实时核验全部无 checksum 成员（4 路有界并发），绝不跨请求跳过已核验前缀。
+// 每次写入始终从 0 实时核验全部无 checksum 成员（8 路有界并发），绝不跨请求跳过已核验前缀。
 async function recheckContent(ctx, assets, previews) {
   const missing = assets.filter(a => !a.revision);
   if (previews?.length !== missing.length) throw incomplete();
@@ -495,7 +496,7 @@ async function recheckContent(ctx, assets, previews) {
     const bytes = await thumbnail(ctx.request, missing[i].id).catch(() => null);
     if (!bytes) throw incomplete();
     if (digest(bytes) !== previews[i]) throw stale();
-  }, 4);
+  }, 8);
   if (next !== missing.length) throw incomplete();
 }
 

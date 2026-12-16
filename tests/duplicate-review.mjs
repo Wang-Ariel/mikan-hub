@@ -978,24 +978,28 @@ try {
     // 重复 duplicateId 严格 fail-closed
     assert.throws(() => review.candidates([g1, { duplicateId: g1.duplicateId, assets: [asset(112), asset(113)] }], owner), /ambiguous_membership/);
 
-    // 另一组含同 UUID 但缺失 ownerId / 删除状态（或同时缺失 type）时，v2 与旧版同样必须严格 fail-closed
+    // 另一组含同 UUID 但缺失 ownerId / 删除状态（或同时缺失/空串 type）时，v2 与旧版同样必须严格 fail-closed
     const sharedNoOwner = { id: shared.id, type: 'IMAGE' };
     const sharedNoOwnerNoType = { id: shared.id };
+    const sharedEmptyType = { id: shared.id, type: '' };
+    const sharedBlankType = { id: shared.id, type: '   ' };
     const gNoOwner = group([sharedNoOwner, peerB]);
     const gNoOwnerNoType = group([sharedNoOwnerNoType, peerB]);
-    for (const extraGroup of [gNoOwner, gNoOwnerNoType]) {
+    const gEmptyType = group([sharedEmptyType, peerB]);
+    const gBlankType = group([sharedBlankType, peerB]);
+    for (const extraGroup of [gNoOwner, gNoOwnerNoType, gEmptyType, gBlankType]) {
       assert.throws(() => review.candidates([g1, extraGroup], owner), /ambiguous_membership/);
       assert.throws(() => review.candidates([extraGroup, g1], owner, source1), /ambiguous_membership/);
       assert.equal(review.hasCrossGroupAmbiguity([g1, extraGroup], owner), true);
     }
-    {
+    for (const extraGroup of [gNoOwner, gEmptyType]) {
       let lookups = 0;
       const verified = await review.checkedList({
-        list: async () => structuredClone([g1, gNoOwner]),
+        list: async () => structuredClone([g1, extraGroup]),
         lookup: async () => { lookups++; return { ...shared, isTrashed: false, deletedAt: null }; },
         target: source1, owner, final: true,
       });
-      assert(lookups >= 1, '缺失 ownerId 的跨组副本必须触发写前详情核验');
+      assert(lookups >= 1, '缺失 ownerId 或空串 type 的跨组副本必须触发写前详情核验');
       assert.throws(() => review.candidates(verified, owner, source1), /ambiguous_membership/);
     }
 
@@ -1083,7 +1087,7 @@ try {
       assert.equal(fetched.length, 40, '已落盘的增量指纹缓存应被完全复用，每张仅下载一次');
     });
 
-    // 2) 慢速无 checksum 大组（64 张、每张 8 秒）：写前 4 路有界并发在单轮 180 秒预算内完成全量实时核验，
+    // 2) 慢速无 checksum 大组（64 张、每张 8 秒）：写前 8 路有界并发使整次 POST（segmented + recheckContent 两遍合计 128s < 240s 页面超时）一次完成，
     //    且若某轮超时后已核验前缀的第 0 张被篡改，重试绝不跳过前缀，必须实时拦截 409/content_changed
     await withClock(async advance => {
       const slowUnversioned = group(Array.from({ length: 64 }, () => noRevision(132)));
@@ -1099,9 +1103,11 @@ try {
         previews, verified: 0, complete: true,
       };
       await algorithm.atomicWrite(pairsFile, JSON.stringify({ state: stateInit, checksum: digest(JSON.stringify(stateInit)) }));
-      let waiting = [], scheduled = false;
+      let waiting = [], scheduled = false, peak = 0;
+      const startAt = performance.now();
       const tickBatch = () => new Promise(resolve => {
         waiting.push(resolve);
+        peak = Math.max(peak, waiting.length);
         if (!scheduled) {
           scheduled = true;
           setImmediate(() => {
@@ -1120,9 +1126,9 @@ try {
         return images.get(id);
       }, 180000);
       assert(!done.pending && done.results.length === 1);
-      assert.equal(fetched.length, 64, '64 张慢缩略图在 4 路有界并发下单轮完成全量核验');
+      assert.equal(fetched.length, 64, '64 张慢缩略图在 8 路有界并发下单轮完成全量核验');
 
-      // recheckContent 同样使用 4 路有界并发在 180 秒内完成 64 张全量实时校验
+      // 紧接着执行第二遍 recheckContent，验证两遍串行总耗时严格小于页面 240s 写超时
       const recheckSeen = [];
       const fakeCtx = {
         binding: 'recheck-binding', dir,
@@ -1135,6 +1141,9 @@ try {
       };
       await review.recheckContent(fakeCtx, bucket.assets, previews);
       assert.equal(recheckSeen.length, 64);
+      const totalElapsedMs = performance.now() - startAt;
+      assert(peak <= 8, `并发数应有界 (<=8)，实际=${peak}`);
+      assert(totalElapsedMs < 240000, `两遍串行总耗时应小于页面 240s 超时，实际=${totalElapsedMs}ms`);
 
       // 负向回归：即使首轮因极窄预算超时，随后第 0 张缩略图被篡改，重试绝不跳过第 0 张
       const mutated = texture(133);
@@ -1162,7 +1171,7 @@ try {
       );
       images.set(order[0], savedFirst);
     });
-    console.log('[PASS] P2 慢速大组写前复核：带 checksum 复用落盘增量缓存安全续算，无 checksum 4 路有界并发全量实时核验且绝不跳过已核验前缀篡改');
+    console.log('[PASS] P2 慢速大组写前复核：带 checksum 复用落盘增量缓存安全续算，无 checksum 8 路有界并发两遍合计 <240s 且绝不跳过已核验前缀篡改');
   }
 } finally {
   release?.();
