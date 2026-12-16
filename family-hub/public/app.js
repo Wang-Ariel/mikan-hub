@@ -1570,6 +1570,7 @@
 
   function resetActionMenuStyle(menu) {
     if (!menu) return;
+    menu.style.position = "";
     menu.style.top = "";
     menu.style.bottom = "";
     menu.style.left = "";
@@ -1627,27 +1628,38 @@
     const preferUp = wrap.classList.contains("is-up");
     const spaceBelow = Math.max(0, safeBottom - (btnRect.bottom + 6));
     const spaceAbove = Math.max(0, (btnRect.top - 6) - safeTop);
+    const bestSpace = Math.max(spaceAbove, spaceBelow);
 
-    let openUp = preferUp;
-    if (preferUp && menuRect.height > spaceAbove && spaceBelow > spaceAbove) {
-      openUp = false;
-    } else if (!preferUp && menuRect.height > spaceBelow && spaceAbove > spaceBelow) {
-      openUp = true;
-    }
-
-    if (openUp) {
-      menu.style.top = "auto";
-      menu.style.bottom = "calc(100% + 6px)";
-      if (menuRect.height > spaceAbove && spaceAbove >= 80) {
-        menu.style.maxHeight = `${Math.floor(spaceAbove)}px`;
-        menu.style.overflowY = "auto";
-      }
-    } else {
-      menu.style.top = "calc(100% + 6px)";
+    if (bestSpace < 48) {
+      menu.style.position = "fixed";
+      menu.style.top = `${safeTop}px`;
       menu.style.bottom = "auto";
-      if (menuRect.height > spaceBelow && spaceBelow >= 80) {
-        menu.style.maxHeight = `${Math.floor(spaceBelow)}px`;
-        menu.style.overflowY = "auto";
+      menu.style.left = "auto";
+      menu.style.right = `${pad}px`;
+      menu.style.maxHeight = `${Math.max(48, safeBottom - safeTop)}px`;
+      menu.style.overflowY = "auto";
+    } else {
+      let openUp = preferUp;
+      if (preferUp && menuRect.height > spaceAbove && spaceBelow > spaceAbove) {
+        openUp = false;
+      } else if (!preferUp && menuRect.height > spaceBelow && spaceAbove > spaceBelow) {
+        openUp = true;
+      }
+
+      if (openUp) {
+        menu.style.top = "auto";
+        menu.style.bottom = "calc(100% + 6px)";
+        if (menuRect.height > spaceAbove && spaceAbove > 0) {
+          menu.style.maxHeight = `${Math.floor(spaceAbove)}px`;
+          menu.style.overflowY = "auto";
+        }
+      } else {
+        menu.style.top = "calc(100% + 6px)";
+        menu.style.bottom = "auto";
+        if (menuRect.height > spaceBelow && spaceBelow > 0) {
+          menu.style.maxHeight = `${Math.floor(spaceBelow)}px`;
+          menu.style.overflowY = "auto";
+        }
       }
     }
 
@@ -3325,7 +3337,7 @@
       } else if (needsServerRefetch && isPhotoMutation && (!state.tab || state.tab === "photos")) {
         // R3-UNCONFIRMED-BULK-DELETE: Refresh active view from server truth without directly deleting rows or closing lightbox
         if (state.photoSubTab === "albums" && state.photoActiveAlbumId && typeof openPhotoAlbumDetail === "function") {
-          openPhotoAlbumDetail(state.photoActiveAlbumId, lbOpen ? { silentRefresh: true } : undefined);
+          openPhotoAlbumDetail(state.photoActiveAlbumId, lbOpen || state.photoSelectMode ? { silentRefresh: true } : undefined);
         } else if (state.photoSubTab === "albums" || state.photoSubTab === "shared") {
           if (typeof loadPhotoAlbumsList === "function") loadPhotoAlbumsList(true);
           if (state.photoSubTab === "shared") {
@@ -9944,6 +9956,10 @@
             ? getActiveLightboxAssetId()
             : null;
         state.photoActiveAlbum = data;
+        if (silentRefresh && state.photoSelectMode && Array.isArray(state.photoSelectedIds)) {
+          const validIds = new Set((Array.isArray(data.items) ? data.items : []).map((x) => x && x.id).filter(Boolean));
+          state.photoSelectedIds = state.photoSelectedIds.filter((id) => validIds.has(id));
+        }
         if (typeof reconcileActivePhotoLightbox === "function") {
           reconcileActivePhotoLightbox("album", prevLbAssetId);
         }

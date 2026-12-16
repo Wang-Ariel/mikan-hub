@@ -1984,7 +1984,7 @@ async function runUniversalUiGuardrailsSuite() {
             await page.locator(".photo-tile").first().click();
             await page.waitForFunction(() => (document.querySelector(".photo-select-bar")?.textContent || "").includes("已选 1 项"));
             releaseRestoreAll();
-            await page.waitForTimeout(150);
+            await page.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("已恢复全部照片"), { timeout: 5000 });
             assert.ok((await page.locator(".photo-tile").count()) >= 1, `${vw}px late trash restore-all MUST NOT wipe Timeline items`);
             assert.ok(((await page.locator(".photo-select-bar").innerText()) || "").includes("已选 1 项"), `${vw}px late trash restore-all MUST NOT clear Timeline selection`);
             await page.click('.photo-select-bar [data-action="photo-toggle-select"]');
@@ -2057,6 +2057,79 @@ async function runUniversalUiGuardrailsSuite() {
         await assertGeometricHealth(page, "1280px Explore (polished)");
         await maybeSaveGuardScreenshot(page, "polish-explore-1280.png");
         assert.deepEqual(errors, [], `Unexpected JS errors in 1280px Button Polish suite: ${errors.join("; ")}`);
+      } finally {
+        await bctx.close();
+      }
+    }
+
+    // Short 640x300 viewport: ⋯ menu must clamp inside viewport & allow hitting first and last items;
+    // plus same-account dual-tab: trash restore in Tab A must preserve Album Detail selection in Tab B
+    {
+      const bctx = await browser.newContext({ viewport: { width: 640, height: 300 }, hasTouch: true });
+      await mockAvatars(bctx);
+      await bctx.addCookies([ownerCookieObj]);
+      const pageA = await bctx.newPage();
+      const pageB = await bctx.newPage();
+      const errors = [];
+      pageA.on("pageerror", (e) => errors.push(`pageA pageerror: ${e.message}`));
+      pageB.on("pageerror", (e) => errors.push(`pageB pageerror: ${e.message}`));
+      try {
+        await routeRecs(pageA);
+        await pageA.goto(`${ctx.baseUrl}/#tab=photos&sub=explore`, { waitUntil: "networkidle" });
+        await pageA.waitForSelector('[data-action="photo-rec-preview-existing"]');
+        await pageA.click('[data-action="photo-rec-preview-existing"]');
+        await pageA.waitForSelector(".photo-select-bar.is-rec-dock");
+        const shortItems = await openMoreMenu(pageA, ".photo-select-bar-tools", "640x300 Short Dock ⋯");
+        assert.ok(shortItems.length >= 5, `640x300 short Dock ⋯ must list >= 5 items, got ${shortItems.length}`);
+        await pageA.keyboard.press("Escape");
+
+        // Tab B: open Album Detail (normal mobile height) and select 1 photo
+        await pageB.setViewportSize({ width: 390, height: 800 });
+        await pageB.goto(`${ctx.baseUrl}/#tab=photos&sub=albums`, { waitUntil: "networkidle" });
+        await pageB.waitForSelector(`[data-action="photo-open-album"][data-album-id="${MOCK_ALBUM_ID}"]`);
+        await pageB.click(`[data-action="photo-open-album"][data-album-id="${MOCK_ALBUM_ID}"]`);
+        await pageB.waitForSelector('.photo-month-grid .photo-tile[data-source="album"]');
+        await pageB.click('.photo-album-detail-head [data-action="photo-toggle-select"]');
+        await pageB.waitForSelector(".photo-select-bar");
+        await pageB.locator('.photo-month-grid .photo-tile[data-source="album"]').first().click();
+        await pageB.waitForFunction(() => (document.querySelector(".photo-select-bar")?.textContent || "").includes("已选 1 项"));
+
+        // Tab A: open Trash and trigger restore-all (broadcasts photo_invalidate refetchOnly across tabs)
+        const TRASH_X = "44444444-4444-4444-8444-444444444401";
+        await pageA.route("**/api/family/photos/timeline*", async (route) => {
+          if (!route.request().url().includes("filter=trash")) { await route.continue(); return; }
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              connected: true,
+              totalCount: 1,
+              hasMore: false,
+              nextBucket: null,
+              nextOffset: 0,
+              buckets: [{ timeBucket: "2026-10-01", count: 1 }],
+              loadedBuckets: ["2026-10-01"],
+              items: [{ id: TRASH_X, type: "IMAGE", filename: "tx.jpg", bucket: "2026-10-01", fileCreatedAt: "2026-10-01T10:00:00Z", thumbUrl: `/api/family/photos/assets/${MOCK_ASSET_1}/thumbnail`, viewUrl: `/api/family/photos/assets/${MOCK_ASSET_1}/preview`, downloadUrl: `/api/family/photos/assets/${MOCK_ASSET_1}/download` }],
+            }),
+          });
+        });
+        await pageA.route("**/api/family/photos/trash/restore*", async (route) => {
+          await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true }) });
+        });
+        const albumSilentRefetchPromise = pageB.waitForResponse(
+          (r) => r.url().includes(`/api/family/photos/albums/${MOCK_ALBUM_ID}`) && r.status() === 200,
+          { timeout: 5000 }
+        );
+        await pageA.click('.photos-subnav-btn[data-sub="trash"]');
+        await pageA.waitForSelector('.photo-subtoolbar-actions [data-action="photo-trash-restore-all"]');
+        await pageA.click('.photo-subtoolbar-actions [data-action="photo-trash-restore-all"]');
+        await pageA.waitForSelector("#fh-dialog-ok");
+        await pageA.click("#fh-dialog-ok");
+        await albumSilentRefetchPromise;
+        await pageB.waitForTimeout(80);
+        assert.equal(await pageB.locator(".photo-album-detail-head").count(), 1, "Tab B must remain in Album Detail after Tab A trash restore");
+        assert.ok(((await pageB.locator(".photo-select-bar").innerText()) || "").includes("已选 1 项"), "Tab B must preserve Album Detail selection after Tab A trash restore");
+        assert.deepEqual(errors, [], `Unexpected JS errors in 640x300 / dual-tab suite: ${errors.join("; ")}`);
       } finally {
         await bctx.close();
       }
