@@ -554,8 +554,8 @@ try {
 
   // P1：扫描完成后撤销共享 → 旧任务、磁盘快照与隔离特征目录立即作废（不等 6 小时）
   const memberFeatureRoot = path.join(featureBaseDir, reviewMod.featureUserDir(saved.userId));
-  const memberFeatureDir = path.join(memberFeatureRoot, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER));
-  assert.equal(fs.existsSync(memberFeatureDir), true, '共享扫描应写入按用户、来源与绑定隔离的特征目录');
+  const memberFeatureDir = path.join(memberFeatureRoot, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER, [PET_A]));
+  assert.equal(fs.existsSync(memberFeatureDir), true, '共享扫描应写入按用户、来源、绑定与相册集合隔离的特征目录');
   albums.get(PET_A).members.delete(MEMBER);
   const revokedStatus = await review(member, '/family/status');
   assert.equal(revokedStatus.status, 403, revokedStatus.text);
@@ -725,10 +725,11 @@ try {
   assert.equal((await review(member, '/pets/status')).json.state, 'idle');
   ok('主账号宠物建议自动生成、重启恢复、强刷后仍可见且成员读不到');
 
-  // 多来源省略 source 保护（409 不误停其他来源）与解绑即清理持久卷快照和特征目录
+  // 多来源省略 source 保护（409 不误停其他来源）与同源两本变一本/整源撤销/解绑的特征清理
   const OWNER2 = 'immich-u-3';
   const PET_F = addAlbum('Pet F', OWNER2, 'editor', days('2026-01-15', 16).map((d) => addAsset(OWNER2, d)));
   albums.get(PET_A).members.set(MEMBER, 'editor');
+  albums.get(PET_B).members.set(MEMBER, 'editor');
   {
     const db = new DatabaseSync(ctx.hubDbPath);
     db.prepare('INSERT OR REPLACE INTO subject_pairs (owner,kind,rev,settings) VALUES (?,?,?,?)')
@@ -769,13 +770,37 @@ try {
   assert.equal((await review(member, '/family/stop', {}, 'POST')).status, 409, '仅剩 1 个内存任务但有 2 个实时来源时无 source 停止仍返 409');
   ok('多来源省略 source（含单任务过期仅剩另一任务场景）均返回 409，绝不误停其他家人任务');
 
-  // 关键回归：任务过期重启后内存中已无来源 A，所有者撤销 A、成员保持绑定再打开探索 → A 的特征目录必须回收，B 的不受影响
-  const memberFeatureDirB = path.join(memberFeatureRoot, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER2));
-  assert.equal(fs.existsSync(memberFeatureDir), true, '撤销 A 前来源 A 特征目录仍在磁盘');
+  // 关键回归 1：同一来源原共享两本相册，任务过期重启后仅撤销其中一本（PET_B）→ 旧双册特征目录必须删除，保留的 PET_A 仍能重扫出结果，来源 B 不受影响
+  const memberFeatureDirAB = path.join(memberFeatureRoot, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER, [PET_A, PET_B]));
+  const memberFeatureDirB = path.join(memberFeatureRoot, reviewMod.featureKey(saved.userId, saved.owner, 'family', saved.binding, OWNER2, [PET_F]));
+  assert.equal(fs.existsSync(memberFeatureDirAB), true, '撤销 PET_B 前双册特征目录在磁盘');
   assert.equal(fs.existsSync(memberFeatureDirB), true, '来源 B 特征目录在磁盘');
+  albums.get(PET_B).members.delete(MEMBER);
+  await auto();
+  const s1AfterPartial = await (async () => {
+    for (let i = 0; i < 200; i++) {
+      const r = await review(member, `/family/status?source=${OWNER}`);
+      if (r.json.state !== 'scanning') return r;
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    throw new Error('owner1 partial rescan timeout');
+  })();
+  assert.equal(s1AfterPartial.json.state, 'ready');
+  assert.deepEqual(s1AfterPartial.json.albums.map((a) => a.id), [PET_A], '保留的 PET_A 仍可正常生成建议');
+  assert.equal(fs.existsSync(memberFeatureDirAB), false, '同源两本变一本后旧双册特征目录必须立即回收');
+  assert.equal(fs.existsSync(memberFeatureDir), true, '保留的 PET_A 使用全新单册特征目录');
+  assert.equal(fs.existsSync(memberFeatureDirB), true, '独立来源 B 特征目录不受影响');
+  assert.equal((await review(member, `/family/status?source=${OWNER2}`)).json.jobId, s2.json.jobId, '来源 B 任务保持完好');
+  ok('过期重启后同源两本变一本：旧双册特征目录回收、保留相册重扫正常、来源 B 不受影响');
+
+  // 关键回归 2：任务过期重启后内存中已无来源 A，所有者撤销整个来源 A（不解绑）再打开探索 → A 的特征目录必须回收，B 的不受影响
+  const snapA2Data = JSON.parse(fs.readFileSync(snapAFile, 'utf8'));
+  fs.writeFileSync(snapAFile, JSON.stringify({ ...snapA2Data, scannedAt: Date.now() - 7 * 3600000 }));
+  await ctx.restartHub();
+  assert.equal(fs.existsSync(memberFeatureDir), true, '撤销 A 前来源 A 特征目录仍在磁盘');
   albums.get(PET_A).members.delete(MEMBER);
   await auto();
-  assert.equal(fs.existsSync(memberFeatureDir), false, '任务过期后再撤销共享（不解绑）必须回收来源 A 特征目录');
+  assert.equal(fs.existsSync(memberFeatureDir), false, '任务过期后再撤销整个来源（不解绑）必须回收来源 A 特征目录');
   assert.equal(fs.existsSync(memberFeatureDirB), true, '仍获授权的来源 B 特征目录不受影响');
   assert.equal((await review(member, `/family/status?source=${OWNER2}`)).json.jobId, s2.json.jobId, '来源 B 任务保持完好');
   ok('过期重启后仅撤销来源 A（不解绑）：A 特征目录回收、B 特征目录与任务不受影响');

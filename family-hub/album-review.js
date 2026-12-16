@@ -24,8 +24,10 @@ const transient = () => ({deferred:new Map(),batchMaps:new Map(),deferSeq:0,comp
 const isNonEmptyStr = value => typeof value === 'string' && value.length > 0;
 const isNonNegInt = value => Number.isInteger(value) && value >= 0;
 const featureUserDir = userId => hash(String(userId));
-const featureKey = (userId, owner, kind, binding, source = '') =>
-  hash(JSON.stringify(kind === 'family' ? [userId, owner, 'family', source, binding] : [userId, owner, 'pets', binding]));
+const featureKey = (userId, owner, kind, binding, source = '', albumIds = []) => {
+  const sorted = Array.isArray(albumIds) ? [...albumIds].filter(isNonEmptyStr).sort() : [];
+  return hash(JSON.stringify(kind === 'family' ? [userId, owner, 'family', source, binding, sorted] : [userId, owner, 'pets', binding, sorted]));
+};
 
 function projectAlbum(a) {
   return {
@@ -425,7 +427,8 @@ function install(app, deps) {
     return path.join(cacheDir, featureUserDir(userId));
   }
   function jobFeatureDir(job) {
-    return path.join(userFeatureRoot(job.userId), featureKey(job.userId, job.owner, job.kind, job.binding, job.source || ''));
+    const albumIds = job.kind === 'family' ? (job.scope?.albums || job.targets || []) : (job.targets || []);
+    return path.join(userFeatureRoot(job.userId), featureKey(job.userId, job.owner, job.kind, job.binding, job.source || '', albumIds));
   }
   function removeFeatureDir(job) {
     if (!job || !petLike(job.kind) || !job.binding) return;
@@ -777,11 +780,12 @@ function install(app, deps) {
     if (manual && !capacity(ctx.kind)) fail('已有扫描正在运行，请稍后再试。',429);
     discard(old);
     const {key,kind,user,owner,snap}=ctx;
+    const targets = kind === 'family' ? pair.albums.filter(a=>a.canAdd).map(a=>a.id) : (Array.isArray(pair.albums) ? [...pair.albums] : []);
     const job={key,id:randomUUID(),kind,userId:user.id,owner,snap,binding:bindingId(snap),rev:pair.rev,configFingerprint,
-      touched:Date.now(),state:'scanning',processed:0,total:0,skipped:0,items:[],...transient()};
+      targets,touched:Date.now(),state:'scanning',processed:0,total:0,skipped:0,items:[],...transient()};
     if (kind==='family') {
       job.source=pair.source;
-      job.scope={source:pair.source,rev:pair.rev,configFingerprint,albums:pair.albums.filter(a=>a.canAdd).map(a=>a.id)};
+      job.scope={source:pair.source,rev:pair.rev,configFingerprint,albums:targets};
     }
     jobs.set(key,job);
     const {req,...background}=ctx;
@@ -803,10 +807,11 @@ function install(app, deps) {
         discard(job, { purgeFeatures: true });
       }
     }
+    const petsPair = configured.find(p => p.kind === 'pets');
     const allowedFeatureDirs = new Set([
-      ...(configured.some(p => p.kind === 'pets') ? [featureKey(ctx.user.id, ctx.owner, 'pets', currentBinding)] : []),
-      ...editable.map(p => featureKey(ctx.user.id, ctx.owner, 'family', currentBinding, p.source)),
-      ...[...active].filter(j => j.userId === ctx.user.id && j.binding).map(j => featureKey(j.userId, j.owner, j.kind, j.binding, j.source || '')),
+      ...(petsPair ? [featureKey(ctx.user.id, ctx.owner, 'pets', currentBinding, '', petsPair.albums)] : []),
+      ...editable.map(p => featureKey(ctx.user.id, ctx.owner, 'family', currentBinding, p.source, p.albums.filter(a => a.canAdd).map(a => a.id))),
+      ...[...active].filter(j => j.userId === ctx.user.id && j.binding).map(j => featureKey(j.userId, j.owner, j.kind, j.binding, j.source || '', j.kind === 'family' ? (j.scope?.albums || j.targets || []) : (j.targets || []))),
     ]);
     pruneUserFeatureDirs(ctx.user.id, allowedFeatureDirs);
     for (const p of editable) schedule(lane(ctx,'family',p.source),p,force);
