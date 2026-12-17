@@ -100,6 +100,31 @@ async function run(browser, viewport) {
     await page.goto(url);
     await first.waitFor();
     await ready();
+    // 切换到缓存推荐只改变默认勾选，按钮集合不变；空选不能被下一次推荐覆盖。
+    await change('similar');
+    const buttons = () => first.locator('button').evaluateAll(nodes => nodes.map(n => n.dataset.action));
+    const beforeVision = await buttons();
+    await page.route(`**${endpoint}`, async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      const group = json.groups.find(g => g.kind === 'similar');
+      group.recommendedKeepId = group.assets[0].id;
+      group.visionReason = '已调色 · 表情自然';
+      await route.fulfill({ response, json });
+    }, { times: 1 });
+    await refresh.click();
+    await ready();
+    assert.deepEqual(await buttons(), beforeVision);
+    await selected(1);
+    assert(await pick.first().isChecked());
+    assert.equal(await first.locator('.is-kept .vision-reason').innerText(), '已调色 · 表情自然');
+    await shot('调色推荐');
+    await pick.first().click();
+    await refresh.click();
+    await ready();
+    await selected(0);
+    assert.equal(await first.locator('.vision-reason').count(), 0);
+    await first.locator(action('reset-keep')).click();
     for (const [index, kind] of ['exact', 'similar'].entries()) {
       const other = index ? 'exact' : 'similar';
       await change(kind);

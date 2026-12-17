@@ -2586,7 +2586,7 @@ export async function startFixtureServer(opts = {}) {
   const launch = () => spawn(process.execPath, [serverPath], {
     cwd: path.join(REPO_ROOT, "family-hub"),
     env: {
-      ...process.env,
+      ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^VISION_/i.test(name))),
       PORT: String(port),
       PINGVIN_DB_PATH: pingvinDbPath,
       PINGVIN_UPLOADS_DIR: uploadsDir,
@@ -2747,7 +2747,7 @@ export async function createPreChangeSchemaFixture() {
     const proc = spawn(process.execPath, [serverPath], {
       cwd: path.join(REPO_ROOT, "family-hub"),
       env: {
-        ...process.env,
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^VISION_/i.test(name))),
         PORT: String(port),
         PINGVIN_DB_PATH: pingvinDbPath,
         PINGVIN_UPLOADS_DIR: uploadsDir,

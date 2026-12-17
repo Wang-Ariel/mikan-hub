@@ -2741,6 +2741,7 @@
       state.photoBatchBusy = false;
       state.photoDupBusy = false;
       state.busyActions = {};
+      state.visionView = null;
       state.photoDupThreshold = {
         loaded: false,
         loading: false,
@@ -13967,6 +13968,7 @@
                                     <button type="button" class="photo-dup-zoom-btn" data-action="photo-dup-zoom" data-asset-id="${esc(a.id)}" aria-label="全屏预览" title="全屏预览" ${state.photoDupBusy ? "disabled" : ""}>${icon("eye", 15)}</button>
                                   </div>
                                   <div class="photo-dup-meta">
+                                    ${isRec && g.kind === "similar" && g.visionReason ? `<div class="vision-reason">${esc(g.visionReason)}</div>` : ""}
                                     <div class="photo-dup-res">${a.width && a.height ? `${a.width}×${a.height}` : "尺寸未知"}</div>
                                     <div class="photo-dup-fn">${kept ? "保留" : "回收"}${a.fileSize ? ` · ${formatBytes(a.fileSize)}` : ""}</div>
                                   </div>
@@ -19797,6 +19799,91 @@
     `;
   }
 
+  async function visionSettings(action) {
+    if (!isCurrentUserAdmin() || !state.photosSettingsOpen || signOutInProgress) return;
+    const uid = getCurrentAccountKey(), epoch = swrAccountEpoch;
+    const load = action === "load", test = action === "test";
+    if (load) state.visionView = { uid, epoch };
+    const view = state.visionView;
+    if (!view || view.busy || view.uid !== uid || view.epoch !== epoch) return;
+    const current = () => view === state.visionView && state.photosSettingsOpen && !signOutInProgress &&
+      uid === getCurrentAccountKey() && epoch === swrAccountEpoch && isCurrentUserAdmin();
+    const form = document.getElementById("vision-form");
+    let body;
+    if (!load) {
+      if (!form || !view.data) return;
+      const fields = form.elements;
+      body = action === "reset" ? { reset: true } : {
+        provider: fields.provider.value, endpoint: fields.endpoint.value.trim(), model: fields.model.value.trim(),
+        apiVersion: fields.apiVersion.value.trim(), monthlyBudgetUsd: fields.monthlyBudgetUsd.value,
+        preferColorGraded: fields.preferColorGraded.checked, clearKey: fields.clearKey.checked,
+        apiKey: fields.apiKey.value.trim(),
+      };
+    }
+    view.busy = true;
+    view.status = test ? "正在测试连接…" : "";
+    if (!load) render();
+    try {
+      const response = await apiFetch(`/api/family/photos/settings/vision${test ? "/test" : ""}`, load ? {} : {
+        method: test ? "POST" : "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body), timeoutMs: 25000,
+      });
+      const data = await response.json();
+      if (!current()) return;
+      if (!response.ok) {
+        view.status = data.message || "配置不可用，请稍后重试";
+        return;
+      }
+      if (test) {
+        view.data.spentUsd = data.spentUsd;
+        view.status = "连接成功，尚未保存更改";
+      } else {
+        view.data = data;
+        view.status = load ? "" : data.fromEnv ? "已恢复环境配置" : "已保存";
+      }
+    } catch (_e) {
+      if (current()) view.status = "操作失败，请检查网络或稍后重试";
+    } finally {
+      if (current()) { view.busy = false; render(); }
+    }
+  }
+
+  function renderVisionCard() {
+    const view = state.visionView;
+    if (!isCurrentUserAdmin() || !view || view.uid !== getCurrentAccountKey() || view.epoch !== swrAccountEpoch) return "";
+    const d = view.data;
+    const input = (name, label, type = "text") => `<label>${label}<input class="input" name="${name}" type="${type}" value="${esc(String(d[name] ?? ""))}" ${type === "number" ? 'min="0" step="0.01" inputmode="decimal"' : ''} /></label>`;
+    return `<section class="settings-account-card photo-dup-threshold-card" data-admin-section="vision">
+      <div class="dup-threshold-header">
+        <div class="dup-threshold-title">${icon("sparkles", 15)}<span>AI 选图</span></div>
+        ${d ? `<span class="dup-threshold-hint">本月估算 $${Number(d.spentUsd).toFixed(4)} · UTC</span>` : ""}
+      </div>
+      ${!d ? view.busy ? "正在读取配置…" : `<button type="button" class="btn btn-secondary btn-sm" data-action="vision-load"><span>重新加载</span></button>` : `
+      <div class="dup-threshold-hint">开启后会把家庭成员各自待审的相似照片缩略图发送到所选服务。请先征得成员同意。</div>
+      <form id="vision-form" method="post" autocomplete="off">
+        <fieldset class="vision-fields" ${view.busy ? "disabled" : ""}>
+          <div class="action-grid-2">
+            <label>服务商<select class="input" name="provider">${[["off", "关闭"], ["azure", "Azure"], ["openai", "OpenAI 兼容"]].map(([v, name]) => `<option value="${v}" ${v === d.provider ? "selected" : ""}>${name}</option>`).join("")}</select></label>
+            ${input("monthlyBudgetUsd", "月度上限（美元）", "number")}
+          </div>
+          ${input("endpoint", "接口地址（Endpoint）", "url")}
+          <div class="action-grid-2">${input("model", "模型 / 部署名")}${input("apiVersion", "Azure API 版本")}</div>
+          <label>API Key · ${d.keyConfigured ? "已配置" : "未配置"}<input class="input" type="password" name="apiKey" autocomplete="new-password" placeholder="留空不更换" /></label>
+          <div class="vision-flags">
+            <label><input type="checkbox" name="preferColorGraded" ${d.preferColorGraded ? "checked" : ""} />优先保留调色成品</label>
+            <label><input type="checkbox" name="clearKey" />清除密钥</label>
+          </div>
+          <div class="action-grid-2">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="vision-test"><span>测试连接</span></button>
+            <button type="button" class="btn btn-primary btn-sm" data-action="vision-save"><span>保存</span></button>
+          </div>
+          ${d.fromEnv ? "" : `<button type="button" class="btn btn-ghost btn-sm" data-action="vision-reset"><span>恢复默认</span></button>`}
+        </fieldset>
+      </form>`}
+      ${view.status ? `<div class="dup-threshold-status" role="status">${esc(view.status)}</div>` : ""}
+    </section>`;
+  }
+
   function renderPhotosSettingsModal() {
     if (!IS_IMMICH_ENABLED || !state.photosSettingsOpen || !state.me || !state.me.authenticated) return "";
     const cfg = state.photosConfig || { photosUrl: DEFAULT_PHOTOS_URL, backupReady: false };
@@ -19851,6 +19938,7 @@
             <div id="photo-backup-panel-slot">${renderBackupCardHtml()}</div>
             ${renderSubjectSettingsCard()}
             ${renderPhotoDupThresholdCard()}
+            ${renderVisionCard()}
           </div>
         </div>
       </div>
@@ -20755,6 +20843,8 @@
     });
     const prevPills = document.querySelector(".filter-pills");
     const prevPillsScrollLeft = prevPills ? prevPills.scrollLeft : 0;
+    const visionForm = document.getElementById("vision-form");
+    const visionFocus = visionForm?.contains(document.activeElement) ? document.activeElement : null;
     const prevBindKeyEl = document.getElementById("photos-bind-key-input");
     const prevBindKeyVal = prevBindKeyEl ? String(prevBindKeyEl.value || "") : "";
     const prevBindKeyFocused = Boolean(prevBindKeyEl && document.activeElement === prevBindKeyEl);
@@ -20816,6 +20906,18 @@
     const nextPills = document.querySelector(".filter-pills");
     if (nextPills && prevPillsScrollLeft > 0) {
       nextPills.scrollLeft = prevPillsScrollLeft;
+    }
+    // 异步刷新其他设置时保留本次草稿；密钥只留在输入控件中，绝不序列化进 HTML 或状态。
+    const nextVision = document.getElementById("vision-form");
+    if (nextVision) {
+      if (visionForm && visionForm._snapshot === state.visionView?.data) {
+        visionForm.querySelector("fieldset").disabled = state.visionView.busy;
+        nextVision.replaceWith(visionForm);
+        visionFocus?.focus({ preventScroll: true });
+      } else {
+        nextVision.addEventListener("submit", event => event.preventDefault());
+        nextVision._snapshot = state.visionView?.data;
+      }
     }
     const nextBindKeyEl = document.getElementById("photos-bind-key-input");
     if (nextBindKeyEl && prevBindKeyVal && !nextBindKeyEl.value) {
@@ -22631,6 +22733,7 @@
       state.photoDupThreshold.statusTone = "";
       refreshAndroidBackupState().then(() => render());
       if (isCurrentUserAdmin()) {
+        visionSettings("load");
         if (isCurrentAccountBackupReady()) {
           loadPhotoDupThreshold({ force: true });
         } else {
@@ -22646,6 +22749,8 @@
       state.photosSettingsOpen = false;
       state.photosBindFormOpen = false;
       render();
+    } else if (action === "vision-load" || action === "vision-save" || action === "vision-reset" || action === "vision-test") {
+      visionSettings(action.slice(7));
     } else if (action === "dup-threshold-preset") {
       if (!isCurrentUserAdmin() || state.photoDupThreshold.saving) return;
       const val = Number(el.getAttribute("data-value"));
