@@ -11862,17 +11862,18 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
             body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           } catch {}
         }
-        if (!activeHandler) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "no_handler" }));
-          return;
-        }
+        // 预置规则也会核验共享范围，此时扫描处理器可能尚未安装。
         // 这些单账号用例没有共享给本人的相册；/api/albums?shared=true 统一返回空列表，
         // 让各用例对「扫描次数」的计数仍只统计自有相册列表请求。
         const passShared = Boolean(extraEnv && extraEnv.__passSharedAlbums);
         if (!passShared && urlObj.pathname === "/api/albums" && req.method === "GET" && urlObj.searchParams.get("shared") === "true") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end("[]");
+          return;
+        }
+        if (!activeHandler) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "no_handler" }));
           return;
         }
         activeHandler(req, res, urlObj, body);

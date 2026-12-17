@@ -173,6 +173,7 @@
     refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
     check: '<polyline points="20 6 9 17 4 12"/>',
     grid: '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
+    paw: '<ellipse cx="4.5" cy="9" rx="1.6" ry="2.2"/><ellipse cx="9.5" cy="5" rx="1.6" ry="2.2"/><ellipse cx="14.5" cy="5" rx="1.6" ry="2.2"/><ellipse cx="19.5" cy="9" rx="1.6" ry="2.2"/><path d="M5 17c0-2 4-7 7-7s7 5 7 7c0 4-3 4-5 3a5 5 0 0 0-4 0c-2 1-5 1-5-3Z"/>',
     sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>',
     image: '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
     video: '<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/>',
@@ -12838,7 +12839,7 @@
 
   async function openAlbumSmartRuleModal(albumId, albumName) {
     const bindEpoch = photoBindingEpoch;
-    state.photoSmartRuleModal = {
+    const m = {
       albumId,
       albumName: albumName || "相册",
       matchMode: "auto",
@@ -12849,33 +12850,28 @@
       error: "",
       busy: false,
     };
+    state.photoSmartRuleModal = m;
     render();
     try {
       const res = await apiFetch(`/api/family/photos/albums/${encodeURIComponent(albumId)}/smart-rule`);
       const data = await res.json().catch(() => null);
-      if (photoBindingEpoch !== bindEpoch) return;
-      if (state.photoSmartRuleModal && state.photoSmartRuleModal.albumId === albumId) {
-        if (res.ok && data && data.rule && typeof data.rule === "object") {
-          state.photoSmartRuleModal.managed = Boolean(data.managed);
-          state.photoSmartRuleModal.matchMode = data.rule.matchMode || "auto";
-          state.photoSmartRuleModal.keywords = data.rule.keywords || "";
-          state.photoSmartRuleModal.autoAdd = data.rule.autoAdd !== undefined ? Boolean(data.rule.autoAdd) : true;
-          state.photoSmartRuleModal.loadFailed = false;
-          state.photoSmartRuleModal.error = "";
-        } else {
-          state.photoSmartRuleModal.loadFailed = true;
-          state.photoSmartRuleModal.error = (data && data.message) || "读取智能规则失败，请稍后重试";
-        }
+      if (photoBindingEpoch !== bindEpoch || state.photoSmartRuleModal !== m) return;
+      if (res.ok && data?.rule && typeof data.rule === "object" && (!data.albumId || data.albumId === albumId)) {
+        m.managed = Boolean(data.managed);
+        m.pet = m.managed && data.subject?.type === "pet" ? data.subject : null;
+        m.matchMode = data.rule.matchMode || "auto";
+        m.keywords = data.rule.keywords || "";
+        m.autoAdd = !m.managed && (data.rule.autoAdd !== undefined ? Boolean(data.rule.autoAdd) : true);
+      } else {
+        m.loadFailed = true;
+        m.error = (data && data.message) || "读取智能规则失败，请稍后重试";
       }
     } catch (_e) {
-      if (photoBindingEpoch !== bindEpoch) return;
-      if (state.photoSmartRuleModal && state.photoSmartRuleModal.albumId === albumId) {
-        state.photoSmartRuleModal.loadFailed = true;
-        state.photoSmartRuleModal.error = "网络异常，未能读取当前智能规则";
-      }
+      m.loadFailed = true;
+      m.error = "网络异常，未能读取当前智能规则";
     } finally {
-      if (photoBindingEpoch === bindEpoch && state.photoSmartRuleModal && state.photoSmartRuleModal.albumId === albumId) {
-        state.photoSmartRuleModal.loading = false;
+      if (photoBindingEpoch === bindEpoch && state.photoSmartRuleModal === m) {
+        m.loading = false;
         render();
       }
     }
@@ -15654,6 +15650,7 @@
       }
       const items = Array.isArray(alb.items) ? alb.items : [];
       const canEdit = alb.isOwned || alb.role === "editor";
+      const ruleItem = `<button type="button" role="menuitem" class="action-more-item" data-action="photo-open-smart-rule" data-album-id="${esc(alb.id)}" data-album-name="${esc(alb.albumName)}">${icon("sparkles", 15)}<span>${/^en\b/i.test(document.documentElement.lang) ? "Smart rules" : "智能规则"}</span></button>`;
       return `
         <section class="photo-gallery">
           <div class="photo-album-detail-head">
@@ -15672,14 +15669,14 @@
               ${
                 alb.isOwned && !state.photoSelectMode
                   ? renderMoreMenu(
-                      `<button type="button" role="menuitem" class="action-more-item" data-action="photo-open-smart-rule" data-album-id="${esc(alb.id)}" data-album-name="${esc(alb.albumName)}">${icon("sparkles", 15)}<span>智能规则</span></button>
+                      `${ruleItem}
                        <button type="button" role="menuitem" class="action-more-item" data-action="photo-share-active-album">${icon("share", 15)}<span>公开链接</span></button>
                        <button type="button" role="menuitem" class="action-more-item" data-action="photo-rename-active-album">${icon("edit", 15)}<span>重命名</span></button>
                        <div class="action-more-sep" role="separator"></div>
                        <button type="button" role="menuitem" class="action-more-item is-danger" data-action="photo-delete-active-album">${icon("trash", 15)}<span>删除相册</span></button>`,
                       { label: "更多相册操作" }
                     )
-                  : ""
+                  : alb.subjectType === "pet" && !state.photoSelectMode ? renderMoreMenu(ruleItem, { label: "更多相册操作" }) : ""
               }
             </div>
           </div>
@@ -20244,15 +20241,36 @@
     `;
   }
 
+  function renderPetRule(pet, english) {
+    const name = pet.name || (english ? "Pet" : "宠物");
+    return `<section class="pet-rule">
+      <h3>${english ? "Recognize a specific pet" : "特定宠物识别"}</h3>
+      <div class="photo-person-card">
+        <span class="pet-rule-avatar" role="img" aria-label="${esc(name)} · ${english ? "Selected" : "已选中"}">
+          <span class="photo-person-avatar-btn is-static is-selected">
+            ${icon("paw", 30)}
+            ${pet.thumbUrl ? `<img class="pet-rule-photo" src="${esc(pet.thumbUrl)}" alt="" />` : ""}
+          </span>
+          <span class="photo-select-check checked" aria-hidden="true">${icon("check", 11)}</span>
+        </span>
+        <span class="photo-person-name-btn is-static" title="${esc(name)}">${esc(name)}</span>
+      </div>
+      <p class="subject-note">${english ? "Photos are added only after confirmation." : "识别出的照片，确认后才会加入相册。"}</p>
+    </section>`;
+  }
+
   function renderPhotoSmartRuleModal() {
     const m = state.photoSmartRuleModal;
     if (!m) return "";
+    const english = /^en\b/i.test(document.documentElement.lang);
+    const close = english ? "Close" : "关闭";
+    const title = english ? "Smart rules" : "智能规则";
     return `
       <div class="modal-backdrop" data-action="close-photo-smart-rule-backdrop">
-        <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="相册智能归类规则">
+        <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="${english ? title : "相册智能归类规则"}">
           <div class="modal-header">
-            <h2 class="modal-title" style="display:inline-flex;align-items:center;gap:7px">${icon("sparkles", 17)}<span>智能规则 · ${esc(m.albumName)}</span></h2>
-            <button type="button" class="btn btn-ghost btn-icon" data-action="close-photo-smart-rule" aria-label="关闭">${icon("x", 18)}</button>
+            <h2 class="modal-title smart-rule-title">${icon("sparkles", 17)}<span>${title}${m.pet || m.loading || m.loadFailed ? "" : ` · ${esc(m.albumName)}`}</span></h2>
+            <button type="button" class="btn btn-ghost btn-icon" data-action="close-photo-smart-rule" aria-label="${close}" title="${close}">${icon("x", 18)}</button>
           </div>
           <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
             ${
@@ -20260,10 +20278,11 @@
                 ? `<div class="photo-state-box" style="padding:18px"><div class="spinner"></div></div>`
                 : m.loadFailed
                 ? `<div class="photo-state-box" style="padding:16px;display:flex;flex-direction:column;align-items:center;gap:10px">
-                     <p class="subject-note" style="margin:0;text-align:center">${esc(m.error || "读取智能规则失败，请稍后重试")}</p>
-                     <button type="button" class="btn btn-secondary btn-sm" data-action="photo-open-smart-rule" data-album-id="${esc(m.albumId)}" data-album-name="${esc(m.albumName)}">重新加载</button>
+                     <p class="subject-note" style="margin:0;text-align:center">${english ? "Could not load smart rules." : esc(m.error || "读取智能规则失败，请稍后重试")}</p>
+                     <button type="button" class="btn btn-secondary btn-sm" data-action="photo-open-smart-rule" data-album-id="${esc(m.albumId)}" data-album-name="${esc(m.albumName)}">${english ? "Retry" : "重新加载"}</button>
                    </div>`
-                : m.managed ? `<p class="subject-note">此相册由「云相册设置 → 宠物与人物相册」管理，仅在确认后调整归属。原智能规则已暂停。</p>`
+                : m.pet ? renderPetRule(m.pet, english)
+                : m.managed ? `<p class="subject-note">${english ? "Changes require confirmation." : "确认后才会调整照片归属。"}</p>`
                 : `<div class="form-field">
                      <label class="form-label" for="photo-sr-mode">自动匹配方式</label>
                      <select class="form-input" id="photo-sr-mode">
@@ -23425,6 +23444,10 @@
       if (!target || target.tagName !== "IMG" || !target.classList) return;
       if (target.classList.contains("avatar-img")) {
         handleAvatarImageError(target);
+        return;
+      }
+      if (target.classList.contains("pet-rule-photo")) {
+        target.hidden = true;
         return;
       }
       if (!target.classList.contains("qr-img")) return;
