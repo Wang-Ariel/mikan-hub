@@ -69,6 +69,7 @@ try {
   const singleShared = { source: 'immich-u-8', rev: randomUUID(), albums: [{ id: randomUUID(), name: 'Pet C', canAdd: true, count: 20, shared: true }] };
   const viewer = { source: 'immich-u-7', rev: randomUUID(), albums: [{ id: randomUUID(), name: 'Shared Pet Album', canAdd: false }] };
   let familyScan = null, autoScans = 0, scanning = false, bindingToken = 'bind-1';
+  let scanError;
   const autoRequests = [];
   const forceMode = () => autoScans === 1 ? 'full' : 'incremental';
   await page.route('**/api/family/photos/album-review**', (route) => {
@@ -88,6 +89,7 @@ try {
       assert.notEqual(source, viewer.source, '不为只读家人创建推荐通道');
       if (source === singleShared.source) return route.fulfill({ json: { state: 'ready', source, jobId: 'empty', scannedAt: Date.now(), counts: { add: 0, fix: 0 }, albums: singleShared.albums, items: [] } });
       assert.equal(source, shared.source);
+      if (scanError !== undefined) return route.fulfill({ json: { state: 'error', source, message: scanError } });
       if (scanning) return route.fulfill({ json: { state: 'scanning', mode: forceMode(), previewIds: autoScans === 1 ? [asset] : [], source, total: 20, processed: 5 } });
       if (!autoScans && !familyScan) return route.fulfill({ json: { state: 'idle' } });
       const items = [{ id: asset, ticket: 'family-ticket-1', to: petB, from: null, inTarget: false, inOther: false, action: 'add', date: '2026-05-03' }];
@@ -204,6 +206,18 @@ try {
   assert.equal(await page.locator('[data-action="subject-item-state"][data-state="neither"].active').count(), 0, '换绑后不恢复旧绑定草稿');
   await page.evaluate(() => window.__handleAndroidBack__());
   assert.equal(await page.locator('.subject-dialog').count(), 0);
+
+  const reason = '宠物模型未就绪，请先安装本机模型';
+  for (const message of [reason + '。', reason, reason + '。， ', '']) {
+    scanError = message;
+    await page.reload();
+    const warning = progress.locator('[role="alert"]');
+    assert.equal(await warning.innerText(), `${message ? reason : '扫描未完成'}。可在云相册设置中重新扫描。`);
+    if (message === reason) await geometry('scan-error');
+  }
+  scanError = undefined;
+  await page.reload();
+  await familyCard.waitFor();
 
   // 请求代次：迟到的旧响应不能覆盖更新的结果；共享范围变化时清空旧的共享名称。
   race.on = true;

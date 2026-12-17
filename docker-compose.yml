@@ -43,6 +43,8 @@ services:
     networks:
       - home-hub-net
 
+  # Managed pet hosts: never run bare compose up. After .env edits use
+  # python3 -B scripts/pet_runtime.py reload-family-hub in the deployment root.
   family-hub:
     build: ./family-hub
     container_name: home-family-hub

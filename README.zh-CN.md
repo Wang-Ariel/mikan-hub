@@ -63,6 +63,8 @@ chmod 600 .env
 
 保留 `ENABLE_IMMICH=false`、`ENABLE_ARTIFACT_HOST=false` 和 `PORT=3100`。使用 Web Push 时，将 `VAPID_SUBJECT` 换成自己的联系 URI。下文服务端命令都从仓库根目录执行。
 
+> **已托管宠物识别的主机不要执行下文的裸 Compose 命令。** 只改 `family-hub` 的 `.env` 时，在部署根目录运行 `python3 -B scripts/pet_runtime.py reload-family-hub`。变更路由、启停模块或出现挂载漂移时，请参阅[发布与恢复说明](contrib/pet-review/README.md#托管主机重载与恢复)。
+
 ```bash
 mkdir -p caddy-conf.d caddy-site-addons data/{caddy/data,caddy/config,pingvin/data,pingvin/images,family-hub,artifact-host}
 docker compose config --quiet

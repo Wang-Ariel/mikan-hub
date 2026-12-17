@@ -42,6 +42,20 @@ function cacheKey(scope, ids, prefer) {
   return createHash('sha256').update(JSON.stringify([scope, [...ids].sort(), VERSION, prefer])).digest('hex');
 }
 
+// 启动和只读部署探针共享同一套校验；仅应用允许降级，探针必须看见配置错误。
+function loadConfig(stored, env) {
+  if (!stored) return { config: defaults(env), envKey: true };
+  const saved = JSON.parse(stored.v);
+  const envKey = saved.envKey === true;
+  if (envKey) {
+    // 不把环境密钥复制进数据卷，也不能将轮换后的密钥转发到旧地址。
+    if (saved.endpoint !== (env.VISION_ENDPOINT ? client.endpoint(env.VISION_ENDPOINT) : '') ||
+        saved.provider !== (env.VISION_PROVIDER || 'off')) throw Error('changed');
+    saved.apiKey = env.VISION_API_KEY || '';
+  }
+  return { config: validate(saved), envKey };
+}
+
 function createPicker(db, { env = process.env, now = Date.now, send = client.send, delay = 2500, prepare, discover }) {
   db.exec(`CREATE TABLE IF NOT EXISTS vision_picks (
       cache_key TEXT PRIMARY KEY, best_id TEXT, reason TEXT
@@ -62,17 +76,7 @@ function createPicker(db, { env = process.env, now = Date.now, send = client.sen
   let fromEnv = !stored, envKey = fromEnv;
   try {
     price = pricing(env);
-    if (stored) {
-      const saved = JSON.parse(stored.v);
-      envKey = saved.envKey === true;
-      if (envKey) {
-        // 不把环境密钥复制进数据卷，也不能将轮换后的密钥转发到旧地址。
-        if (saved.endpoint !== (env.VISION_ENDPOINT ? client.endpoint(env.VISION_ENDPOINT) : '') ||
-            saved.provider !== (env.VISION_PROVIDER || 'off')) throw Error('changed');
-        saved.apiKey = env.VISION_API_KEY || '';
-      }
-      config = validate(saved);
-    } else config = defaults(env);
+    ({ config, envKey } = loadConfig(stored, env));
   } catch { config = defaults({}); envKey = false; }
 
   function settings() {
@@ -255,4 +259,4 @@ function install(app, { auth, picker, wrap }) {
   app.post(`${ROUTE}/test`, handler);
 }
 
-module.exports = { createPicker, install, defaults, cost, pricing, cacheKey };
+module.exports = { createPicker, install, defaults, loadConfig, cost, pricing, cacheKey };

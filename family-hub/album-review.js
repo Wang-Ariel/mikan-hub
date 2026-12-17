@@ -185,20 +185,22 @@ function clampBatchSize(raw) {
 }
 const petDir = process.env.PET_REVIEW_DIR;
 const models = process.env.PET_MODEL_DIR;
-function petReady() {
-  return !!(petDir && models && fs.existsSync(path.join(petDir, 'worker.py')) &&
-    ['yolov10n', 'dinov2-small'].every(m => fs.existsSync(path.join(models, m, 'onnx', 'model.onnx'))));
+const petScripts = ['worker.py', 'recognition.py', 'features.py'];
+const petModels = ['yolov10n', 'dinov2-small'];
+function petReady(dir = petDir, weights = models) {
+  return !!(dir && weights && petScripts.every(name => fs.existsSync(path.join(dir, name))) &&
+    petModels.every(m => fs.existsSync(path.join(weights, m, 'onnx', 'model.onnx'))));
 }
 
-// 快照的快速失效标记；真正的特征目录还由 worker 核对两份模型内容摘要。
-function petRuntime() {
-  if (!petReady()) return '';
-  const files = ['worker.py','recognition.py','features.py'].map(name=>path.join(petDir,name))
-    .concat(['yolov10n','dinov2-small'].map(name=>path.join(models,name,'onnx','model.onnx')));
-  return hash(JSON.stringify(files.map(file=>{
-    const stat=fs.statSync(file,{throwIfNoEntry:false});
-    return stat && [stat.size,stat.mtimeMs];
-  })));
+// 发布解包会改写脚本时间戳；只按内容使增量基线失效。大模型仍由 worker 核对完整摘要。
+function petRuntime(dir = petDir, weights = models) {
+  if (!petReady(dir, weights)) return '';
+  const scripts = petScripts.map(name => hash(fs.readFileSync(path.join(dir, name))));
+  const stamps = petModels.map(name => {
+    const { size, mtimeMs } = fs.statSync(path.join(weights, name, 'onnx', 'model.onnx'));
+    return [size, mtimeMs];
+  });
+  return hash(JSON.stringify([scripts, stamps]));
 }
 const referenceVersion = selected => hash(JSON.stringify(selected.map(a=>[a?.id,a?.name,a?.count,a?.updatedAt,a?.shared])));
 
@@ -1420,4 +1422,4 @@ function install(app, deps) {
   scheduleReviews.purgeUser = purgeUser;
   return scheduleReviews;
 }
-module.exports={install,init,reviewStore,jobKey,featureUserDir,featureKey,managed,managedAmong,kindsAmong,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};
+module.exports={install,init,petReady,petRuntime,reviewStore,jobKey,featureUserDir,featureKey,managed,managedAmong,kindsAmong,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};

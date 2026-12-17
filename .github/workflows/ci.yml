@@ -1,6 +1,7 @@
 name: Orange Hub CI & Optional Auto-CD
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -12,6 +13,7 @@ permissions:
 jobs:
   detect-changes:
     name: Detect Android & Release Eligibility (Zero-Secret Community Default)
+    if: github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && vars.ENABLE_AUTO_CD == 'true')
     runs-on: ubuntu-latest
     outputs:
       android_changed: ${{ steps.detect.outputs.android_changed }}
@@ -30,7 +32,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup pinned SSH identity & known_hosts for deploy host (optional Auto-CD baseline lookup)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_AUTO_CD == 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.ENABLE_AUTO_CD == 'true'
         env:
           VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
           VM_SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
@@ -104,7 +106,9 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "pull_request" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo 'ui_changed=true' >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
             node scripts/detect-ui-changes.mjs --mode pr --base-ref "origin/${BASE_REF}"
           else
             node scripts/detect-ui-changes.mjs --mode git-push --before-ref "${BEFORE_SHA:-}"
@@ -255,7 +259,7 @@ jobs:
     if: >
       always() &&
       vars.ENABLE_AUTO_CD == 'true' &&
-      github.event_name == 'push' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == 'refs/heads/main' &&
       needs.detect-changes.result == 'success' &&
       needs.web-and-contract-ci.result == 'success' &&
@@ -330,7 +334,7 @@ jobs:
           ROLLOUT_ID="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"
           echo "ROLLOUT_ID=${ROLLOUT_ID}" >> "$GITHUB_ENV"
           EXTRA_ARGS=()
-          if [ "${PAUSE_ANDROID_RELEASE:-}" = "true" ]; then
+          if [ "${PAUSE_ANDROID_RELEASE:-}" = "true" ] || [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             EXTRA_ARGS+=(--skip-android-release)
           fi
           python3 -B scripts/ci-deploy-to-vm.py \

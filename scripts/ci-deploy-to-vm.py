@@ -465,7 +465,7 @@ def _rollback():
             shutil.copytree(bak_sub, dst_sub)
     pet_runtime.restore_services(root, Path(backup_dir))
     if need_recreate:
-        subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+        subprocess.run(pet_runtime.compose(root) + ['up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
     else:
         subprocess.run(
             ['sudo', 'docker', 'exec', 'home-caddy', 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile'],
@@ -505,11 +505,11 @@ try:
 
     _verify_vm_lock(lp, tok)
     subprocess.run(compose + ['up', '-d', '--no-build', 'pingvin-share', 'family-hub'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
-    pet_runtime.check_mount(root)
+    pet_runtime.verify(root)
 
     # 5. Hot-reload Caddy on config-only updates; recreate ONLY when explicitly authorized via --recreate-caddy
     if need_recreate:
-        subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+        subprocess.run(compose + ['up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
     else:
         subprocess.run(['sudo', 'docker', 'exec', 'home-caddy', 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
 
@@ -602,7 +602,7 @@ root = Path(opt).resolve()
 pet_runtime.restore_services(root, Path(backup_dir))
 rel = subprocess.run(['sudo', 'docker', 'exec', 'home-caddy', 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile'], cwd=opt, stdin=subprocess.DEVNULL, check=False)
 if rel.returncode != 0:
-    subprocess.run(['sudo', 'docker', 'compose', 'up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
+    subprocess.run(pet_runtime.compose(root) + ['up', '-d', '--force-recreate', '--no-deps', 'caddy'], cwd=opt, stdin=subprocess.DEVNULL, check=True)
 
 _verify_vm_lock(lp, tok)
 pet_runtime.restore_pending(root, rollout_id)
@@ -1461,6 +1461,17 @@ def mark_deploy_verified(args) -> int:
             raise RuntimeError(f"Cannot mark verified: live rolloutId ({cur.get('rolloutId')}) != {rollout_id}")
         if cur.get("deployState") != "pending":
             raise RuntimeError(f"Cannot mark verified: live deployState is {cur.get('deployState')!r}, expected 'pending'")
+        # Gate 6 ran outside the lease. Recheck the live container after binding
+        # this pending rollout, before either verified file or snapshot cleanup.
+        lock_ctx.assert_locked()
+        try:
+            subprocess.run([resolve_ssh_bin(), *ssh_opts, args.ssh_target,
+                            f"cd {shlex.quote(remote_opt_dir)} && python3 -B scripts/pet_runtime.py verify"],
+                           stdin=subprocess.DEVNULL, check=True)
+        except subprocess.CalledProcessError:
+            rollback_locked(args.ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx)
+            raise
+        lock_ctx.assert_locked()
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         verified = {
             "gitSha": github_sha,

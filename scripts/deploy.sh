@@ -147,7 +147,7 @@ restore_snapshot() {
   done
   python3 -B "$PET" restore-services "$BACKUP_DIR"
   if [ "${NEED_RECREATE}" = "1" ]; then
-    (cd "${DEPLOY_DIR}" && sudo docker compose up -d --force-recreate --no-deps caddy < /dev/null)
+    (cd "${DEPLOY_DIR}" && python3 -B "$PET" compose up -d --force-recreate --no-deps caddy < /dev/null)
   else
     sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null
   fi
@@ -181,7 +181,7 @@ cd "${DEPLOY_DIR}"
   python3 -B "$PET" verify
 
   if [ "${NEED_RECREATE}" = "1" ]; then
-    sudo docker compose up -d --force-recreate --no-deps caddy < /dev/null
+    python3 -B "$PET" compose up -d --force-recreate --no-deps caddy < /dev/null
   else
     sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null
   fi
@@ -289,7 +289,7 @@ done
 cd "${DEPLOY_DIR}"
 PET="$BACKUP_DIR/pet_runtime.py"
 python3 -B "$PET" restore-services "$BACKUP_DIR"
-sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null || sudo docker compose up -d --force-recreate --no-deps caddy < /dev/null
+sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null || python3 -B "$PET" compose up -d --force-recreate --no-deps caddy < /dev/null
 python3 -B "$PET" restore-pending "$ROLLOUT_ID"
 rm -rf "${BACKUP_DIR}" 2>/dev/null || true
 echo "[ROLLBACK OK] Restored previous verified config and container images." >&2
