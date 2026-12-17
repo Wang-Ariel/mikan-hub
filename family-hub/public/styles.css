@@ -4860,6 +4860,55 @@ body.lightbox-open {
   transform: none;
 }
 
+.smart-rule-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.smart-rule-title span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pet-rule {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  text-align: center;
+}
+
+.pet-rule h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.pet-rule .photo-person-avatar-btn.is-selected {
+  display: grid;
+  place-items: center;
+  color: var(--primary);
+  border-color: var(--primary);
+}
+
+.pet-rule .photo-person-avatar-btn > .ico {
+  margin-top: 6px;
+}
+
+.pet-rule-photo {
+  position: absolute;
+  inset: 0;
+  object-position: center;
+  background: var(--surface-soft);
+}
+
+.pet-rule .photo-person-name-btn {
+  max-width: 100%;
+  font-size: 14px;
+  color: var(--text);
+}
+
 .photo-person-name-btn.is-static:hover {
   color: var(--text-secondary);
 }

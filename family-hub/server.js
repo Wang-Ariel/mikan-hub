@@ -6695,7 +6695,6 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
 
   const mapAlbumItem = (a, expectedOwner) => {
     const normId = strictNonEmptyId(a.id);
-    const thumbId = a.albumThumbnailAssetId && UUID_RE.test(String(a.albumThumbnailAssetId)) ? String(a.albumThumbnailAssetId) : "";
     const own = parseAlbumOwnership(a, expectedOwner);
     const canAddAssets = Boolean(own.isOwned || (own.isMember && own.role === "editor"));
     return {
@@ -6713,7 +6712,7 @@ app.get("/api/family/photos/albums", asyncHandler(async (req, res) => {
       startDate: typeof a.startDate === "string" ? a.startDate : "",
       endDate: typeof a.endDate === "string" ? a.endDate : "",
       updatedAt: a.updatedAt || a.createdAt || "",
-      thumbUrl: thumbId ? `/api/family/photos/assets/${thumbId}/thumbnail?albumId=${encodeURIComponent(normId)}` : null,
+      thumbUrl: albumCoverThumbUrl(a),
     };
   };
 
@@ -7451,6 +7450,8 @@ app.get("/api/family/photos/albums/:albumId", asyncHandler(async (req, res) => {
       role: own.role,
       ownerName: own.ownerName,
       members: own.members,
+      subjectType: own.isMember && album.id === albumId && own.ownerId && own.ownerId === extractStrictAlbumOwnerId(album)
+        ? albumSubjectType(albumReview.kindsAmong(hubDb, own.ownerId, [albumId]).get(albumId)) : null,
       items,
     });
   } catch (err) {
@@ -7520,6 +7521,17 @@ app.delete("/api/family/photos/albums/:albumId", asyncHandler(async (req, res) =
   }
 }));
 
+// 封面和识别头像都走可撤销的相册缩略图路径；不回退到个人图库或另一册的照片。
+function albumCoverThumbUrl(album) {
+  const id = album.albumThumbnailAssetId;
+  return typeof id === "string" && UUID_RE.test(id)
+    ? `/api/family/photos/assets/${id}/thumbnail?albumId=${encodeURIComponent(album.id)}` : null;
+}
+
+function albumSubjectType(kind) {
+  return kind === "pets" ? "pet" : kind === "people" ? "person" : null;
+}
+
 // 为相册列表补齐当前账号自己的置顶与标签，以及只读的自动分类标识（宠物/人物相册、智能规则）。
 // 置顶与标签只按 userId 读取，绝不读取其他账号的记录。
 function decorateAlbumsWithMeta(userId, viewerOwner, list) {
@@ -7559,7 +7571,7 @@ function decorateAlbumsWithMeta(userId, viewerOwner, list) {
       ...a,
       pinned: Boolean(meta && meta.pinned),
       tags: meta ? meta.tags.slice() : [],
-      subjectType: kind === "pets" ? "pet" : kind === "people" ? "person" : null,
+      subjectType: albumSubjectType(kind),
       hasSmartRule: Boolean(rule && rule.matchMode !== "off"),
     };
   });
@@ -10189,15 +10201,46 @@ familyShare.installSharedPeople(app, {
   },
 });
 
+// 只在本人的实时列表里查找当前这一本。共享相册需同时命中 shared=true 和显式成员身份。
+async function smartRuleAlbum(row, viewer, albumId, shared) {
+  const list = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/albums${shared ? "?shared=true" : ""}`, row.api_key, null, 15000);
+  if (!Array.isArray(list)) throw new Error("invalid_album_list");
+  return list.find(a => {
+    if (a?.id !== albumId) return false;
+    const own = parseAlbumOwnership(a, viewer);
+    if (!own.ownerId || own.ownerId !== extractStrictAlbumOwnerId(a)) return false;
+    return shared ? !own.isOwned && own.isMember : own.isOwned;
+  });
+}
+
 app.get("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req, res) => {
   res.set("Cache-Control", "private, no-store");
+  res.set("Vary", "Cookie");
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
   const albumId = String(req.params.albumId || "").trim();
   if (!UUID_RE.test(albumId)) return res.status(400).json({ statusCode: 400, error: "invalid_album_id", message: "无效的相册 ID" });
-  const owner = getUserImmichKeyRow(user)?.immich_user_id;
-  return res.json({ albumId, rule: getAlbumSmartRule(user.id, albumId),
-    managed: !!owner && albumReview.managed(hubDb, owner, albumId) });
+  const row = getUserImmichKeyRow(user);
+  const snap = row && captureImmichBindingSnapshot(user, row);
+  const viewer = snap?.immichUserId;
+  if (!viewer) return res.json({ albumId, rule: getAlbumSmartRule(user.id, albumId), managed: false });
+  let album;
+  try {
+    album = await smartRuleAlbum(row, viewer, albumId, false) || await smartRuleAlbum(row, viewer, albumId, true);
+  } catch {
+    return res.status(502).json({ message: "读取智能规则失败，请稍后重试" });
+  }
+  const check = verifyImmichBindingSnapshot(user, snap);
+  if (!check.ok) return res.status(check.status).json({ message: check.message });
+  if (!album) return res.status(403).json({ message: "无法查看此相册" });
+  const owner = extractStrictAlbumOwnerId(album);
+  const type = albumSubjectType(albumReview.kindsAmong(hubDb, owner, [albumId]).get(albumId));
+  if (owner !== viewer && type !== "pet") return res.status(403).json({ message: "无法查看此规则" });
+  if (type === "pet") {
+    const subject = { type, name: album.albumName || "", thumbUrl: albumCoverThumbUrl(album) };
+    return res.json({ albumId, managed: true, subject, rule: { autoAdd: false } });
+  }
+  return res.json({ albumId, rule: getAlbumSmartRule(user.id, albumId), managed: !!type });
 }));
 
 app.put("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req, res) => {
@@ -10206,9 +10249,21 @@ app.put("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req
   if (!user) return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
   const albumId = String(req.params.albumId || "").trim();
   if (!UUID_RE.test(albumId)) return res.status(400).json({ statusCode: 400, error: "invalid_album_id", message: "无效的相册 ID" });
-  const reviewOwner = getUserImmichKeyRow(user)?.immich_user_id;
-  if (reviewOwner && albumReview.managed(hubDb, reviewOwner, albumId)) {
-    return res.status(409).json({ message: "此相册使用身份整理，请到探索页管理。" });
+  const row = getUserImmichKeyRow(user);
+  const snap = row && captureImmichBindingSnapshot(user, row);
+  if (snap?.immichUserId) {
+    let shared;
+    try {
+      shared = await smartRuleAlbum(row, snap.immichUserId, albumId, true);
+    } catch {
+      return res.status(502).json({ message: "无法核实相册权限，请重试" });
+    }
+    const check = verifyImmichBindingSnapshot(user, snap);
+    if (!check.ok) return res.status(check.status).json({ message: check.message });
+    if (shared) return res.status(403).json({ message: "只有相册主人可以修改规则" });
+    if (albumReview.managed(hubDb, snap.immichUserId, albumId)) {
+      return res.status(409).json({ message: "此相册仅在确认后整理照片。" });
+    }
   }
   const matchMode = String((req.body && req.body.matchMode) || "auto").trim();
   if (!["auto", "date_range", "visual", "off"].includes(matchMode)) {

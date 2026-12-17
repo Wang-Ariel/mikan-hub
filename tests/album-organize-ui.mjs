@@ -439,6 +439,67 @@ try {
     await page.waitForSelector("#album-org-search");
   });
 
+  await step("390×844: 宠物智能规则复用人物圆头像与选中态，中英文、无图和坏图均只读", async () => {
+    // 仅模拟图片字节；绑定、规则和代表照 URL 全部来自真实 Hub API。
+    A.cat.albumThumbnailAssetId = randomUUID();
+    const url = `/api/family/photos/assets/${A.cat.albumThumbnailAssetId}/thumbnail?albumId=${A.cat.id}`;
+    const portrait = `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="120" viewBox="0 0 180 120">
+      <rect width="180" height="120" fill="#d9e6da"/><path fill="#eaa254" d="M45 57L46 9L77 31Q90 28 103 31L134 9L135 57C155 131 25 131 45 57"/>
+      <path fill="#fff7ea" d="M51 81Q90 50 129 81C119 118 61 118 51 81"/>
+      <circle cx="68" cy="60" r="5"/><circle cx="112" cy="60" r="5"/><path fill="#96504c" d="M83 74h14l-7 7z"/>
+      <path stroke="#78452d" fill="none" stroke-width="3" d="M90 80q-7 10-14 3m14-3q7 10 14 3"/></svg>`;
+    await page.route(ctx.baseUrl + url, route => route.fulfill({ contentType: "image/svg+xml", body: portrait }));
+    const openRule = async () => {
+      await page.click('.photo-album-detail-head [data-action="action-more-toggle"]');
+      await page.click('.photo-album-detail-head [data-action="photo-open-smart-rule"]');
+      await page.waitForSelector(".pet-rule .photo-person-avatar-btn.is-selected .photo-select-check.checked");
+      assert.equal(await page.locator('.modal-card input, .modal-card select, [data-action="photo-save-smart-rule"]').count(), 0);
+      assert.doesNotMatch(await page.innerText(".modal-card"), /已暂停|云相册设置/);
+      await assertLayoutHealthy(page, "390 pet rule");
+    };
+    const close = () => page.click('[data-action="close-photo-smart-rule"]');
+    await cardWrap(A.cat.albumName).locator(".photo-album-card").click();
+    await openRule();
+    assert.match(await page.innerText(".pet-rule"), /特定宠物识别/);
+    assert.equal(await page.textContent(".pet-rule .photo-person-name-btn"), A.cat.albumName);
+    const photo = page.locator(".pet-rule-photo");
+    assert.equal(await photo.getAttribute("src"), url);
+    await photo.evaluate(img => img.decode());
+    assert.deepEqual(await photo.evaluate(img => {
+      const avatar = img.parentElement;
+      return [avatar.offsetWidth, avatar.offsetHeight, getComputedStyle(avatar).borderRadius,
+        getComputedStyle(img).objectFit, getComputedStyle(img).objectPosition];
+    }), [68, 68, "999px", "cover", "50% 50%"]);
+    await page.waitForSelector(".toast", { state: "detached" });
+    await shot(page, "pet-rule-zh-390.png");
+    await close();
+    A.cat.albumThumbnailAssetId = randomUUID();
+    await page.route(`**/assets/${A.cat.albumThumbnailAssetId}/thumbnail*`, route => route.fulfill({ status: 403 }));
+    await openRule();
+    await page.waitForSelector(".pet-rule-photo[hidden]", { state: "attached" });
+    assert.ok(await page.isVisible(".pet-rule .photo-person-avatar-btn > svg"));
+    await close();
+    await page.click('[data-action="photo-album-back"]');
+    const original = A.dog.albumName;
+    A.dog.albumName = "Pet album & <test> " + "W".repeat(90);
+    await page.evaluate(() => { document.documentElement.lang = "en-US"; });
+    await page.click(`[data-action="photo-open-album"][data-album-id="${A.dog.id}"]`);
+    await openRule();
+    assert.match(await page.innerText(".pet-rule"), /Recognize a specific pet/);
+    assert.equal(await page.textContent(".pet-rule .photo-person-name-btn"), A.dog.albumName);
+    assert.equal(await photo.count(), 0);
+    assert.ok(await page.isVisible(".pet-rule .photo-person-avatar-btn > svg"));
+    assert.ok(await page.$eval(".modal-card", el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight));
+    await close();
+    A.dog.albumName = "Pet album";
+    await openRule();
+    assert.equal(await page.textContent(".pet-rule .photo-person-name-btn"), A.dog.albumName);
+    await shot(page, "pet-rule-en-390.png");
+    await close();
+    A.dog.albumName = original;
+    delete A.cat.albumThumbnailAssetId;
+  });
+
   assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
   await context.close();
 
@@ -473,6 +534,32 @@ try {
     const storedAfter = await sameTab.page.evaluate(() => window.sessionStorage.getItem("family_hub_album_org_v1"));
     assert.ok(!storedAfter || !storedAfter.includes("A私密搜索词"), "A's search term purged from sessionStorage after same-tab switch");
     await sameTab.context.close();
+  });
+
+  await step("390px: 仅共享一本时成员只能查看该宠物，撤销后重新打开不复用旧头像", async () => {
+    A.dog.shared = true;
+    A.dog.albumUsers = [OWNER_USER, GUEST_USER];
+    const guest = await newPage(ctx.restrictedCookie, { width: 390, height: 844 });
+    const p = guest.page;
+    await p.goto(`${ctx.baseUrl}/#tab=photos&sub=albums`, { waitUntil: "networkidle" });
+    await p.click(`[data-action="photo-open-album"][data-album-id="${A.dog.id}"]`);
+    const open = async () => {
+      await p.click('.photo-album-detail-head [data-action="action-more-toggle"]');
+      assert.equal(await p.locator(".photo-album-detail-head .action-more-item").count(), 1);
+      await p.click('.photo-album-detail-head [data-action="photo-open-smart-rule"]');
+    };
+    await open();
+    await p.waitForSelector(".pet-rule");
+    assert.deepEqual(await p.locator(".pet-rule .photo-person-name-btn").allTextContents(), [A.dog.albumName]);
+    assert.equal(await p.locator('[data-action="photo-save-smart-rule"]').count(), 0);
+    await p.click('[data-action="close-photo-smart-rule"]');
+    A.dog.albumUsers = [OWNER_USER];
+    A.dog.shared = false;
+    await open();
+    await p.waitForSelector('.modal-card [data-action="photo-open-smart-rule"]');
+    assert.equal(await p.locator(".modal-card .pet-rule, .modal-card img, .modal-card input").count(), 0);
+    assert.deepEqual(guest.errors, []);
+    await guest.context.close();
   });
 
   await step("1280px desktop: single-row toolbar, multi-column grid, zero overflow", async () => {
