@@ -266,20 +266,71 @@ def probe(root):
 # compose run. Only exit codes cross the boundary, even on module/DB errors.
 LIVE_CHECK = r'''
 const env = process.env;
-const [pets, provider] = process.argv.slice(1);
+const [pets, provider, immich] = process.argv.slice(1);
+const port = Number(env.PORT || 3100);
+const origin = `http://127.0.0.1:${port}`;
+const get = url => fetch(url, { redirect: 'error', signal: AbortSignal.timeout(2500) });
+async function readBounded(response, limit) {
+  const chunks = [];
+  for await (const chunk of response.body) {
+    limit -= chunk.byteLength;
+    if (limit < 0) throw Error();
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function frontendReady() {
+  const page = await get(origin + '/');
+  if (page.status !== 200 || !/^text\/html\b/i.test(page.headers.get('content-type'))) return false;
+  const html = await readBounded(page, 256 * 1024);
+  const assets = new Set();
+  // Only fetch local versioned shell assets, never external branding URLs or BOOT data.
+  for (const [, ref] of html.matchAll(/<(?:script|link|img)\b[^>]*?\s(?:src|href)\s*=\s*["']([^"']+)["']/gi)) {
+    if (!ref.startsWith('/assets/family/') && !ref.startsWith('/manifest.webmanifest?')) continue;
+    const url = new URL(ref, origin);
+    if (url.origin !== origin || (!url.pathname.startsWith('/assets/family/') && url.pathname !== '/manifest.webmanifest')) return false;
+    if (!url.searchParams.has('v')) continue;
+    if (!/^[a-f0-9]{10}$/i.test(url.searchParams.get('v'))) return false;
+    assets.add(url.href);
+  }
+  const paths = new Set([...assets].map(url => new URL(url).pathname));
+  if (!paths.has('/assets/family/app.js') || !paths.has('/assets/family/styles.css') || assets.size > 32) return false;
+  const results = await Promise.all([...assets].map(async url => {
+    const asset = await get(url);
+    if (asset.status !== 200 || /^text\/html\b/i.test(asset.headers.get('content-type'))) return false;
+    // Drain the response to catch interrupted transfers without buffering bundles.
+    let bytes = 0;
+    for await (const chunk of asset.body) bytes += chunk.byteLength;
+    return bytes > 0;
+  }));
+  return results.every(Boolean);
+}
+
+async function immichReady() {
+  // Match server.js, including deployments with a path prefix. No API key or cookies.
+  const base = (env.IMMICH_INTERNAL_URL || 'http://immich-server:2283').trim().replace(/\/+$/, '');
+  const url = new URL(base);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return false;
+  const result = await get(base + '/api/server/ping');
+  if (result.status !== 200) return false;
+  const body = (await readBounded(result, 4096)).trim();
+  return body === 'pong' || JSON.parse(body)?.res === 'pong';
+}
+
 async function check() {
-  const port = Number(env.PORT || 3100);
   for (let attempt = 0; ; attempt++) {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/api/family/health`,
+      const res = await fetch(`${origin}/api/family/health`,
         { redirect: 'error', signal: AbortSignal.timeout(1500) });
       const body = await res.json();
       if (res.status === 200 && body.ok === true && body.service === 'family-hub') break;
     } catch {}
     if (attempt >= 9) return 10;
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise(resolve => setTimeout(resolve, 1000));
   }
-  if ((pets === 'on' || provider !== 'off') && (env.ENABLE_IMMICH || '').trim().toLowerCase() !== 'true') return 14;
+  const enabled = (env.ENABLE_IMMICH || '').trim().toLowerCase() === 'true';
+  if (enabled !== (immich === 'on') || (!enabled && (pets === 'on' || provider !== 'off'))) return 14;
   if (pets === 'on') {
     const fs = require('node:fs');
     if (env.PET_MODEL_DIR !== '/models' || env.PET_REVIEW_DIR !== '/opt/pet-review' ||
@@ -297,12 +348,24 @@ async function check() {
     const db = new (require('node:sqlite').DatabaseSync)(env.HUB_DB_PATH, { readOnly: true });
     try {
       const stored = db.prepare("SELECT v FROM app_kv WHERE k='vision'").get();
-      if (vision.loadConfig(stored, env).config.provider === 'off') return 12;
+      const { config } = vision.loadConfig(stored, env);
+      if (config.provider === 'off' || !Number.isFinite(config.monthlyBudgetUsd)) return 12;
+      // Never instantiate the picker (DDL, timers, queue or paid requests).
+      try {
+        db.prepare('SELECT best_id, reason FROM vision_picks WHERE cache_key=?').get('readiness');
+        const month = new Date().toISOString().slice(0, 7);
+        const row = db.prepare('SELECT nanos FROM vision_month WHERE month=?').get(month);
+        if (row && (!Number.isSafeInteger(row.nanos) || row.nanos < 0)) return 17;
+      } catch { return 17; }
     } finally { db.close(); }
   }
+  if (!await frontendReady().catch(() => false)) return 15;
+  if (enabled && !await immichReady().catch(() => false)) return 16;
   return 0;
 }
-check().then(code => process.exit(code), () => process.exit(13));
+// Let fetch close its handles normally. An unresolved or rejected check fails closed.
+process.exitCode = 13;
+check().then(code => { process.exitCode = code; }, () => {});
 '''
 
 
@@ -326,23 +389,42 @@ def runtime_settings(root):
     provider = env.get('VISION_PROVIDER')
     if provider not in ('off', 'openai', 'azure'):
         raise ValueError('Missing or invalid Vision provider')
-    if (enabled or provider != 'off') and env.get('ENABLE_IMMICH', '').strip().lower() != 'true':
+    immich = env.get('ENABLE_IMMICH', '').strip().lower()
+    if immich not in ('true', 'false'):
+        raise ValueError('Missing or invalid Immich flag')
+    if (enabled or provider != 'off') and immich != 'true':
         raise ValueError('Photo runtime requires Immich')
     if enabled:
         mounts = [v for v in hub['volumes'] if v['target'] == '/models']
         if (not hub.get('image', '').endswith('-family-hub-pet:local') or len(mounts) != 1
                 or mounts[0].get('source') != str(root / '.pet-models') or mounts[0].get('read_only') is not True):
             raise ValueError('Invalid managed pet overlay')
-    return 'on' if enabled else 'off', provider
+    return 'on' if enabled else 'off', provider, 'on' if immich == 'true' else 'off'
+
+
+# Leave room for rollback even after builds. Gate 6 is strictly observational.
+DANGER_FREE_PERCENT = 10
+DANGER_FREE_BYTES = 1024 ** 3
+
+
+def verify_disk():
+    total, _, free = shutil.disk_usage('/')
+    if total <= 0:
+        raise RuntimeError('Unknown root disk capacity')
+    print(f'[disk] Root available: {100 * free / total:.1f}% ({free / 1024 ** 3:.2f} GiB)', flush=True)
+    if free < DANGER_FREE_BYTES or free * 100 < total * DANGER_FREE_PERCENT:
+        raise RuntimeError('Unsafe root disk space; refusing promotion')
 
 
 def verify(root):
-    pets, provider = runtime_settings(root)
-    result = subprocess.run(DOCKER + ['exec', 'home-family-hub', 'node', '-e', LIVE_CHECK, pets, provider],
+    verify_disk()
+    settings = runtime_settings(root)
+    result = subprocess.run(DOCKER + ['exec', 'home-family-hub', 'node', '-e', LIVE_CHECK, *settings],
                             cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, timeout=30)
+                            stderr=subprocess.DEVNULL, timeout=35)
     if result.returncode:
-        reason = {10: 'health', 11: 'pet readiness', 12: 'Vision configuration', 14: 'Immich disabled'}.get(
+        reason = {10: 'health', 11: 'pet readiness', 12: 'Vision configuration', 14: 'Immich flag mismatch',
+                  15: 'frontend assets', 16: 'Immich connectivity', 17: 'Vision tables or budget'}.get(
             result.returncode, 'runtime module, model files or configuration')
         raise RuntimeError('Live family-hub verification failed: ' + reason)
 

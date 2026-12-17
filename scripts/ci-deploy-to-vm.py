@@ -18,6 +18,7 @@ import argparse
 import base64
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -611,21 +612,30 @@ print(f'[ROLLBACK OK] Restored previous verified state after failed rollout {rol
 """
 )
 
-REMOTE_CLEANUP_BACKUP_SCRIPT = (
-    "import base64\n"
-    "import json\n"
-    "import os\n"
-    "import shutil\n"
-    "import sys\n"
-    + REMOTE_VERIFY_LOCK_FUNC
-    + """\
-d = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))
-_verify_vm_lock(d['lockPath'], d['lockToken'])
-bp = os.path.join(d['optDir'], f".deploy-rollback-{d['rolloutId']}")
-if os.path.isdir(bp):
-    shutil.rmtree(bp, ignore_errors=True)
-"""
-)
+# Run the admitted storage code, not a possibly older copy on the VM. No
+# candidate files are staged before preflight, and no lease data goes in argv.
+REMOTE_STORAGE = (REMOTE_VERIFY_LOCK_FUNC + Path(__file__).with_name('deploy_storage.py').read_text(encoding='utf-8') + '''
+import sys
+d = json.load(sys.stdin)
+root = Path(d['optDir']).resolve()
+def fence():
+    _verify_vm_lock(d['lockPath'], d['lockToken'])
+fence()
+''')
+REMOTE_PREFLIGHT_SCRIPT = REMOTE_STORAGE + '''
+try:
+    preflight(root, fence, _fsync_dir)
+except RuntimeError as error:
+    raise SystemExit(str(error)) from None
+except Exception:
+    raise SystemExit('Storage preflight failed; check disk and family-hub SQLite backup access') from None
+'''
+REMOTE_CLEANUP_BACKUP_SCRIPT = REMOTE_STORAGE + '''
+try:
+    cleanup_verified(root, d['rolloutId'], d['gitSha'], fence, _fsync_dir)
+except Exception:
+    raise SystemExit('Verified cleanup incomplete; check deployment records and rollback snapshot') from None
+'''
 
 REMOTE_RECONCILE_JOURNAL_SCRIPT = (
     "import base64\n"
@@ -675,6 +685,7 @@ ALL_REMOTE_PYTHON_PAYLOADS = {
     "REMOTE_TAR_EXTRACT_SCRIPT": REMOTE_TAR_EXTRACT_SCRIPT,
     "REMOTE_ROLLOUT_SCRIPT": REMOTE_ROLLOUT_SCRIPT,
     "REMOTE_ROLLBACK_ROLLOUT_SCRIPT": REMOTE_ROLLBACK_ROLLOUT_SCRIPT,
+    "REMOTE_PREFLIGHT_SCRIPT": REMOTE_PREFLIGHT_SCRIPT,
     "REMOTE_CLEANUP_BACKUP_SCRIPT": REMOTE_CLEANUP_BACKUP_SCRIPT,
     "REMOTE_RECONCILE_JOURNAL_SCRIPT": REMOTE_RECONCILE_JOURNAL_SCRIPT,
 }
@@ -1033,6 +1044,15 @@ def stream_tar_fenced_remote(
         )
 
 
+def run_storage_remote(ssh_target, ssh_opts, opt_dir, lock_ctx, script, **fields):
+    lock_ctx.assert_locked()
+    request = dict(optDir=opt_dir, lockPath=lock_ctx.lock_path, lockToken=lock_ctx.token, **fields)
+    proc = subprocess.run([resolve_ssh_bin(), *ssh_opts, ssh_target, f'python3 -B -c {shlex.quote(script)}'],
+                          input=json.dumps(request), text=True)
+    if proc.returncode:
+        raise RuntimeError('Remote deployment storage guard failed')
+
+
 def sync_and_rollout_remote(
     repo_root: str,
     ssh_target: str,
@@ -1044,6 +1064,7 @@ def sync_and_rollout_remote(
     recreate_caddy: bool = False,
 ) -> None:
     rollout_id = pending['rolloutId']
+    run_storage_remote(ssh_target, ssh_opts, remote_opt_dir, lock_ctx, REMOTE_PREFLIGHT_SCRIPT)
     # Stage candidate files into an isolated directory under the host deploy lock BEFORE live swap.
     cand_dir = f"{remote_opt_dir}/.deploy-candidate-{rollout_id}"
     stream_tar_fenced_remote(
@@ -1496,20 +1517,8 @@ def mark_deploy_verified(args) -> int:
             lock_path=lock_ctx.lock_path,
             lock_token=lock_ctx.token,
         )
-        clean_b64 = base64.b64encode(
-            json.dumps(
-                {
-                    "optDir": remote_opt_dir,
-                    "rolloutId": rollout_id,
-                    "lockPath": lock_ctx.lock_path,
-                    "lockToken": lock_ctx.token,
-                }
-            ).encode("utf-8")
-        ).decode("ascii")
-        subprocess.run(
-            [resolve_ssh_bin(), *ssh_opts, args.ssh_target, f"python3 -B -c {shlex.quote(REMOTE_CLEANUP_BACKUP_SCRIPT)} {shlex.quote(clean_b64)}"],
-            check=True,
-        )
+        run_storage_remote(args.ssh_target, ssh_opts, remote_opt_dir, lock_ctx, REMOTE_CLEANUP_BACKUP_SCRIPT,
+                           rolloutId=rollout_id, gitSha=github_sha)
     print(f"[DEPLOY VERIFIED] sha={github_sha} rollout={rollout_id} state=verified")
     return 0
 
