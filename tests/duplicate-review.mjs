@@ -635,7 +635,7 @@ try {
     const app = `http://localhost:${port}`;
     const cwd = fileURLToPath(new URL('../family-hub/', import.meta.url));
     const child = spawn(process.execPath, ['server.js'], { cwd, stdio: 'ignore', env: {
-      ...process.env, PORT: port, APP_URL: app, ENABLE_IMMICH: 'true', HUB_DB_PATH: ctx.hubDbPath,
+      ...process.env, VISION_PROVIDER: 'off', PORT: port, APP_URL: app, ENABLE_IMMICH: 'true', HUB_DB_PATH: ctx.hubDbPath,
       PINGVIN_DB_PATH: ctx.pingvinDbPath, PINGVIN_UPLOADS_DIR: ctx.uploadsDir, PINGVIN_INTERNAL_URL: ctx.mockPingvin.url,
       ARTIFACTS_DIR: path.join(path.dirname(ctx.hubDbPath), 'artifacts'), IMMICH_INTERNAL_URL: `http://localhost:${mock.address().port}`,
     } });

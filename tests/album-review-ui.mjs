@@ -224,9 +224,9 @@ try {
     await page.locator('[data-action="close-photos-settings"]').click();
     await page.locator('[data-modal-id="photos-settings"]').waitFor({ state: 'detached' });
   };
+  // 刷新会替换整张卡；在同一次页面执行中定位并测量，避免对已脱离 DOM 的旧卡读取全零坐标。
   const columns = card =>
-    card.evaluate(el => {
-      const all = [...el.querySelectorAll('.subject-batch-tile')];
+    tiles(card).evaluateAll(all => {
       if (!all.length) return 0;
       const top = Math.round(all[0].getBoundingClientRect().top);
       return all.filter(t => Math.round(t.getBoundingClientRect().top) === top).length;

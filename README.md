@@ -42,6 +42,27 @@ Signing in to the Hub does **not** share your library. For cross-family suggesti
 
 Go to **Explore → Compare photos (对比照片)**. Use the **eye button** on a thumbnail to open the full-screen lightbox and swipe left or right within the group. Tapping the image itself toggles selection. **Checked means keep**: select zero, one or several. Keeping none requires confirmation for the whole group. **“Exact” means visually near-identical thumbnails, not necessarily byte-identical originals.** Batch cleanup applies only to the current page of the active **Exact (相同照片)** or **Similar (相似照片)** tab and flags groups with nothing kept. Unchecked photos go to Immich Trash. Verify retention on your server before relying on recovery.
 
+### 可选：AI 选图（默认关闭）
+
+家庭管理员可以在 **云相册 → 设置 → AI 选图** 配置，或在根目录 `.env` 配置后重建 Hub 容器。设置页保存到本地 SQLite，覆盖环境配置；「恢复默认」删除覆盖并恢复当前容器环境。环境配置的密钥不会复制进数据库，页面填写的密钥保存在本地数据卷中，请限制数据卷和备份的访问权限。密钥留空表示沿用；更换服务商或地址时请重新输入或勾选清除。Azure 清除密钥后会关闭选图。「测试连接」使用当前输入发一条不含照片的文本请求，计入预算，不保存、不验证图像能力。
+
+**开启前请征得所有成员同意。** 开启后会将每位成员本人待审相似组的低清缩略图、候选资产 ID、识别出的编辑软件、导出特征和组内时间排名交给指定服务。不会发送原图、原始文件名、完整 EXIF、绝对时间或账号信息。只选可信服务；公网请使用 HTTPS。内网和 localhost 有意开放给管理员，建议限制容器出站网络；容器内的 localhost 指容器自身。
+
+| 变量 | 填写方式 |
+| --- | --- |
+| `VISION_PROVIDER` | `off`（默认）、`azure` 或 `openai` |
+| `VISION_ENDPOINT` | Azure 资源根地址；OpenAI 兼容服务的 API 基址（含所需的 `/v1` 等前缀）或完整 `/chat/completions` 地址。仅 HTTP(S)，不带用户信息、查询串或片段，不跟随重定向。 |
+| `VISION_MODEL` | Azure 部署名，或 OpenAI、OpenRouter、Ollama、vLLM 等服务的多模态模型名，需支持 Chat Completions 和 JSON 模式。 |
+| `VISION_API_KEY` / `VISION_API_VERSION` | Azure 使用 `api-key` 和 `api-version`（默认 `2024-10-21`）；兼容接口使用 Bearer，本地免鉴权可留空。 |
+| `VISION_PREFER_COLOR_GRADED` | 默认 `true`，优先无明显硬伤的调色精修成品。 |
+| `VISION_MONTHLY_BUDGET_USD` | 全家共享 UTC 月度上限，默认 `5`，`0` 暂停请求。 |
+| `VISION_INPUT_USD_PER_M` / `VISION_OUTPUT_USD_PER_M` | 输入 / 输出每百万 token 美元单价，默认 `0.50` / `2.00`。请按实际服务设置保守上界。 |
+| `VISION_FALLBACK_USD` | 无 `usage` 或请求结果不确定时每次估算，默认 `0.0015`。 |
+
+启动、保存配置和每 15 分钟后台发现待审组，打开整理列表完成扫描也会排队。每次只评一组，适用于相似照片，不改变相同照片、视频或清理权限。按家庭账号、云相册账号、排序后成员 ID 和提示词／偏好版本缓存；更换模型不会重复计费。刷新列表时有推荐才更新默认勾选和短签，手动选择优先，仍可保留零张、一张或多张。服务不会自动删除照片。
+
+发送前预留费用，账本达到上限的 96%（默认 $4.80）或预计余量不足时停止新请求；按 `usage.prompt_tokens` 与 `usage.completion_tokens` 结算。此限制基于本地估算，无法约束供应商的额外收费或错误用量，请同时设置供应商侧限额。限流、超时或上游异常暂停 15 分钟；结果不明或已收费但输出不合法的组保留本地推荐，不自动重发。
+
 ## Deploy the core
 
 Allow about three minutes for setup **after** DNS and Docker are ready; downloads, builds and certificate issuance may take longer. Use a Linux host with Git, Bash, Docker Engine and Compose v2. Point your domain at the host. Caddy needs TCP 80/443 for public HTTPS. **Before starting, restrict web access to the administrator at the network edge**, while allowing certificate validation. Keep registration private through onboarding: the first account gets administrator rights. Use a writable install directory and run the following commands there as a Docker-authorized user.

@@ -1449,6 +1449,19 @@ async function runUniversalUiGuardrailsSuite() {
         assert.equal(ctx.mockImmich.getSystemConfig().machineLearning.duplicateDetection.maxDistance, 0.025);
         await assertGeometricHealth(adminPage, "390px Admin Cloud Photos Settings (After Save)");
         await maybeSaveGuardScreenshot(adminPage, "photos-settings-admin-saved-390.png");
+        const vision = adminPage.locator('[data-admin-section="vision"]');
+        await vision.locator('select[name="provider"]').waitFor();
+        assert.equal(await vision.locator('select[name="provider"]').inputValue(), 'off');
+        assert(await vision.locator('[name="preferColorGraded"]').isChecked());
+        await vision.locator('[name="monthlyBudgetUsd"]').fill('3');
+        await vision.locator('[data-action="vision-save"]').click();
+        await vision.getByText('已保存', { exact: true }).waitFor();
+        assert.equal(await vision.locator('[name="monthlyBudgetUsd"]').inputValue(), '3');
+        await vision.locator('[data-action="vision-reset"]').scrollIntoViewIfNeeded();
+        await assertGeometricHealth(adminPage, '390px AI 选图设置');
+        await maybeSaveGuardScreenshot(adminPage, 'vision-settings-390.png');
+        await vision.locator('[data-action="vision-reset"]').click();
+        await vision.getByText('已恢复环境配置').waitFor();
 
         assert.deepEqual(adminErrors, [], `Unexpected JS errors in Admin Duplicate Threshold E2E: ${adminErrors.join("; ")}`);
       } finally {
@@ -1464,7 +1477,7 @@ async function runUniversalUiGuardrailsSuite() {
       const memberDupSettingReqs = [];
       memberPage.on("pageerror", (e) => memberErrors.push(`pageerror: ${e.message}`));
       memberPage.on("request", (req) => {
-        if (req.url().includes("/api/family/photos/settings/duplicate-threshold")) {
+        if (req.url().includes("/api/family/photos/settings/")) {
           memberDupSettingReqs.push(`${req.method()} ${req.url()}`);
         }
       });
@@ -1476,6 +1489,7 @@ async function runUniversalUiGuardrailsSuite() {
         await memberPage.waitForTimeout(250);
 
         await assertGeometricHealth(memberPage, "390px Non-Admin Cloud Photos Settings");
+        assert.equal(await memberPage.locator('[data-admin-section="vision"]').count(), 0);
         assert.equal(
           await memberPage.locator('[data-admin-section="duplicate-threshold"]').count(),
           0,

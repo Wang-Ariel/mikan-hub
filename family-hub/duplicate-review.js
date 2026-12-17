@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Worker, MessageChannel } = require('node:worker_threads');
 const { atomicWrite, checkThumbnail, digest, loadUntil } = require('./duplicate-worker');
+const { imagePart } = require('./vision-client');
 
 const hash = value => digest(JSON.stringify(value));
 const validId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
@@ -433,14 +434,15 @@ function selection(body, members) {
   return new Set([...members].filter((_, i) => bits[i >> 3] & (1 << (i % 8))));
 }
 
-async function scan(ctx, source) {
-  const buckets = await ctx.list(source);
+async function scan(ctx, source, backgroundBucket) {
+  const buckets = backgroundBucket ? [backgroundBucket] : await ctx.list(source);
   if (!buckets.length) return { groups: [], failedGroups: 0, missingTime: 0 };
   const { results, failedGroups, missingTime, pendingGroups, previews } = await compute(ctx.dir, buckets, ctx.request, Boolean(source), ctx.binding);
   const bySource = new Map(buckets.map(b => [b.source, b]));
   const byId = new Map();
   for (const b of buckets) for (const asset of b.assets) byId.set(asset.id, asset);
-  const ignored = new Set(await fs.readdir(ctx.dir));
+  const ignored = ctx.ignored || new Set(await fs.readdir(ctx.dir));
+  if (backgroundBucket) ctx.ignored = ignored; // 每轮后台扫描只枚举一次特征目录。
   const groups = [];
   for (const { source, content, memberContent, kind, batchIndex, batchCount, ids } of results) {
     const members = ids.map(id => byId.get(id));
@@ -532,29 +534,19 @@ async function resolve(ctx, id, body) {
 function install(app, deps) {
   const reads = new Map();
   const endpoint = '/api/family/photos/duplicates';
-  const handler = deps.wrap(async (req, res) => {
-    res.set('Cache-Control', 'private, no-store');
-    res.set('Vary', 'Cookie, X-Photo-Review');
-    const writing = req.method === 'POST';
-    const user = deps.auth(req);
-    if (!user) return res.status(401).json({ error: 'auth_required', message: '请先登录家庭账号' });
-    const row = deps.binding(user);
-    const snap = deps.snapshot(user, row);
-    if (!snap?.immichUserId) {
-      if (writing) return res.status(412).json({ error: 'immich_not_linked', message: '请先绑定云相册' });
-      return res.json({ ready: false, groups: [], totalGroups: 0, totalSavingsBytes: 0 });
-    }
+  function context(user, row, snap, live) {
     const account = hash([snap.userId, snap.immichUserId]);
     const binding = hash([account, snap.updatedAt, snap.bindingGen, snap.mediaRev]);
     const check = () => {
       if (!deps.verify(user, snap).ok || deps.rev(user) !== snap.mediaRev) throw stale();
     };
-    const ctx = {
+    return {
+      scope: { account, binding, userId: snap.userId },
       binding, reviewBinding: hash([account, snap.updatedAt, snap.bindingGen]),
       mediaRev: snap.mediaRev, dir: path.join(deps.cacheDir, account),
       checkSession() {
         check();
-        if (deps.auth(req)?.id !== user.id || res.destroyed) throw stale();
+        if (!live()) throw stale();
       },
       async list(source, final) {
         const groups = await checkedList({
@@ -568,6 +560,21 @@ function install(app, deps) {
       request(route, options) { check(); return deps.request(route, row.api_key, options); },
       invalidate(ids) { deps.invalidate(user.id, snap.immichUserId, ids); },
     };
+  }
+  const handler = deps.wrap(async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    res.set('Vary', 'Cookie, X-Photo-Review');
+    const writing = req.method === 'POST';
+    const user = deps.auth(req);
+    if (!user) return res.status(401).json({ error: 'auth_required', message: '请先登录家庭账号' });
+    const row = deps.binding(user);
+    const snap = deps.snapshot(user, row);
+    if (!snap?.immichUserId) {
+      if (writing) return res.status(412).json({ error: 'immich_not_linked', message: '请先绑定云相册' });
+      return res.json({ ready: false, groups: [], totalGroups: 0, totalSavingsBytes: 0 });
+    }
+    const ctx = context(user, row, snap, () => deps.auth(req)?.id === user.id && !res.destroyed);
+    const { binding } = ctx;
     try {
       if (writes.has(snap.immichUserId)) throw stale();
       if (writing) {
@@ -584,6 +591,7 @@ function install(app, deps) {
       if (!reads.has(binding)) reads.set(binding, scan(ctx).finally(() => reads.delete(binding)));
       const { groups, failedGroups, missingTime, pendingGroups = 0 } = await reads.get(binding);
       ctx.checkSession();
+      deps.picker?.()?.observe(ctx.scope, groups);
       const partial = Boolean(failedGroups || missingTime);
       return res.json({ ready: true, mediaRev: snap.mediaRev, partial, failedGroups, missingTime, pendingGroups,
         message: pendingGroups ? '大组正在分段核验，请刷新继续；未核验完成的组已暂缓' :
@@ -598,6 +606,57 @@ function install(app, deps) {
   app.get(endpoint, (req, res, next) => req.get('X-Photo-Review') === 'v2' ? handler(req, res, next) : next());
   app.post(`${endpoint}/:duplicateId/resolve`, (req, res, next) =>
     req.params.duplicateId.startsWith('v2-') || req.get('X-Photo-Review') === 'v2' ? handler(req, res, next) : next());
+
+  // 后台只使用仍然存在的账号和显式绑定。队列不保存请求、密钥、照片或原始元数据。
+  function background(id, active) {
+    const user = { id }, row = deps.binding(user), snap = deps.snapshot(user, row);
+    if (!snap?.immichUserId || !deps.exists(id)) throw stale();
+    const ctx = context(user, row, snap, () => active() && !writes.has(snap.immichUserId) && deps.exists(id));
+    ctx.checkSession();
+    return { ctx, row, owner: snap.immichUserId };
+  }
+  async function discover(active, observe) {
+    for (const { id } of deps.users()) {
+      if (!active()) break;
+      try {
+        const { ctx } = background(id, active);
+        const buckets = await ctx.list();
+        for (const bucket of buckets) {
+          if (!active() || queued) return; // 前台优先，不把整库排在页面请求前。
+          if (bucket.assets[0]?.type !== 'IMAGE') continue;
+          ctx.checkSession();
+          const { groups } = await scan(ctx, undefined, bucket);
+          ctx.checkSession();
+          observe(ctx.scope, groups);
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+      } catch { /* 绑定已失效或扫描失败不影响其他账号。 */ }
+    }
+  }
+  async function prepare(job, live) {
+    const { ctx, owner, row } = background(job.userId, live);
+    if (job.account !== ctx.scope.account || job.binding !== ctx.binding) throw stale();
+    const assets = [], images = [];
+    let size = 0;
+    for (const id of job.ids) {
+      ctx.checkSession();
+      const meta = await deps.lookup(id, row.api_key);
+      if (meta?.id !== id || meta.ownerId !== owner || meta.type !== 'IMAGE' || !active(meta)) throw stale();
+      ctx.checkSession();
+      const bytes = await thumbnail(ctx.request, id);
+      size += bytes.length;
+      if (size > 6 * 1024 * 1024) throw incomplete();
+      assets.push(meta);
+      images.push(imagePart(bytes));
+    }
+    const [current] = await ctx.list(job.source, true);
+    if (current?.stamp !== job.stamp || !job.ids.every(id => current.assets.some(a => a.id === id))) throw stale();
+    try { await fs.access(path.join(ctx.dir, job.marker)); throw stale(); }
+    catch (err) { if (err.code !== 'ENOENT') throw err; }
+    ctx.checkSession();
+    return { assets, images };
+  }
+  return { prepare, discover };
 }
 
 module.exports = { install, candidates, recommend, captureTime, active, unknown, hasRevision, hasCrossGroupAmbiguity, verifyStatuses, verifyLegacyContent, legacyMembers, acquireWrite, trash, checkedList, compute, recheckContent };

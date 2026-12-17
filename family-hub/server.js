@@ -10472,7 +10472,13 @@ async function legacyDuplicateList(key, snap, target, final = false) {
   });
 }
 
-duplicateReview.install(app, {
+const vision = require('./vision-picker');
+let photoPicker;
+vision.install(app, { auth: getAuthUser, picker: () => photoPicker, wrap: asyncHandler });
+const reviewBackground = duplicateReview.install(app, {
+  picker: () => photoPicker,
+  users: () => hubDb.prepare('SELECT pingvin_user_id AS id FROM immich_backup_keys WHERE pingvin_user_id IS NOT NULL').all(),
+  exists: id => withPingvinDb(db => Boolean(db.prepare('SELECT 1 FROM User WHERE id=?').get(id))),
   lookup: lookupDuplicateStatus,
   wrap: asyncHandler, auth: getAuthUser, binding: getUserImmichKeyRow,
   snapshot: captureImmichBindingSnapshot, verify: verifyImmichBindingSnapshot, rev: getUserMediaRev,
@@ -14241,6 +14247,8 @@ if (process.argv.includes("--check-immich-bindings")) {
   backfillShareVisibilityGenerations();
   if (IMMICH_ENABLED) {
     runExplicitImmichKeyMigrations();
+    photoPicker = vision.createPicker(hubDb, reviewBackground);
+    if (process.env.NODE_ENV !== 'test' && process.env.DISABLE_BG_SWEEPER !== '1') photoPicker.start();
   }
 
   const server = app.listen(PORT, "0.0.0.0", () => {
@@ -14270,6 +14278,7 @@ if (process.argv.includes("--check-immich-bindings")) {
       Number.isFinite(rawTimeout) && rawTimeout >= 200 && rawTimeout <= 30000 ? rawTimeout : 3500;
     console.log(`[shutdown] Received ${signal}, closing HTTP server (timeout=${timeoutMs}ms)...`);
 
+    photoPicker?.stop();
     if (autoAddTimer) {
       clearInterval(autoAddTimer);
       autoAddTimer = null;

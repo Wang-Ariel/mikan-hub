@@ -134,6 +134,7 @@ jobs:
               const assert = require("node:assert/strict");
               assert.equal(typeof require("./duplicate-review").install, "function");
               assert.equal(typeof require("./duplicate-worker").fingerprint, "function");
+              assert.equal(typeof require("./vision-picker").createPicker, "function");
               require("@napi-rs/canvas").createCanvas(1, 1);'
           done
 
@@ -164,6 +165,7 @@ jobs:
         working-directory: tests
         run: |
           node duplicate-review.mjs
+          node vision-picker.mjs
           node api-integration.mjs
 
       - name: Install Playwright Chromium for Gate 4
