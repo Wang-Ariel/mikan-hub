@@ -16,6 +16,7 @@ import { REPO_ROOT, SPECIAL_ASSETS, createPreChangeSchemaFixture, startFixtureSe
 console.log("=== Gate 3: Backend API Integration Tests ===");
 
 const ctx = await startFixtureServer({
+  legacyWorkbook: true,
   env: {
     IMMICH_STREAM_IDLE_TIMEOUT_MS: "1200",
     IMMICH_DOWNSTREAM_WRITE_TIMEOUT_MS: "1000",
@@ -441,6 +442,8 @@ try {
     assert.equal(xlsData.sheets.length, 2);
     assert.equal(xlsData.sheets[0].name, "月度账单");
     assert.equal(xlsData.sheets[1].name, "设备清单");
+    assert.deepEqual(xlsData.sheets[0].rows[1], ["VM", "$50"]);
+    assert.deepEqual(xlsData.sheets[1].rows[1], ["Android", "已备份"]);
 
     const vidRes = await fetch(`${ctx.baseUrl}/api/family/shares/preview-pack/stream/file-mp4-1`, {
       headers: { Cookie: ctx.familyCookie, Range: "bytes=0-9" },
@@ -468,6 +471,42 @@ try {
     assert.ok(sheetCard && sheetCard.cardPreview && sheetCard.cardPreview.type === "table", "CSV share should expose table cardPreview");
     assert.equal(sheetCard.cardPreview.rows[0][0], "项目");
     assert.equal(sheetCard.cardPreview.rows[1][1], "4200");
+  });
+
+  await test("旧版 XLS 保留行列上限，损坏的工作簿不回退为文本或泄漏路径", async () => {
+    const url = `${ctx.baseUrl}/api/family/shares/legacy-sheet/preview/file-xls-1`;
+    const headers = { Cookie: ctx.ownerCookie };
+    const preview = () => fetch(url, { headers });
+    assert.equal((await fetch(url, { headers: { Cookie: ctx.familyCookie } })).status, 403);
+    const mine = await (await fetch(`${ctx.baseUrl}/api/family/mine`, { headers })).json();
+    const card = mine.items.find(item => item.id === "legacy-sheet").cardPreview;
+    assert.equal(card.sheetName, "历史账单");
+    assert.equal(card.rows.length, 5);
+    assert.deepEqual(card.rows[4], ["400", "401", "402", "403"]);
+    const res = await preview();
+    assert.equal(res.status, 200);
+    const [sheet] = (await res.json()).sheets;
+    assert.equal(sheet.name, "历史账单");
+    assert.equal(sheet.truncated, true);
+    assert.equal(sheet.rows.length, 300);
+    assert.equal(sheet.rows[299].length, 40);
+    assert.equal(sheet.rows[299][39], "29939");
+    const file = path.join(ctx.uploadsDir, "legacy-sheet", "file-xls-1");
+    const original = fs.readFileSync(file);
+    try {
+      for (const invalid of ["not a workbook", "PK\x03\x04incomplete"]) {
+        fs.writeFileSync(file, invalid);
+        const bad = await preview();
+        assert.equal(bad.status, 422);
+        const body = await bad.json();
+        assert.equal(body.error, "invalid_workbook");
+        assert.ok(!body.message.includes(ctx.uploadsDir));
+      }
+      fs.truncateSync(file, 25 * 1024 * 1024 + 1);
+      assert.equal((await preview()).status, 413);
+    } finally {
+      fs.writeFileSync(file, original);
+    }
   });
 
   await test("Immich upload proxy APIs (/photos/albums & /photos/upload) list/create albums and upload assets cleanly", async () => {

@@ -71,6 +71,16 @@ python -B album_plan.py --feedback "$FEEDBACK" --labels 甲 乙 --membership "$S
 - 本机直接启动 Node 时，可分别设置 `PET_PYTHON` 为已安装依赖的 Python 解释器、`PET_REVIEW_DIR` 为本目录、`PET_MODEL_DIR` 为私有权重目录。只使用本地进程。模型环境异常或样本不足时不使用旧算法兜底。
 - 扫描按需触发。每位用户同类扫描合并，单实例同时最多两项，其中宠物最多一项；宠物进程在 Linux 上使用 nice +10、单线程 ONNX，宠物检索覆盖时间线和归档，最多 50,000 张，按需逐图读取缩略图。首次运行可能耗时较长。进度和建议保存在进程内，约 6 小时后过期；重启需重新扫描。特征缓存在 Hub 数据目录 `pet-features/` 下，按 Immich 所有者和模型版本隔离。权重、缓存与数据库均须在仓库外私密保存，停用不会清空反馈或缓存。
 
+### 离线集成测试
+
+Gates 1–4 复用已构建的宠物镜像，在 `--network none` 下只挂载测试和 Pingvin 夹具依赖。测试生成 24 张参考图、两张候选图、一张黑图和两份微型 ONNX 图（亮度检测、空间池化），通过真实 Hub API 启动 Python worker，检查分类、拒识、`decisions-v1.json` 落盘、重启后的零工作量命中和校验失败重建。它验证运行时链路，不衡量生产权重的识别准确率，也不替代发布时的真实权重核验。
+
+本地已有 Node.js 22、`family-hub` 依赖和安装了 `requirements.txt` 的 Python 环境时，从仓库根目录执行（将 `python` 换为该环境的解释器）：
+
+```bash
+PET_PYTHON="$(command -v python)" PET_REVIEW_DIR="$PWD/contrib/pet-review" node tests/pet-image-e2e.mjs
+```
+
 ### 手动与自动发布（默认关闭）
 
 默认关闭时可首次部署或恢复缺失的服务。启用、更新和停用宠物运行环境时，要求两项服务都有可回滚镜像，并核验原挂载。宠物版 `family-hub` 内的 Node 和推理进程合用 1 核、2 GiB 内存，不额外分配交换空间；训练阈值按 128 行分块计算，避免保留完整的拍摄组相似度矩阵。这是资源上限，不是大图库一定能完成扫描的保证。部署主机需支持 Docker Compose 的多 `--env-file` 选项。

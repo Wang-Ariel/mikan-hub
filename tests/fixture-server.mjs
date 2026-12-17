@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..");
 const requireFromHub = createRequire(path.join(REPO_ROOT, "family-hub", "package.json"));
-const XLSX = requireFromHub("xlsx");
+const XLSX = requireFromHub("@e965/xlsx");
 const jwt = requireFromHub("jsonwebtoken");
 const pingvinUploadAttempt = requireFromHub(path.join(REPO_ROOT, "patches", "pingvin", "uploadAttempt.js"));
 
@@ -2031,6 +2031,17 @@ export async function startFixtureServer(opts = {}) {
   const xlsxPath = path.join(prevDir, "file-xlsx-1");
   XLSX.writeFile(wb, xlsxPath, { bookType: "xlsx" });
   insFile.run("file-xlsx-1", "budget.xlsx", String(fs.statSync(xlsxPath).size), "preview-pack");
+  if (opts.legacyWorkbook) {
+    const legacy = XLSX.utils.book_new();
+    const rows = Array.from({ length: 302 }, (_, i) => Array.from({ length: 41 }, (_, j) => i * 100 + j));
+    XLSX.utils.book_append_sheet(legacy, XLSX.utils.aoa_to_sheet(rows), "历史账单");
+    const bytes = XLSX.write(legacy, { type: "buffer", bookType: "xls" });
+    const legacyDir = path.join(uploadsDir, "legacy-sheet");
+    fs.mkdirSync(legacyDir);
+    fs.writeFileSync(path.join(legacyDir, "file-xls-1"), bytes);
+    insShare.run("legacy-sheet", nowMs - 3000, "历史账单", "私有旧版表格", owner.id, 0, 0);
+    insFile.run("file-xls-1", "legacy.xls", String(bytes.length), "legacy-sheet");
+  }
 
   fs.writeFileSync(path.join(prevDir, "file-pdf-1"), minPdf, "utf8");
   insFile.run("file-pdf-1", "guide.pdf", String(Buffer.byteLength(minPdf)), "preview-pack");

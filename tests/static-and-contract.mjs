@@ -437,6 +437,23 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
     assert.fail(`Community privacy-guard found ${res.findings.length} violation(s):\n  ${summary}`);
   }
   const lockText = read("family-hub/package-lock.json");
+  for (const dir of ["family-hub", "tests"]) {
+    const pkg = JSON.parse(read(`${dir}/package.json`));
+    for (const deps of [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies]) {
+      assert.ok(!deps?.xlsx && !Object.values(deps || {}).some(spec => spec.startsWith("npm:xlsx@")),
+        `${dir} 不得重新引入旧版 xlsx`);
+    }
+  }
+  for (const [key, pkg] of Object.entries(JSON.parse(lockText).packages)) {
+    assert.ok(!key.endsWith("node_modules/xlsx") && pkg.name !== "xlsx", `禁止锁定旧版 xlsx: ${key}`);
+  }
+  const ci = read(".github/workflows/ci.yml");
+  for (const flags of ["family-hub audit --omit=dev", "family-hub audit", "tests audit"]) {
+    assert.ok(ci.split(/\r?\n/).some(line => line.trim() === `npm --prefix ${flags} --audit-level=high`),
+      `缺少强制依赖审计: ${flags}`);
+  }
+  assert.ok(ci.includes("hub-pet-ci sh -ec") && ci.includes("exec node /tests/pet-image-e2e.mjs"),
+    "必须在真实宠物镜像中执行离线端到端测试");
   assert.ok(!/pkgs\.visualstudio\.com|pkgs\.dev\.azure\.com/i.test(lockText), "family-hub/package-lock.json must use public npm registry");
   const dockerfile = read("family-hub/Dockerfile");
   assert.ok(dockerfile.includes("package-lock.json") && dockerfile.includes("npm ci --omit=dev"), "family-hub/Dockerfile must install via npm ci --omit=dev with package-lock.json");

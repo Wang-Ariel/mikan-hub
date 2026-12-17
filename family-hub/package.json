@@ -5,6 +5,7 @@
   "private": true,
   "main": "server.js",
   "dependencies": {
+    "@e965/xlsx": "0.20.3",
     "@napi-rs/canvas": "1.2.1",
     "cookie-parser": "^1.4.7",
     "express": "^4.21.2",
@@ -13,7 +14,6 @@
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^6.5.438",
     "qrcode": "^1.5.4",
-    "web-push": "^3.6.7",
-    "xlsx": "^0.18.5"
+    "web-push": "^3.6.7"
   }
 }
