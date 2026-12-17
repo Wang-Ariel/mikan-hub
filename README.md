@@ -84,6 +84,8 @@ Edit `.env` using [the template](.env.example). Replace both example domains whe
 
 Keep `ENABLE_IMMICH=false`, `ENABLE_ARTIFACT_HOST=false` and `PORT=3100`. Set `VAPID_SUBJECT` to your own contact URI for Web Push. Run all server commands below from the repository root.
 
+> **Managed pet deployments:** do not use the bare Compose commands below. For `family-hub` environment changes, run `python3 -B scripts/pet_runtime.py reload-family-hub` from the deployment root. Use a full locked deployment for routing or module changes. See [reload and drift recovery](contrib/pet-review/README.md#托管主机重载与恢复).
+
 ```bash
 mkdir -p caddy-conf.d caddy-site-addons data/{caddy/data,caddy/config,pingvin/data,pingvin/images,family-hub,artifact-host}
 docker compose config --quiet

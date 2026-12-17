@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import json
 import os
 import re
+import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -337,6 +339,7 @@ class PetDeploymentTest(unittest.TestCase):
                     for name in (*p.FILES, 'private.onnx'):
                         (cand / p.PET / name).write_text('new')
                     (cand / 'family-hub').mkdir()
+                    (cand / 'docker-compose.yml').write_text('services: {}\n')
                     if before:
                         (root / p.ACTIVE / p.PET).mkdir(parents=True)
                         (root / p.ACTIVE / p.PET / 'compose.yml').write_text('old')
@@ -346,6 +349,7 @@ class PetDeploymentTest(unittest.TestCase):
                     with mock.patch.object(subprocess, 'check_output', return_value=mount), mock.patch.object(p, 'check_models') as check:
                         p.prepare(root, cand, backup, 'true')
                         self.assertEqual(check.call_count, int(after))
+                    self.assertEqual(p.GUARD in (cand / 'docker-compose.yml').read_text(), after)
                     p.switch(root, cand, backup)
                     self.assertEqual('-f' in p.compose(root), after)
                     self.assertFalse((root / p.ACTIVE / p.PET / 'private.onnx').exists())
@@ -402,6 +406,139 @@ class PetDeploymentTest(unittest.TestCase):
                 with mock.patch.object(subprocess, 'check_output', side_effect=subprocess.CalledProcessError(1, 'ps')):
                     with self.assertRaises(subprocess.CalledProcessError):
                         p.snapshot_images(root, backup)
+
+    def test_compose_guard_rejects_bare_config(self):
+        # Exercise real Compose interpolation on CI runners, without starting Docker services.
+        if not shutil.which('docker'):
+            self.skipTest('Docker Compose not installed')
+        p = self.pet
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            overlay = root / p.ACTIVE / p.PET
+            overlay.mkdir(parents=True)
+            shutil.copyfile(Path(REPO_ROOT) / p.PET / 'compose.yml', overlay / 'compose.yml')
+            (root / p.ACTIVE / 'compose.env').write_bytes(p.COMPOSE_ENV.encode())
+            (root / '.env').write_text('APP_DOMAIN=hub.example.test\nACME_EMAIL=admin@example.test\n'
+                                       'APP_URL=https://hub.example.test\nENABLE_IMMICH=true\n')
+            (root / '.pet-review-enabled').write_text('true')
+            base = (Path(REPO_ROOT) / 'docker-compose.yml').read_text(encoding='utf-8')
+            (root / 'docker-compose.yml').write_text(base + '\n' + p.GUARD + '\n', encoding='utf-8')
+            with mock.patch.object(p, 'DOCKER', ['docker']):
+                bare = subprocess.run(['docker', 'compose', 'config', '--quiet'], cwd=root, capture_output=True)
+                self.assertNotEqual(bare.returncode, 0)
+                self.assertIn(b'reload-family-hub', bare.stderr)
+                with mock.patch.object(p, 'check_mount'), mock.patch.object(p, 'check_models'):
+                    self.assertEqual(p.runtime_settings(root), ('on', 'off'))
+
+    def test_reload_locks_preflights_recreates_and_verifies(self):
+        p = self.pet
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            root = Path(td).resolve()
+            (root / '.deploy.lock').touch()
+            state = root / '.last-deployed-commit.json'
+            lock = mock.Mock(LOCK_EX=2, LOCK_NB=4)
+            stack.enter_context(mock.patch.dict(sys.modules, fcntl=lock))
+            run = stack.enter_context(mock.patch.object(subprocess, 'run'))
+            probe = stack.enter_context(mock.patch.object(p, 'probe'))
+            stack.enter_context(mock.patch.object(p, 'check_models'))
+            mount = stack.enter_context(mock.patch.object(subprocess, 'check_output', return_value=''))
+            state.write_text('{"deployState":"pending"}')
+            with self.assertRaisesRegex(RuntimeError, 'verified'):
+                p.reload_family_hub(root)
+            state.write_text('{"deployState":"verified"}')
+            (root / '.pet-review-enabled').write_text('true')
+            with self.assertRaisesRegex(ValueError, 'mismatch'):
+                p.reload_family_hub(root)
+            (root / p.ACTIVE / p.PET).mkdir(parents=True)
+            (root / p.ACTIVE / p.PET / 'compose.yml').touch()
+            (root / p.ACTIVE / 'compose.env').write_bytes(p.COMPOSE_ENV.encode())
+            (root / 'docker-compose.yml').write_text(p.GUARD)
+            for drift in ('', 'other:false', str(root / '.pet-models') + ':true'):
+                mount.return_value = drift
+                for action in (p.reload_family_hub, p.verify):
+                    with self.assertRaisesRegex(ValueError, 'mount drift'):
+                        action(root)
+            run.assert_not_called()
+            probe.assert_not_called()
+            mount.return_value = str(root / '.pet-models') + ':false'
+            hub = dict(environment=dict(ENABLE_IMMICH='true', VISION_PROVIDER='azure'),
+                       image='hub-family-hub-pet:local', volumes=[dict(target='/models', read_only=True,
+                       source=str(root / '.pet-models'))])
+            config = SimpleNamespace(stdout=json.dumps({'services': {'family-hub': hub}}))
+            for rc in (0, 10, 11, 12, 13, 125):
+                run.reset_mock()
+                run.side_effect = [config, None, config, SimpleNamespace(returncode=rc)]
+                if rc:
+                    with self.assertRaisesRegex(RuntimeError, 'verification failed'):
+                        p.reload_family_hub(root)
+                else:
+                    p.reload_family_hub(root)
+                self.assertEqual(lock.flock.call_args.args[1], 6)
+                probe.assert_called_with(root)
+                up = run.call_args_list[1].args[0]
+                self.assertEqual(up.count('--env-file'), 2)
+                self.assertIn('.env', up)
+                self.assertIn(str(Path(p.ACTIVE) / p.PET / 'compose.yml'), up)
+                self.assertIn('--no-deps', up)
+                self.assertIn('--no-build', up)
+                self.assertEqual(up[-2:], ['--force-recreate', 'family-hub'])
+                self.assertEqual(run.call_args.args[0], p.DOCKER + ['exec', 'home-family-hub', 'node', '-e', p.LIVE_CHECK, 'on', 'azure'])
+                self.assertEqual(run.call_args.kwargs['stderr'], subprocess.DEVNULL)
+            run.reset_mock()
+            lock.flock.side_effect = BlockingIOError()
+            with self.assertRaises(BlockingIOError):
+                p.reload_family_hub(root)
+            run.assert_not_called()
+
+    def test_live_check_executes_real_readiness_and_vision_loaders(self):
+        # Substitute only the in-container filesystem layout and loopback health response.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            db_path = root / 'fixture.db'
+            db = sqlite3.connect(db_path)
+            db.execute('CREATE TABLE app_kv (k TEXT PRIMARY KEY, v TEXT)')
+            db.close()
+            models = root / 'models'
+            worker = root / 'worker'
+            worker.mkdir()
+            for file in ('worker.py', 'features.py', 'recognition.py'):
+                (worker / file).touch()
+            for name in self.pet.MODELS:
+                model = models / name / 'onnx/model.onnx'
+                model.parent.mkdir(parents=True)
+                model.touch()
+            secret = 'fixture-only-value'
+            env = dict(PATH=os.environ['PATH'], ENABLE_IMMICH='true', VISION_PROVIDER='azure',
+                       VISION_ENDPOINT='https://example.com', VISION_MODEL='test', VISION_API_KEY=secret,
+                       HUB_DB_PATH=str(db_path), PET_MODEL_DIR=str(models), PET_REVIEW_DIR=str(worker), PET_PYTHON=sys.executable)
+            if os.name == 'nt':
+                env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
+            js = self.pet.LIVE_CHECK
+            for src, dest in [('/models', str(models)), ('/opt/pet-review', str(worker)), ('/opt/pet-env/bin/python', sys.executable)]:
+                js = js.replace("'" + src + "'", json.dumps(dest))
+
+            def check(pets='on', provider='azure', healthy=True, cwd=Path(REPO_ROOT) / 'family-hub', **extra):
+                stub = "global.fetch=async()=>({status:200,json:async()=>({ok:true,service:'family-hub'})});\n"
+                if not healthy:
+                    stub = stub.replace('ok:true', 'ok:false') + 'global.setTimeout=resolve=>resolve();\n'
+                proc = subprocess.run(['node', '-e', stub + js, pets, provider], cwd=cwd,
+                                      env={**env, **extra}, capture_output=True, timeout=10)
+                self.assertNotIn(secret.encode(), proc.stdout + proc.stderr)
+                return proc.returncode
+            self.assertEqual(check(), 0)
+            self.assertEqual(check(healthy=False), 10)
+            self.assertEqual(check('off', cwd=root), 13, 'missing vision-picker module')
+            for bad in [dict(VISION_API_KEY=''), dict(VISION_PROVIDER='off'), dict(VISION_INPUT_USD_PER_M='bad'),
+                        dict(ENABLE_IMMICH='false'), dict(PET_REVIEW_DIR='')]:
+                self.assertNotEqual(check(**bad), 0)
+            model.unlink()
+            self.assertEqual(check(), 11)
+            self.assertEqual(check('off'), 0)
+            with sqlite3.connect(db_path) as db:
+                db.execute("INSERT INTO app_kv VALUES ('vision', 'broken')")
+            db.close()
+            self.assertNotEqual(check('off'), 0)
+            self.assertEqual(check('off', 'off', VISION_PROVIDER='off'), 0)
 
     def test_verify_restore_rejects_drift_stopped_and_incomplete(self):
         p = self.pet
@@ -503,6 +640,7 @@ class RollbackBoundaryTest(unittest.TestCase):
                 (cand / f).write_text('new')
             for name in ('evaluate_caddy_recreate_requirement', 'verify_container_caddy_manifest', 'verify_caddy_live_routes'):
                 stack.enter_context(mock.patch.object(self.helpers, name, return_value={}))
+            stack.enter_context(mock.patch.object(self.pet, 'verify'))
             stack.enter_context(mock.patch.object(os, 'replace', side_effect=OSError('state write failed')))
             restored = stack.enter_context(mock.patch.object(self.pet, 'restore_services', wraps=self.pet.restore_services))
             with self.assertRaisesRegex(OSError, 'state write failed'):
@@ -510,6 +648,48 @@ class RollbackBoundaryTest(unittest.TestCase):
             restored.assert_called_once()
             self.assertEqual((root / 'Caddyfile').read_text(), 'old')
             self.assertFalse((root / '.last-deployed-commit.json').exists())
+
+    def test_live_verify_failure_rolls_back_before_pending(self):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            root = Path(td).resolve()
+            cand = root / 'candidate'
+            cand.mkdir()
+            (root / '.env').write_text('APP_DOMAIN=hub.example.test\nACME_EMAIL=admin@example.test\n')
+            for name in ('Caddyfile', 'docker-compose.yml'):
+                (root / name).write_text('old')
+                (cand / name).write_text('new')
+            stack.enter_context(mock.patch.object(self.helpers, 'evaluate_caddy_recreate_requirement', return_value={}))
+            stack.enter_context(mock.patch.object(self.pet, 'verify', side_effect=RuntimeError('pet readiness')))
+            restore = stack.enter_context(mock.patch.object(self.pet, 'restore_services', wraps=self.pet.restore_services))
+            with self.assertRaisesRegex(RuntimeError, 'pet readiness'):
+                self.run_payload(self.ci.REMOTE_ROLLOUT_SCRIPT, root)
+            restore.assert_called_once()
+            self.assertEqual((root / 'docker-compose.yml').read_text(), 'old')
+            self.assertFalse((root / '.last-deployed-commit.json').exists())
+
+    def test_gate6_rechecks_under_lock_and_never_promotes_failed_runtime(self):
+        ci = self.ci
+        args = SimpleNamespace(github_sha='a' * 40, rollout_id='unit', remote_opt_dir='test',
+                               ssh_target='fixture', ssh_opts='-T', local_test_dir='')
+        cur = dict(gitSha=args.github_sha, rolloutId='unit', deployState='pending')
+        with mock.patch.object(ci, 'RemoteSshDeployLock', autospec=True) as lease, \
+                mock.patch.object(ci, 'read_last_deployed_state_remote', return_value=cur), \
+                mock.patch.object(ci, 'write_last_deployed_state_remote') as write, \
+                mock.patch.object(ci, 'rollback_locked') as rollback, mock.patch('builtins.print') as log, \
+                mock.patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(11, 'verify')) as run:
+            lease.return_value.__enter__.return_value = lease.return_value
+            with self.assertRaises(subprocess.CalledProcessError):
+                ci.mark_deploy_verified(args)
+            self.assertIn('scripts/pet_runtime.py verify', run.call_args.args[0][-1])
+            rollback.assert_called_once_with('fixture', ['-T'], 'test', 'unit', lease.return_value)
+            write.assert_not_called()
+            log.assert_not_called()
+            cur['rolloutId'] = 'other'
+            with self.assertRaisesRegex(RuntimeError, 'rolloutId'):
+                ci.mark_deploy_verified(args)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(rollback.call_count, 1)
+            write.assert_not_called()
 
     def test_android_and_journal_failures_rollback_only_own_pending_under_same_lock(self):
         ci = self.ci

@@ -1420,4 +1420,4 @@ function install(app, deps) {
   scheduleReviews.purgeUser = purgeUser;
   return scheduleReviews;
 }
-module.exports={install,init,reviewStore,jobKey,featureUserDir,featureKey,managed,managedAmong,kindsAmong,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};
+module.exports={install,init,petReady,reviewStore,jobKey,featureUserDir,featureKey,managed,managedAmong,kindsAmong,plan,buildBatches,eligibleFace,pairs,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};

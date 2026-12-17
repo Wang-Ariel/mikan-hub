@@ -14788,7 +14788,7 @@
       if (lane.view !== "add") return "";
       return `<article class="photo-rec-card subject-scan-card" data-subject-lane="${k}">
         <div class="photo-rec-card-title"><span>${esc(label)}相册扫描未完成</span></div>
-        <div class="subject-warning" role="alert">${esc(s.message || "扫描未完成")}，可在云相册设置中重新扫描</div>
+        <div class="subject-warning" role="alert">${esc(String(s.message || "扫描未完成").replace(/[。，、；：！？,.!?;:\s]+$/u, ""))}。可在云相册设置中重新扫描。</div>
       </article>`;
     }
     const batch = resolveActiveSubjectBatch(s);
