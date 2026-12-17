@@ -297,6 +297,7 @@ const upstream = http.createServer(async (req, res) => {
 await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
 
 const petDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-family-'));
+for (const file of ['recognition.py', 'features.py']) fs.writeFileSync(path.join(petDir, file), '# fixture');
 fs.writeFileSync(path.join(petDir, 'worker.py'), [
   'import json, os, sys',
   'cache_dir = sys.argv[2] if len(sys.argv) > 2 else ""',
@@ -890,8 +891,13 @@ try {
   await review(owner, '?auto=1');
   const ownPet = await waitReady(owner, 'pets');
   assert.deepEqual(ownPet.json.items.map(x => x.id), [ownPhoto]);
+  for (const name of ['worker.py', 'recognition.py', 'features.py']) {
+    fs.utimesSync(path.join(petDir, name), 1700000000, 1700000000);
+  }
   await ctx.restartHub();
-  assert.equal((await waitReady(owner, 'pets')).json.jobId, ownPet.json.jobId);
+  assert.equal((await review(owner, '/pets/status')).json.jobId, ownPet.json.jobId, '仅解包脚本后重启仍复用快照');
+  fs.appendFileSync(path.join(petDir, 'features.py'), '\n# changed');
+  assert.equal((await review(owner, '/pets/status')).json.state, 'idle', '脚本内容变更立即废弃快照');
   await review(owner, '?auto=1&force=1');
   const ownRefresh = await waitReady(owner, 'pets');
   assert.notEqual(ownRefresh.json.jobId, ownPet.json.jobId);

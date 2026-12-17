@@ -256,10 +256,24 @@ try {
   assert.equal((await put({rev,disable:true})).code,200);
   assert.equal((await (await fetch(ruleUrl,options)).json()).managed,false);
   // Hold the first scan in the mock index, before model inference. No real weights or worker.
-  fs.writeFileSync(path.join(petDir,'worker.py'),'');
+  const scripts = ['worker.py', 'recognition.py', 'features.py'].map(name => path.join(petDir, name));
+  for (const file of scripts) fs.writeFileSync(file, '# v1');
   for (const model of ['dinov2-small','yolov10n']) {
     const dir=path.join(petDir,model,'onnx');
     fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,'model.onnx'),'');
+  }
+  const runtime = () => review.petRuntime(petDir, petDir);
+  const original = runtime();
+  assert.match(original, /^[a-f0-9]{64}$/);
+  for (const file of scripts) {
+    const changedTime = new Date('2020-01-01T00:00:00Z');
+    fs.utimesSync(file, changedTime, changedTime);
+    assert.equal(runtime(), original, '仅改变脚本时间不应使增量基线失效');
+    fs.writeFileSync(file, '# v2');
+    fs.utimesSync(file, changedTime, changedTime);
+    assert.notEqual(runtime(), original, '同大小、同时间的脚本内容变化也必须使指纹失效');
+    fs.writeFileSync(file, '# v1');
+    assert.equal(runtime(), original, '恢复原内容后指纹应完全一致');
   }
   const ownerSetup=await put(config,'pets');
   const otherSetup=await api('/pets',config,'PUT',ctx.restrictedCookie);
