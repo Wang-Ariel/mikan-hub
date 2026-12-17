@@ -31,7 +31,7 @@ function renderSolidQrSvg(url, { margin = 2, width = 280, dark = "#0f172a", ligh
   );
 }
 const mammoth = require("mammoth");
-const XLSX = require("xlsx");
+const XLSX = require("@e965/xlsx");
 const webpush = require("web-push");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -1458,6 +1458,20 @@ function extractMarkdownSnippet(text, fallbackName) {
   return { title: title || fallbackName, lines };
 }
 
+// 仅预览工作簿，不让解析器把任意文本或 HTML 当成表格。保留旧版 BIFF .xls。
+function readPreviewWorkbook(diskPath, sheetRows) {
+  if (fs.statSync(diskPath).size > 25 * 1024 * 1024) return null;
+  const bytes = fs.readFileSync(diskPath);
+  const magic = bytes.subarray(0, 8).toString("hex");
+  if (!/^(504b0304|d0cf11e0a1b11ae1|09(?:00|02|04|08))/.test(magic)) return null;
+  try {
+    const workbook = XLSX.read(bytes, { type: "buffer", sheetRows, cellFormula: false, cellHTML: false });
+    return workbook.SheetNames?.length ? workbook : null;
+  } catch {
+    return null;
+  }
+}
+
 function buildCardPreview(shareId, normalizedFiles) {
   if (!normalizedFiles || normalizedFiles.length === 0) return null;
   const priority = ["pdf", "xlsx", "csv", "docx", "markdown", "video", "text", "audio"];
@@ -1496,7 +1510,8 @@ function buildCardPreview(shareId, normalizedFiles) {
   try {
     if (picked.previewType === "xlsx") {
       if (picked.size > 25 * 1024 * 1024) return null;
-      const wb = XLSX.readFile(diskPath, { sheetRows: 6 });
+      const wb = readPreviewWorkbook(diskPath, 6);
+      if (!wb) return null;
       const sheetName = (wb.SheetNames && wb.SheetNames[0]) || "";
       const ws = sheetName ? wb.Sheets[sheetName] : null;
       const rawRows = ws ? XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: "" }) : [];
@@ -11827,7 +11842,8 @@ app.get("/api/family/shares/:id/preview/:fileId", async (req, res) => {
       if (stat.size > MAX_OFFICE_BYTES) {
         return res.status(413).json({ statusCode: 413, error: "file_too_large", message: "表格超过 25 MB，请直接下载查看" });
       }
-      const wb = XLSX.readFile(diskPath, { sheetRows: 301 });
+      const wb = readPreviewWorkbook(diskPath, 301);
+      if (!wb) return res.status(422).json({ statusCode: 422, error: "invalid_workbook", message: "表格格式无效或不受支持" });
       const sheetNames = (wb.SheetNames || []).slice(0, 10);
       const sheets = sheetNames.map((sname) => {
         const ws = wb.Sheets[sname];
