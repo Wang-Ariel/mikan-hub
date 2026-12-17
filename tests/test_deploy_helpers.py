@@ -2,7 +2,7 @@
 """Unit tests for scripts/deploy_helpers.py and Pingvin SHA-256 manifest integrity."""
 import base64
 import importlib.util
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from types import SimpleNamespace
 import json
 import os
@@ -322,6 +322,194 @@ class DeployHelpersTest(unittest.TestCase):
             self.assertRegex(digest, r"^[0-9a-f]{64}$", f"Invalid SHA-256 length/format for {p}")
 
 
+class DeployStorageTest(unittest.TestCase):
+    def setUp(self):
+        self.storage = load_module('scripts/deploy_storage.py', 'deploy_storage')
+        self.ci = load_module('scripts/ci-deploy-to-vm.py', 'ci_deploy')
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.source = self.root / 'data/family-hub/family-hub.db'
+        self.folder = self.root / '.backups/sqlite'
+        self.source.parent.mkdir(parents=True)
+        self.fence = mock.Mock()
+        self.sync = mock.Mock()
+        self.gib = self.storage.GIB
+        usage = mock.patch.object(shutil, 'disk_usage', return_value=(10*self.gib, 0, 6*self.gib))
+        self.usage = usage.start()
+        self.addCleanup(usage.stop)
+
+    def backup(self):
+        self.storage.backup_sqlite(self.root, self.fence, self.sync)
+
+    def test_live_wal_atomic_backup_and_rotation(self):
+        self.folder.mkdir(parents=True)
+        unrelated = self.folder / 'family-hub-manual.db'
+        unrelated.write_bytes(b'keep')
+        with closing(sqlite3.connect(self.source)) as live:
+            live.execute('PRAGMA journal_mode=WAL')
+            live.execute('CREATE TABLE app_kv(k PRIMARY KEY, v)')
+            for i in range(7):
+                live.execute('INSERT OR REPLACE INTO app_kv VALUES (1, ?)', (i,))
+                live.commit()
+                live.execute('INSERT INTO app_kv VALUES (2, 42)')
+                with mock.patch.object(self.storage.time, 'time_ns', return_value=i):
+                    self.backup()
+                live.rollback()
+                snapshot = self.folder / f'family-hub-{i:020d}.db'
+                with closing(sqlite3.connect(snapshot.as_uri() + '?mode=ro&immutable=1', uri=True)) as check:
+                    self.assertEqual(check.execute('SELECT * FROM app_kv').fetchall(), [(1, i)])
+                if os.name != 'nt':
+                    self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(self.folder.stat().st_mode & 0o777, 0o700)
+        expected = {unrelated, *(self.folder / f'family-hub-{i:020d}.db' for i in range(2, 7))}
+        self.assertEqual(set(self.folder.iterdir()), expected)
+        self.assertEqual(unrelated.read_bytes(), b'keep')
+        with mock.patch.object(os, 'replace', side_effect=OSError('disk full')) as rename:
+            with self.assertRaises(OSError):
+                self.backup()
+            self.assertEqual(rename.call_args.args[0].parent.parent, self.folder)
+        self.assertEqual(set(self.folder.iterdir()), expected, 'no partial file or premature rotation')
+        self.source.write_bytes(b'not SQLite')
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.backup()
+        self.assertEqual(set(self.folder.iterdir()), expected)
+
+    def test_missing_database_only_allowed_on_confirmed_first_install(self):
+        with mock.patch.object(self.storage, 'docker', return_value='') as docker:
+            self.backup()
+            docker.return_value = 'home-family-hub'
+            with self.assertRaisesRegex(RuntimeError, 'Missing'):
+                self.backup()
+            docker.return_value = ''
+            (self.root / '.last-deployed-commit.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError, 'Missing'):
+                self.backup()
+        self.assertFalse(self.source.exists())
+        self.assertFalse(self.folder.exists())
+
+    def test_backup_reserve_and_lock_loss_never_publish(self):
+        with closing(sqlite3.connect(self.source)) as live:
+            live.execute('CREATE TABLE app_kv(k,v)')
+        self.usage.return_value = (10*self.gib, 0, 2*self.gib)
+        with self.assertRaisesRegex(RuntimeError, 'insufficient space'):
+            self.backup()
+        self.usage.return_value = (10*self.gib, 0, 4*self.gib)
+        self.fence.side_effect = [None, SystemExit('lost')]
+        with self.assertRaises(SystemExit):
+            self.backup()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_preflight_uses_both_limits_rechecks_and_blocks_staging(self):
+        s, g = self.storage, self.gib
+        good = (20*g, 0, 3*g)
+        for low in [(20*g, 0, 3*g-1), (10*g, 0, 2*g-1)]:
+            with mock.patch.object(s, 'clean') as clean, mock.patch.object(s, 'backup_sqlite') as backup:
+                self.usage.side_effect = [low, low]
+                with self.assertRaisesRegex(RuntimeError, 'Root disk'):
+                    s.preflight(self.root, self.fence, self.sync)
+                clean.assert_called_once()
+                backup.assert_not_called()
+                self.usage.side_effect = [low, good, good]
+                s.preflight(self.root, self.fence, self.sync)
+                self.assertEqual(clean.call_count, 2)
+                backup.assert_called_once()
+                self.usage.side_effect = [good, low]
+                with self.assertRaisesRegex(RuntimeError, 'after SQLite'):
+                    s.preflight(self.root, self.fence, self.sync)
+                self.assertEqual(clean.call_count, 2)
+        lock = SimpleNamespace(lock_path='fixture', token='fixture', assert_locked=mock.Mock())
+        with mock.patch.object(subprocess, 'run', return_value=SimpleNamespace(returncode=1)) as run, \
+                mock.patch.object(self.ci, 'stream_tar_fenced_remote') as stage:
+            with self.assertRaisesRegex(RuntimeError, 'storage guard'):
+                self.ci.sync_and_rollout_remote(REPO_ROOT, 'fixture', [], 'test', lock_ctx=lock, pending={'rolloutId':'unit'})
+            self.assertIn('preflight(root, fence, _fsync_dir)', run.call_args.args[0][-1])
+            stage.assert_not_called()
+
+    def test_limited_cleanup_preserves_in_use_tagged_foreign_and_rollback_images(self):
+        s = self.storage
+        ids = ['sha256:' + c*64 for c in 'abcdef012']
+        live, stopped, previous, pending, tagged, immich, relay, other, old = ids
+        (self.root / s.PREVIOUS).write_text(json.dumps(dict(hubImageId=previous, pingvinImageId='')))
+        snap = self.root / '.deploy-rollback-unit'
+        snap.mkdir()
+        (snap / 'prev-images.json').write_text(json.dumps(dict(hubImageId='', pingvinImageId=pending)))
+        def docker(cmd, **kw):
+            self.assertEqual(cmd[:2], ['sudo', 'docker'])
+            self.assertNotIn('-a', cmd)
+            self.assertNotIn('system', cmd)
+            self.assertTrue(kw['capture_output'])
+            labels = {'com.docker.compose.project': 'test', 'com.docker.compose.project.working_dir': str(self.root)}
+            if cmd[2] == 'ps':
+                self.assertIn('--all', cmd)
+                out = 'running\nstopped'
+            elif cmd[2] == 'inspect':
+                out = json.dumps(labels) if cmd[-1] == 'home-family-hub' else live + '\n' + stopped
+            elif cmd[2:4] == ['image', 'ls']:
+                self.assertIn('dangling=true', cmd)
+                out = '\n'.join(ids)
+            elif cmd[2:4] == ['image', 'inspect']:
+                labels['com.docker.compose.service'] = {immich:'immich-server', relay:'eureka-relay'}.get(cmd[-1], 'family-hub')
+                if cmd[-1] == other:
+                    labels['com.docker.compose.project'] = 'other'
+                out = json.dumps([['keep:local'] if cmd[-1] == tagged else [], [], labels])
+            else:
+                self.assertIn(cmd[2:], [['image', 'rm', '--no-prune', old],
+                                       ['builder', 'prune', '--force', '--filter', 'until=168h']])
+                out = ''
+            return SimpleNamespace(stdout=out)
+        with mock.patch.object(subprocess, 'run', side_effect=docker) as run:
+            s.clean(self.root, self.fence)
+            mutations = [c.args[0][2:] for c in run.call_args_list if 'prune' in c.args[0] or 'rm' in c.args[0]]
+            self.assertEqual(mutations, [['image', 'rm', '--no-prune', old],
+                                         ['builder', 'prune', '--force', '--filter', 'until=168h']])
+            self.fence.side_effect = SystemExit('lost')
+            run.reset_mock()
+            with self.assertRaises(SystemExit):
+                s.clean(self.root, self.fence)
+            self.assertFalse(any('rm' in c.args[0] or 'prune' in c.args[0] for c in run.call_args_list))
+
+    def test_cleanup_requires_both_verified_records_and_retains_previous_ids(self):
+        s = self.storage
+        backup = self.root / '.deploy-rollback-unit'
+        backup.mkdir()
+        ids = dict(hubImageId='sha256:' + 'a'*64, pingvinImageId='')
+        (backup / 'prev-images.json').write_text(json.dumps(ids))
+        verified = dict(deployState='verified', gitSha='a'*40, rolloutId='unit')
+        (self.root / '.last-verified-commit.json').write_text(json.dumps(verified))
+        state = self.root / '.last-deployed-commit.json'
+        with mock.patch.object(s, 'clean') as clean:
+            for bad in [dict(deployState='pending'), dict(gitSha='b'*40), dict(rolloutId='other')]:
+                state.write_text(json.dumps({**verified, **bad}))
+                with self.assertRaisesRegex(RuntimeError, 'matching verified'):
+                    s.cleanup_verified(self.root, 'unit', 'a'*40, self.fence, self.sync)
+                self.assertTrue(backup.exists())
+                clean.assert_not_called()
+            state.write_text(json.dumps(verified))
+            s.cleanup_verified(self.root, 'unit', 'a'*40, self.fence, self.sync)
+            self.assertFalse(backup.exists())
+            self.assertEqual(json.loads((self.root / s.PREVIOUS).read_bytes()), ids)
+            clean.assert_called_once()
+            backup.mkdir()
+            live = 'sha256:' + 'b'*64
+            (backup / 'prev-images.json').write_text(json.dumps(dict(hubImageId=live, pingvinImageId='')))
+            with mock.patch.object(s, 'docker', return_value=live):
+                s.cleanup_verified(self.root, 'unit', 'a'*40, self.fence, self.sync)
+            self.assertEqual(json.loads((self.root / s.PREVIOUS).read_bytes()), ids, 'config-only update lost rollback ID')
+
+    def test_preflight_payload_uses_stdin_and_fails_without_echoing_sqlite_details(self):
+        import io
+        data = dict(optDir=str(self.root), lockPath='test', lockToken='fixture-only-value')
+        payload = self.ci.REMOTE_PREFLIGHT_SCRIPT.replace(self.ci.REMOTE_VERIFY_LOCK_FUNC, '')
+        self.source.write_bytes(b'invalid-database-fixture')
+        with mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(data))), \
+                self.assertRaisesRegex(SystemExit, '^Storage preflight failed;') as error:
+            exec(payload, {'_verify_vm_lock': self.fence, '_fsync_dir': self.sync})
+        self.fence.assert_called_with('test', 'fixture-only-value')
+        self.assertNotIn('fixture', str(error.exception))
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+
 class PetDeploymentTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -428,7 +616,7 @@ class PetDeploymentTest(unittest.TestCase):
                 self.assertNotEqual(bare.returncode, 0)
                 self.assertIn(b'reload-family-hub', bare.stderr)
                 with mock.patch.object(p, 'check_mount'), mock.patch.object(p, 'check_models'):
-                    self.assertEqual(p.runtime_settings(root), ('on', 'off'))
+                    self.assertEqual(p.runtime_settings(root), ('on', 'off', 'on'))
 
     def test_reload_locks_preflights_recreates_and_verifies(self):
         p = self.pet
@@ -465,7 +653,8 @@ class PetDeploymentTest(unittest.TestCase):
                        image='hub-family-hub-pet:local', volumes=[dict(target='/models', read_only=True,
                        source=str(root / '.pet-models'))])
             config = SimpleNamespace(stdout=json.dumps({'services': {'family-hub': hub}}))
-            for rc in (0, 10, 11, 12, 13, 125):
+            stack.enter_context(mock.patch.object(p, 'verify_disk'))
+            for rc in (0, 10, 11, 12, 13, 14, 15, 16, 17, 125):
                 run.reset_mock()
                 run.side_effect = [config, None, config, SimpleNamespace(returncode=rc)]
                 if rc:
@@ -482,7 +671,7 @@ class PetDeploymentTest(unittest.TestCase):
                 self.assertIn('--no-deps', up)
                 self.assertIn('--no-build', up)
                 self.assertEqual(up[-2:], ['--force-recreate', 'family-hub'])
-                self.assertEqual(run.call_args.args[0], p.DOCKER + ['exec', 'home-family-hub', 'node', '-e', p.LIVE_CHECK, 'on', 'azure'])
+                self.assertEqual(run.call_args.args[0], p.DOCKER + ['exec', 'home-family-hub', 'node', '-e', p.LIVE_CHECK, 'on', 'azure', 'on'])
                 self.assertEqual(run.call_args.kwargs['stderr'], subprocess.DEVNULL)
             run.reset_mock()
             lock.flock.side_effect = BlockingIOError()
@@ -497,6 +686,8 @@ class PetDeploymentTest(unittest.TestCase):
             db_path = root / 'fixture.db'
             db = sqlite3.connect(db_path)
             db.execute('CREATE TABLE app_kv (k TEXT PRIMARY KEY, v TEXT)')
+            db.execute('CREATE TABLE vision_picks(cache_key TEXT PRIMARY KEY, best_id TEXT, reason TEXT)')
+            db.execute('CREATE TABLE vision_month(month TEXT PRIMARY KEY, nanos INTEGER NOT NULL)')
             db.close()
             models = root / 'models'
             worker = root / 'worker'
@@ -517,16 +708,49 @@ class PetDeploymentTest(unittest.TestCase):
             for src, dest in [('/models', str(models)), ('/opt/pet-review', str(worker)), ('/opt/pet-env/bin/python', sys.executable)]:
                 js = js.replace("'" + src + "'", json.dumps(dest))
 
-            def check(pets='on', provider='azure', healthy=True, cwd=Path(REPO_ROOT) / 'family-hub', **extra):
-                stub = "global.fetch=async()=>({status:200,json:async()=>({ok:true,service:'family-hub'})});\n"
+            def check(pets='on', provider='azure', healthy=True, cwd=Path(REPO_ROOT) / 'family-hub', immich='on', **extra):
+                stub = r'''
+const fault = process.env.FAULT;
+global.fetch = async (url, options) => {
+  if (options.redirect !== 'error' || !options.signal || options.headers || options.method) throw Error();
+  if (url === 'http://photos.example.test/base/api/server/ping') {
+    if (fault === 'no-ping') process.exit(99);
+    if (fault === 'timeout') throw Error(process.env.VISION_API_KEY);
+    return new Response(fault === 'bad-pong' ? '{}' : '{"res":"pong"}', {status:fault === 'bad-status' ? 503 : 200});
+  }
+  const {origin, pathname, search} = new URL(url);
+  if (origin !== 'http://127.0.0.1:3100') throw Error();
+  if (pathname === '/api/family/health') return Response.json({ok:true,service:'family-hub'});
+  if (pathname === '/') {
+    const html = `<html><link href="/manifest.webmanifest?v=123456789a"><link href="https://example.com/icon">
+      <link href="/assets/family/styles.css?v=123456789a"><script src="/assets/family/jsQR.js?v=123456789a"></script>
+      <script src="/assets/family/app.js?v=123456789a"></script></html>`;
+    return new Response(fault === 'no-app' ? html.replace('app.js','other.js') : html,
+      {status:fault === 'home' ? 503 : 200, headers:{'content-type':'text/html; charset=utf-8'}});
+  }
+  if (search !== '?v=123456789a') throw Error();
+  if (pathname.endsWith('styles.css') && fault === 'empty') return new Response('');
+  if (pathname.endsWith('jsQR.js') && fault === 'asset') return new Response('bad', {status:404});
+  if (pathname.endsWith('app.js') && fault === 'fallback') return new Response('error', {headers:{'content-type':'text/html'}});
+  return new Response('fixture');
+};
+'''
                 if not healthy:
                     stub = stub.replace('ok:true', 'ok:false') + 'global.setTimeout=resolve=>resolve();\n'
-                proc = subprocess.run(['node', '-e', stub + js, pets, provider], cwd=cwd,
+                env['IMMICH_INTERNAL_URL'] = 'http://photos.example.test/base/'
+                proc = subprocess.run(['node', '-e', stub + js, pets, provider, immich], cwd=cwd,
                                       env={**env, **extra}, capture_output=True, timeout=10)
                 self.assertNotIn(secret.encode(), proc.stdout + proc.stderr)
                 return proc.returncode
             self.assertEqual(check(), 0)
             self.assertEqual(check(healthy=False), 10)
+            for fault in ('home', 'no-app', 'empty', 'asset', 'fallback'):
+                self.assertEqual(check(FAULT=fault), 15, fault)
+            for fault in ('timeout', 'bad-status', 'bad-pong'):
+                self.assertEqual(check(FAULT=fault), 16, fault)
+            self.assertEqual(check('off', 'off', VISION_PROVIDER='off', FAULT='timeout'), 16)
+            self.assertEqual(check('off', 'off', VISION_PROVIDER='off', ENABLE_IMMICH='false', immich='off', FAULT='no-ping'), 0)
+            self.assertEqual(check('off', 'off', VISION_PROVIDER='off', ENABLE_IMMICH='false'), 14)
             self.assertEqual(check('off', cwd=root), 13, 'missing vision-picker module')
             for bad in [dict(VISION_API_KEY=''), dict(VISION_PROVIDER='off'), dict(VISION_INPUT_USD_PER_M='bad'),
                         dict(ENABLE_IMMICH='false'), dict(PET_REVIEW_DIR='')]:
@@ -534,11 +758,35 @@ class PetDeploymentTest(unittest.TestCase):
             model.unlink()
             self.assertEqual(check(), 11)
             self.assertEqual(check('off'), 0)
-            with sqlite3.connect(db_path) as db:
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute("INSERT INTO vision_month VALUES (strftime('%Y-%m','now'), -1)")
+                db.commit()
+                self.assertEqual(check('off'), 17)
+                db.execute('DROP TABLE vision_month')
+                self.assertEqual(check('off'), 17)
+                db.execute('CREATE TABLE vision_month(month TEXT PRIMARY KEY, nanos INTEGER NOT NULL)')
+                db.execute('DROP TABLE vision_picks')
+                self.assertEqual(check('off'), 17)
+                self.assertEqual(check('off', 'off', VISION_PROVIDER='off'), 0)
+                self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='vision_picks'").fetchone())
                 db.execute("INSERT INTO app_kv VALUES ('vision', 'broken')")
-            db.close()
+                db.commit()
             self.assertNotEqual(check('off'), 0)
             self.assertEqual(check('off', 'off', VISION_PROVIDER='off'), 0)
+
+    def test_gate6_disk_reports_space_without_cleanup(self):
+        g = 1024**3
+        with mock.patch.object(shutil, 'disk_usage') as usage, mock.patch.object(subprocess, 'run') as run, \
+                mock.patch('builtins.print') as log:
+            usage.return_value = (10*g, 9*g, g)
+            self.pet.verify_disk()
+            usage.assert_called_with('/')
+            self.assertIn('10.0% (1.00 GiB)', log.call_args.args[0])
+            for free, total in [(g-1, 5*g), (2*g-1, 20*g), (0, 0)]:
+                usage.return_value = (total, total-free, free)
+                with self.assertRaisesRegex(RuntimeError, 'root disk'):
+                    self.pet.verify(Path('.'))
+            run.assert_not_called()
 
     def test_verify_restore_rejects_drift_stopped_and_incomplete(self):
         p = self.pet
@@ -690,6 +938,49 @@ class RollbackBoundaryTest(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
             self.assertEqual(rollback.call_count, 1)
             write.assert_not_called()
+
+    def test_business_probe_failures_rollback_and_only_success_runs_cleanup(self):
+        ci, pet = self.ci, self.pet
+        args = SimpleNamespace(github_sha='a'*40, rollout_id='unit', remote_opt_dir='test',
+                               ssh_target='fixture', ssh_opts='-T', local_test_dir='')
+        pending = dict(gitSha=args.github_sha, rolloutId='unit', deployState='pending')
+        for rc in (15, 16, 17, 'disk', 0):
+            with self.subTest(rc=rc), ExitStack() as stack:
+                def patch(obj, name, **kw):
+                    return stack.enter_context(mock.patch.object(obj, name, **kw))
+                lock = patch(ci, 'RemoteSshDeployLock', autospec=True).return_value
+                lock.token, lock.lock_path = 'test', 'test'
+                lock.__enter__.return_value = lock
+                patch(ci, 'read_last_deployed_state_remote', return_value=pending)
+                events = []
+                patch(ci, 'write_last_deployed_state_remote', side_effect=lambda *a, **kw: events.append(a[3]['deployState']))
+                rollback = patch(ci, 'rollback_locked')
+                patch(pet, 'runtime_settings', return_value=('off', 'azure', 'on'))
+                patch(shutil, 'disk_usage', return_value=(10**10, 0, 1 if rc == 'disk' else 5*10**9))
+                def dispatch(cmd, **kw):
+                    if cmd[:2] == pet.DOCKER:
+                        return SimpleNamespace(returncode=rc)
+                    if 'scripts/pet_runtime.py verify' in cmd[-1]:
+                        events.append('verify')
+                        try:
+                            pet.verify(Path('.'))
+                        except RuntimeError:
+                            raise subprocess.CalledProcessError(1, 'verify') from None
+                    else:
+                        self.assertIn('cleanup_verified(root,', cmd[-1])
+                        self.assertEqual(json.loads(kw['input'])['gitSha'], args.github_sha)
+                        events.append('cleanup')
+                    return SimpleNamespace(returncode=0)
+                patch(subprocess, 'run', side_effect=dispatch)
+                if rc:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        ci.mark_deploy_verified(args)
+                    rollback.assert_called_once_with('fixture', ['-T'], 'test', 'unit', lock)
+                    self.assertEqual(events, ['verify'])
+                else:
+                    self.assertEqual(ci.mark_deploy_verified(args), 0)
+                    rollback.assert_not_called()
+                    self.assertEqual(events, ['verify', 'verified', 'verified', 'cleanup'])
 
     def test_android_and_journal_failures_rollback_only_own_pending_under_same_lock(self):
         ci = self.ci
