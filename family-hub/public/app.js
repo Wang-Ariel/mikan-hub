@@ -20246,9 +20246,11 @@
     return `<section class="pet-rule">
       <h3>${english ? "Recognize a specific pet" : "特定宠物识别"}</h3>
       <div class="photo-person-card">
-        <span class="photo-person-avatar-btn is-static is-selected" role="img" aria-label="${esc(name)} · ${english ? "Selected" : "已选中"}">
-          ${icon("paw", 30)}
-          ${pet.thumbUrl ? `<img class="pet-rule-photo" src="${esc(pet.thumbUrl)}" alt="" />` : ""}
+        <span class="pet-rule-avatar" role="img" aria-label="${esc(name)} · ${english ? "Selected" : "已选中"}">
+          <span class="photo-person-avatar-btn is-static is-selected">
+            ${icon("paw", 30)}
+            ${pet.thumbUrl ? `<img class="pet-rule-photo" src="${esc(pet.thumbUrl)}" alt="" />` : ""}
+          </span>
           <span class="photo-select-check checked" aria-hidden="true">${icon("check", 11)}</span>
         </span>
         <span class="photo-person-name-btn is-static" title="${esc(name)}">${esc(name)}</span>

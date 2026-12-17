@@ -452,7 +452,17 @@ try {
     const openRule = async () => {
       await page.click('.photo-album-detail-head [data-action="action-more-toggle"]');
       await page.click('.photo-album-detail-head [data-action="photo-open-smart-rule"]');
-      await page.waitForSelector(".pet-rule .photo-person-avatar-btn.is-selected .photo-select-check.checked");
+      const badge = page.locator(".pet-rule-avatar > .photo-person-avatar-btn.is-selected + .photo-select-check.checked");
+      await badge.waitFor();
+      assert.ok(await badge.evaluate(el => {
+        const a = el.previousElementSibling.getBoundingClientRect();
+        const b = el.getBoundingClientRect();
+        const m = el.closest(".modal-card").getBoundingClientRect();
+        return b.left >= a.left + a.width / 2 && b.top >= a.top + a.height / 2 &&
+          b.left < a.right && b.top < a.bottom && b.right > a.right && b.bottom > a.bottom &&
+          b.left >= m.left && b.top >= m.top && b.right <= m.right && b.bottom <= m.bottom &&
+          getComputedStyle(el.parentElement).overflow === "visible";
+      }), "勾选徽标应跨在头像右下外沿，不受圆形裁切且完整位于弹窗内");
       assert.equal(await page.locator('.modal-card input, .modal-card select, [data-action="photo-save-smart-rule"]').count(), 0);
       assert.doesNotMatch(await page.innerText(".modal-card"), /已暂停|云相册设置/);
       await assertLayoutHealthy(page, "390 pet rule");
@@ -488,7 +498,12 @@ try {
     assert.match(await page.innerText(".pet-rule"), /Recognize a specific pet/);
     assert.equal(await page.textContent(".pet-rule .photo-person-name-btn"), A.dog.albumName);
     assert.equal(await photo.count(), 0);
-    assert.ok(await page.isVisible(".pet-rule .photo-person-avatar-btn > svg"));
+    assert.ok(await page.$eval(".pet-rule .photo-person-avatar-btn > svg", paw => {
+      const p = paw.getBoundingClientRect();
+      const a = paw.parentElement.getBoundingClientRect();
+      return p.width > 0 && p.height > 0 && Math.abs(p.left + p.right - a.left - a.right) < 1 &&
+        Math.abs(p.top + p.bottom - a.top - a.bottom) < 1;
+    }), "无图时爪印应在圆形头像正中心");
     assert.ok(await page.$eval(".modal-card", el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight));
     await close();
     A.dog.albumName = "Pet album";
@@ -573,6 +588,14 @@ try {
     await desk.page.waitForSelector(".photo-album-menu");
     await assertLayoutHealthy(desk.page, "1280 menu");
     await shot(desk.page, "album-org-1280.png");
+    await desk.page.click(".photo-gallery-count");
+    await desk.page.click(`[data-action="photo-open-album"][data-album-id="${A.cat.id}"]`);
+    await desk.page.click('.photo-album-detail-head [data-action="action-more-toggle"]');
+    await desk.page.click('.photo-album-detail-head [data-action="photo-open-smart-rule"]');
+    const petName = desk.page.locator(".pet-rule .photo-person-name-btn.is-static");
+    const color = await petName.evaluate(el => getComputedStyle(el).color);
+    await petName.hover();
+    assert.equal(await petName.evaluate(el => getComputedStyle(el).color), color, "只读宠物名悬停不变灰");
     assert.deepEqual(desk.errors, []);
     await desk.context.close();
   });

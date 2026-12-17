@@ -4885,6 +4885,12 @@ body.lightbox-open {
   font-size: 15px;
 }
 
+.pet-rule-avatar {
+  position: relative;
+  width: 68px;
+  height: 68px;
+}
+
 .pet-rule .photo-person-avatar-btn.is-selected {
   display: grid;
   place-items: center;
@@ -4892,8 +4898,12 @@ body.lightbox-open {
   border-color: var(--primary);
 }
 
-.pet-rule .photo-person-avatar-btn > .ico {
-  margin-top: 6px;
+.pet-rule .photo-select-check.checked {
+  top: auto;
+  left: auto;
+  right: -2px;
+  bottom: -2px;
+  border: 2px solid var(--surface, #fff);
 }
 
 .pet-rule-photo {
@@ -4911,6 +4921,10 @@ body.lightbox-open {
 
 .photo-person-name-btn.is-static:hover {
   color: var(--text-secondary);
+}
+
+.pet-rule .photo-person-name-btn.is-static:hover {
+  color: var(--text);
 }
 
 .photo-places-grid {
