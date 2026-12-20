@@ -611,6 +611,10 @@ async function assertStickyFadeBacking(page, label, barSel = ".tab-control-bar.s
       left: parseFloat(ps.left),
       right: parseFloat(ps.right),
       pointerEvents: ps.pointerEvents,
+      tailVar: parseFloat(getComputedStyle(bar).getPropertyValue("--sticky-fade-tail")),
+      marginBottom: parseFloat(cs.marginBottom),
+      // Design: 24px soft fade-out band on mobile (<= 760px layout), 28px on desktop
+      tail: window.matchMedia("(max-width: 760px)").matches ? 24 : 28,
       rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height },
       pills: pills.map((p) => ({ left: p.left, right: p.right, top: p.top, bottom: p.bottom })),
       vw: document.documentElement.clientWidth,
@@ -632,7 +636,9 @@ async function assertStickyFadeBacking(page, label, barSel = ".tab-control-bar.s
   assert.ok(/linear-gradient/.test(info.mask), `[${label}] backing needs a feathered mask-image, got "${info.mask}"`);
   assert.equal(info.pointerEvents, "none", `[${label}] backing must not intercept taps`);
   assert.ok(info.top <= -6, `[${label}] backing must cover the gap under the topbar (top=${info.top})`);
-  assert.ok(info.bottom <= -12 && info.bottom >= -18, `[${label}] fade tail must be 12–18px (bottom=${info.bottom})`);
+  assert.equal(info.tailVar, info.tail, `[${label}] --sticky-fade-tail must be ${info.tail}px at this width (mobile 24px / desktop 28px), got ${info.tailVar}px`);
+  assert.ok(Math.abs(info.bottom + info.tail) <= 0.5, `[${label}] fade tail must extend ${info.tail}px below the bar (bottom=${info.bottom})`);
+  assert.ok(Math.abs(info.marginBottom - info.tail) <= 0.5, `[${label}] bar bottom spacing must equal the fade tail (${info.tail}px) so the band ends where the next row starts, got ${info.marginBottom}px`);
   assert.ok(info.rect.left + info.left >= -0.5 && info.rect.right - info.right <= info.vw + 0.5, `[${label}] backing must stay inside the viewport`);
   assert.ok(info.pills.length >= 2, `[${label}] need >= 2 visible pills for the gap probe`);
 
@@ -673,12 +679,23 @@ async function assertStickyFadeBacking(page, label, barSel = ".tab-control-bar.s
     const midY = (p0.top + p0.bottom) / 2;
     const gapLum = await lumOf({ x: Math.max(0, gapX - 1), y: Math.max(0, midY - 5), width: 2, height: 10 });
     assert.ok(gapLum.min >= 200, `[${label}] content bleeds through the gap between pills (min luminance ${gapLum.min.toFixed(0)} < 200)`);
-    const pastTail = await lumOf({ x: Math.max(0, gapX - 1), y: info.rect.bottom + 24, width: 2, height: 6 });
+    const pastTail = await lumOf({ x: Math.max(0, gapX - 1), y: info.rect.bottom + info.tail + 2, width: 2, height: 6 });
     assert.ok(pastTail.max <= 80, `[${label}] backing must fade out below the bar instead of a hard opaque slab (luminance past tail ${pastTail.max.toFixed(0)})`);
-    const midTail = await lumOf({ x: Math.max(0, gapX - 1), y: info.rect.bottom + 7, width: 2, height: 4 });
+    const midTail = await lumOf({ x: Math.max(0, gapX - 1), y: info.rect.bottom + Math.round(info.tail * 0.45), width: 2, height: 3 });
     assert.ok(
       midTail.min > pastTail.max + 8 && midTail.max < gapLum.min - 8,
       `[${label}] fade tail interior must transition smoothly between pill gap (${gapLum.min.toFixed(0)}) and past-tail (${pastTail.max.toFixed(0)}), got [${midTail.min.toFixed(0)}, ${midTail.max.toFixed(0)}]`
+    );
+    // Long, soft fade: luminance over the black probe must fall step by step across the whole band (25% → 50% → 75%)
+    // instead of dropping off right under the pills
+    const steps = [];
+    for (const f of [0.25, 0.5, 0.75]) {
+      steps.push(await lumOf({ x: Math.max(0, gapX - 1), y: Math.round(info.rect.bottom + info.tail * f) - 1, width: 2, height: 2 }));
+    }
+    const means = steps.map((st) => (st.min + st.max) / 2);
+    assert.ok(
+      means[0] >= 150 && means[0] - means[1] >= 15 && means[1] - means[2] >= 15 && means[2] >= pastTail.max + 4,
+      `[${label}] fade tail interior must be a long gradual fade over ${info.tail}px (25/50/75% luminance ${means.map((x) => x.toFixed(0)).join(" → ")}, past-tail ${pastTail.max.toFixed(0)})`
     );
   } finally {
     await page.evaluate(() => document.getElementById("__sticky_fade_probe__")?.remove());
@@ -889,6 +906,43 @@ async function assertBannerNotCovered(page, label, barSel = ".photos-topbar") {
       `[${label}] update banner is washed out / covered at x=${x} (min R ${worst.minR}, min R-B ${worst.minWarmth}): it must stay fully visible`
     );
   }
+}
+
+/**
+ * At rest (nothing scrolled underneath yet) the soft fade-out band below the sticky pill bar must end where the next
+ * content row starts, so it never greys out or washes over 全部 / 收藏 / 归档 / 选择, the search toolbar, cards, etc.
+ */
+async function assertFadeClearOfNextRow(page, label, barSel) {
+  const r = await page.evaluate((sel) => {
+    const bar = document.querySelector(sel);
+    if (!bar || !bar.parentElement) return { missing: true };
+    const ps = getComputedStyle(bar, "::before");
+    const br = bar.getBoundingClientRect();
+    const siblings = Array.from(bar.parentElement.children);
+    const after = siblings.slice(siblings.indexOf(bar) + 1);
+    let minTop = Infinity;
+    let minEl = "";
+    for (const root of after) {
+      for (const el of [root, ...root.querySelectorAll("*")]) {
+        const cs = getComputedStyle(el);
+        if (cs.position === "fixed" || cs.display === "none" || cs.visibility === "hidden" || el.closest("[hidden]")) continue;
+        const er = el.getBoundingClientRect();
+        if (er.width < 1 || er.height < 1) continue;
+        if (er.top < minTop) {
+          minTop = er.top;
+          minEl = `${el.tagName.toLowerCase()}.${String(el.className || "").trim().split(/\s+/).slice(0, 2).join(".")}`;
+        }
+      }
+    }
+    return { fadeEnd: br.bottom - parseFloat(ps.bottom), minTop, minEl, scrollY: window.scrollY };
+  }, barSel);
+  assert.ok(!r.missing, `[${label}] ${barSel} missing`);
+  assert.equal(r.scrollY, 0, `[${label}] the clearance probe runs at scrollTop 0`);
+  assert.ok(Number.isFinite(r.minTop), `[${label}] no content row found below ${barSel}`);
+  assert.ok(
+    r.fadeEnd <= r.minTop + 0.5,
+    `[${label}] the fade-out band (ends at ${r.fadeEnd.toFixed(1)}) washes over the next row ${r.minEl} (top ${r.minTop.toFixed(1)}) at rest`
+  );
 }
 
 async function scrollAndRevealStickyBar(page) {
@@ -2390,9 +2444,11 @@ async function runUniversalUiGuardrailsSuite() {
         await page.goto(`${ctx.baseUrl}/#tab=store`, { waitUntil: "networkidle" });
         await page.waitForSelector("#store-results .store-card");
         await assertUnifiedHeaderSurface(page, `${tag} Store`, ".store-topbar");
+        await assertFadeClearOfNextRow(page, `${tag} Store`, ".store-topbar");
         await page.goto(`${ctx.baseUrl}/#tab=mine`, { waitUntil: "networkidle" });
         await page.waitForSelector(".mine-topbar");
         await assertUnifiedHeaderSurface(page, `${tag} Mine`, ".mine-topbar");
+        await assertFadeClearOfNextRow(page, `${tag} Mine`, ".mine-topbar");
         await page.goto(`${ctx.baseUrl}/#tab=photos&sub=timeline`, { waitUntil: "networkidle" });
         await page.waitForSelector(".photo-tile");
         await page.evaluate(() => window.scrollTo(0, 0));
@@ -2401,6 +2457,7 @@ async function runUniversalUiGuardrailsSuite() {
           await page.waitForSelector(`.photos-subnav-btn.active[data-sub="${sub}"]`);
           await page.waitForTimeout(120);
           await assertUnifiedHeaderSurface(page, `${tag} Photos ${sub} (top)`, ".photos-topbar");
+          await assertFadeClearOfNextRow(page, `${tag} Photos ${sub} (top)`, ".photos-topbar");
         }
         await page.waitForSelector(".photo-tile");
         await maybeSaveGuardScreenshot(page, `header-surface-top-${vp.w}.png`);
@@ -2439,6 +2496,14 @@ async function runUniversalUiGuardrailsSuite() {
           "assertUnifiedHeaderSurface must reject a backing that stops short of the viewport edges"
         );
         await negInset.evaluate((n) => n.remove());
+        // Negative self-check: the old 12px bottom spacing under a longer fade band would wash over 全部 / 选择
+        const negTight = await page.addStyleTag({ content: ".tab-control-bar.smart-sticky-bar{margin-bottom:12px!important}" });
+        await assert.rejects(
+          () => assertFadeClearOfNextRow(page, "Negative Probe Tight Bottom Spacing", ".photos-topbar"),
+          /washes over the next row/,
+          "assertFadeClearOfNextRow must reject a fade band that overlaps the next row at rest"
+        );
+        await negTight.evaluate((n) => n.remove());
 
         // Stuck state: photos scroll underneath, the header stays one surface
         await page.evaluate(() => {
@@ -2513,6 +2578,7 @@ async function runUniversalUiGuardrailsSuite() {
         await page.waitForSelector(".photo-tile");
         await page.waitForTimeout(320);
         await assertBannerNotCovered(page, `${tag} update banner (rest)`);
+        await assertFadeClearOfNextRow(page, `${tag} update banner (rest)`, ".photos-topbar");
         await maybeSaveGuardScreenshot(page, `android-update-banner-${vp.w}.png`);
         // Negative self-check: the regressed rule (bar keyed only on being main's first child) must be rejected
         const negCover = await page.addStyleTag({
@@ -2593,6 +2659,7 @@ async function runUniversalUiGuardrailsSuite() {
         await page.waitForTimeout(320);
         assert.equal(await page.locator("#update-banner-slot:empty").count(), 1, `${tag} dismissed banner slot must be :empty`);
         await assertUnifiedHeaderSurface(page, `${tag} after dismissing the update banner`, ".photos-topbar");
+        await assertFadeClearOfNextRow(page, `${tag} after dismissing the update banner`, ".photos-topbar");
         await maybeSaveGuardScreenshot(page, `android-update-banner-dismissed-${vp.w}.png`);
 
         // The other prepended slots use the same markup as the app (sign-out revocation alert renders BEFORE the

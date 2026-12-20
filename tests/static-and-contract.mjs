@@ -1308,6 +1308,17 @@ step("Button polish contract (36px tier, .btn-based like/pin, ⋯ overflow menus
   assert.ok(/linear-gradient\([\s\S]*rgba\(250, 248, 244, 0\.9\d\)[\s\S]*rgba\(250, 248, 244, 0\) 100%/.test(fade[1]), "sticky backing must fade from near-opaque warm white to transparent");
   assert.ok(/-webkit-backdrop-filter:\s*blur\(14px\) saturate\(160%\);/.test(fade[1]) && /\sbackdrop-filter:\s*blur\(14px\) saturate\(160%\);/.test(fade[1]), "sticky backing needs (-webkit-)backdrop-filter: blur(14px) saturate(160%) for Web + Android WebView");
   assert.ok(/mask-image:\s*linear-gradient/.test(fade[1]) && /pointer-events:\s*none;/.test(fade[1]), "sticky backing needs a feathered mask and must not intercept taps");
+  // Long soft fade-out band: 28px desktop / 24px mobile, eased over >= 4 intermediate stops, and the bar's bottom
+  // spacing equals the band so it never washes over the next content row at rest
+  assert.ok(/:root\s*\{[^}]*--sticky-fade-tail:\s*28px;/.test(css), ":root must define the desktop --sticky-fade-tail of 28px");
+  assert.ok(/@media \(max-width: 760px\) \{[\s\S]*?:root\s*\{[^}]*--sticky-fade-tail:\s*24px;[^}]*\}/.test(css), "the mobile (<= 760px) layout must set --sticky-fade-tail to 24px");
+  assert.ok(/\sbottom:\s*calc\(-1 \* var\(--sticky-fade-tail, 28px\)\);/.test(fade[1]), "sticky backing must extend --sticky-fade-tail below the bar");
+  assert.ok(/\.tab-control-bar\.smart-sticky-bar\s*\{[^}]*margin-bottom:\s*var\(--sticky-fade-tail, 28px\);/.test(css), "sticky bar bottom spacing must equal --sticky-fade-tail");
+  const tailStops = (fade[1].match(/rgba\(250, 248, 244, 0\.\d+\) calc\(100% - var\(--sticky-fade-tail, 28px\)/g) || []).length;
+  assert.ok(tailStops >= 4, `sticky backing must ease out over the tail with >= 4 intermediate stops, got ${tailStops}`);
+  assert.ok(/mask-image:\s*linear-gradient\(to bottom, #000 0%, #000 calc\(100% - var\(--sticky-fade-tail, 28px\) \* 0\.6\), transparent 100%\);/.test(fade[1]), "sticky backing mask must feather the blur over the band's last 60%");
+  const allBackings = [...css.matchAll(/\.tab-control-bar\.smart-sticky-bar::before\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
+  assert.ok(!/\sbottom:\s*-16px;/.test(allBackings) && !/calc\(100% - (?:22|18|11)px\)/.test(allBackings), "no stale 16px fade tail stops may remain in any sticky backing rule");
 });
 
 step("Unified header surface contract (topbar + sticky pill bar share one frosted material, no seam / gap strip / inset rectangle)", () => {
