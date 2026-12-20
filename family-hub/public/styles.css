@@ -26,7 +26,7 @@
   --radius-sm: 10px;
   --radius-md: 16px;
   --radius-lg: 22px;
-  --sticky-bar-gap: 6px;
+  --sticky-bar-gap: 18px;
   --font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
 }
 
@@ -2343,6 +2343,10 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
   }
   .user-chip .user-email {
     display: none;
+  }
+  :root {
+    /* Unified header rhythm: the pill bar sits 14px under the topbar on mobile (18px on desktop), at rest and stuck */
+    --sticky-bar-gap: 14px;
   }
   .container {
     --container-pad-top: 16px;
@@ -5342,7 +5346,7 @@ body.lightbox-open {
 /* === Smart Auto-Hide / Reveal Sticky Control Bar === */
 .smart-sticky-bar {
   position: sticky;
-  top: calc(var(--topbar-h, 58px) + var(--sticky-bar-gap, 6px));
+  top: calc(var(--topbar-h, 58px) + var(--sticky-bar-gap, 18px));
   z-index: 32;
   transition: transform 0.22s ease, opacity 0.18s ease, box-shadow 0.18s ease;
 }
@@ -5895,7 +5899,7 @@ body:has(#photo-review-info) > .toast { pointer-events: none; }
  * page gradient, no overlap band. With a banner in between the normal container padding is kept. */
 .topbar + #app-shell-body > main.container:first-child > .tab-control-bar.smart-sticky-bar:first-child,
 .topbar + #app-shell-body > #update-banner-slot:empty:first-child + main.container > .tab-control-bar.smart-sticky-bar:first-child {
-  margin-top: calc(var(--sticky-bar-gap, 6px) - var(--container-pad-top, 0px));
+  margin-top: calc(var(--sticky-bar-gap, 18px) - var(--container-pad-top, 0px));
 }
 
 .unified-seg-bar,
@@ -7200,7 +7204,7 @@ body:has(#photo-review-info) > .toast { pointer-events: none; }
   content: "";
   position: absolute;
   z-index: -1;
-  top: calc(-1 * var(--sticky-bar-gap, 6px));
+  top: calc(-1 * var(--sticky-bar-gap, 18px));
   left: min(-10px, calc(50% - var(--page-w, 0px) / 2));
   right: min(-10px, calc(50% - var(--page-w, 0px) / 2));
   bottom: -16px;
@@ -7222,7 +7226,7 @@ body:has(#photo-review-info) > .toast { pointer-events: none; }
  * --topbar-h). With a banner between topbar and bar it keeps the base top, so it never covers the banner. */
 .topbar + #app-shell-body > main.container:first-child > .tab-control-bar.smart-sticky-bar:first-child::before,
 .topbar + #app-shell-body > #update-banner-slot:empty:first-child + main.container > .tab-control-bar.smart-sticky-bar:first-child::before {
-  top: calc(-1 * (var(--topbar-h, 58px) + var(--sticky-bar-gap, 6px)) - 8px);
+  top: calc(-1 * (var(--topbar-h, 58px) + var(--sticky-bar-gap, 18px)) - 8px);
 }
 
 @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {

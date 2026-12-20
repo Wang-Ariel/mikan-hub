@@ -1345,13 +1345,15 @@ step("Unified header surface contract (topbar + sticky pill bar share one froste
   }
   assert.ok(/background-color 0s linear 0\.22s/.test(merged) && /backdrop-filter 0s linear 0\.22s/.test(merged), "topbar must keep its fill until the bar has slid back in (0.22s) so content never flashes through");
   // 3. Geometry: the bar rests where it sticks, the backing spans the topbar and bleeds to both viewport edges
-  assert.ok(/--sticky-bar-gap:\s*6px;/.test(css), ":root must define --sticky-bar-gap");
-  assert.ok(/\.smart-sticky-bar\s*\{[^}]*top:\s*calc\(var\(--topbar-h, 58px\) \+ var\(--sticky-bar-gap, 6px\)\);/.test(css), ".smart-sticky-bar must stick --sticky-bar-gap under the topbar");
-  assert.ok(ruleBody(adjList(""), "the adjacent-bar rest position").includes("margin-top: calc(var(--sticky-bar-gap, 6px) - var(--container-pad-top, 0px));"), "an adjacent bar must rest at the same --sticky-bar-gap it sticks at");
+  assert.ok(/:root\s*\{[^}]*--sticky-bar-gap:\s*18px;/.test(css), ":root must define the desktop --sticky-bar-gap of 18px");
+  assert.ok(/@media \(max-width: 760px\) \{[\s\S]*?:root\s*\{[^}]*--sticky-bar-gap:\s*14px;[^}]*\}/.test(css), "the mobile (<= 760px) layout must set --sticky-bar-gap to 14px");
+  assert.ok(!/var\(--sticky-bar-gap, 6px\)/.test(css), "no stale 6px --sticky-bar-gap fallback may remain");
+  assert.ok(/\.smart-sticky-bar\s*\{[^}]*top:\s*calc\(var\(--topbar-h, 58px\) \+ var\(--sticky-bar-gap, 18px\)\);/.test(css), ".smart-sticky-bar must stick --sticky-bar-gap under the topbar");
+  assert.ok(ruleBody(adjList(""), "the adjacent-bar rest position").includes("margin-top: calc(var(--sticky-bar-gap, 18px) - var(--container-pad-top, 0px));"), "an adjacent bar must rest at the same --sticky-bar-gap it sticks at");
   assert.ok((css.match(/padding: var\(--container-pad-top\) /g) || []).length >= 2, ".container (desktop + mobile) must take its top padding from --container-pad-top");
   const backing = block(/\.tab-control-bar\.smart-sticky-bar::before\s*\{([^}]*)\}/, "the sticky bar backing");
   assert.ok(/left:\s*min\(-10px, calc\(50% - var\(--page-w, 0px\) \/ 2\)\);/.test(backing) && /right:\s*min\(-10px, calc\(50% - var\(--page-w, 0px\) \/ 2\)\);/.test(backing), "sticky backing must bleed to both viewport edges via --page-w (no inset rectangle)");
-  assert.ok(ruleBody(adjList("::before"), "the adjacent-bar backing extension").includes("top: calc(-1 * (var(--topbar-h, 58px) + var(--sticky-bar-gap, 6px)) - 8px);"), "only an adjacent bar's backing may extend behind the whole topbar");
+  assert.ok(ruleBody(adjList("::before"), "the adjacent-bar backing extension").includes("top: calc(-1 * (var(--topbar-h, 58px) + var(--sticky-bar-gap, 18px)) - 8px);"), "only an adjacent bar's backing may extend behind the whole topbar");
   // The DOM contract the selectors rely on: topbar, then #app-shell-body whose banners precede main.container
   assert.ok(appSrc.includes('root.innerHTML = `${renderTopbar()}<div id="app-shell-body"></div>`;'), "#app-shell-body must directly follow the persistent topbar");
   assert.ok(appSrc.includes('if (!inner) return `<div id="update-banner-slot"></div>`;'), "an inactive update banner slot must render truly :empty");

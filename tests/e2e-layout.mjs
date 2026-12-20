@@ -690,7 +690,8 @@ async function assertStickyFadeBacking(page, label, barSel = ".tab-control-bar.s
  *  - while the bar is revealed the topbar drops its own fill / blur / hairline and the bar's ::before backing spans
  *    the whole topbar area edge to edge (no inset rectangle, no page-gradient strip under the topbar) without
  *    causing horizontal overflow;
- *  - the bar rests exactly where it sticks (bar.top - topbar.bottom == --sticky-bar-gap), at scrollTop 0 and stuck;
+ *  - the bar rests exactly where it sticks (bar.top - topbar.bottom == --sticky-bar-gap: 14px mobile / 18px desktop),
+ *    at scrollTop 0 and stuck — zero jump;
  *  - REAL pixel probe: with a black layer under the header, the control-free columns at both viewport edges and the
  *    centre strip between topbar and pills read as one uniform bright surface (no black gap strip, no edge
  *    rectangle, no hairline or alpha step between topbar and bar).
@@ -739,7 +740,9 @@ async function assertUnifiedHeaderSurface(page, label, barSel = ".tab-control-ba
         right: br.right - parseFloat(ps.right),
         top: br.top + parseFloat(ps.top),
       },
-      gap: parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--sticky-bar-gap")) || 6,
+      gapVar: parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--sticky-bar-gap")),
+      // Design rhythm: 14px under the topbar on mobile (<= 760px layout), 18px on desktop
+      gap: window.matchMedia("(max-width: 760px)").matches ? 14 : 18,
       pillsTop: pills.length ? Math.min(...pills.map((p) => p.top)) : br.top,
       vw: document.documentElement.clientWidth,
       scrollW: document.documentElement.scrollWidth,
@@ -753,6 +756,7 @@ async function assertUnifiedHeaderSurface(page, label, barSel = ".tab-control-ba
     info.topbarBgAlpha <= 0.01 && info.topbarBackdrop === "none" && info.topbarBorderAlpha <= 0.01,
     `[${label}] topbar must hand its fill / blur / hairline to the bar backing (one header surface), got bg alpha ${info.topbarBgAlpha}, backdrop "${info.topbarBackdrop}", border alpha ${info.topbarBorderAlpha}`
   );
+  assert.equal(info.gapVar, info.gap, `[${label}] --sticky-bar-gap must be ${info.gap}px at this width (mobile 14px / desktop 18px), got ${info.gapVar}px`);
   assert.ok(
     Math.abs(info.bar.top - info.topbar.bottom - info.gap) <= 0.75,
     `[${label}] bar must sit exactly --sticky-bar-gap (${info.gap}px) under the topbar, got gap ${(info.bar.top - info.topbar.bottom).toFixed(2)}px`
