@@ -103,12 +103,17 @@ button, input, select, textarea {
   transition: border-color 0.18s ease;
 }
 
-/* While a page-opening sticky control bar is revealed, its frosted backing reaches up behind the topbar and the two
- * become ONE surface: the topbar drops its own fill, blur and hairline, so there is no seam, colour step or second
- * blur edge between them. When the bar auto-hides on scroll the topbar instantly takes its own material back; on
- * reveal it lets go only after the bar has slid back in (0.22s), so content never flashes through the topbar.
+/* Unified header mode — ONLY while the sticky control bar directly follows the topbar: it opens main.container and
+ * nothing visible sits in between (main is the first element of #app-shell-body, or follows only an EMPTY
+ * #update-banner-slot). Any prepended banner (Android update banner incl. download progress / error, sign-out
+ * revocation alert, pending-share retry notice, or anything added later) breaks the adjacency and the mode turns
+ * off by construction: the topbar keeps its own material and the bar backing never reaches up over the banner.
+ * In the mode, while the bar is revealed, its frosted backing reaches up behind the topbar and the two become ONE
+ * surface: the topbar drops its own fill, blur and hairline, so there is no seam, colour step or second blur edge.
+ * When the bar auto-hides on scroll the topbar instantly takes its own material back; on reveal it lets go only
+ * after the bar has slid back in (0.22s), so content never flashes through the topbar.
  * Without :has() support the topbar simply keeps its own (identical) material. */
-body:has(.container > .tab-control-bar.smart-sticky-bar:first-child):not(.smart-bar-hidden) .topbar {
+body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-bar.smart-sticky-bar:first-child, .topbar + #app-shell-body > #update-banner-slot:empty:first-child + main.container > .tab-control-bar.smart-sticky-bar:first-child):not(.smart-bar-hidden) .topbar {
   background-color: transparent;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
@@ -5885,9 +5890,11 @@ body:has(#photo-review-info) > .toast { pointer-events: none; }
   border-radius: 0;
 }
 
-/* A bar that opens the page rests exactly where it sticks (same gap under the topbar), so its backing meets the
- * topbar edge both at scrollTop 0 and while stuck — no strip of page gradient, no overlap band. */
-.container > .tab-control-bar.smart-sticky-bar:first-child {
+/* Unified header mode (bar directly follows the topbar, see .topbar): the bar rests exactly where it sticks (same
+ * gap under the topbar), so its backing meets the topbar edge both at scrollTop 0 and while stuck — no strip of
+ * page gradient, no overlap band. With a banner in between the normal container padding is kept. */
+.topbar + #app-shell-body > main.container:first-child > .tab-control-bar.smart-sticky-bar:first-child,
+.topbar + #app-shell-body > #update-banner-slot:empty:first-child + main.container > .tab-control-bar.smart-sticky-bar:first-child {
   margin-top: calc(var(--sticky-bar-gap, 6px) - var(--container-pad-top, 0px));
 }
 
@@ -7211,8 +7218,10 @@ body:has(#photo-review-info) > .toast { pointer-events: none; }
   mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 18px), transparent 100%);
 }
 
-/* Page-opening bar: the backing also spans the topbar area (8px slack above the viewport absorbs a stale --topbar-h) */
-.container > .tab-control-bar.smart-sticky-bar:first-child::before {
+/* Unified header mode only: the backing also spans the topbar area (8px slack above the viewport absorbs a stale
+ * --topbar-h). With a banner between topbar and bar it keeps the base top, so it never covers the banner. */
+.topbar + #app-shell-body > main.container:first-child > .tab-control-bar.smart-sticky-bar:first-child::before,
+.topbar + #app-shell-body > #update-banner-slot:empty:first-child + main.container > .tab-control-bar.smart-sticky-bar:first-child::before {
   top: calc(-1 * (var(--topbar-h, 58px) + var(--sticky-bar-gap, 6px)) - 8px);
 }
 

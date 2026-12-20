@@ -714,7 +714,20 @@ async function assertUnifiedHeaderSurface(page, label, barSel = ".tab-control-ba
       return parts.length >= 4 ? parts[3] : 1;
     };
     return {
-      firstChild: !!bar.parentElement && bar.parentElement.matches("main.container") && bar.parentElement.firstElementChild === bar,
+      // Unified mode needs true adjacency: bar opens main.container, and main follows the topbar directly or only
+      // an EMPTY #update-banner-slot (no visible banner in between)
+      adjacent: (() => {
+        const main = bar.parentElement;
+        if (!main || !main.matches("main.container") || main.firstElementChild !== bar) return false;
+        const shell = main.parentElement;
+        if (!shell || shell.id !== "app-shell-body" || shell.previousElementSibling !== topbar) return false;
+        let prev = main.previousElementSibling;
+        while (prev) {
+          if (!(prev.id === "update-banner-slot" && prev.children.length === 0 && !prev.textContent.trim())) return false;
+          prev = prev.previousElementSibling;
+        }
+        return true;
+      })(),
       hidden: document.body.classList.contains("smart-bar-hidden"),
       topbarBgAlpha: alphaOf(tcs.backgroundColor),
       topbarBackdrop: tcs.backdropFilter || tcs.webkitBackdropFilter || "none",
@@ -733,7 +746,7 @@ async function assertUnifiedHeaderSurface(page, label, barSel = ".tab-control-ba
     };
   }, barSel);
   assert.ok(!info.missing, `[${label}] topbar or sticky bar ${barSel} missing`);
-  assert.ok(info.firstChild, `[${label}] ${barSel} must open main.container to share the topbar surface`);
+  assert.ok(info.adjacent, `[${label}] ${barSel} must open main.container right under the topbar (no visible banner between) to share the topbar surface`);
   assert.equal(info.hidden, false, `[${label}] sticky bar must be revealed for the unified header probe`);
   assert.ok(info.scrollW <= info.vw + 1, `[${label}] full-bleed backing must not cause horizontal overflow (${info.scrollW} > ${info.vw})`);
   assert.ok(
@@ -796,6 +809,81 @@ async function assertUnifiedHeaderSurface(page, label, barSel = ".tab-control-ba
     }
   } finally {
     await page.evaluate(() => document.getElementById("__header_surface_probe__")?.remove());
+  }
+}
+
+/**
+ * A visible banner between the topbar and the sticky control bar (Android update banner incl. download progress /
+ * error, sign-out alert, pending-share notice) switches the unified header mode OFF:
+ *  - the topbar keeps its own frosted fill (>= 0.9 alpha + blur(14px)) instead of handing it to the bar backing;
+ *  - the bar's ::before backing never reaches up over the banner (backing top >= banner bottom);
+ *  - every banner control is the top-most element at its centre (no invisible-but-clickable buttons);
+ *  - REAL pixel probe: the banner's control-free edge columns keep their vivid orange gradient (a frosted 0.95
+ *    warm-white layer on top would wash them out to near white).
+ */
+async function assertBannerNotCovered(page, label, barSel = ".photos-topbar") {
+  const info = await page.evaluate((sel) => {
+    const topbar = document.querySelector(".topbar");
+    const banner = document.querySelector("#update-banner-slot .update-banner");
+    const bar = document.querySelector(sel);
+    if (!topbar || !banner || !bar) return { missing: true };
+    const tcs = getComputedStyle(topbar);
+    const ps = getComputedStyle(bar, "::before");
+    const br = bar.getBoundingClientRect();
+    const bn = banner.getBoundingClientRect();
+    const m = /rgba?\(([^)]+)\)/.exec(tcs.backgroundColor || "");
+    const parts = m ? m[1].split(",").map((x) => parseFloat(x)) : [];
+    const controls = Array.from(banner.querySelectorAll("button")).map((b) => {
+      const r = b.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return { text: (b.getAttribute("aria-label") || b.textContent || "").trim(), onTop: !!hit && b.contains(hit) };
+    });
+    return {
+      topbarBgAlpha: m ? (parts.length >= 4 ? parts[3] : 1) : 0,
+      topbarBackdrop: tcs.backdropFilter || tcs.webkitBackdropFilter || "none",
+      banner: { top: bn.top, bottom: bn.bottom },
+      backingTop: br.top + parseFloat(ps.top),
+      controls,
+      vw: document.documentElement.clientWidth,
+    };
+  }, barSel);
+  assert.ok(!info.missing, `[${label}] update banner / topbar / ${barSel} missing`);
+  assert.ok(
+    info.topbarBgAlpha >= 0.9 && /blur\(14px\)/.test(info.topbarBackdrop),
+    `[${label}] with a banner under it the topbar must keep its own frosted fill, got alpha ${info.topbarBgAlpha} backdrop "${info.topbarBackdrop}"`
+  );
+  assert.ok(
+    info.backingTop >= info.banner.bottom - 0.5,
+    `[${label}] sticky bar backing must not reach up over the banner (backing top ${info.backingTop.toFixed(1)} < banner bottom ${info.banner.bottom.toFixed(1)})`
+  );
+  assert.ok(info.controls.length >= 1, `[${label}] banner must expose its action button`);
+  for (const c of info.controls) assert.ok(c.onTop, `[${label}] banner control "${c.text}" is not the top-most element at its centre`);
+
+  const rows = { y: Math.ceil(info.banner.top) + 1, height: Math.max(2, Math.floor(info.banner.bottom - info.banner.top) - 2) };
+  for (const x of [2, info.vw - 5]) {
+    const buf = await page.screenshot({ clip: { x, y: rows.y, width: 3, height: rows.height } });
+    const worst = await page.evaluate(async (b64) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${b64}`;
+      await img.decode();
+      const cv = document.createElement("canvas");
+      cv.width = img.width;
+      cv.height = img.height;
+      const g = cv.getContext("2d");
+      g.drawImage(img, 0, 0);
+      const d = g.getImageData(0, 0, cv.width, cv.height).data;
+      let minR = 255;
+      let minWarmth = 255;
+      for (let i = 0; i < d.length; i += 4) {
+        minR = Math.min(minR, d[i]);
+        minWarmth = Math.min(minWarmth, d[i] - d[i + 2]);
+      }
+      return { minR, minWarmth };
+    }, buf.toString("base64"));
+    assert.ok(
+      worst.minR >= 190 && worst.minWarmth >= 120,
+      `[${label}] update banner is washed out / covered at x=${x} (min R ${worst.minR}, min R-B ${worst.minWarmth}): it must stay fully visible`
+    );
   }
 }
 
@@ -2394,6 +2482,142 @@ async function runUniversalUiGuardrailsSuite() {
       }
     }
     console.log("  [PASS] [UI Guard] Topbar + sticky pill bar render as ONE header surface (no seam / gap strip / inset rectangle, pixel probe, hide/reveal) at 360/390/412/1280 across Store, Mine & all 5 Photos tabs");
+  }
+
+  // 7b. Prepended banner (older Android APK -> update banner): unified header mode must switch OFF while the banner is
+  // visible (rest, download progress, error, scrolled-past/stuck) and switch back ON seamlessly once it is dismissed.
+  {
+    for (const vp of [{ w: 390, h: 844 }, { w: 412, h: 915 }, { w: 1280, h: 800 }]) {
+      const tag = `${vp.w}px Android v2.0.1`;
+      const bctx = await browser.newContext({
+        viewport: { width: vp.w, height: vp.h },
+        hasTouch: vp.w < 760,
+        userAgent: "Mozilla/5.0 (Linux; Android 14) FamilyHubAndroid/2.0",
+      });
+      await mockAvatars(bctx);
+      await bctx.addCookies([ownerCookieObj]);
+      await bctx.addInitScript(makeAndroidBridgeScript("2.0.1"));
+      const page = await bctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => {
+        if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
+      });
+      try {
+        await page.goto(`${ctx.baseUrl}/#tab=photos&sub=timeline`, { waitUntil: "networkidle" });
+        await page.waitForSelector("#update-banner-slot .update-banner");
+        await page.waitForSelector(".photo-tile");
+        await page.waitForTimeout(320);
+        await assertBannerNotCovered(page, `${tag} update banner (rest)`);
+        await maybeSaveGuardScreenshot(page, `android-update-banner-${vp.w}.png`);
+        // Negative self-check: the regressed rule (bar keyed only on being main's first child) must be rejected
+        const negCover = await page.addStyleTag({
+          content:
+            "body .topbar{background-color:transparent!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;transition:none!important}" +
+            ".container>.tab-control-bar.smart-sticky-bar:first-child::before{top:calc(-1 * (var(--topbar-h, 58px) + 6px) - 8px)!important}" +
+            ".container>.tab-control-bar.smart-sticky-bar:first-child{margin-top:-10px!important}",
+        });
+        await assert.rejects(
+          () => assertBannerNotCovered(page, "Negative Probe Banner Covered", ".photos-topbar"),
+          /keep its own frosted fill|reach up over the banner|washed out/,
+          "assertBannerNotCovered must reject a sticky backing that covers the update banner"
+        );
+        await negCover.evaluate((n) => n.remove());
+        await page.waitForTimeout(320);
+        // Pixel probe on its own (geometry left intact): a frosted layer painted over the banner must be caught
+        const negWash = await page.addStyleTag({
+          content: "#update-banner-slot{position:relative}#update-banner-slot::after{content:'';position:absolute;inset:0;background:rgba(250,248,244,0.95);pointer-events:none}",
+        });
+        await assert.rejects(
+          () => assertBannerNotCovered(page, "Negative Probe Washed Banner", ".photos-topbar"),
+          /washed out/,
+          "assertBannerNotCovered pixel probe must reject a frosted layer over the banner"
+        );
+        await negWash.evaluate((n) => n.remove());
+
+        // Download progress and error states change the banner height in place (updateAppUpdateProgressDom)
+        await page.evaluate(() => window.__onAppUpdateProgress__({ percent: 42, downloading: true, status: "正在下载 42%" }));
+        await page.waitForSelector(".update-banner .progress-track");
+        await page.waitForTimeout(120);
+        await assertBannerNotCovered(page, `${tag} update banner (downloading)`);
+        await maybeSaveGuardScreenshot(page, `android-update-banner-downloading-${vp.w}.png`);
+        await page.evaluate(() => window.__onAppUpdateProgress__({ percent: 0, downloading: false, status: "下载失败", error: "网络中断，请稍后重试" }));
+        await page.waitForSelector(".update-banner-close");
+        await page.waitForTimeout(120);
+        await assertBannerNotCovered(page, `${tag} update banner (error)`);
+
+        // Scrolled past the banner: the bar sticks under the topbar, the topbar still keeps its own material
+        await page.evaluate(() => {
+          const sp = document.createElement("div");
+          sp.id = "__scroll_spacer__";
+          sp.style.height = "1600px";
+          document.querySelector("main.container").appendChild(sp);
+        });
+        assert.ok(await scrollAndRevealStickyBar(page), `${tag} timeline must be scrollable for the stuck probe`);
+        const stuck = await page.evaluate(() => {
+          const tb = document.querySelector(".topbar");
+          const bar = document.querySelector(".photos-topbar");
+          const cs = getComputedStyle(tb);
+          const ps = getComputedStyle(bar, "::before");
+          const tr = tb.getBoundingClientRect();
+          const br = bar.getBoundingClientRect();
+          return {
+            bg: cs.backgroundColor,
+            backdrop: cs.backdropFilter || cs.webkitBackdropFilter || "none",
+            gap: br.top - tr.bottom,
+            backingTop: br.top + parseFloat(ps.top),
+            topbarBottom: tr.bottom,
+            backingLeft: br.left + parseFloat(ps.left),
+            backingRight: br.right - parseFloat(ps.right),
+            vw: document.documentElement.clientWidth,
+            scrollW: document.documentElement.scrollWidth,
+          };
+        });
+        assert.ok(/0\.95\)$/.test(stuck.bg) && /blur\(14px\)/.test(stuck.backdrop), `${tag} stuck: topbar keeps its own material while the banner exists, got ${stuck.bg} / ${stuck.backdrop}`);
+        assert.ok(Math.abs(stuck.backingTop - stuck.topbarBottom) <= 0.75, `${tag} stuck: backing must meet the topbar edge (no gap strip), got ${stuck.backingTop} vs ${stuck.topbarBottom}`);
+        assert.ok(stuck.backingLeft <= 0.5 && stuck.backingRight >= stuck.vw - 0.5 && stuck.scrollW <= stuck.vw + 1, `${tag} stuck: backing must bleed edge to edge without overflow`);
+        await maybeSaveGuardScreenshot(page, `android-update-banner-stuck-${vp.w}.png`);
+        await page.evaluate(() => {
+          document.getElementById("__scroll_spacer__")?.remove();
+          window.scrollTo(0, 0);
+        });
+        await page.waitForTimeout(200);
+
+        // Dismiss: the slot empties and the unified header surface comes back without a layer step
+        await page.click('.update-banner-close[data-action="app-dismiss-update"]');
+        await page.waitForSelector("#update-banner-slot .update-banner", { state: "detached" });
+        await page.waitForTimeout(320);
+        assert.equal(await page.locator("#update-banner-slot:empty").count(), 1, `${tag} dismissed banner slot must be :empty`);
+        await assertUnifiedHeaderSurface(page, `${tag} after dismissing the update banner`, ".photos-topbar");
+        await maybeSaveGuardScreenshot(page, `android-update-banner-dismissed-${vp.w}.png`);
+
+        // The other prepended slots use the same markup as the app (sign-out revocation alert renders BEFORE the
+        // update slot, the pending-share retry notice AFTER it): either one must switch the unified mode off too
+        for (const probe of [
+          { where: "beforebegin", html: '<div class="container" style="margin-top:10px" id="__pre_banner_probe__"><div class="inline-alert-danger" role="alert">退出登录时未能停止本机备份</div></div>' },
+          { where: "afterend", html: '<div class="container" style="margin-top:10px" id="__pre_banner_probe__"><div class="pending-share-retry-notice" style="padding:10px 14px;border-radius:12px;background:#fff7ed;border:1px solid #fed7aa">有待接收的手机分享文件</div></div>' },
+        ]) {
+          await page.evaluate(({ where, html }) => document.getElementById("update-banner-slot").insertAdjacentHTML(where, html), probe);
+          await page.waitForTimeout(80);
+          const pre = await page.evaluate(() => {
+            const tb = getComputedStyle(document.querySelector(".topbar"));
+            const bar = document.querySelector(".photos-topbar");
+            const ps = getComputedStyle(bar, "::before");
+            const n = document.getElementById("__pre_banner_probe__").getBoundingClientRect();
+            return { bg: tb.backgroundColor, backingTop: bar.getBoundingClientRect().top + parseFloat(ps.top), noticeBottom: n.bottom };
+          });
+          assert.ok(/0\.95\)$/.test(pre.bg), `${tag} ${probe.where} notice: topbar must keep its own fill, got ${pre.bg}`);
+          assert.ok(pre.backingTop >= pre.noticeBottom - 0.5, `${tag} ${probe.where} notice: backing (${pre.backingTop}) must not cover the notice (bottom ${pre.noticeBottom})`);
+          await page.evaluate(() => document.getElementById("__pre_banner_probe__").remove());
+          await page.waitForTimeout(320);
+          await assertUnifiedHeaderSurface(page, `${tag} after removing the ${probe.where} notice`, ".photos-topbar");
+        }
+        assert.deepEqual(errors, [], `Unexpected JS/console errors in ${tag} update banner header suite: ${errors.join("; ")}`);
+      } finally {
+        await bctx.close();
+      }
+    }
+    console.log("  [PASS] [UI Guard] Visible Android update banner (rest / downloading / error / stuck) switches the unified header off: banner fully visible & clickable (pixel probe), sign-out / pending-share notices off too, seamless unified header after dismiss at 390/412/1280");
   }
 }
 

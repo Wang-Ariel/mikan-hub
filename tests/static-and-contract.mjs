@@ -1325,7 +1325,21 @@ step("Unified header surface contract (topbar + sticky pill bar share one froste
   assert.ok(topbar.includes(`background: rgba(250, 248, 244, ${fadeStop[1]});`), `.topbar fill must equal the sticky backing start (rgba(250, 248, 244, ${fadeStop[1]}))`);
   assert.ok(/-webkit-backdrop-filter:\s*blur\(14px\) saturate\(160%\);/.test(topbar) && /\sbackdrop-filter:\s*blur\(14px\) saturate\(160%\);/.test(topbar), ".topbar needs the same (-webkit-)backdrop-filter: blur(14px) saturate(160%) as the sticky backing");
   // 2. One surface while the bar is revealed: topbar hands over fill, blur and hairline; reveal hand-over is delayed
-  const merged = block(/body:has\(\.container > \.tab-control-bar\.smart-sticky-bar:first-child\):not\(\.smart-bar-hidden\) \.topbar\s*\{([^}]*)\}/, "the merged-header :has() rule");
+  // Unified mode is gated on true adjacency: the bar opens main.container, which is the first element after the
+  // topbar or follows only an EMPTY #update-banner-slot. Any visible prepended banner switches it off.
+  const ADJ_A = ".topbar + #app-shell-body > main.container:first-child > .tab-control-bar.smart-sticky-bar:first-child";
+  const ADJ_B = ".topbar + #app-shell-body > #update-banner-slot:empty:first-child + main.container > .tab-control-bar.smart-sticky-bar:first-child";
+  // Body of the rule whose selector text is exactly `sel` (whitespace-normalised)
+  const ruleBody = (sel, what) => {
+    const flat = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ");
+    const i = flat.indexOf(`${sel} {`);
+    assert.ok(i >= 0 && /(^|[{}] ?)$/.test(flat.slice(0, i)), `styles.css must define ${what} as \`${sel} { … }\``);
+    const open = i + sel.length + 2;
+    return flat.slice(open, flat.indexOf("}", open));
+  };
+  const adjList = (suffix) => `${ADJ_A}${suffix}, ${ADJ_B}${suffix}`;
+  assert.ok(!/(^|[\s,{}])\.container > \.tab-control-bar\.smart-sticky-bar:first-child/.test(css), "unified header rules must not key off bare `.container > .bar:first-child` (a prepended update banner would be covered)");
+  const merged = ruleBody(`body:has(${adjList("")}):not(.smart-bar-hidden) .topbar`, "the adjacency-gated merged-header :has() rule");
   for (const decl of ["background-color: transparent;", "backdrop-filter: none;", "-webkit-backdrop-filter: none;", "border-bottom-color: transparent;"]) {
     assert.ok(merged.includes(decl), `merged-header rule must set ${decl}`);
   }
@@ -1333,11 +1347,14 @@ step("Unified header surface contract (topbar + sticky pill bar share one froste
   // 3. Geometry: the bar rests where it sticks, the backing spans the topbar and bleeds to both viewport edges
   assert.ok(/--sticky-bar-gap:\s*6px;/.test(css), ":root must define --sticky-bar-gap");
   assert.ok(/\.smart-sticky-bar\s*\{[^}]*top:\s*calc\(var\(--topbar-h, 58px\) \+ var\(--sticky-bar-gap, 6px\)\);/.test(css), ".smart-sticky-bar must stick --sticky-bar-gap under the topbar");
-  assert.ok(/\.container > \.tab-control-bar\.smart-sticky-bar:first-child\s*\{[^}]*margin-top:\s*calc\(var\(--sticky-bar-gap, 6px\) - var\(--container-pad-top, 0px\)\);/.test(css), "a page-opening bar must rest at the same --sticky-bar-gap it sticks at");
+  assert.ok(ruleBody(adjList(""), "the adjacent-bar rest position").includes("margin-top: calc(var(--sticky-bar-gap, 6px) - var(--container-pad-top, 0px));"), "an adjacent bar must rest at the same --sticky-bar-gap it sticks at");
   assert.ok((css.match(/padding: var\(--container-pad-top\) /g) || []).length >= 2, ".container (desktop + mobile) must take its top padding from --container-pad-top");
   const backing = block(/\.tab-control-bar\.smart-sticky-bar::before\s*\{([^}]*)\}/, "the sticky bar backing");
   assert.ok(/left:\s*min\(-10px, calc\(50% - var\(--page-w, 0px\) \/ 2\)\);/.test(backing) && /right:\s*min\(-10px, calc\(50% - var\(--page-w, 0px\) \/ 2\)\);/.test(backing), "sticky backing must bleed to both viewport edges via --page-w (no inset rectangle)");
-  assert.ok(/\.container > \.tab-control-bar\.smart-sticky-bar:first-child::before\s*\{[^}]*top:\s*calc\(-1 \* \(var\(--topbar-h, 58px\) \+ var\(--sticky-bar-gap, 6px\)\) - 8px\);/.test(css), "a page-opening bar's backing must extend behind the whole topbar");
+  assert.ok(ruleBody(adjList("::before"), "the adjacent-bar backing extension").includes("top: calc(-1 * (var(--topbar-h, 58px) + var(--sticky-bar-gap, 6px)) - 8px);"), "only an adjacent bar's backing may extend behind the whole topbar");
+  // The DOM contract the selectors rely on: topbar, then #app-shell-body whose banners precede main.container
+  assert.ok(appSrc.includes('root.innerHTML = `${renderTopbar()}<div id="app-shell-body"></div>`;'), "#app-shell-body must directly follow the persistent topbar");
+  assert.ok(appSrc.includes('if (!inner) return `<div id="update-banner-slot"></div>`;'), "an inactive update banner slot must render truly :empty");
   // 4. app.js syncs a sub-pixel --topbar-h and a scrollbar-free --page-w (also when a scrollbar appears)
   const sync = appSrc.slice(appSrc.indexOf("function syncTopbarHeight()"), appSrc.indexOf("window.__syncSmartStickyTopbar__ = syncTopbarHeight;"));
   assert.ok(/getBoundingClientRect\(\)\.height \* 100\) \/ 100/.test(sync) && sync.includes('"--topbar-h"'), "syncTopbarHeight must keep sub-pixel --topbar-h precision");
