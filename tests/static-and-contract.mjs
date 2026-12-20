@@ -1310,4 +1310,39 @@ step("Button polish contract (36px tier, .btn-based like/pin, ⋯ overflow menus
   assert.ok(/mask-image:\s*linear-gradient/.test(fade[1]) && /pointer-events:\s*none;/.test(fade[1]), "sticky backing needs a feathered mask and must not intercept taps");
 });
 
+step("Unified header surface contract (topbar + sticky pill bar share one frosted material, no seam / gap strip / inset rectangle)", () => {
+  const css = read("family-hub/public/styles.css");
+  const appSrc = read("family-hub/public/app.js");
+  const block = (re, what) => {
+    const m = re.exec(css);
+    assert.ok(m, `styles.css must define ${what}`);
+    return m[1];
+  };
+  const fadeStop = /rgba\(250, 248, 244, (0\.\d+)\) 0%/.exec(block(/\.tab-control-bar\.smart-sticky-bar::before\s*\{([^}]*)\}/, "the sticky bar backing"));
+  assert.ok(fadeStop, "sticky backing must start with a warm-white rgba(250, 248, 244, a) 0% stop");
+  // 1. Same material: the topbar uses exactly the backing's warm-white alpha and blur/saturate (Web + Android WebView)
+  const topbar = block(/\n\.topbar\s*\{([^}]*)\}/, "the .topbar rule");
+  assert.ok(topbar.includes(`background: rgba(250, 248, 244, ${fadeStop[1]});`), `.topbar fill must equal the sticky backing start (rgba(250, 248, 244, ${fadeStop[1]}))`);
+  assert.ok(/-webkit-backdrop-filter:\s*blur\(14px\) saturate\(160%\);/.test(topbar) && /\sbackdrop-filter:\s*blur\(14px\) saturate\(160%\);/.test(topbar), ".topbar needs the same (-webkit-)backdrop-filter: blur(14px) saturate(160%) as the sticky backing");
+  // 2. One surface while the bar is revealed: topbar hands over fill, blur and hairline; reveal hand-over is delayed
+  const merged = block(/body:has\(\.container > \.tab-control-bar\.smart-sticky-bar:first-child\):not\(\.smart-bar-hidden\) \.topbar\s*\{([^}]*)\}/, "the merged-header :has() rule");
+  for (const decl of ["background-color: transparent;", "backdrop-filter: none;", "-webkit-backdrop-filter: none;", "border-bottom-color: transparent;"]) {
+    assert.ok(merged.includes(decl), `merged-header rule must set ${decl}`);
+  }
+  assert.ok(/background-color 0s linear 0\.22s/.test(merged) && /backdrop-filter 0s linear 0\.22s/.test(merged), "topbar must keep its fill until the bar has slid back in (0.22s) so content never flashes through");
+  // 3. Geometry: the bar rests where it sticks, the backing spans the topbar and bleeds to both viewport edges
+  assert.ok(/--sticky-bar-gap:\s*6px;/.test(css), ":root must define --sticky-bar-gap");
+  assert.ok(/\.smart-sticky-bar\s*\{[^}]*top:\s*calc\(var\(--topbar-h, 58px\) \+ var\(--sticky-bar-gap, 6px\)\);/.test(css), ".smart-sticky-bar must stick --sticky-bar-gap under the topbar");
+  assert.ok(/\.container > \.tab-control-bar\.smart-sticky-bar:first-child\s*\{[^}]*margin-top:\s*calc\(var\(--sticky-bar-gap, 6px\) - var\(--container-pad-top, 0px\)\);/.test(css), "a page-opening bar must rest at the same --sticky-bar-gap it sticks at");
+  assert.ok((css.match(/padding: var\(--container-pad-top\) /g) || []).length >= 2, ".container (desktop + mobile) must take its top padding from --container-pad-top");
+  const backing = block(/\.tab-control-bar\.smart-sticky-bar::before\s*\{([^}]*)\}/, "the sticky bar backing");
+  assert.ok(/left:\s*min\(-10px, calc\(50% - var\(--page-w, 0px\) \/ 2\)\);/.test(backing) && /right:\s*min\(-10px, calc\(50% - var\(--page-w, 0px\) \/ 2\)\);/.test(backing), "sticky backing must bleed to both viewport edges via --page-w (no inset rectangle)");
+  assert.ok(/\.container > \.tab-control-bar\.smart-sticky-bar:first-child::before\s*\{[^}]*top:\s*calc\(-1 \* \(var\(--topbar-h, 58px\) \+ var\(--sticky-bar-gap, 6px\)\) - 8px\);/.test(css), "a page-opening bar's backing must extend behind the whole topbar");
+  // 4. app.js syncs a sub-pixel --topbar-h and a scrollbar-free --page-w (also when a scrollbar appears)
+  const sync = appSrc.slice(appSrc.indexOf("function syncTopbarHeight()"), appSrc.indexOf("window.__syncSmartStickyTopbar__ = syncTopbarHeight;"));
+  assert.ok(/getBoundingClientRect\(\)\.height \* 100\) \/ 100/.test(sync) && sync.includes('"--topbar-h"'), "syncTopbarHeight must keep sub-pixel --topbar-h precision");
+  assert.ok(/document\.documentElement\.clientWidth/.test(sync) && sync.includes('"--page-w"'), "syncTopbarHeight must publish the scrollbar-free --page-w");
+  assert.ok(/new ResizeObserver\(syncTopbarHeight\)\.observe\(document\.documentElement\)/.test(sync), "--page-w must follow scrollbar changes via ResizeObserver");
+});
+
 console.log("ALL Gate 1 & 2 checks passed!\n");

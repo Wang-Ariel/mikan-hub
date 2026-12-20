@@ -4060,14 +4060,24 @@
     let downAccum = 0;
     let upAccum = 0;
 
+    function setRootPx(name, value) {
+      const root = document.documentElement;
+      const next = `${value}px`;
+      if (root.style.getPropertyValue(name) !== next) root.style.setProperty(name, next);
+    }
+
     function syncTopbarHeight() {
       const topbar = document.querySelector(".topbar");
       if (topbar) {
-        const h = Math.round(topbar.getBoundingClientRect().height);
+        // Keep sub-pixel precision so the sticky bar backing meets the topbar edge without a hairline gap or overlap
+        const h = Math.round(topbar.getBoundingClientRect().height * 100) / 100;
         if (h >= 40 && h <= 140) {
-          document.documentElement.style.setProperty("--topbar-h", `${h}px`);
+          setRootPx("--topbar-h", h);
         }
       }
+      // Scrollbar-free page width: lets the sticky bar backing bleed edge to edge without causing horizontal overflow
+      const pageW = document.documentElement.clientWidth;
+      if (pageW > 0) setRootPx("--page-w", pageW);
     }
 
     window.addEventListener(
@@ -4100,6 +4110,10 @@
     );
 
     window.addEventListener("resize", syncTopbarHeight, { passive: true });
+    // A desktop scrollbar appearing/disappearing changes clientWidth without a window resize
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(syncTopbarHeight).observe(document.documentElement);
+    }
     window.__syncSmartStickyTopbar__ = syncTopbarHeight;
     setTimeout(syncTopbarHeight, 0);
   }

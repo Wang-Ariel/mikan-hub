@@ -685,6 +685,120 @@ async function assertStickyFadeBacking(page, label, barSel = ".tab-control-bar.s
   }
 }
 
+/**
+ * Topbar + page-opening sticky control bar must read as ONE header surface (no colour layering):
+ *  - while the bar is revealed the topbar drops its own fill / blur / hairline and the bar's ::before backing spans
+ *    the whole topbar area edge to edge (no inset rectangle, no page-gradient strip under the topbar) without
+ *    causing horizontal overflow;
+ *  - the bar rests exactly where it sticks (bar.top - topbar.bottom == --sticky-bar-gap), at scrollTop 0 and stuck;
+ *  - REAL pixel probe: with a black layer under the header, the control-free columns at both viewport edges and the
+ *    centre strip between topbar and pills read as one uniform bright surface (no black gap strip, no edge
+ *    rectangle, no hairline or alpha step between topbar and bar).
+ */
+async function assertUnifiedHeaderSurface(page, label, barSel = ".tab-control-bar.smart-sticky-bar") {
+  const info = await page.evaluate((sel) => {
+    const topbar = document.querySelector(".topbar");
+    const bar = document.querySelector(sel);
+    if (!topbar || !bar) return { missing: true };
+    const tcs = getComputedStyle(topbar);
+    const ps = getComputedStyle(bar, "::before");
+    const tr = topbar.getBoundingClientRect();
+    const br = bar.getBoundingClientRect();
+    const pills = Array.from(bar.querySelectorAll(".unified-seg-btn, .tab-gear-btn"))
+      .map((b) => b.getBoundingClientRect())
+      .filter((p) => p.width > 0);
+    const alphaOf = (c) => {
+      const m = /rgba?\(([^)]+)\)/.exec(c || "");
+      if (!m) return c === "transparent" ? 0 : 1;
+      const parts = m[1].split(",").map((x) => parseFloat(x));
+      return parts.length >= 4 ? parts[3] : 1;
+    };
+    return {
+      firstChild: !!bar.parentElement && bar.parentElement.matches("main.container") && bar.parentElement.firstElementChild === bar,
+      hidden: document.body.classList.contains("smart-bar-hidden"),
+      topbarBgAlpha: alphaOf(tcs.backgroundColor),
+      topbarBackdrop: tcs.backdropFilter || tcs.webkitBackdropFilter || "none",
+      topbarBorderAlpha: parseFloat(tcs.borderBottomWidth) > 0 ? alphaOf(tcs.borderBottomColor) : 0,
+      topbar: { top: tr.top, bottom: tr.bottom },
+      bar: { top: br.top, bottom: br.bottom },
+      backing: {
+        left: br.left + parseFloat(ps.left),
+        right: br.right - parseFloat(ps.right),
+        top: br.top + parseFloat(ps.top),
+      },
+      gap: parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--sticky-bar-gap")) || 6,
+      pillsTop: pills.length ? Math.min(...pills.map((p) => p.top)) : br.top,
+      vw: document.documentElement.clientWidth,
+      scrollW: document.documentElement.scrollWidth,
+    };
+  }, barSel);
+  assert.ok(!info.missing, `[${label}] topbar or sticky bar ${barSel} missing`);
+  assert.ok(info.firstChild, `[${label}] ${barSel} must open main.container to share the topbar surface`);
+  assert.equal(info.hidden, false, `[${label}] sticky bar must be revealed for the unified header probe`);
+  assert.ok(info.scrollW <= info.vw + 1, `[${label}] full-bleed backing must not cause horizontal overflow (${info.scrollW} > ${info.vw})`);
+  assert.ok(
+    info.topbarBgAlpha <= 0.01 && info.topbarBackdrop === "none" && info.topbarBorderAlpha <= 0.01,
+    `[${label}] topbar must hand its fill / blur / hairline to the bar backing (one header surface), got bg alpha ${info.topbarBgAlpha}, backdrop "${info.topbarBackdrop}", border alpha ${info.topbarBorderAlpha}`
+  );
+  assert.ok(
+    Math.abs(info.bar.top - info.topbar.bottom - info.gap) <= 0.75,
+    `[${label}] bar must sit exactly --sticky-bar-gap (${info.gap}px) under the topbar, got gap ${(info.bar.top - info.topbar.bottom).toFixed(2)}px`
+  );
+  assert.ok(
+    info.backing.left <= 0.5 && info.backing.right >= info.vw - 0.5,
+    `[${label}] header backing must reach both viewport edges (no inset rectangle), got ${info.backing.left.toFixed(1)}..${info.backing.right.toFixed(1)} of ${info.vw}`
+  );
+  assert.ok(info.backing.top <= info.topbar.top + 0.5, `[${label}] header backing must extend behind the topbar (top=${info.backing.top.toFixed(1)})`);
+
+  await page.evaluate((h) => {
+    const d = document.createElement("div");
+    d.id = "__header_surface_probe__";
+    d.style.cssText = `position:fixed;left:0;right:0;top:0;height:${h}px;background:#000;z-index:1;pointer-events:none`;
+    document.body.appendChild(d);
+  }, Math.ceil(info.bar.bottom) + 40);
+  try {
+    await page.waitForTimeout(60);
+    const statsOf = async (clip) => {
+      const buf = await page.screenshot({ clip });
+      return page.evaluate(async (b64) => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${b64}`;
+        await img.decode();
+        const cv = document.createElement("canvas");
+        cv.width = img.width;
+        cv.height = img.height;
+        const g = cv.getContext("2d");
+        g.drawImage(img, 0, 0);
+        const d = g.getImageData(0, 0, cv.width, cv.height).data;
+        let min = 255;
+        let max = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          const l = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+          if (l < min) min = l;
+          if (l > max) max = l;
+        }
+        return { min, max };
+      }, buf.toString("base64"));
+    };
+    // Rows down to 8px above the bar bottom: the backing is still fully opaque there (its fade tail starts later)
+    const surfaceBottom = Math.floor(info.bar.bottom - 8);
+    const seamTop = Math.max(0, Math.floor(info.topbar.bottom - 6));
+    const cols = [
+      { name: "left edge", x: 0, y: 0, height: surfaceBottom },
+      { name: "right edge", x: info.vw - 2, y: 0, height: surfaceBottom },
+      // stop 8px above the pills: the active pill's soft drop shadow legitimately darkens the rows right above it
+      { name: "centre seam", x: Math.round(info.vw / 2) - 1, y: seamTop, height: Math.max(2, Math.floor(info.pillsTop - 8) - seamTop) },
+    ];
+    for (const c of cols) {
+      const st = await statsOf({ x: c.x, y: c.y, width: 2, height: c.height });
+      assert.ok(st.min >= 200, `[${label}] header ${c.name} lets content show through (min luminance ${st.min.toFixed(0)} < 200): gap strip or inset backing`);
+      assert.ok(st.max - st.min <= 6, `[${label}] header ${c.name} is layered (luminance ${st.min.toFixed(0)}..${st.max.toFixed(0)}): topbar and bar must be one uniform surface`);
+    }
+  } finally {
+    await page.evaluate(() => document.getElementById("__header_surface_probe__")?.remove());
+  }
+}
+
 async function scrollAndRevealStickyBar(page) {
   const tall = await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight);
   if (tall < 420) return false;
@@ -2165,6 +2279,121 @@ async function runUniversalUiGuardrailsSuite() {
       }
     }
     console.log("  [PASS] [UI Guard] Button polish (36px tier, single-row ≤2+⋯ headers, menus, no-orphan docks, no 'undefined') & sticky frosted fade (pixel probe) at 360/390/1280");
+  }
+
+  // 7. Topbar + sticky pill bar = ONE header surface (no colour layering / seam / inset rectangle) at 360 / 390 / 412 / 1280
+  {
+    for (const vp of [{ w: 360, h: 800 }, { w: 390, h: 844 }, { w: 412, h: 915 }, { w: 1280, h: 800 }]) {
+      const tag = `${vp.w}px`;
+      const bctx = await browser.newContext({ viewport: { width: vp.w, height: vp.h }, hasTouch: vp.w < 760 });
+      await mockAvatars(bctx);
+      await bctx.addCookies([ownerCookieObj]);
+      const page = await bctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => {
+        if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
+      });
+      try {
+        await page.goto(`${ctx.baseUrl}/#tab=store`, { waitUntil: "networkidle" });
+        await page.waitForSelector("#store-results .store-card");
+        await assertUnifiedHeaderSurface(page, `${tag} Store`, ".store-topbar");
+        await page.goto(`${ctx.baseUrl}/#tab=mine`, { waitUntil: "networkidle" });
+        await page.waitForSelector(".mine-topbar");
+        await assertUnifiedHeaderSurface(page, `${tag} Mine`, ".mine-topbar");
+        await page.goto(`${ctx.baseUrl}/#tab=photos&sub=timeline`, { waitUntil: "networkidle" });
+        await page.waitForSelector(".photo-tile");
+        await page.evaluate(() => window.scrollTo(0, 0));
+        for (const sub of ["explore", "albums", "shared", "trash", "timeline"]) {
+          await page.click(`.photos-subnav-btn[data-sub="${sub}"]`);
+          await page.waitForSelector(`.photos-subnav-btn.active[data-sub="${sub}"]`);
+          await page.waitForTimeout(120);
+          await assertUnifiedHeaderSurface(page, `${tag} Photos ${sub} (top)`, ".photos-topbar");
+        }
+        await page.waitForSelector(".photo-tile");
+        await maybeSaveGuardScreenshot(page, `header-surface-top-${vp.w}.png`);
+
+        // Negative self-check: the old layering (own topbar fill + hairline, 10px-inset backing, bar resting 16–24px
+        // below the topbar) must be rejected
+        const negLayered = await page.addStyleTag({
+          content:
+            "body .topbar{background-color:rgba(250,248,244,0.88)!important;backdrop-filter:blur(14px)!important;-webkit-backdrop-filter:blur(14px)!important;border-bottom-color:rgba(15,23,42,0.08)!important;transition:none!important}" +
+            ".container>.tab-control-bar.smart-sticky-bar:first-child{margin-top:0!important}" +
+            ".container>.tab-control-bar.smart-sticky-bar:first-child::before{top:-8px!important;left:-10px!important;right:-10px!important}",
+        });
+        await assert.rejects(
+          () => assertUnifiedHeaderSurface(page, "Negative Probe Layered Header", ".photos-topbar"),
+          /one header surface|--sticky-bar-gap|viewport edges|show through|layered/,
+          "assertUnifiedHeaderSurface must reject the layered topbar / inset backing header"
+        );
+        await negLayered.evaluate((n) => n.remove());
+        await page.waitForTimeout(320); // let the delayed (0.22s) topbar hand-over settle
+        // Negative self-check: a seam-only regression (topbar keeps its own fill on top of the shared backing)
+        const negSeam = await page.addStyleTag({ content: "body .topbar{background-color:rgba(250,248,244,0.88)!important;transition:none!important}" });
+        await assert.rejects(
+          () => assertUnifiedHeaderSurface(page, "Negative Probe Topbar Fill", ".photos-topbar"),
+          /one header surface/,
+          "assertUnifiedHeaderSurface must reject a topbar that keeps its own fill"
+        );
+        await negSeam.evaluate((n) => n.remove());
+        await page.waitForTimeout(320); // let the delayed (0.22s) topbar hand-over settle
+        // Negative self-check: pixel probe alone catches an inset backing even if computed checks were bypassed
+        const negInset = await page.addStyleTag({
+          content: ".container>.tab-control-bar.smart-sticky-bar:first-child::before{left:-10px!important;right:-10px!important}",
+        });
+        await assert.rejects(
+          () => assertUnifiedHeaderSurface(page, "Negative Probe Inset Backing", ".photos-topbar"),
+          /viewport edges/,
+          "assertUnifiedHeaderSurface must reject a backing that stops short of the viewport edges"
+        );
+        await negInset.evaluate((n) => n.remove());
+
+        // Stuck state: photos scroll underneath, the header stays one surface
+        await page.evaluate(() => {
+          const sp = document.createElement("div");
+          sp.id = "__scroll_spacer__";
+          sp.style.height = "1600px";
+          document.querySelector("main.container").appendChild(sp);
+        });
+        assert.ok(await scrollAndRevealStickyBar(page), `${tag} timeline must be scrollable for the stuck header probe`);
+        await maybeSaveGuardScreenshot(page, `header-surface-stuck-${vp.w}.png`);
+        await assertUnifiedHeaderSurface(page, `${tag} Photos timeline (stuck)`, ".photos-topbar");
+
+        // Auto-hidden bar: the topbar takes back its own frosted fill and hairline; reveal hands them back again
+        await page.evaluate(() => window.scrollTo(0, 700));
+        await page.waitForTimeout(60);
+        await page.evaluate(() => window.scrollTo(0, 900));
+        await page.waitForFunction(() => document.body.classList.contains("smart-bar-hidden"));
+        await page.waitForTimeout(320);
+        const hiddenTopbar = await page.evaluate(() => {
+          const cs = getComputedStyle(document.querySelector(".topbar"));
+          const a = (c) => {
+            const m = /rgba?\(([^)]+)\)/.exec(c || "");
+            if (!m) return 0;
+            const p = m[1].split(",").map((x) => parseFloat(x));
+            return p.length >= 4 ? p[3] : 1;
+          };
+          return { bg: a(cs.backgroundColor), border: a(cs.borderBottomColor), backdrop: cs.backdropFilter || cs.webkitBackdropFilter || "none" };
+        });
+        assert.ok(
+          hiddenTopbar.bg >= 0.9 && hiddenTopbar.border > 0 && /blur\(14px\)/.test(hiddenTopbar.backdrop),
+          `${tag} topbar must regain its own frosted fill + hairline while the bar is auto-hidden, got ${JSON.stringify(hiddenTopbar)}`
+        );
+        await maybeSaveGuardScreenshot(page, `header-surface-hidden-${vp.w}.png`);
+        await page.evaluate(() => window.scrollTo(0, 860));
+        await page.waitForFunction(() => !document.body.classList.contains("smart-bar-hidden"));
+        await page.waitForTimeout(420);
+        await assertUnifiedHeaderSurface(page, `${tag} Photos timeline (revealed again)`, ".photos-topbar");
+        await page.evaluate(() => {
+          document.getElementById("__scroll_spacer__")?.remove();
+          window.scrollTo(0, 0);
+        });
+        assert.deepEqual(errors, [], `Unexpected JS/console errors in ${tag} unified header suite: ${errors.join("; ")}`);
+      } finally {
+        await bctx.close();
+      }
+    }
+    console.log("  [PASS] [UI Guard] Topbar + sticky pill bar render as ONE header surface (no seam / gap strip / inset rectangle, pixel probe, hide/reveal) at 360/390/412/1280 across Store, Mine & all 5 Photos tabs");
   }
 }
 
