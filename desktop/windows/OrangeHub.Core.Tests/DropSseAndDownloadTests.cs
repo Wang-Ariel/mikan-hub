@@ -710,6 +710,84 @@ public sealed class DropSseAndDownloadTests : IDisposable
         coordinator.Stop();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => inflightSend.WaitAsync(TimeSpan.FromSeconds(3)));
+
+        // P1-07 final close: Once stopped, new sends are rejected immediately (zero post-Stop send window)
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => coordinator.SendTextAsync(target, "after-stop"));
+    }
+
+    [Fact]
+    public async Task MultiFileSendBatch_CoordinatorStopMidBatch_AbortsImmediatelyWithoutSendingNextFile()
+    {
+        var serverReceivedCount = 0;
+
+        await using var server = new MockOrangeHubServer(async (req, ctx, ct) =>
+        {
+            if (req.Path == "/api/drop/devices/register")
+            {
+                await ctx.WriteJsonAsync(200, "OK", "{\"device\":{\"id\":\"dev-batch-stop-01\",\"name\":\"PC\",\"platform\":\"windows\",\"online\":true}}");
+                return;
+            }
+            if (req.Path == "/api/drop/events")
+            {
+                await ctx.BeginSseAsync();
+                await ctx.WriteSseRawAsync("event: ready\ndata: {}\n\n", ct);
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return;
+            }
+            if (req.Path == "/api/drop/items" && req.Method == "POST")
+            {
+                var n = Interlocked.Increment(ref serverReceivedCount);
+                await ctx.WriteJsonAsync(201, "Created", $"{{\"item\":{{\"id\":\"batch-item-{n}\",\"kind\":\"file\",\"filename\":\"f{n}.txt\",\"size\":5}}}}");
+                return;
+            }
+            await ctx.WriteJsonAsync(404, "Not Found", "{}");
+        });
+
+        var cfgStore = new JsonConfigStore(_tempDir);
+        var cfg = cfgStore.Load();
+        cfg.ServerUrl = server.BaseUrl;
+        cfg.DeviceId = "dev-batch-stop-01";
+        cfgStore.Save(cfg);
+
+        var sessionStore = new DpapiSessionStore(_tempDir);
+        sessionStore.Save(new StoredSession(
+            server.BaseUrl,
+            new[] { new StoredCookie("oh_session", "batch-cookie", "127.0.0.1", "/", null, false, true) },
+            "测试用户",
+            DateTimeOffset.UtcNow));
+
+        using var http = new OrangeHubHttpClient(sessionStore, server.BaseUrl);
+        using var coordinator = new DropCoordinator(cfgStore, http);
+        await coordinator.StartAsync();
+
+        var f1 = Path.Combine(_tempDir, "f1.txt");
+        var f2 = Path.Combine(_tempDir, "f2.txt");
+        var f3 = Path.Combine(_tempDir, "f3.txt");
+        File.WriteAllText(f1, "hello");
+        File.WriteAllText(f2, "hello");
+        File.WriteAllText(f3, "hello");
+
+        var target = new DropTarget(DropTargetKind.Device, "dev-phone", "user-me", "iPhone", IsOwnDevice: true);
+
+        // Caller passes CancellationToken.None; Stop() after f1 must still abort f2 & f3 cleanly!
+        var batchResult = await MultiFileSendBatch.SendFilesAsync(
+            new[] { f1, f2, f3 },
+            async (path, token) =>
+            {
+                await coordinator.SendFileAsync(target, path, token);
+                if (path == f1)
+                {
+                    coordinator.Stop();
+                }
+            },
+            ct: CancellationToken.None);
+
+        Assert.True(batchResult.Cancelled);
+        Assert.Single(batchResult.SucceededFiles);
+        Assert.Equal(f1, batchResult.SucceededFiles[0]);
+        Assert.Empty(batchResult.FailedFiles);
+        Assert.Equal(new[] { f2, f3 }, batchResult.RemainingUnsentFiles);
+        Assert.Equal(1, serverReceivedCount);
     }
 
     private sealed class FailingSaveSessionStore : ISessionStore

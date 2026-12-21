@@ -371,8 +371,8 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private async Task LogoutAsync()
     {
-        // P1-07: Immediately close any open SendPickerForm (cancelling active multi-file sends) before stopping coordinator
-        RunOnUi(() =>
+        // P1-07: Synchronously close any open SendPickerForm (cancelling its send CTS) BEFORE stopping coordinator
+        RunOnUiSync(() =>
         {
             if (_activePicker is not null && !_activePicker.IsDisposed)
             {
@@ -501,6 +501,18 @@ public sealed class TrayApplicationController : ApplicationContext
     }
 
     private void RunOnUi(Action action) => _uiSync.Post(_ => action(), null);
+
+    private void RunOnUiSync(Action action)
+    {
+        if (ReferenceEquals(SynchronizationContext.Current, _uiSync))
+        {
+            action();
+        }
+        else
+        {
+            _uiSync.Send(_ => action(), null);
+        }
+    }
 
     protected override void Dispose(bool disposing)
     {

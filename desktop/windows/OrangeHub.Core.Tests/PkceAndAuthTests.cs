@@ -322,6 +322,63 @@ public sealed class PkceAndAuthTests : IDisposable
         Assert.Equal("新账号", http.UserDisplayName);
     }
 
+    [Fact]
+    public async Task AccountSwitch_WhenDpapiSaveThrows_LeavesOldInMemorySessionCompletelyUntouched()
+    {
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            if (req.Path == "/api/desktop/auth/start")
+            {
+                await ctx.WriteJsonAsync(200, "OK", JsonSerializer.Serialize(new
+                {
+                    pairId = "pair-atomic-switch",
+                    authorizeUrl = "/desktop-auth?pairId=pair-atomic-switch",
+                    expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds()
+                }));
+                return;
+            }
+            if (req.Path == "/api/desktop/auth/poll")
+            {
+                await ctx.WriteJsonAsync(200, "OK",
+                    "{\"status\":\"approved\",\"user\":{\"displayName\":\"新账号\"}}",
+                    new[] { ("Set-Cookie", "oh_session=new-account-cookie; Path=/; HttpOnly") });
+                return;
+            }
+            await ctx.WriteJsonAsync(404, "Not Found", "{}");
+        });
+
+        var oldSession = new StoredSession(
+            ServerUrl: server.BaseUrl,
+            Cookies: new[] { new StoredCookie("oh_session", "old-account-cookie", "127.0.0.1", "/", null, false, true) },
+            UserDisplayName: "旧账号",
+            SavedAtUtc: DateTimeOffset.UtcNow);
+
+        var failingStore = new SaveThrowingSessionStore(oldSession);
+        using var http = new OrangeHubHttpClient(failingStore, server.BaseUrl);
+        Assert.True(http.HasSessionCookies);
+        Assert.Equal("old-account-cookie", Assert.Single(http.GetCurrentCookiesSnapshot()).Value);
+        Assert.Equal("旧账号", http.UserDisplayName);
+
+        var auth = new DesktopAuthClient(http);
+        var start = await auth.StartAsync("Win-PC");
+
+        // Save throws -> active in-memory session MUST stay completely untouched!
+        await Assert.ThrowsAsync<IOException>(() => auth.PollOnceAsync(start));
+        Assert.True(http.HasSessionCookies);
+        Assert.Equal("old-account-cookie", Assert.Single(http.GetCurrentCookiesSnapshot()).Value);
+        Assert.Equal("旧账号", http.UserDisplayName);
+    }
+
+    private sealed class SaveThrowingSessionStore : ISessionStore
+    {
+        private readonly StoredSession _initial;
+        public SaveThrowingSessionStore(StoredSession initial) => _initial = initial;
+        public StoredSession? Load() => _initial;
+        public SessionLoadResult LoadDetailed() => new(SessionLoadStatus.Loaded, _initial);
+        public void Save(StoredSession session) => throw new IOException("模拟 DPAPI 落盘失败");
+        public void Clear() { }
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_tempDir, true); } catch { }

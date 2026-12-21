@@ -15,6 +15,7 @@ public sealed class MainShellHost : IMainShellHost
     private readonly MainShellContext _context;
     private readonly List<IBackgroundSyncWorker> _workers = new();
     private readonly HashSet<string> _runningWorkerIds = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _workerLifecycleGate = new(1, 1);
     private readonly object _sync = new();
     private IWebShellSurface? _mainSurface;
 
@@ -87,39 +88,55 @@ public sealed class MainShellHost : IMainShellHost
 
     public async Task StartBackgroundWorkersAsync(CancellationToken ct = default)
     {
-        IBackgroundSyncWorker[] pending;
-        lock (_sync)
+        await _workerLifecycleGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            pending = _workers.Where(w => !_runningWorkerIds.Contains(w.WorkerId)).ToArray();
-        }
-
-        foreach (var worker in pending)
-        {
-            // P2-07: Only mark worker running AFTER StartAsync succeeds so failures can be retried cleanly
-            await worker.StartAsync(_context, ct).ConfigureAwait(false);
+            IBackgroundSyncWorker[] pending;
             lock (_sync)
             {
-                _runningWorkerIds.Add(worker.WorkerId);
+                pending = _workers.Where(w => !_runningWorkerIds.Contains(w.WorkerId)).ToArray();
             }
+
+            foreach (var worker in pending)
+            {
+                // P2-07: Only mark worker running AFTER StartAsync succeeds so failures can be retried cleanly
+                await worker.StartAsync(_context, ct).ConfigureAwait(false);
+                lock (_sync)
+                {
+                    _runningWorkerIds.Add(worker.WorkerId);
+                }
+            }
+        }
+        finally
+        {
+            _workerLifecycleGate.Release();
         }
     }
 
     public async Task StopBackgroundWorkersAsync(CancellationToken ct = default)
     {
-        IBackgroundSyncWorker[] running;
-        lock (_sync)
+        await _workerLifecycleGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            running = _workers.Where(w => _runningWorkerIds.Contains(w.WorkerId)).ToArray();
-        }
-
-        foreach (var worker in running)
-        {
-            // P2-07: Only clear running state AFTER StopAsync completes
-            await worker.StopAsync(ct).ConfigureAwait(false);
+            IBackgroundSyncWorker[] running;
             lock (_sync)
             {
-                _runningWorkerIds.Remove(worker.WorkerId);
+                running = _workers.Where(w => _runningWorkerIds.Contains(w.WorkerId)).ToArray();
             }
+
+            foreach (var worker in running)
+            {
+                // P2-07: Only clear running state AFTER StopAsync completes
+                await worker.StopAsync(ct).ConfigureAwait(false);
+                lock (_sync)
+                {
+                    _runningWorkerIds.Remove(worker.WorkerId);
+                }
+            }
+        }
+        finally
+        {
+            _workerLifecycleGate.Release();
         }
     }
 
@@ -130,5 +147,6 @@ public sealed class MainShellHost : IMainShellHost
         {
             await worker.DisposeAsync().ConfigureAwait(false);
         }
+        _workerLifecycleGate.Dispose();
     }
 }

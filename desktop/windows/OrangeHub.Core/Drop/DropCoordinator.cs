@@ -219,9 +219,11 @@ public sealed class DropCoordinator : IDisposable
     {
         lock (_sync)
         {
-            return _runCts is not null
-                ? CancellationTokenSource.CreateLinkedTokenSource(callerToken, _runCts.Token)
-                : CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+            if (_runCts is null || _runCts.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("小橘传书未运行或已停止，已取消本次发送。", callerToken);
+            }
+            return CancellationTokenSource.CreateLinkedTokenSource(callerToken, _runCts.Token);
         }
     }
 

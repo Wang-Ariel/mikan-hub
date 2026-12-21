@@ -214,8 +214,8 @@ public sealed class OrangeHubHttpClient : IDisposable
     }
 
     /// <summary>
-    /// Atomically replaces the active CookieContainer with freshly issued cookies from an approved
-    /// auth poll response, marks the session confirmed, and persists encrypted cookies via DPAPI.
+    /// Atomically persists freshly issued cookies via DPAPI BEFORE swapping the active CookieContainer,
+    /// so any disk/DPAPI save failure leaves the existing in-memory session completely untouched.
     /// </summary>
     public void ReplaceAndPersistSessionCookies(IReadOnlyList<StoredCookie> freshCookies, string? userDisplayName = null)
     {
@@ -232,22 +232,31 @@ public sealed class OrangeHubHttpClient : IDisposable
                 throw new InvalidOperationException("尚未配置 Orange Hub 服务器地址");
             }
 
-            ResetCookieContainerLocked();
-            CookieSnapshotHelper.ApplyCookies(_cookieContainer, _baseUri, freshCookies);
-            var applied = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
+            var nextContainer = new CookieContainer();
+            CookieSnapshotHelper.ApplyCookies(nextContainer, _baseUri, freshCookies);
+            var applied = CookieSnapshotHelper.ExtractCookies(nextContainer, _baseUri);
             if (applied.Count == 0)
             {
                 throw new InvalidOperationException("服务器下发的登录 Cookie 无效或已过期");
             }
 
-            _userDisplayName = string.IsNullOrWhiteSpace(userDisplayName) ? null : userDisplayName;
-
+            var nextUser = string.IsNullOrWhiteSpace(userDisplayName) ? null : userDisplayName;
             var snapshot = new StoredSession(
                 ServerUrl: _baseUri.ToString().TrimEnd('/'),
                 Cookies: applied,
-                UserDisplayName: _userDisplayName,
+                UserDisplayName: nextUser,
                 SavedAtUtc: DateTimeOffset.UtcNow);
+
+            // Persist FIRST — if Save throws, active in-memory session remains intact
             _sessionStore.Save(snapshot);
+
+            var oldClient = _httpClient;
+            _cookieContainer = nextContainer;
+            _handler = CreateHandler(_cookieContainer);
+            _httpClient = CreateHttpClient(_handler);
+            oldClient.Dispose();
+
+            _userDisplayName = nextUser;
             _hasConfirmedSession = true;
             _lastSessionLoadStatus = SessionLoadStatus.Loaded;
             _lastSessionLoadError = null;
@@ -437,6 +446,7 @@ public sealed class OrangeHubHttpClient : IDisposable
         _cookieContainer = new CookieContainer();
         _handler = CreateHandler(_cookieContainer);
         _httpClient = CreateHttpClient(_handler);
+        _hasConfirmedSession = false;
         oldClient.Dispose();
     }
 

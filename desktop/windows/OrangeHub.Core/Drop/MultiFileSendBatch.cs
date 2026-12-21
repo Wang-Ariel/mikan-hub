@@ -69,8 +69,9 @@ public static class MultiFileSendBatch
                 await sendSingleAsync(path, ct).ConfigureAwait(false);
                 succeeded.Add(path);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
+                // Any cancellation source (caller CTS, form close, or coordinator Stop/Logout) must immediately abort remaining files
                 for (var j = i; j < filePaths.Count; j++) remaining.Add(filePaths[j]);
                 return new MultiFileSendResult(succeeded, failed, remaining, Cancelled: true);
             }
