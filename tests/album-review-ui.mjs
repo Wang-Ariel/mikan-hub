@@ -224,13 +224,15 @@ try {
     await page.locator('[data-action="close-photos-settings"]').click();
     await page.locator('[data-modal-id="photos-settings"]').waitFor({ state: 'detached' });
   };
-  // 刷新会替换整张卡；在同一次页面执行中定位并测量，避免对已脱离 DOM 的旧卡读取全零坐标。
-  const columns = card =>
-    tiles(card).evaluateAll(all => {
+  // 刷新会替换整张卡；必须用单次 page.evaluate 在同一次浏览器 JS 执行栈内完成定位与测量，
+  // 避免 locator.evaluateAll 两段 CDP 往返间隙内 DOM 被重绘替换导致脱离节点读出全零坐标。
+  const columns = lane =>
+    page.evaluate(key => {
+      const all = [...document.querySelectorAll(`.photo-rec-section .subject-batch-card[data-subject-lane="${key}"] .subject-batch-tile`)];
       if (!all.length) return 0;
       const top = Math.round(all[0].getBoundingClientRect().top);
       return all.filter(t => Math.round(t.getBoundingClientRect().top) === top).length;
-    });
+    }, lane);
   const checkLayout = async name => {
     const geom = await page.evaluate(() => {
       const overflow = document.documentElement.scrollWidth > innerWidth + 1;
@@ -307,7 +309,7 @@ try {
   assert.match(await inCard(addCard, 'batch-skip').innerText(), /换一批/);
   await waitTiles('pets:fix', 3);
   assert.match(await fixCard.innerText(), /宠物 · 智能纠错/);
-  assert.equal(await columns(addCard), 3, '390px 手机 3 列');
+  assert.equal(await columns('pets:add'), 3, '390px 手机 3 列');
   await checkLayout('add-batch');
 
   // 3. 点选取消误判，「全选」恢复；预览标「都不是」
@@ -475,7 +477,11 @@ try {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.locator('[data-action="photo-recs-refresh"]').first().click();
   await addCard.locator('.subject-batch-title-text', { hasText: '加入「暖阳」' }).waitFor();
-  assert.equal(await columns(addCard), 4, '桌面 4 列');
+  await page.waitForFunction(() => {
+    const btn = document.querySelector('[data-action="photo-recs-refresh"]');
+    return Boolean(btn && !btn.disabled && !btn.classList.contains('is-spinning'));
+  });
+  assert.equal(await columns('pets:add'), 4, '桌面 4 列');
   await checkLayout('desktop-1280');
   await openSettings();
   await checkLayout('settings-desktop-1280');
