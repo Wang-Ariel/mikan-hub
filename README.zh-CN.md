@@ -168,7 +168,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 `MOBILE_URL_SCHEME` 要与服务端一致。`WebViewCompat` 桥接限定在门户来源。登录并绑定 Immich 后，授予媒体访问权限，在备份设置里选择目录、Wi-Fi 和充电条件，由 WorkManager 调度后台上传。授予通知权限后可用原生 SSE 实时通知或定期轮询。
 
-**瞬传。** 登录后 App 会在后台静默登记本机，无需打开任何网页。在任意 App 里点 **分享 → Orange Hub 瞬传**，会弹出原生底部面板，按「我的设备 / 家人设备 / 家人」分组（还没有设备的家人也能选）。点一下即可发送文字、链接或文件，单个文件不超过 50 MB，24 小时后自动清除，只有收发双方可见。收到条目时弹系统通知：**复制** 把文字写入剪贴板，**保存** 把文件下载到 `Download/OrangeHub/`。原生客户端与桌面端用登录会话 Cookie 调用 `/api/drop/*`。桌面端登录全程无需令牌：带 PKCE S256 `codeChallenge` 调用 `POST /api/desktop/auth/start`，在已登录的浏览器打开返回的 `/desktop-auth?pair=…` 并点 **允许登录**，再带 `codeVerifier` 调用 `POST /api/desktop/auth/poll`，即可一次性拿到标准登录会话 Cookie。
+**小橘传书。** 登录后 App 会在后台静默登记本机，无需打开任何网页。在任意 App 里点 **分享 → 小橘传书**，会弹出原生底部面板，按「我的设备 / 家人设备 / 家人」分组（还没有设备的家人也能选）。点一下即可发送文字、链接或文件，单个文件不超过 50 MB，24 小时后自动清除，只有收发双方可见。收到条目时弹「小橘传书」系统通知：**复制** 把文字写入剪贴板，**保存** 把文件下载到 `Download/OrangeHub/`。iPhone / iPad 在 **我的 → ⚙ → 小橘传书**（仅 iOS / iPadOS Safari 显示）打开极简 `/drop` PWA，添加到主屏幕即可收件。原生客户端与桌面端用登录会话 Cookie 调用 `/api/drop/*`（实时事件 `/api/drop/events?deviceId=…`，下载 `/api/drop/items/:id/file`）。桌面端登录全程无需令牌：带 PKCE S256 `codeChallenge` 调用 `POST /api/desktop/auth/start`，在已登录的浏览器打开返回的 `/desktop-auth?pair=…` 并点 **允许登录**，再带 `codeVerifier` 调用 `POST /api/desktop/auth/poll`，即可一次性拿到标准登录会话 Cookie。
 
 应用内更新需先通过 `ANDROID_APP_SHARE_ID` 指定的分享发布签名 APK。门户启动时自动检查版本，也可进入 **我的 → ⚙ → 检查更新**。点「立即更新」后，应用校验 APK 的 SHA-256，并核对签名与已安装应用一致，再交给 Android 安装，仍需在系统提示中确认。调试包无法被不同签名的正式包直接覆盖。
 

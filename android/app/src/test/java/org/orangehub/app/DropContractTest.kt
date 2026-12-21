@@ -266,6 +266,20 @@ class DropContractTest {
     }
 
     @Test
+    fun brandAndNotificationTextUseXiaojuChuanshu() {
+        assertEquals("小橘传书", DropBrand.NAME)
+        assertEquals("小橘传书 · 发送到…", DropBrand.SHEET_TITLE)
+        val t = DropNotificationText.of(incoming('a'))
+        assertEquals("小橘传书", t.title)
+        assertEquals("妈妈（iPhone）发来文字：hi", t.body)
+        val f = DropNotificationText.of(fileItem("家庭 账单.pdf"))
+        assertEquals("小橘传书", f.title)
+        assertEquals("家人发来文件：家庭 账单.pdf · 10 B · 点按保存到 Download/OrangeHub", f.body)
+        val img = DropNotificationText.of(fileItem("", "image/png", "image"))
+        assertTrue(img.body.startsWith("家人发来图片：图片 · "))
+    }
+
+    @Test
     fun friendlyDeviceNamesAndSizes() {
         assertEquals("Redmi K70", DropFormat.friendlyDeviceName("  Redmi   K70 ", "Xiaomi", "23113RKC6C"))
         assertEquals("Google Pixel 8", DropFormat.friendlyDeviceName(null, "Google", "Pixel 8"))

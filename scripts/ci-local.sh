@@ -160,6 +160,7 @@ if [ -d "${REPO_ROOT}/tests/node_modules/playwright" ]; then
   node duplicate-review-ui.mjs
   node album-organize-ui.mjs
   node album-review-ui.mjs
+  node drop-ui.mjs
   node desktop-auth-ui.mjs
   echo "=== Local CI Summary: Gates 1-4 ALL PASSED ==="
 else

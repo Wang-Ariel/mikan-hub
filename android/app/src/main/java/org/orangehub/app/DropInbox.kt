@@ -77,7 +77,7 @@ object DropInbox {
         DropPrefs.markNotified(ctx, item.id)
     }
 
-    // ---------- 实时流（随即时通知服务一起运行，用登录会话 Cookie 连接 /api/drop/stream） ----------
+    // ---------- 实时流（随即时通知服务一起运行，用登录会话 Cookie 连接 /api/drop/events） ----------
     fun runStreamLoop(ctx: Context, isRunning: () -> Boolean, onConn: (HttpURLConnection?) -> Unit) {
         val app = ctx.applicationContext
         var backoffMs = 3000L
@@ -91,7 +91,7 @@ object DropInbox {
                 }
                 val deviceId = DropDeviceRegistrar.ensureRegistered(app, force = false)
                 sync(app)
-                conn = (URL(OriginGuard.BASE_URL + "/api/drop/stream?device=" + java.net.URLEncoder.encode(deviceId, "UTF-8"))
+                conn = (URL(OriginGuard.BASE_URL + "/api/drop/events?deviceId=" + java.net.URLEncoder.encode(deviceId, "UTF-8"))
                     .openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     instanceFollowRedirects = false
@@ -179,7 +179,7 @@ object DropNotifier {
     fun ensureChannel(ctx: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val ch = NotificationChannel(CHANNEL_DROP, "瞬传收件", NotificationManager.IMPORTANCE_HIGH).apply {
+        val ch = NotificationChannel(CHANNEL_DROP, DropBrand.NAME, NotificationManager.IMPORTANCE_HIGH).apply {
             description = "家人或你的其他设备发到本机的文字、图片与文件"
             enableVibration(true)
         }
@@ -200,7 +200,7 @@ object DropNotifier {
     fun show(ctx: Context, item: DropIncoming) {
         if (!NotificationHelper.hasNotificationPermission(ctx)) return
         ensureChannel(ctx)
-        val from = if (item.fromDeviceName.isNotBlank()) "${item.fromUserName}（${item.fromDeviceName}）" else item.fromUserName
+        val text = DropNotificationText.of(item)
         val b = NotificationCompat.Builder(ctx, CHANNEL_DROP)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -209,11 +209,10 @@ object DropNotifier {
             .setWhen(if (item.createdAt > 0) item.createdAt else System.currentTimeMillis())
             .setShowWhen(true)
         if (item.isText) {
-            val preview = item.text.take(1000)
             val copy = actionIntent(ctx, ACTION_COPY, item)
-            b.setContentTitle("$from 发来文字")
-                .setContentText(preview)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
+            b.setContentTitle(text.title)
+                .setContentText(text.body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text.body))
                 .setContentIntent(copy)
                 .addAction(0, "复制", copy)
             DropInboxFilter.singleLink(item.text)?.let { link ->
@@ -222,10 +221,9 @@ object DropNotifier {
             }
         } else {
             val save = actionIntent(ctx, ACTION_SAVE, item)
-            val what = if (item.isImage) "图片" else "文件"
-            val name = item.filename.ifBlank { what }
-            b.setContentTitle("$from 发来$what")
-                .setContentText("$name · ${DropFormat.bytes(item.size)} · 点按保存到 Download/OrangeHub")
+            b.setContentTitle(text.title)
+                .setContentText(text.body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text.body))
                 .setContentIntent(save)
                 .addAction(0, "保存", save)
         }
@@ -304,13 +302,13 @@ class DropActionReceiver : BroadcastReceiver() {
 
     private fun copy(ctx: Context, text: String) {
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(ctx.getString(R.string.drop_share_label), text))
+        cm.setPrimaryClip(ClipData.newPlainText(DropBrand.NAME, text))
         toast(ctx, "已复制")
     }
 
     private fun fetchText(itemId: String): String? {
         val cookie = DropApi.sessionCookie() ?: return null
-        val conn = (URL("${OriginGuard.BASE_URL}/api/drop/items/$itemId/content").openConnection() as HttpURLConnection).apply {
+        val conn = (URL("${OriginGuard.BASE_URL}/api/drop/items/$itemId/file").openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = false
             connectTimeout = 15000
             readTimeout = 20000
@@ -333,11 +331,11 @@ class DropActionReceiver : BroadcastReceiver() {
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         val plan = DropSavePlanner.plan(item, Build.VERSION.SDK_INT, legacyWrite)
         return try {
-            val req = DownloadManager.Request(Uri.parse("${OriginGuard.BASE_URL}/api/drop/items/${item.id}/content?download=1")).apply {
+            val req = DownloadManager.Request(Uri.parse("${OriginGuard.BASE_URL}/api/drop/items/${item.id}/file?download=1")).apply {
                 addRequestHeader("Cookie", cookie)
                 addRequestHeader("User-Agent", "FamilyHubAndroid/${BuildConfig.VERSION_NAME}")
                 setTitle(plan.fileName)
-                setDescription(ctx.getString(R.string.drop_share_label))
+                setDescription(DropBrand.NAME)
                 setMimeType(plan.mimeType)
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 val rel = "${plan.subDir}/${plan.fileName}"

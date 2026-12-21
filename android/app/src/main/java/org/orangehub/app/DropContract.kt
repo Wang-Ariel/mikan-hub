@@ -8,6 +8,12 @@ import java.util.Locale
  * Orange Drop（瞬传）原生端的纯逻辑：服务端契约解析、发送目标分组、分享内容解析与 50 MB 校验、
  * 收件筛选与保存落盘规划。不依赖 Android 运行时，便于 JVM 单测。
  */
+/** 对外展示名：系统分享菜单、底部面板标题与收件通知统一叫「小橘传书」；主 App 名称不变。 */
+object DropBrand {
+    const val NAME = "小橘传书"
+    const val SHEET_TITLE = "$NAME · 发送到…"
+}
+
 object DropLimits {
     const val MAX_FILE_BYTES = 50L * 1024 * 1024
     const val MAX_TEXT_CHARS = 100_000
@@ -426,4 +432,20 @@ object DropMultipart {
     }
 
     fun tail(boundary: String): String = "\r\n--$boundary--\r\n"
+}
+
+data class DropNotificationText(val title: String, val body: String) {
+    companion object {
+        /** 收件通知：标题固定为「小橘传书」，正文写明谁从哪台设备发来什么。 */
+        fun of(item: DropIncoming): DropNotificationText {
+            val from = if (item.fromDeviceName.isNotBlank()) "${item.fromUserName}（${item.fromDeviceName}）" else item.fromUserName
+            val body = if (item.isText) {
+                "${from}发来文字：${item.text.trim().take(1000)}"
+            } else {
+                val what = if (item.isImage) "图片" else "文件"
+                "${from}发来$what：${item.filename.ifBlank { what }} · ${DropFormat.bytes(item.size)} · 点按保存到 Download/OrangeHub"
+            }
+            return DropNotificationText(DropBrand.NAME, body)
+        }
+    }
 }

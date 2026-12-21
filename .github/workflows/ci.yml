@@ -275,6 +275,7 @@ jobs:
             node duplicate-review-ui.mjs
             node album-organize-ui.mjs
             node album-review-ui.mjs
+            node drop-ui.mjs
             node desktop-auth-ui.mjs
           ) > "$FEATURE_UI_LOG" 2>&1 &
           FEATURE_PID=$!

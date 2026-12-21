@@ -1,7 +1,7 @@
 "use strict";
 
-// 跨设备瞬传（Orange Drop）：家人之间「选设备 / 选家人」秒传文字、截图与文件（AirDrop / LocalSend 式体验）。
-// 只提供 /api/drop/* 原生契约（Android App、Windows 客户端与未来完整桌面端），不再提供网页入口。
+// 小橘传书（Orange Drop，跨设备瞬传）：家人之间「选设备 / 选家人」秒传文字、截图与文件（AirDrop / LocalSend 式体验）。
+// 原生契约 /api/drop/*（Android App、Windows 客户端与未来完整桌面端），外加专供 iPhone 主屏幕收件的极简 PWA /drop。
 // - 鉴权完全复用 Orange Hub 登录态 Cookie，不签发任何令牌；所有写操作校验同源。
 // - 设备：原生客户端启动后静默登记（drop_devices，按 user_id + device_id 隔离），有活跃 SSE 即为在线。
 // - 定向：每条记录绑定 from_user/from_device 与 to_user（to_device 为空表示发给该成员名下任意设备），
@@ -13,6 +13,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { once } = require("node:events");
 
+// 对外展示名（PWA 标题 / 主屏幕名称）；主 App 与桌面登录确认页仍叫 Orange Hub
+const DROP_BRAND = "小橘传书";
 const HARD_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const DEFAULT_TOTAL_QUOTA_BYTES = 500 * 1024 * 1024;
 const MAX_TEXT_CHARS = 100000;
@@ -606,7 +608,9 @@ function install(app, deps) {
 
   function publishDelete(row) {
     for (const c of clients) {
-      if (canSee(row, c.userId)) sendEvent(c, "drop-delete", { id: row.id });
+      if (!canSee(row, c.userId)) continue;
+      sendEvent(c, "delete", { id: row.id });
+      if (c.legacy) sendEvent(c, "drop-delete", { id: row.id });
     }
   }
 
@@ -702,7 +706,7 @@ function install(app, deps) {
   }
 
   function quotaExceeded(res) {
-    return jsonError(res, 507, "quota_exceeded", "瞬传空间已满，请删除旧条目或等待过期清理");
+    return jsonError(res, 507, "quota_exceeded", "小橘传书空间已满，请删除旧条目或等待过期清理");
   }
 
   function lazySweep() {
@@ -713,7 +717,7 @@ function install(app, deps) {
   // 解析并校验收发双方：发件设备必须是本人已登记的设备；目标二选一——
   // toDeviceId（某台已登记设备，可同时带 toUserId 消歧）或只传 toUserId（该家庭成员名下任意设备，对方暂无设备也可）。
   function resolveRoute(user, fields) {
-    const fromDeviceId = firstScalar(fields.fromDeviceId, fields.fromDevice);
+    const fromDeviceId = firstScalar(fields.fromDeviceId, fields.fromDevice, fields.deviceId);
     const toUserId = firstScalar(fields.toUserId, fields.toUser);
     const toDeviceId = firstScalar(fields.toDeviceId, fields.toDevice);
     const fromDev = getDevice(user.id, fromDeviceId);
@@ -841,7 +845,7 @@ function install(app, deps) {
       if (Number(count.n) >= MAX_DEVICES_PER_USER) {
         return jsonError(res, 429, "too_many_devices", `最多登记 ${MAX_DEVICES_PER_USER} 台设备，请先移除不用的旧设备`);
       }
-      const name = cleanLabel(body.name) || PLATFORMS.get(platform);
+      const name = cleanLabel(body.deviceName) || cleanLabel(body.name) || PLATFORMS.get(platform);
       db()
         .prepare("INSERT INTO drop_devices (user_id, device_id, display_name, platform, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)")
         .run(user.id, deviceId, name, platform, now, now);
@@ -950,9 +954,11 @@ function install(app, deps) {
     res.set("Cross-Origin-Resource-Policy", "same-origin");
     res.set("Referrer-Policy", "no-referrer");
     if (row.kind === "text") {
+      const body = Buffer.from(row.text_content || "", "utf8");
       res.set("Content-Type", "text/plain; charset=utf-8");
+      res.set("Content-Length", String(body.length));
       if (forceDownload) res.set("Content-Disposition", contentDisposition("attachment", defaultFilename("", Number(row.created_at)).replace(/\.bin$/, ".txt")));
-      return res.status(200).send(Buffer.from(row.text_content || "", "utf8"));
+      return res.status(200).send(body);
     }
     const p = filePathFor(row.storage_key);
     let st = null;
@@ -977,7 +983,7 @@ function install(app, deps) {
     rs.pipe(res);
   }
 
-  app.get("/api/drop/items/:id/content", (req, res) => {
+  app.get(["/api/drop/items/:id/file", "/api/drop/items/:id/content"], (req, res) => {
     const user = requireUser(req, res);
     if (!user) return;
     const row = getVisibleRow(req.params.id, user.id);
@@ -1087,10 +1093,11 @@ function install(app, deps) {
     })
   );
 
-  app.get("/api/drop/stream", (req, res) => {
+  app.get(["/api/drop/events", "/api/drop/stream"], (req, res) => {
     const user = requireUser(req, res);
     if (!user) return;
-    const want = typeof req.query.device === "string" ? req.query.device : "";
+    const legacy = req.path === "/api/drop/stream";
+    const want = firstScalar(req.query.deviceId, req.query.device);
     const dev = want ? getDevice(user.id, want) : null;
     if (want && !dev) return jsonError(res, 404, "device_not_registered", "本机尚未登记，请重新打开 App");
     res.status(200);
@@ -1101,7 +1108,7 @@ function install(app, deps) {
       "X-Accel-Buffering": "no",
     });
     if (typeof res.flushHeaders === "function") res.flushHeaders();
-    const client = { userId: user.id, deviceId: dev ? dev.device_id : "", res, timer: null, at: Date.now() };
+    const client = { userId: user.id, deviceId: dev ? dev.device_id : "", res, timer: null, at: Date.now(), legacy };
     const mine = [...clients].filter((c) => c.userId === user.id).sort((a, b) => a.at - b.at);
     while (mine.length >= MAX_STREAMS_PER_USER) closeClient(mine.shift());
     clients.add(client);
@@ -1122,12 +1129,83 @@ function install(app, deps) {
     req.on("close", () => closeClient(client));
   });
 
+  // ---------- 极简 PWA /drop：专供 iPhone / iPad 主屏幕收件（主界面不挂入口，设置里只在 iOS Safari 显示） ----------
+  function escHtml(v) {
+    return String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  }
+
+  function renderDropPage() {
+    const assetVer = encodeURIComponent(String(deps.assetVer || ""));
+    const appName = String(deps.appName || "Orange Hub");
+    const icon = deps.iconHref || `/assets/family/icons/icon-192.png?v=${assetVer}`;
+    const boot = JSON.stringify({ appName, ttlHours: cfg.ttlHours, maxFileBytes: cfg.maxFileBytes }).replace(/</g, "\\u003c");
+    return `<!DOCTYPE html>
+<html lang="${escHtml(deps.locale || "zh-CN")}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#faf8f4" />
+  <meta name="robots" content="noindex, nofollow" />
+  <meta name="referrer" content="same-origin" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="${DROP_BRAND}" />
+  <title>${DROP_BRAND}</title>
+  <link rel="manifest" href="/drop/manifest.webmanifest?v=${assetVer}" />
+  <link rel="icon" type="image/png" href="${escHtml(icon)}" />
+  <link rel="apple-touch-icon" href="${escHtml(icon)}" />
+  <link rel="stylesheet" href="/assets/family/styles.css?v=${assetVer}" />
+  <link rel="stylesheet" href="/assets/family/drop.css?v=${assetVer}" />
+</head>
+<body class="drop-body">
+  <div id="drop-app" class="drop-app"><div class="drop-boot"><div class="spinner"></div></div></div>
+  <div id="drop-toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script>window.__ORANGE_DROP_BOOT__ = ${boot};</script>
+  <script src="/assets/family/drop.js?v=${assetVer}"></script>
+</body>
+</html>`;
+  }
+
+  app.get(["/drop", "/drop/"], (_req, res) => {
+    res.set("Cache-Control", "no-cache, no-store");
+    res.set("X-Content-Type-Options", "nosniff");
+    res.set("Referrer-Policy", "same-origin");
+    res.type("html").send(renderDropPage());
+  });
+
+  // 独立的 PWA 清单：手机浏览器「添加到桌面」后直接打开 /drop。
+  app.get("/drop/manifest.webmanifest", (_req, res) => {
+    const assetVer = encodeURIComponent(String(deps.assetVer || ""));
+    res.set("Content-Type", "application/manifest+json; charset=utf-8");
+    res.set("Cache-Control", "no-cache, no-store");
+    res.send(
+      JSON.stringify(
+        {
+          name: DROP_BRAND,
+          short_name: DROP_BRAND,
+          start_url: "/drop",
+          scope: "/drop",
+          display: "standalone",
+          background_color: "#faf8f4",
+          theme_color: "#faf8f4",
+          lang: deps.locale || "zh-CN",
+          icons: [
+            { src: `/assets/family/icons/icon-192.png?v=${assetVer}`, sizes: "192x192", type: "image/png" },
+            { src: `/assets/family/icons/icon-512.png?v=${assetVer}`, sizes: "512x512", type: "image/png" },
+          ],
+        },
+        null,
+        2
+      )
+    );
+  });
+
   // /api/drop 下的请求体解析错误（如 JSON 过大）也返回 JSON，而不是落到通用 500。
   app.use("/api/drop", (err, _req, res, next) => {
     if (res.headersSent) return next(err);
     if (err && (err.type === "entity.too.large" || err.status === 413)) return jsonError(res, 413, "payload_too_large", "内容过大");
     if (err && err.type === "entity.parse.failed") return jsonError(res, 400, "invalid_json", "请求格式错误");
-    if (err && err.status === 503) return jsonError(res, 503, "not_ready", "瞬传服务正在启动");
+    if (err && err.status === 503) return jsonError(res, 503, "not_ready", "小橘传书服务正在启动");
     return next(err);
   });
 

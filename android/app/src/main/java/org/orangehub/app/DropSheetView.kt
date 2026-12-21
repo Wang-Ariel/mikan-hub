@@ -78,7 +78,7 @@ class DropSheetView(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20f), dp(14f), dp(20f), dp(10f))
         }
-        header.addView(text(18f, textMain, bold = true).apply { text = context.getString(R.string.drop_share_label) + " · 发送到…" })
+        header.addView(text(18f, textMain, bold = true).apply { text = DropBrand.SHEET_TITLE })
         subtitle = text(13f, textSub).apply { setPadding(0, dp(6f), 0, 0) }
         header.addView(subtitle)
         sheet.addView(header)
@@ -256,7 +256,7 @@ class DropSheetView(
 
     fun showLoginRequired() =
         messageWithAction(
-            "请先在 ${context.getString(R.string.app_name)} App 里登录，登录后再从分享菜单选择「${context.getString(R.string.drop_share_label)}」。",
+            "请先在 ${context.getString(R.string.app_name)} App 里登录，登录后再从分享菜单选择「${DropBrand.NAME}」。",
             "打开 ${context.getString(R.string.app_name)} 登录",
             true,
             onLogin

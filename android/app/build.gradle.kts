@@ -89,8 +89,8 @@ android {
 
         // Single source of truth for app_name (duplicate removed from res/values/strings.xml)
         resValue("string", "app_name", appName)
-        // 系统分享菜单里的瞬传入口名随品牌名变化
-        resValue("string", "drop_share_label", "$appName 瞬传")
+        // 系统分享菜单入口统一叫「小橘传书」（主 App 名称仍由 app_name 决定）
+        resValue("string", "drop_share_label", "小橘传书")
         manifestPlaceholders["hubBaseHost"] = hubBaseHost
         manifestPlaceholders["mobileUrlScheme"] = mobileUrlScheme
         manifestPlaceholders["launcherActivityAlias"] = launcherActivityAlias

@@ -129,12 +129,15 @@ function openDb() {
 }
 
 // 极简 SSE 客户端：记录事件，可等待满足条件的事件出现。
-function openSse(headers, device = "") {
+function openSse(headers, device = "", route = "stream") {
   return new Promise((resolve, reject) => {
     const events = [];
     let comments = 0;
     const waiters = [];
-    const url = `${base}/api/drop/stream${device ? `?device=${encodeURIComponent(device)}` : ""}`;
+    const url =
+      route === "events"
+        ? `${base}/api/drop/events${device ? `?deviceId=${encodeURIComponent(device)}` : ""}`
+        : `${base}/api/drop/stream${device ? `?device=${encodeURIComponent(device)}` : ""}`;
     const req = http.get(url, { headers: { Accept: "text/event-stream", ...headers } }, (res) => {
       const conn = {
         status: res.statusCode,
@@ -254,7 +257,7 @@ const D = {
 };
 
 try {
-  await test("未登录全部 401（携带 Bearer 也一样）；令牌与客户端脚本路由已移除；网页 /drop 入口与静态资源已移除", async () => {
+  await test("未登录全部 401（携带 Bearer 也一样）；令牌与客户端脚本路由已移除；极简 PWA /drop 名为小橘传书且不挂主导航、不缓存", async () => {
     for (const [method, ep] of [
       ["GET", "/api/drop/items"],
       ["GET", "/api/drop/devices"],
@@ -263,6 +266,7 @@ try {
       ["PATCH", `/api/drop/devices/${D.ownerPhone}`],
       ["DELETE", `/api/drop/devices/${D.ownerPhone}`],
       ["GET", `/api/drop/items/${"a".repeat(32)}/content`],
+      ["GET", `/api/drop/items/${"a".repeat(32)}/file`],
       ["DELETE", `/api/drop/items/${"a".repeat(32)}`],
     ]) {
       const res = await fetch(`${base}${ep}`, {
@@ -274,17 +278,27 @@ try {
       assert.match(res.headers.get("cache-control") || "", /no-store/);
     }
     assert.equal((await openSse({})).status, 401);
+    assert.equal((await openSse({}, "", "events")).status, 401);
     for (const ep of ["/api/drop/tokens", "/api/drop/client/orange-drop.ps1", "/api/drop/items/latest"]) {
       const r = await fetch(`${base}${ep}`, { headers: hdr("owner") });
       assert.ok(r.status === 404, `${ep} should be gone, got ${r.status}`);
       await r.arrayBuffer();
     }
-    // 网页 /drop 入口与其静态资源已全部移除，只保留原生 API
-    for (const ep of ["/drop", "/drop/", "/drop/manifest.webmanifest", "/assets/family/drop.js", "/assets/family/drop.css"]) {
-      const r = await fetch(`${base}${ep}`, { headers: hdr("owner") });
-      assert.equal(r.status, 404, `${ep} should be gone, got ${r.status}`);
-      await r.arrayBuffer();
-    }
+    // iPhone 主屏幕专用的极简 PWA /drop：对外名称「小橘传书」，不加载主应用、不缓存
+    const page = await fetch(`${base}/drop`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("cache-control") || "", /no-store/);
+    const html = await page.text();
+    assert.match(html, /<meta name="robots" content="noindex, nofollow"/);
+    assert.match(html, /<title>小橘传书<\/title>/);
+    assert.match(html, /<meta name="apple-mobile-web-app-title" content="小橘传书" \/>/);
+    assert.match(html, /\/assets\/family\/drop\.js\?v=[a-f0-9]{10}/);
+    assert.ok(!html.includes("app.js"), "/drop 不加载主应用（不挂主导航）");
+    assert.ok(!html.includes("瞬传"), "对外名称统一为小橘传书");
+    const manifest = await (await fetch(`${base}/drop/manifest.webmanifest`)).json();
+    assert.equal(manifest.start_url, "/drop");
+    assert.equal(manifest.name, "小橘传书");
+    assert.equal(manifest.short_name, "小橘传书");
   });
 
   const toUserItems = {};
@@ -570,6 +584,163 @@ try {
     }
   });
 
+  await test("Track B（Windows 原生客户端）契约 1:1 对齐：/events 与 /stream、/file 与 /content、deviceName 登记、(toUserId, toDeviceId) 精准投递、仅 toUserId 全设备投递", async () => {
+    // 1) 登记兼容 { deviceId, deviceName, name, platform }：deviceName 优先
+    const win = devId("tb-win");
+    const reg = await fetch(`${base}/api/drop/devices/register`, {
+      method: "POST",
+      headers: hdr("owner", { "Content-Type": "application/json" }),
+      body: JSON.stringify({ deviceId: win, deviceName: "书房 Windows", name: "备用名", platform: "windows" }),
+    });
+    assert.equal(reg.status, 201);
+    const regBody = await reg.json();
+    assert.equal(regBody.device.name, "书房 Windows");
+    assert.equal(regBody.device.platform, "windows");
+    assert.equal(regBody.me.id, who.owner.id);
+    const onlyName = devId("tb-name");
+    assert.equal((await register("owner", onlyName, { name: "只有 name", platform: "windows" })).body.device.name, "只有 name");
+    await fetch(`${base}/api/drop/devices/${onlyName}`, { method: "DELETE", headers: hdr("owner") });
+
+    // 2) SSE：新路径 /api/drop/events?deviceId=… 与旧路径 /api/drop/stream?device=… 都可用
+    const ev = await openSse({ Cookie: who.owner.cookie }, win, "events");
+    assert.equal(ev.status, 200);
+    assert.match(ev.headers["content-type"] || "", /text\/event-stream/);
+    const ready = await ev.waitFor((e) => e.event === "ready");
+    assert.equal(ready.data.deviceId, win);
+    assert.equal((await openSse({ Cookie: who.family.cookie }, win, "events")).status, 404, "不能用别人名下的设备建连");
+    const legacy = await openSse({ Cookie: who.owner.cookie }, D.ownerPc);
+    await legacy.waitFor((e) => e.event === "ready");
+    // devices 事件：设备上线 / 改名时推送
+    const famDev = devId("tb-fam");
+    await register("family", famDev, { platform: "android" });
+    await ev.waitFor((e) => e.event === "devices", 3000);
+
+    // 3) (toUserId, toDeviceId) 精准投递：同一 deviceId 同时存在于两个账号时也只投给指定账号的那台
+    await register("other", famDev, { platform: "linux" });
+    const precise = await sendNative("owner", { fromDeviceId: win, toUserId: who.family.id, toDeviceId: famDev, text: "精准投递" });
+    assert.equal(precise.res.status, 201);
+    assert.equal(precise.body.item.to.userId, who.family.id);
+    assert.equal(precise.body.item.to.deviceId, famDev);
+    assert.ok(!(await list("other")).items.some((x) => x.id === precise.body.item.id), "同名设备的另一账号收不到");
+    const famList = await list("family", famDev);
+    assert.equal(famList.items.find((x) => x.id === precise.body.item.id).toThisDevice, true);
+    const preciseFile = await sendFileTo("owner", { fromDeviceId: win, toUserId: who.family.id, toDeviceId: famDev }, Buffer.from("multipart 精准投递"), "精准.txt", "text/plain");
+    assert.equal(preciseFile.res.status, 201);
+    assert.equal(preciseFile.body.item.to.deviceId, famDev);
+    // 仅 { toUserId }：按家人全设备投递（JSON 与 multipart）
+    const anyText = await sendNative("owner", { fromDeviceId: win, toUserId: who.family.id, text: "全设备投递" });
+    assert.equal(anyText.body.item.toAnyDevice, true);
+    assert.equal(anyText.body.item.to.deviceId, null);
+    const anyFile = await sendFileTo("owner", { fromDeviceId: win, toUserId: who.family.id }, Buffer.from("全设备文件"), "全设备.txt", "text/plain");
+    assert.equal(anyFile.res.status, 201);
+    assert.equal(anyFile.body.item.toAnyDevice, true);
+    // 发给自己另一台设备：/events 收到 drop 事件
+    const toWin = await sendNative("owner", { fromDeviceId: D.ownerPc, toUserId: who.owner.id, toDeviceId: win, text: "发到 Windows" });
+    const dropEv = await ev.waitFor((e) => e.event === "drop" && e.data.id === toWin.body.item.id);
+    assert.equal(dropEv.data.toThisDevice, true);
+
+    // 4) 下载：/file 与旧 /content 字节一致，均带准确 Content-Length（文件与文字）
+    for (const it of [preciseFile.body.item, toWin.body.item]) {
+      const a = await fetch(`${base}/api/drop/items/${it.id}/file`, { headers: hdr("owner") });
+      const b = await fetch(`${base}/api/drop/items/${it.id}/content`, { headers: hdr("owner") });
+      assert.equal(a.status, 200);
+      assert.equal(b.status, 200);
+      const ab = Buffer.from(await a.arrayBuffer());
+      const bb = Buffer.from(await b.arrayBuffer());
+      assert.deepEqual(ab, bb);
+      assert.equal(Number(a.headers.get("content-length")), ab.length, "Content-Length 必须准确");
+      assert.equal(Number(b.headers.get("content-length")), bb.length);
+    }
+    const dl = await fetch(`${base}/api/drop/items/${preciseFile.body.item.id}/file?download=1`, { headers: hdr("family") });
+    assert.match(dl.headers.get("content-disposition") || "", /^attachment;/);
+    await dl.arrayBuffer();
+    assert.equal((await fetch(`${base}/api/drop/items/${preciseFile.body.item.id}/file`, { headers: hdr("other") })).status, 404, "/file 同样严格隔离");
+
+    // 5) 删除：/events 收到 delete，旧 /stream 同时收到 delete 与兼容的 drop-delete
+    assert.equal((await fetch(`${base}/api/drop/items/${toWin.body.item.id}`, { method: "DELETE", headers: hdr("owner") })).status, 200);
+    await ev.waitFor((e) => e.event === "delete" && e.data.id === toWin.body.item.id);
+    await legacy.waitFor((e) => e.event === "delete" && e.data.id === toWin.body.item.id);
+    await legacy.waitFor((e) => e.event === "drop-delete" && e.data.id === toWin.body.item.id);
+    await sleep(200);
+    assert.ok(!ev.events.some((e) => e.event === "drop-delete"), "新路径只用 delete 事件名");
+    // 心跳
+    await sleep(1000);
+    assert.ok(ev.comments >= 1, "/events 必须有心跳");
+    // device_removed：在别处移除该 Windows 设备
+    assert.equal((await fetch(`${base}/api/drop/devices/${win}`, { method: "DELETE", headers: hdr("owner") })).status, 200);
+    await ev.waitFor((e) => e.event === "device_removed" && e.data.deviceId === win);
+    await sleep(200);
+    assert.equal(ev.ended, true);
+    legacy.close();
+    for (const it of [precise, preciseFile, anyText, anyFile]) await fetch(`${base}/api/drop/items/${it.body.item.id}`, { method: "DELETE", headers: hdr("owner") });
+    await fetch(`${base}/api/drop/devices/${famDev}`, { method: "DELETE", headers: hdr("family") });
+    await fetch(`${base}/api/drop/devices/${famDev}`, { method: "DELETE", headers: hdr("other") });
+  });
+
+  await test("Track B 桌面登录 poll：只有 approved 才下发 Set-Cookie 并返回 { status, user: { id, name, email } }，其余明确为 pending / denied / expired", async () => {
+    const b64url = (buf) => Buffer.from(buf).toString("base64url");
+    const start = async () => {
+      const verifier = b64url(crypto.randomBytes(48));
+      const challenge = b64url(crypto.createHash("sha256").update(verifier, "ascii").digest());
+      const r = await fetch(`${base}/api/desktop/auth/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceName: "Track B Windows", platform: "windows", codeChallenge: challenge }),
+      });
+      assert.equal(r.status, 201);
+      return { verifier, ...(await r.json()) };
+    };
+    const poll = async (p) => {
+      const r = await fetch(`${base}/api/desktop/auth/poll`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pairId: p.pairId, codeVerifier: p.verifier }) });
+      const setCookie = typeof r.headers.getSetCookie === "function" ? r.headers.getSetCookie() : [r.headers.get("set-cookie") || ""];
+      return { status: r.status, body: await r.json(), cookies: setCookie.filter(Boolean) };
+    };
+    const decide = async (p, kind) => {
+      const html = await (await fetch(`${base}${p.authorizeUrl}`, { headers: { Cookie: who.owner.cookie } })).text();
+      const csrf = (html.match(/name="csrf" value="([^"]+)"/) || [])[1] || "";
+      const r = await fetch(`${base}/api/desktop/auth/${kind}`, {
+        method: "POST",
+        headers: { Cookie: who.owner.cookie, Origin: base, "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ pair: p.pairId, csrf }).toString(),
+      });
+      assert.equal(r.status, 200);
+      await r.text();
+    };
+    const a = await start();
+    const pending = await poll(a);
+    assert.deepEqual(pending.body, { status: "pending" });
+    assert.equal(pending.cookies.length, 0);
+    await decide(a, "approve");
+    const ok = await poll(a);
+    assert.equal(ok.status, 200);
+    assert.deepEqual(Object.keys(ok.body).sort(), ["status", "user"]);
+    assert.equal(ok.body.status, "approved");
+    assert.deepEqual(Object.keys(ok.body.user).sort(), ["email", "id", "name"]);
+    assert.equal(ok.body.user.id, who.owner.id);
+    assert.ok(ok.cookies.length === 1 && /^access_token=/.test(ok.cookies[0]) && /HttpOnly/i.test(ok.cookies[0]));
+    const replay = await poll(a);
+    assert.deepEqual(replay.body, { status: "expired" });
+    assert.equal(replay.cookies.length, 0);
+    const d = await start();
+    await decide(d, "deny");
+    const denied = await poll(d);
+    assert.deepEqual(denied.body, { status: "denied" });
+    assert.equal(denied.cookies.length, 0);
+    const gone = await poll({ pairId: b64url(crypto.randomBytes(32)), verifier: a.verifier });
+    assert.deepEqual(gone.body, { status: "expired" });
+    assert.equal(gone.cookies.length, 0);
+  });
+
+  await test("Android 版本号：0.1.2 / baseVersionCode 相对 4031e6b（0.1.1 / 2）精确 +1，加 CI 的 ANDROID_VERSION_CODE_OFFSET=13 后为 16", async () => {
+    const gradle = fs.readFileSync(path.join(REPO_ROOT, "android", "app", "build.gradle.kts"), "utf8");
+    const baseCode = Number((gradle.match(/val baseVersionCode = (\d+)/) || [])[1]);
+    assert.equal(baseCode, 2 + 1, "baseVersionCode 必须比 4031e6b 的 2 精确 +1");
+    assert.match(gradle, /versionName = "0\.1\.2"/);
+    assert.equal(baseCode + 13, 16, "CI 偏移量 13 下 versionCode 严格单调递增到 16");
+    assert.match(gradle, /resValue\("string", "drop_share_label", "小橘传书"\)/, "系统分享菜单名统一为「小橘传书」");
+    assert.match(gradle, /resValue\("string", "app_name", appName\)/, "主 App 名称仍由 APP_NAME 决定");
+  });
+
   await test("越权发送：冒用他人设备作为发件设备、发往不存在或张冠李戴的设备、跨站请求一律拒绝", async () => {
     assert.equal((await sendText("family", D.ownerPc, who.owner.id, D.ownerPhone, "冒用")).res.status, 400, "发件设备必须是本人的");
     assert.equal((await sendText("owner", devId("nope"), who.owner.id, D.ownerPhone, "x")).res.status, 400);
@@ -727,7 +898,7 @@ try {
     assert.equal(await (await fetch(`${base}${keep.body.item.contentUrl}`, { headers: hdr("owner") })).text(), "keep me");
   });
 
-  await test("Service Worker：/api/drop/* 与桌面登录配对一律直连网络，不进入任何缓存", async () => {
+  await test("Service Worker：/drop、/api/drop/* 与桌面登录配对一律直连网络，不进入任何缓存", async () => {
     const sw = fs.readFileSync(path.join(REPO_ROOT, "family-hub", "public", "family-sw.js"), "utf8");
     const start = sw.indexOf("function isStrictlyNetworkOnlyRequest(");
     let depth = 0;
@@ -741,19 +912,18 @@ try {
     }
     const fn = vm.runInNewContext(`(${sw.slice(start, end)})`);
     const req = { headers: new Headers() };
-    for (const p of ["/api/drop/items", "/api/drop/devices", `/api/drop/items/${"a".repeat(32)}/content`, "/api/drop/stream", "/api/desktop/auth/poll", "/desktop-auth"]) {
+    for (const p of ["/drop", "/drop/manifest.webmanifest", "/api/drop/items", "/api/drop/devices", `/api/drop/items/${"a".repeat(32)}/content`, `/api/drop/items/${"a".repeat(32)}/file`, "/api/drop/stream", "/api/drop/events", "/api/desktop/auth/poll", "/desktop-auth"]) {
       assert.equal(fn(req, new URL(`https://hub.example.com${p}`)), true, p);
     }
   });
 
-  await test("Caddy：/api/drop/*、/desktop-auth 与 /api/desktop/* 转发到 family-hub（不再转发 /drop），/api/drop/stream 走 SSE 无缓冲通道", async () => {
+  await test("Caddy：/drop、/api/drop/*、/desktop-auth 与 /api/desktop/* 转发到 family-hub，/api/drop/stream 与 /api/drop/events 走 SSE 无缓冲通道", async () => {
     const caddy = fs.readFileSync(path.join(REPO_ROOT, "Caddyfile"), "utf8");
     const sse = caddy.match(/@family_hub_sse\s*\{\s*path\s+([^\n]+)\n/);
-    assert.ok(sse && sse[1].split(/\s+/).includes("/api/drop/stream"));
+    assert.ok(sse && sse[1].split(/\s+/).includes("/api/drop/stream") && sse[1].split(/\s+/).includes("/api/drop/events"));
     const hub = caddy.match(/@family_hub\s*\{\s*path\s+([^\n]+)\n/);
     const globs = hub[1].trim().split(/\s+/);
-    for (const g of ["/api/drop", "/api/drop/*", "/desktop-auth", "/api/desktop", "/api/desktop/*"]) assert.ok(globs.includes(g), g);
-    for (const g of ["/drop", "/drop/*"]) assert.ok(!globs.includes(g), `${g} must no longer be routed`);
+    for (const g of ["/drop", "/drop/*", "/api/drop", "/api/drop/*", "/desktop-auth", "/api/desktop", "/api/desktop/*"]) assert.ok(globs.includes(g), g);
     const sseHandle = caddy.slice(caddy.indexOf("handle @family_hub_sse"), caddy.indexOf("@family_hub {"));
     assert.match(sseHandle, /flush_interval -1/);
   });

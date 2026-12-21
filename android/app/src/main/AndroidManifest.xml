@@ -87,7 +87,7 @@
         </activity-alias>
 
         <!--
-            系统分享菜单「Orange Hub 瞬传」：透明轻量 Activity，直接弹原生底部选设备面板，不启动 WebView 主界面。
+            系统分享菜单「小橘传书」：透明轻量 Activity，直接弹原生底部选设备面板，不启动 WebView 主界面。
         -->
         <activity
             android:name=".DropShareActivity"

@@ -37,7 +37,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
-// 跨设备瞬传（Orange Drop）独立模块：原生客户端用的 /api/drop/*
+// 小橘传书（Orange Drop）独立模块：原生客户端用的 /api/drop/* 与 iPhone 主屏幕极简 PWA /drop
 const dropRelay = require("./drop-relay");
 // 桌面客户端浏览器一键登录（PKCE 配对）：/desktop-auth 与 /api/desktop/auth/*
 const desktopAuth = require("./desktop-auth");
@@ -69,6 +69,8 @@ const ASSET_VER = (() => {
     "styles.css",
     "family-sw.js",
     "manifest.webmanifest",
+    "drop.js",
+    "drop.css",
     "icons/icon-192.png",
     "icons/icon-512.png",
     "icons/icon-maskable-512.png",
@@ -14381,6 +14383,10 @@ const dropService = dropRelay.install(app, {
   wrap: asyncHandler,
   env: process.env,
   hubDbPath: HUB_DB_PATH,
+  appName: CANONICAL_APP_NAME,
+  locale: DEFAULT_LOCALE,
+  assetVer: ASSET_VER,
+  iconHref: BRAND_ICON_CONFIG.url,
 });
 
 // 桌面端配对成功后下发的会话与网页 / App 登录同构（同一 JWT 与 access_token Cookie），HttpOnly 防脚本读取
