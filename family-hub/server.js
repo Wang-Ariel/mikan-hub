@@ -37,6 +37,8 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
+// 跨设备瞬传（Orange Drop）独立模块：/drop 落地页与 /api/drop/*
+const dropRelay = require("./drop-relay");
 const albumReview = require("./album-review");
 const duplicateReview = require("./duplicate-review");
 const { atomicWrite: writeDuplicateHistory } = require("./duplicate-worker");
@@ -65,6 +67,8 @@ const ASSET_VER = (() => {
     "styles.css",
     "family-sw.js",
     "manifest.webmanifest",
+    "drop.js",
+    "drop.css",
     "icons/icon-192.png",
     "icons/icon-512.png",
     "icons/icon-maskable-512.png",
@@ -14358,6 +14362,26 @@ app.get("/api/family/notifications/stream", (req, res) => {
   });
 });
 
+const dropService = dropRelay.install(app, {
+  db: () => hubDb,
+  auth: getAuthUser,
+  lookupUser: (userId) => {
+    try {
+      const row = withPingvinDb((db) => db.prepare("SELECT id, username, email FROM User WHERE id = ?").get(String(userId)));
+      return row ? { id: row.id, displayName: formatDisplayName(row) } : null;
+    } catch {
+      return null;
+    }
+  },
+  wrap: asyncHandler,
+  env: process.env,
+  hubDbPath: HUB_DB_PATH,
+  appName: CANONICAL_APP_NAME,
+  locale: DEFAULT_LOCALE,
+  assetVer: ASSET_VER,
+  iconHref: BRAND_ICON_CONFIG.url,
+});
+
 app.get(["/", "/family", "/family/*", "/store", "/store/*"], (req, res) => {
   res.set("Cache-Control", "no-cache, no-store");
   const user = getAuthUser(req);
@@ -14482,6 +14506,7 @@ if (process.argv.includes("--check-immich-bindings")) {
   }
 } else {
   initHubDb();
+  dropService.start();
   seedInitialShares();
   backfillShareVisibilityGenerations();
   if (IMMICH_ENABLED) {
@@ -14518,6 +14543,7 @@ if (process.argv.includes("--check-immich-bindings")) {
     console.log(`[shutdown] Received ${signal}, closing HTTP server (timeout=${timeoutMs}ms)...`);
 
     photoPicker?.stop();
+    dropService.stop();
     if (autoAddTimer) {
       clearInterval(autoAddTimer);
       autoAddTimer = null;
