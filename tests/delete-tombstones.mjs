@@ -225,9 +225,9 @@ await step("[R3-2] Resume cursor never skips an unresolved record; complete only
 
 await step("[R3-2] Web restore-all resumes an incomplete reconcile (bounded) and reports what is still unverified", async () => {
   const appSrc = fs.readFileSync(path.join(ROOT, "family-hub/public/app.js"), "utf8");
-  const start = appSrc.indexOf("async function finishTombstoneReconcile(");
+  const start = appSrc.indexOf("const PHOTO_TOMBSTONE_RECONCILE_TIMEOUT_MS");
   const end = appSrc.indexOf("async function emptyPhotoTrash(", start);
-  assert.ok(start > 0 && end > start, "app.js must resume incomplete restore reconciles");
+  assert.ok(start > 0 && end > start && appSrc.slice(start, end).includes("async function finishTombstoneReconcile("), "app.js must resume incomplete restore reconciles");
   const run = async (reconcileReplies) => {
     const toasts = [];
     const calls = [];
@@ -256,7 +256,53 @@ await step("[R3-2] Web restore-all resumes an incomplete reconcile (bounded) and
   assert.equal(healed.toasts.at(-1), "已恢复全部照片");
   const stuck = await run([]);
   assert.equal(stuck.calls.filter((c) => c.url.endsWith("/reconcile")).length, 3, "Resume attempts are bounded");
-  assert.equal(stuck.toasts.at(-1), "已恢复全部照片；2 项删除记录待核对，稍后会自动重试", "Unfinished reconcile must be reported, never shown as fully done");
+  assert.equal(stuck.toasts.at(-1), "已恢复全部照片；另有 2 项删除记录暂未核对完成，可稍后重试", "Unfinished reconcile must be reported, never shown as fully done");
+});
+
+await step("[R4] Client restore/reconcile timeouts exceed the server worst case; the reconcile budget is enforced mid-page", async () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "family-hub/public/app.js"), "utf8");
+  const serverSrc = fs.readFileSync(path.join(ROOT, "family-hub/server.js"), "utf8");
+  const num = (src, re, label) => {
+    const m = src.match(re);
+    assert.ok(m, `missing ${label}`);
+    return Number(m[1].replace(/_/g, ""));
+  };
+  const budget = tomb.RECONCILE_DEADLINE_MS;
+  assert.equal(budget, 10_000);
+  const lookupTimeout = num(serverSrc, /async function reconcileUserTombstones[\s\S]*?\/api\/assets\/\$\{id\}`, row\.api_key, undefined, (\d+)\)/, "reconcile lookup timeout");
+  const restoreUpstream = num(serverSrc, /\/api\/trash\/restore`, row\.api_key, \{\s*method: "POST",\s*timeoutMs: ([\d_]+)/, "Immich restore-all timeout");
+  const reconcileClient = num(appSrc, /const PHOTO_TOMBSTONE_RECONCILE_TIMEOUT_MS = ([\d_]+);/, "client reconcile timeout");
+  const restoreClient = num(appSrc, /const PHOTO_TRASH_RESTORE_TIMEOUT_MS = ([\d_]+);/, "client restore timeout");
+  assert.ok(reconcileClient > budget + lookupTimeout, `reconcile client ${reconcileClient}ms must exceed ${budget + lookupTimeout}ms`);
+  assert.ok(restoreClient > restoreUpstream + budget + lookupTimeout, `restore client ${restoreClient}ms must exceed ${restoreUpstream + budget + lookupTimeout}ms`);
+  const finish = appSrc.slice(appSrc.indexOf("async function finishTombstoneReconcile("), appSrc.indexOf("async function emptyPhotoTrash("));
+  assert.ok(finish.includes('apiFetch("/api/family/photos/deleted-checksums/reconcile", {\n          method: "POST",\n          timeoutMs: PHOTO_TOMBSTONE_RECONCILE_TIMEOUT_MS,'), "reconcile call must pass the explicit timeout");
+  assert.ok(finish.includes('apiFetch("/api/family/photos/trash/restore", {\n        method: "POST",\n        timeoutMs: PHOTO_TRASH_RESTORE_TIMEOUT_MS,'), "restore call must pass the explicit timeout");
+
+  // Budget is checked before every lookup, not only between pages: one slow page cannot overrun it by a page of lookups.
+  const db = new DatabaseSync(":memory:");
+  tomb.init(db);
+  const rows = Array.from({ length: 40 }, (_, i) => ({ assetId: `88888888-8888-4888-8888-${String(i).padStart(12, "0")}`, checksum: sha1(`r4-${i}`, "hex") }));
+  tomb.record(db, "user-1", rows);
+  const started = Date.now();
+  const out = await tomb.reconcileRestored({
+    db,
+    userId: "user-1",
+    owner: "immich-u-1",
+    concurrency: 1,
+    deadlineMs: 50,
+    lookup: async (assetId) => {
+      await new Promise((r) => setTimeout(r, 20));
+      return { id: assetId, ownerId: "immich-u-1", isTrashed: false, deletedAt: null };
+    },
+  });
+  assert.ok(Date.now() - started < 400, "Mid-page budget stops further lookups");
+  assert.equal(out.complete, false);
+  assert.ok(out.checked < 40 && out.remaining === 40 - out.removed, `unchecked rows stay for resume: ${JSON.stringify(out)}`);
+  const resumed = await tomb.reconcileRestored({ db, userId: "user-1", owner: "immich-u-1", afterRowId: out.cursor,
+    lookup: async (assetId) => ({ id: assetId, ownerId: "immich-u-1", isTrashed: false, deletedAt: null }) });
+  assert.equal(resumed.complete, true);
+  assert.equal(out.removed + resumed.removed, 40);
 });
 
 await step("[R3-3] Partial-success and exception paths keep the tombstone gap note (bulk delete + single duplicate group)", async () => {

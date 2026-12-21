@@ -12,7 +12,8 @@ const SQL_CHUNK = 200;
 const LOOKUP_CONCURRENCY = 16;
 const LOOKUP_DEADLINE_MS = 8000;
 const RECONCILE_PAGE = 100;
-const RECONCILE_DEADLINE_MS = 20000;
+// 单次核对时间预算；超时后剩余记录留给续跑。客户端请求超时必须显著大于「预算 + 单次查询超时」。
+const RECONCILE_DEADLINE_MS = 10_000;
 
 function init(db) {
   db.exec(`
@@ -225,6 +226,12 @@ async function reconcileRestored({ db, userId, owner, lookup, afterRowId = 0, co
     async function worker() {
       while (next < page.length) {
         const row = page[next++];
+        if (Date.now() > deadline) {
+          // 预算用尽：本页未查询的记录同样留给续跑，游标不越过它们。
+          out.complete = false;
+          firstUnresolved = Math.min(firstUnresolved, Number(row.rid));
+          continue;
+        }
         const id = String(row.asset_id || '').trim().toLowerCase();
         if (!UUID_RE.test(id)) continue;
         out.checked += 1;
@@ -347,6 +354,7 @@ function install(app, deps) {
 }
 
 module.exports = {
+  RECONCILE_DEADLINE_MS,
   init,
   getRev,
   install,

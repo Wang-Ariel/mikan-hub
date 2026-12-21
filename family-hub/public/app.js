@@ -11152,6 +11152,10 @@
     return result;
   }
 
+  // 服务端单次核对预算 10s（+单次查询 5s）；全部恢复另含云相册恢复 25s。客户端超时显式留足余量，不被默认 15s 中途掐断。
+  const PHOTO_TOMBSTONE_RECONCILE_TIMEOUT_MS = 30000;
+  const PHOTO_TRASH_RESTORE_TIMEOUT_MS = 45000;
+
   // 全部恢复后删除记录核对未完成时，按服务端游标有界续跑；仍未完成则返回剩余未核对条数供如实提示。
   async function finishTombstoneReconcile(status, isCurrent) {
     let st = status;
@@ -11160,6 +11164,7 @@
       try {
         const res = await apiFetch("/api/family/photos/deleted-checksums/reconcile", {
           method: "POST",
+          timeoutMs: PHOTO_TOMBSTONE_RECONCILE_TIMEOUT_MS,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(Number.isSafeInteger(st.cursor) && st.cursor >= 0 ? { afterRowId: st.cursor } : {}),
         });
@@ -11191,6 +11196,7 @@
     try {
       const res = await apiFetch("/api/family/photos/trash/restore", {
         method: "POST",
+        timeoutMs: PHOTO_TRASH_RESTORE_TIMEOUT_MS,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(ids && ids.length ? { ids } : {}),
       });
@@ -11207,7 +11213,7 @@
           : 0;
       if (!isBindingCurrent()) return false;
       const restoredMsg = ids && ids.length ? `已恢复 ${ids.length} 项` : "已恢复全部照片";
-      showToast(pending > 0 ? `${restoredMsg}；${pending} 项删除记录待核对，稍后会自动重试` : restoredMsg);
+      showToast(pending > 0 ? `${restoredMsg}；另有 ${pending} 项删除记录暂未核对完成，可稍后重试` : restoredMsg);
       return true;
     } catch (_e) {
       if (!isBindingCurrent()) return false;
