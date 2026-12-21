@@ -15,6 +15,7 @@
 !family-hub/public/**
 !family-hub/desktop-uploader/
 !family-hub/desktop-uploader/**
+!family-hub/drop-relay.js
 !contrib/
 !contrib/pet-review/
 !contrib/pet-review/requirements.txt

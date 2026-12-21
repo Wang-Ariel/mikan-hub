@@ -1481,4 +1481,63 @@ step("Unified header surface contract (topbar + sticky pill bar share one froste
   assert.ok(/new ResizeObserver\(syncTopbarHeight\)\.observe\(document\.documentElement\)/.test(sync), "--page-w must follow scrollbar changes via ResizeObserver");
 });
 
+step("Orange Drop: hidden /drop page, settings-only entry, zero new deps, token-free session auth, sender/recipient isolation, SW/Caddy/Docker wiring", () => {
+  for (const rel of ["family-hub/drop-relay.js", "family-hub/public/drop.js"]) {
+    execFileSync(process.execPath, ["--check", path.join(ROOT, rel)], { stdio: "pipe" });
+  }
+  const relay = read("family-hub/drop-relay.js");
+  const dropJs = read("family-hub/public/drop.js");
+  const dropCss = read("family-hub/public/drop.css");
+  const appJs = read("family-hub/public/app.js");
+  const server = read("family-hub/server.js");
+  // 零新增外部依赖：模块只引用 node: 内置模块，package.json 不因瞬传变化
+  const requires = [...relay.matchAll(/require\(\s*["']([^"']+)["']\s*\)/g)].map((m) => m[1]);
+  assert.ok(requires.length > 0 && requires.every((r) => r.startsWith("node:")), `drop-relay.js may only require node: builtins, got ${requires.join(", ")}`);
+  assert.ok(!/\bimport\s|require\(/.test(dropJs), "drop.js must stay a dependency-free classic script");
+  // 主界面 0 新增 Tab / 顶栏 / 底栏按钮：/drop 只出现在设置卡片里
+  const settingsCard = appJs.slice(appJs.indexOf("function renderDropSettingsCard()"), appJs.indexOf("function renderSettingsModal()"));
+  assert.ok(settingsCard.includes('href="/drop"'), "settings card must link to /drop");
+  assert.equal((appJs.match(/href="\/drop"/g) || []).length, 1, "/drop must only be linked from the settings card");
+  const settingsModal = appJs.slice(appJs.indexOf("function renderSettingsModal()"), appJs.indexOf("function renderPhotoPickerListInnerHtml()"));
+  assert.ok(settingsModal.includes("${renderDropSettingsCard()}"), "drop card must live inside the secondary 设置 sheet");
+  for (const fn of ["function renderTopbar()", "function renderBottomNav()"]) {
+    const start = appJs.indexOf(fn);
+    const block = appJs.slice(start, appJs.indexOf("\n  function ", start + fn.length));
+    assert.ok(!/drop/i.test(block), `${fn} must not gain any 瞬传 entry`);
+  }
+  assert.ok(!/data-tab="drop"|tab === "drop"/.test(appJs), "no new 瞬传 tab");
+  // /drop 页面：独立资源、不渲染 data-action、不用原生弹窗与 OS emoji
+  assert.ok(!/data-action=/.test(dropJs), "drop.js must not render data-action (owned by app.js dispatcher)");
+  assert.ok(!/\b(?:window\.)?(?:prompt|confirm|alert)\s*\(/.test(dropJs), "drop.js must not use native dialogs");
+  assert.ok(!/[\u{1F300}-\u{1FAFF}]/u.test(dropJs), "drop.js must use SVG icons, not emoji");
+  assert.ok(!/transition\s*:\s*all\b/i.test(dropCss) && dropCss.includes("prefers-reduced-motion"), "drop.css motion hygiene");
+  assert.ok(server.includes('"drop.js",') && server.includes('"drop.css",'), "drop assets must be part of ASSET_VER cache busting");
+  assert.ok(/dropService\.start\(\)/.test(server) && /dropService\.stop\(\)/.test(server), "drop sweeps start after initHubDb and stop on shutdown");
+  // 绝不缓存：SW 网络直连、API no-store
+  const sw = read("family-hub/public/family-sw.js");
+  assert.ok(sw.includes('p === "/api/drop" || p.startsWith("/api/drop/")'), "family-sw.js must bypass /api/drop*");
+  assert.ok(/app\.use\("\/api\/drop", noStore\)/.test(relay), "all /api/drop responses must be private, no-store");
+  // 部署接线
+  const caddy = read("Caddyfile");
+  assert.ok(/path \/api\/family\/notifications\/stream \/api\/drop\/stream\r?\n/.test(caddy), "Caddy SSE matcher must include /api/drop/stream");
+  assert.ok(caddy.includes("/drop /drop/* /api/drop /api/drop/*"), "Caddy family_hub matcher must route /drop and /api/drop/*");
+  const dockerfile = read("family-hub/Dockerfile");
+  assert.ok(dockerfile.includes("COPY drop-relay.js ./") && !dockerfile.includes("drop-client"), "family-hub image must ship the drop module (no client scripts)");
+  const petDocker = read("contrib/pet-review/Dockerfile");
+  const petIgnore = read("contrib/pet-review/Dockerfile.dockerignore");
+  assert.ok(petDocker.includes("COPY family-hub/drop-relay.js ./") && petIgnore.includes("!family-hub/drop-relay.js") && !petIgnore.includes("drop-client"), "pet image must ship the drop module too");
+  // 零令牌：只复用登录态，不存在令牌表 / Bearer 鉴权 / 脚本客户端
+  assert.ok(!/CREATE TABLE[^;]*drop_tokens/.test(relay) && !/token_hash|Bearer|req\.headers\.authorization|getHeader\(req, "authorization"\)/i.test(relay), "drop must not issue or accept device tokens");
+  assert.ok(/function requireUser\(req, res\)[\s\S]*?getAuthUser\(req\)/.test(relay), "drop auth must reuse the Orange Hub login session");
+  assert.ok(!fs.existsSync(path.join(ROOT, "contrib/drop-client")) && !fs.existsSync(path.join(ROOT, "family-hub/drop-client")), "drop client scripts must be removed");
+  assert.ok(!/\/api\/drop\/(?:tokens|client)/.test(relay + dropJs + appJs), "no token or client-download routes may remain");
+  // 定向隔离：可见性只看发件人与目标接收人
+  assert.ok(/function canSee\(row, userId\) \{\s*return Boolean\(row\) && \(row\.from_user_id === userId \|\| row\.to_user_id === userId\);/.test(relay), "items must be visible only to sender and target recipient");
+  // 设置页只有说明与「打开」入口，没有表单
+  assert.ok(!/<input|<textarea|data-action=/.test(settingsCard), "drop settings card must stay form-free (title + note + open link)");
+  for (const line of relay.split("\n").filter((l) => /console\./.test(l))) {
+    assert.ok(!/cookie|access_token/i.test(line), `drop-relay.js must not log credentials: ${line.trim()}`);
+  }
+});
+
 console.log("ALL Gate 1 & 2 checks passed!\n");

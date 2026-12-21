@@ -23,7 +23,7 @@
     }
 
     @family_hub_sse {
-        path /api/family/notifications/stream
+        path /api/family/notifications/stream /api/drop/stream
     }
     handle @family_hub_sse {
         reverse_proxy family-hub:3100 {
@@ -36,7 +36,7 @@
     }
 
     @family_hub {
-        path / /family /family/* /store /store/* /s/* /share/* /manifest.webmanifest /family-sw.js /api/family /api/family/* /assets/family/*
+        path / /family /family/* /store /store/* /s/* /share/* /manifest.webmanifest /family-sw.js /api/family /api/family/* /assets/family/* /drop /drop/* /api/drop /api/drop/*
     }
     handle @family_hub {
         reverse_proxy family-hub:3100 {

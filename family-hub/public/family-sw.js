@@ -552,6 +552,8 @@ function isStrictlyNetworkOnlyRequest(request, url) {
   if (p === "/api/shares" || p.startsWith("/api/shares/")) return true;
   if (p === "/api/family/shares" || p.startsWith("/api/family/shares/")) return true;
   if (p === "/api/family/photos/desktop-uploader.zip") return true;
+  // 跨设备瞬传：令牌、条目、文件内容与 SSE 一律直连网络，绝不进入任何缓存。
+  if (p === "/drop" || p.startsWith("/drop/") || p === "/api/drop" || p.startsWith("/api/drop/")) return true;
   if (/^\/api\/family\/photos\/assets\/[^/]+\/download$/i.test(p)) return true;
   const accept = (request.headers && request.headers.get("accept")) || "";
   if (accept.toLowerCase().includes("text/event-stream")) return true;

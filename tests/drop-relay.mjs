@@ -1,0 +1,656 @@
+/**
+ * Gate 3: 跨设备瞬传（Orange Drop）后端契约与安全测试（真实 Express 服务、隔离 SQLite 夹具）。
+ * 零令牌「选设备」方案：只复用登录态；设备自动登记 / 改名 / 移除 / 在线态；
+ * 定向发给自己或家人的某台设备，只有发件人与目标接收人可见、可下载、可删除；
+ * 以及 24 小时清理、50 MB 上限、并发配额、旧版令牌表清理、Service Worker 不缓存与 Caddy 路由。
+ */
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import vm from "node:vm";
+import { DatabaseSync } from "node:sqlite";
+import { REPO_ROOT, startFixtureServer } from "./fixture-server.mjs";
+
+console.log("=== Gate 3: Orange Drop relay tests ===");
+
+let passed = 0;
+async function test(name, fn) {
+  await fn();
+  passed++;
+  console.log(`  [PASS] ${name}`);
+}
+
+const MB = 1024 * 1024;
+const QUOTA = 8 * MB;
+const ctx = await startFixtureServer({
+  env: {
+    DROP_TOTAL_QUOTA_BYTES: String(QUOTA),
+    DROP_SSE_HEARTBEAT_MS: "800",
+    DROP_SWEEP_INTERVAL_MS: "1000",
+  },
+});
+const base = ctx.baseUrl;
+const dataDir = path.join(path.dirname(ctx.hubDbPath), "drop");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const PNG = Buffer.from(
+  "89504e470d0a1a0a0000000d4948445200000001000000010806000000" +
+    "1f15c4890000000d49444154789c6360f8cfc0f01f0005000201" +
+    "e5273d5f0000000049454e44ae426082",
+  "hex"
+);
+const UA = {
+  iphone: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
+  windows: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+  harmony: "Mozilla/5.0 (Phone; OpenHarmony 5.0; HarmonyOS 5.0) AppleWebKit/537.36 ArkWeb/4.1 Mobile",
+};
+
+const who = {
+  owner: { cookie: ctx.ownerCookie, id: ctx.owner.id },
+  family: { cookie: ctx.familyCookie, id: ctx.familyUser.id },
+  other: { cookie: ctx.restrictedCookie, id: ctx.restrictedUser.id },
+};
+const hdr = (u, extra = {}) => ({ Cookie: who[u].cookie, Origin: base, ...extra });
+const devId = (tag) => `${tag}-${crypto.randomBytes(8).toString("hex")}`;
+
+async function json(res) {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { raw: text };
+  }
+}
+
+async function register(u, deviceId, { ua, name, platform } = {}) {
+  const res = await fetch(`${base}/api/drop/devices/register`, {
+    method: "POST",
+    headers: hdr(u, { "Content-Type": "application/json", ...(ua ? { "User-Agent": ua } : {}) }),
+    body: JSON.stringify({ deviceId, name, platform }),
+  });
+  return { res, body: await json(res) };
+}
+
+async function devices(u, thisDevice = "") {
+  return json(await fetch(`${base}/api/drop/devices?device=${encodeURIComponent(thisDevice)}`, { headers: hdr(u) }));
+}
+
+async function sendText(u, fromDevice, toUser, toDevice, text) {
+  const res = await fetch(`${base}/api/drop/items`, {
+    method: "POST",
+    headers: hdr(u, { "Content-Type": "application/json" }),
+    body: JSON.stringify({ text, fromDevice, toUser, toDevice }),
+  });
+  return { res, body: await json(res) };
+}
+
+async function sendFile(u, fromDevice, toUser, toDevice, buf, name, type = "application/octet-stream") {
+  const fd = new FormData();
+  fd.append("fromDevice", fromDevice);
+  fd.append("toUser", toUser);
+  fd.append("toDevice", toDevice);
+  fd.append("file", new Blob([buf], { type }), name);
+  const res = await fetch(`${base}/api/drop/items`, { method: "POST", headers: hdr(u), body: fd });
+  return { res, body: await json(res) };
+}
+
+async function list(u, thisDevice = "") {
+  return json(await fetch(`${base}/api/drop/items?device=${encodeURIComponent(thisDevice)}`, { headers: hdr(u) }));
+}
+
+function listDataFiles() {
+  return fs.existsSync(dataDir) ? fs.readdirSync(dataDir) : [];
+}
+
+function openDb() {
+  const db = new DatabaseSync(ctx.hubDbPath);
+  db.exec("PRAGMA busy_timeout = 5000;");
+  return db;
+}
+
+// 极简 SSE 客户端：记录事件，可等待满足条件的事件出现。
+function openSse(headers, device = "") {
+  return new Promise((resolve, reject) => {
+    const events = [];
+    let comments = 0;
+    const waiters = [];
+    const url = `${base}/api/drop/stream${device ? `?device=${encodeURIComponent(device)}` : ""}`;
+    const req = http.get(url, { headers: { Accept: "text/event-stream", ...headers } }, (res) => {
+      const conn = {
+        status: res.statusCode,
+        headers: res.headers,
+        events,
+        get comments() {
+          return comments;
+        },
+        ended: false,
+        waitFor(pred, timeoutMs = 4000) {
+          const hit = events.find(pred);
+          if (hit) return Promise.resolve(hit);
+          return new Promise((ok, fail) => {
+            const w = { pred, ok };
+            waiters.push(w);
+            setTimeout(() => {
+              const i = waiters.indexOf(w);
+              if (i >= 0) {
+                waiters.splice(i, 1);
+                fail(new Error("SSE wait timeout"));
+              }
+            }, timeoutMs);
+          });
+        },
+        close() {
+          req.destroy();
+        },
+      };
+      if (conn.status !== 200) {
+        res.resume();
+        return resolve(conn);
+      }
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let ev = "message";
+          const data = [];
+          for (const line of block.split("\n")) {
+            if (line.startsWith(":")) comments++;
+            else if (line.startsWith("event:")) ev = line.slice(6).trim();
+            else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+          }
+          if (!data.length) continue;
+          const e = { event: ev, data: JSON.parse(data.join("\n")) };
+          events.push(e);
+          for (const w of [...waiters]) {
+            if (w.pred(e)) {
+              waiters.splice(waiters.indexOf(w), 1);
+              w.ok(e);
+            }
+          }
+        }
+      });
+      res.on("end", () => (conn.ended = true));
+      res.on("close", () => (conn.ended = true));
+      resolve(conn);
+    });
+    req.on("error", (err) => {
+      if (err.code !== "ECONNRESET") reject(err);
+    });
+  });
+}
+
+// 手写 multipart：可先发一部分再继续（用于并发配额），或分块不带长度（用于超限拦截）。
+function rawMultipart(headers, fields, fileSize, { chunked = false, holdFirst = false } = {}) {
+  const boundary = "----dropboundary" + crypto.randomBytes(6).toString("hex");
+  let head = "";
+  for (const [k, v] of Object.entries(fields)) head += `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`;
+  head += `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="big.bin"\r\nContent-Type: application/octet-stream\r\n\r\n`;
+  const tail = `\r\n--${boundary}--\r\n`;
+  const total = Buffer.byteLength(head) + fileSize + Buffer.byteLength(tail);
+  const h = { ...headers, "Content-Type": `multipart/form-data; boundary=${boundary}` };
+  if (chunked) h["Transfer-Encoding"] = "chunked";
+  else h["Content-Length"] = String(total);
+  const req = http.request(`${base}/api/drop/items`, { method: "POST", headers: h });
+  const done = new Promise((resolve, reject) => {
+    req.on("response", (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => (body += c));
+      res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(body || "{}") }));
+    });
+    req.on("error", reject);
+  });
+  req.write(head);
+  const first = Math.min(64 * 1024, fileSize);
+  req.write(Buffer.alloc(first, 5));
+  const finish = () =>
+    new Promise((ok) => {
+      let sent = first;
+      const chunk = Buffer.alloc(MB, 5);
+      (function pump() {
+        while (sent < fileSize) {
+          const n = Math.min(chunk.length, fileSize - sent);
+          sent += n;
+          if (!req.write(chunk.subarray(0, n))) return req.once("drain", pump);
+        }
+        req.end(tail);
+        ok();
+      })();
+    });
+  if (!holdFirst) finish();
+  return { done, finish };
+}
+
+const D = {
+  ownerPhone: devId("own-phone"),
+  ownerPc: devId("own-pc"),
+  ownerOld: devId("own-old"),
+  familyPhone: devId("fam-phone"),
+  otherPc: devId("oth-pc"),
+};
+
+try {
+  await test("未登录全部 401（携带 Bearer 也一样）；令牌与客户端脚本路由已移除；落地页不挂主导航且不缓存", async () => {
+    for (const [method, ep] of [
+      ["GET", "/api/drop/items"],
+      ["GET", "/api/drop/devices"],
+      ["POST", "/api/drop/devices/register"],
+      ["POST", "/api/drop/items"],
+      ["PATCH", `/api/drop/devices/${D.ownerPhone}`],
+      ["DELETE", `/api/drop/devices/${D.ownerPhone}`],
+      ["GET", `/api/drop/items/${"a".repeat(32)}/content`],
+      ["DELETE", `/api/drop/items/${"a".repeat(32)}`],
+    ]) {
+      const res = await fetch(`${base}${ep}`, {
+        method,
+        headers: { "Content-Type": "application/json", Authorization: "Bearer odt_" + "x".repeat(43) },
+        body: method === "POST" || method === "PATCH" ? "{}" : undefined,
+      });
+      assert.equal(res.status, 401, `${method} ${ep}`);
+      assert.match(res.headers.get("cache-control") || "", /no-store/);
+    }
+    assert.equal((await openSse({})).status, 401);
+    for (const ep of ["/api/drop/tokens", "/api/drop/client/orange-drop.ps1", "/api/drop/items/latest"]) {
+      const r = await fetch(`${base}${ep}`, { headers: hdr("owner") });
+      assert.ok(r.status === 404, `${ep} should be gone, got ${r.status}`);
+      await r.arrayBuffer();
+    }
+    const page = await fetch(`${base}/drop`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("cache-control") || "", /no-store/);
+    const html = await page.text();
+    assert.match(html, /<meta name="robots" content="noindex, nofollow"/);
+    assert.match(html, /\/assets\/family\/drop\.js\?v=[a-f0-9]{10}/);
+    assert.ok(!html.includes("app.js"), "/drop 不加载主应用（不挂主导航）");
+    const manifest = await (await fetch(`${base}/drop/manifest.webmanifest`)).json();
+    assert.equal(manifest.start_url, "/drop");
+  });
+
+  await test("设备自动登记：按系统识别默认名、重复登记保留名称、跨站拒绝、同一 deviceId 不能跨账号接管", async () => {
+    const a = await register("owner", D.ownerPhone, { ua: UA.iphone });
+    assert.equal(a.res.status, 201);
+    assert.equal(a.body.device.name, "iPhone");
+    assert.equal(a.body.device.platform, "iphone");
+    const b = await register("owner", D.ownerPc, { ua: UA.windows });
+    assert.equal(b.body.device.name, "Windows 电脑");
+    const h = await register("family", D.familyPhone, { ua: UA.harmony });
+    assert.equal(h.body.device.name, "鸿蒙手机");
+    assert.equal((await register("other", D.otherPc, { platform: "mac" })).body.device.name, "Mac");
+    assert.equal((await register("owner", D.ownerOld, { platform: "android", name: "旧手机" })).body.device.name, "旧手机");
+    const again = await register("owner", D.ownerPhone, { ua: UA.iphone, name: "不会覆盖" });
+    assert.equal(again.res.status, 200);
+    assert.equal(again.body.device.name, "iPhone", "重复登记不改名");
+    for (const bad of ["short", "../../etc", "a".repeat(65), "含中文的设备标识符号号号号号号"]) {
+      assert.equal((await register("owner", bad)).res.status, 400, bad);
+    }
+    const csrf = await fetch(`${base}/api/drop/devices/register`, {
+      method: "POST",
+      headers: { Cookie: who.owner.cookie, Origin: "https://evil.example", "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceId: devId("evil") }),
+    });
+    assert.equal(csrf.status, 403);
+    // 家人用同一个 deviceId 登记只会得到自己名下的一台设备，不会接管主账号的设备
+    const takeover = await register("family", D.ownerPhone, { platform: "windows", name: "冒名" });
+    assert.equal(takeover.res.status, 201);
+    const ownerView = await devices("owner", D.ownerPhone);
+    assert.equal(ownerView.mine.find((d) => d.id === D.ownerPhone).name, "iPhone");
+    const del = await fetch(`${base}/api/drop/devices/${D.ownerPhone}`, { method: "DELETE", headers: hdr("family") });
+    assert.equal(del.status, 200, "家人删除的是自己名下的同名设备");
+    assert.ok((await devices("owner")).mine.some((d) => d.id === D.ownerPhone), "主账号设备不受影响");
+  });
+
+  await test("设备列表：「我的设备」与「家人设备」分组（成员名 + 设备名），本机标记；改名与移除只对自己的设备生效", async () => {
+    const v = await devices("owner", D.ownerPhone);
+    assert.equal(v.thisDeviceId, D.ownerPhone);
+    assert.equal(v.mine[0].id, D.ownerPhone, "本机排在最前");
+    assert.equal(v.mine[0].isThis, true);
+    assert.deepEqual(v.mine.map((d) => d.id).sort(), [D.ownerPhone, D.ownerPc, D.ownerOld].sort());
+    const fam = v.family.find((f) => f.userId === who.family.id);
+    assert.ok(fam && fam.userName && fam.devices.some((d) => d.id === D.familyPhone && d.name === "鸿蒙手机"));
+    assert.ok(v.family.some((f) => f.userId === who.other.id));
+    assert.ok(!v.family.some((f) => f.userId === who.owner.id), "家人分组不含自己");
+
+    const ren = await fetch(`${base}/api/drop/devices/${D.ownerPhone}`, {
+      method: "PATCH",
+      headers: hdr("owner", { "Content-Type": "application/json" }),
+      body: JSON.stringify({ name: "  我的 iPhone  " }),
+    });
+    assert.equal(ren.status, 200);
+    assert.equal((await ren.json()).device.name, "我的 iPhone");
+    const empty = await fetch(`${base}/api/drop/devices/${D.ownerPhone}`, {
+      method: "PATCH",
+      headers: hdr("owner", { "Content-Type": "application/json" }),
+      body: JSON.stringify({ name: "   " }),
+    });
+    assert.equal(empty.status, 400);
+    // 家人不能改名 / 移除我的设备
+    const famRen = await fetch(`${base}/api/drop/devices/${D.ownerPc}`, {
+      method: "PATCH",
+      headers: hdr("family", { "Content-Type": "application/json" }),
+      body: JSON.stringify({ name: "被改了" }),
+    });
+    assert.equal(famRen.status, 404);
+    assert.equal((await fetch(`${base}/api/drop/devices/${D.ownerPc}`, { method: "DELETE", headers: hdr("family") })).status, 404);
+    // 移除自己的旧设备
+    assert.equal((await fetch(`${base}/api/drop/devices/${D.ownerOld}`, { method: "DELETE", headers: hdr("owner") })).status, 200);
+    assert.ok(!(await devices("owner")).mine.some((d) => d.id === D.ownerOld));
+    assert.equal((await fetch(`${base}/api/drop/devices/${D.ownerOld}`, { method: "DELETE", headers: hdr("owner") })).status, 404);
+    // 家人视角看到改名后的名字
+    const famView = await devices("family");
+    assert.ok(famView.family.find((f) => f.userId === who.owner.id).devices.some((d) => d.name === "我的 iPhone"));
+  });
+
+  await test("设备上限：每个账号最多 20 台，超出 429，移除后可再登记", async () => {
+    const ids = [];
+    for (let i = 0; i < 19; i++) {
+      const id = devId(`cap${i}`);
+      ids.push(id);
+      assert.equal((await register("other", id, { platform: "linux" })).res.status, 201);
+    }
+    const over = await register("other", devId("cap-over"), { platform: "linux" });
+    assert.equal(over.res.status, 429);
+    for (const id of ids) await fetch(`${base}/api/drop/devices/${id}`, { method: "DELETE", headers: hdr("other") });
+    assert.equal((await devices("other")).mine.length, 1);
+  });
+
+  let phoneSse;
+  let pcSse;
+  let famSse;
+  let otherSse;
+  await test("在线状态：有活跃 SSE 即在线（家人也能看到绿点），断开后离线；只能用自己名下的设备建连", async () => {
+    phoneSse = await openSse({ Cookie: who.owner.cookie }, D.ownerPhone);
+    assert.equal(phoneSse.status, 200);
+    await phoneSse.waitFor((e) => e.event === "ready" && e.data.deviceId === D.ownerPhone);
+    famSse = await openSse({ Cookie: who.family.cookie }, D.familyPhone);
+    otherSse = await openSse({ Cookie: who.other.cookie }, D.otherPc);
+    await famSse.waitFor((e) => e.event === "ready");
+    await otherSse.waitFor((e) => e.event === "ready");
+    const famView = await devices("family", D.familyPhone);
+    const ownerDevs = famView.family.find((f) => f.userId === who.owner.id).devices;
+    assert.equal(ownerDevs.find((d) => d.id === D.ownerPhone).online, true);
+    assert.equal(ownerDevs.find((d) => d.id === D.ownerPc).online, false);
+    // 主账号电脑上线 → 其他在线页面收到 devices 变化通知
+    pcSse = await openSse({ Cookie: who.owner.cookie }, D.ownerPc);
+    await famSse.waitFor((e) => e.event === "devices", 3000);
+    assert.equal((await devices("family")).family.find((f) => f.userId === who.owner.id).devices.find((d) => d.id === D.ownerPc).online, true);
+    // 用别人的设备 id 建连被拒
+    assert.equal((await openSse({ Cookie: who.family.cookie }, D.ownerPc)).status, 404);
+    await sleep(1000);
+    assert.ok(phoneSse.comments >= 1, "应收到心跳");
+    // 连接断开后变为离线
+    const flicker = devId("own-flicker");
+    await register("owner", flicker, { platform: "ipad" });
+    const fl = await openSse({ Cookie: who.owner.cookie }, flicker);
+    await fl.waitFor((e) => e.event === "ready");
+    assert.equal((await devices("owner")).mine.find((d) => d.id === flicker).online, true);
+    fl.close();
+    await sleep(400);
+    assert.equal((await devices("owner")).mine.find((d) => d.id === flicker).online, false);
+    await fetch(`${base}/api/drop/devices/${flicker}`, { method: "DELETE", headers: hdr("owner") });
+    const tmp = await openSse({ Cookie: who.owner.cookie }, D.ownerOld);
+    assert.equal(tmp.status, 404, "已移除的设备不能建连");
+  });
+
+  const created = {};
+  await test("定向发给自己的另一台设备：只有自己可见；目标设备实时收到并标记「发给本机」，家人完全收不到", async () => {
+    const r = await sendText("owner", D.ownerPc, who.owner.id, D.ownerPhone, "https://example.com/a?b=1 电脑发到手机");
+    assert.equal(r.res.status, 201);
+    const it = r.body.item;
+    assert.equal(it.kind, "text");
+    assert.equal(it.from.deviceId, D.ownerPc);
+    assert.equal(it.to.deviceId, D.ownerPhone);
+    assert.equal(it.to.deviceName, "我的 iPhone");
+    assert.equal(it.outgoing, true);
+    assert.equal(it.incoming, true);
+    created.selfText = it.id;
+    const ev = await phoneSse.waitFor((e) => e.event === "drop" && e.data.id === it.id);
+    assert.equal(ev.data.toThisDevice, true);
+    const pcEv = await pcSse.waitFor((e) => e.event === "drop" && e.data.id === it.id);
+    assert.equal(pcEv.data.toThisDevice, false);
+    await sleep(300);
+    assert.ok(!famSse.events.some((e) => e.data && e.data.id === it.id), "家人不得收到");
+    assert.ok(!otherSse.events.some((e) => e.data && e.data.id === it.id));
+    for (const u of ["family", "other"]) {
+      assert.ok(!(await list(u)).items.some((x) => x.id === it.id), `${u} 列表泄露`);
+      assert.equal((await fetch(`${base}${it.contentUrl}`, { headers: hdr(u) })).status, 404);
+      assert.equal((await fetch(`${base}/api/drop/items/${it.id}`, { method: "DELETE", headers: hdr(u) })).status, 404);
+    }
+    const mineList = await list("owner", D.ownerPhone);
+    assert.equal(mineList.items.find((x) => x.id === it.id).toThisDevice, true);
+  });
+
+  await test("定向发给某位家人的设备：只有发件人与该家人可见、可下载、可删除，其他家庭成员看不到也收不到", async () => {
+    const payload = crypto.randomBytes(300 * 1024);
+    const r = await sendFile("owner", D.ownerPc, who.family.id, D.familyPhone, payload, "家庭 账单.pdf", "application/pdf");
+    assert.equal(r.res.status, 201);
+    const it = r.body.item;
+    assert.equal(it.kind, "file");
+    assert.equal(it.to.userId, who.family.id);
+    assert.equal(it.incoming, false);
+    created.famFile = it.id;
+    const fev = await famSse.waitFor((e) => e.event === "drop" && e.data.id === it.id);
+    assert.equal(fev.data.toThisDevice, true);
+    assert.equal(fev.data.incoming, true);
+    assert.equal(fev.data.from.deviceName, "Windows 电脑");
+    await sleep(300);
+    assert.ok(!otherSse.events.some((e) => e.data && e.data.id === it.id), "其他家庭成员不得收到");
+    assert.ok(!(await list("other")).items.some((x) => x.id === it.id));
+    assert.equal((await fetch(`${base}${it.contentUrl}`, { headers: hdr("other") })).status, 404);
+    assert.equal((await fetch(`${base}/api/drop/items/${it.id}`, { method: "DELETE", headers: hdr("other") })).status, 404);
+    const got = await fetch(`${base}${it.contentUrl}`, { headers: hdr("family") });
+    assert.equal(got.status, 200);
+    assert.match(got.headers.get("content-disposition") || "", /attachment; filename="[^"]*"; filename\*=UTF-8''%E5%AE%B6%E5%BA%AD%20%E8%B4%A6%E5%8D%95\.pdf/);
+    assert.equal(got.headers.get("x-content-type-options"), "nosniff");
+    assert.deepEqual(Buffer.from(await got.arrayBuffer()), payload);
+    assert.equal((await fetch(`${base}${it.contentUrl}`, { headers: hdr("owner") })).status, 200, "发件人可下载");
+    // 接收人可删除，删除后双方实时移除、磁盘立即清理
+    const db = openDb();
+    const key = db.prepare("SELECT storage_key FROM drop_items WHERE id = ?").get(it.id).storage_key;
+    db.close();
+    assert.equal((await fetch(`${base}/api/drop/items/${it.id}`, { method: "DELETE", headers: hdr("family") })).status, 200);
+    await pcSse.waitFor((e) => e.event === "drop-delete" && e.data.id === it.id);
+    assert.ok(!fs.existsSync(path.join(dataDir, key)));
+    // 家人回发给主账号手机，发件人自己也能删除
+    const back = await sendText("family", D.familyPhone, who.owner.id, D.ownerPhone, "收到啦");
+    assert.equal(back.res.status, 201);
+    await phoneSse.waitFor((e) => e.event === "drop" && e.data.id === back.body.item.id && e.data.toThisDevice);
+    assert.ok(!(await list("other")).items.some((x) => x.id === back.body.item.id));
+    assert.equal((await fetch(`${base}/api/drop/items/${back.body.item.id}`, { method: "DELETE", headers: hdr("family") })).status, 200);
+  });
+
+  await test("越权发送：冒用他人设备作为发件设备、发往不存在或张冠李戴的设备、跨站请求一律拒绝", async () => {
+    assert.equal((await sendText("family", D.ownerPc, who.owner.id, D.ownerPhone, "冒用")).res.status, 400, "发件设备必须是本人的");
+    assert.equal((await sendText("owner", devId("nope"), who.owner.id, D.ownerPhone, "x")).res.status, 400);
+    assert.equal((await sendText("owner", D.ownerPc, who.owner.id, devId("ghost"), "x")).res.status, 404);
+    assert.equal((await sendText("owner", D.ownerPc, who.family.id, D.ownerPhone, "x")).res.status, 404, "设备与用户不匹配");
+    assert.equal((await sendText("owner", D.ownerPc, "", D.ownerPhone, "x")).res.status, 400);
+    assert.equal((await sendText("owner", D.ownerPc, who.owner.id, D.ownerOld, "x")).res.status, 404, "已移除的设备不能再接收");
+    const csrf = await fetch(`${base}/api/drop/items`, {
+      method: "POST",
+      headers: { Cookie: who.owner.cookie, Origin: "https://evil.example", "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "x", fromDevice: D.ownerPc, toUser: who.owner.id, toDevice: D.ownerPhone }),
+    });
+    assert.equal(csrf.status, 403);
+    const csrfDel = await fetch(`${base}/api/drop/items/${created.selfText}`, { method: "DELETE", headers: { Cookie: who.owner.cookie, Origin: "https://evil.example" } });
+    assert.equal(csrfDel.status, 403);
+    for (const bad of [{ text: "" }, { text: "   " }, { text: 42 }, { text: "x".repeat(100001) }]) {
+      const res = await fetch(`${base}/api/drop/items`, {
+        method: "POST",
+        headers: hdr("owner", { "Content-Type": "application/json" }),
+        body: JSON.stringify({ ...bad, fromDevice: D.ownerPc, toUser: who.owner.id, toDevice: D.ownerPhone }),
+      });
+      assert.ok(res.status === 400 || res.status === 413, `invalid text -> ${res.status}`);
+    }
+    const raw = await fetch(`${base}/api/drop/items`, { method: "POST", headers: hdr("owner", { "Content-Type": "application/octet-stream" }), body: Buffer.from("x") });
+    assert.equal(raw.status, 415, "不再接受脚本式原始上传");
+  });
+
+  await test("图片与文件：PNG 识别为图片可内联预览；伪装图片 / SVG 一律按附件下载；文件名路径穿越被清洗", async () => {
+    const img = await sendFile("owner", D.ownerPc, who.owner.id, D.ownerPhone, PNG, "截图 2026.png", "image/png");
+    assert.equal(img.body.item.kind, "image");
+    const c = await fetch(`${base}${img.body.item.contentUrl}`, { headers: hdr("owner") });
+    assert.equal(c.headers.get("content-type"), "image/png");
+    assert.match(c.headers.get("content-security-policy") || "", /sandbox/);
+    assert.match(c.headers.get("content-disposition") || "", /^inline;/);
+    assert.deepEqual(Buffer.from(await c.arrayBuffer()), PNG);
+    created.image = img.body.item.id;
+    const fake = await sendFile("owner", D.ownerPc, who.owner.id, D.ownerPhone, Buffer.from("<script>alert(1)</script>"), "x.png", "image/png");
+    assert.equal(fake.body.item.kind, "file");
+    const svg = await sendFile("owner", D.ownerPc, who.owner.id, D.ownerPhone, Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'), "a.svg", "image/svg+xml");
+    assert.equal(svg.body.item.kind, "file");
+    for (const id of [fake.body.item.id, svg.body.item.id]) await fetch(`${base}/api/drop/items/${id}`, { method: "DELETE", headers: hdr("owner") });
+    for (const name of ["../../etc/passwd", "..\\..\\windows\\evil.txt", "....//x", "%2e%2e%2fsecret.txt"]) {
+      const r = await sendFile("owner", D.ownerPc, who.owner.id, D.ownerPhone, Buffer.from("payload"), name);
+      assert.equal(r.res.status, 201, name);
+      const fn = r.body.item.filename;
+      assert.ok(!fn.includes("/") && !fn.includes("\\") && !fn.startsWith("."), `unsafe filename ${JSON.stringify(fn)}`);
+      await fetch(`${base}/api/drop/items/${r.body.item.id}`, { method: "DELETE", headers: hdr("owner") });
+    }
+    for (const f of listDataFiles()) assert.match(f, /^(?:\.tmp-)?[a-f0-9]{32}$/, `unexpected file ${f}`);
+    for (const id of ["..%2F..%2Ffamily-hub.db", "%2e%2e", "ABCDEF", "a".repeat(31)]) {
+      const res = await fetch(`${base}/api/drop/items/${id}/content`, { headers: hdr("owner") });
+      assert.ok(res.status === 404 || res.status === 400, `${id} -> ${res.status}`);
+      await res.arrayBuffer();
+    }
+    await fetch(`${base}/api/drop/items/${created.image}`, { method: "DELETE", headers: hdr("owner") });
+  });
+
+  await test("单文件 50 MB 硬上限：声明长度与分块 multipart 超限均 413，不残留临时文件", async () => {
+    const big = Buffer.alloc(50 * MB + 1, 1);
+    const fd = await sendFile("owner", D.ownerPc, who.owner.id, D.ownerPhone, big, "big.bin");
+    assert.equal(fd.res.status, 413);
+    assert.equal(fd.body.error, "file_too_large");
+    const chunked = rawMultipart(hdr("owner"), { fromDevice: D.ownerPc, toUser: who.owner.id, toDevice: D.ownerPhone }, 50 * MB + 4096, { chunked: true });
+    assert.equal((await chunked.done).status, 413);
+    await sleep(100);
+    assert.ok(!listDataFiles().some((f) => f.startsWith(".tmp-")));
+  });
+
+  await test("配额：超出先清理过期再 507；并行双上传在途预留生效，恰好一个 201、一个 507", async () => {
+    assert.equal((await list("owner")).quota.usedBytes, 0, "前置：附件用量应为 0");
+    const route = { fromDevice: D.ownerPc, toUser: who.owner.id, toDevice: D.ownerPhone };
+    const a = rawMultipart(hdr("owner"), route, 5 * MB, { holdFirst: true });
+    await sleep(150);
+    const b = rawMultipart(hdr("owner"), route, 5 * MB, { holdFirst: true });
+    await sleep(150);
+    await Promise.all([a.finish(), b.finish()]);
+    const [ra, rb] = await Promise.all([a.done, b.done]);
+    assert.equal(ra.status, 201, "先在途的上传成功");
+    assert.equal(rb.status, 507, "后到的因在途预留被拒");
+    const after = await list("owner");
+    assert.equal(after.quota.usedBytes, 5 * MB);
+    const over = await sendFile("owner", D.ownerPc, who.owner.id, D.ownerPhone, crypto.randomBytes(4 * MB), "over.bin");
+    assert.equal(over.res.status, 507);
+    const db = openDb();
+    db.prepare("UPDATE drop_items SET expires_at = ? WHERE id = ?").run(Date.now() - 1000, ra.body.item.id);
+    db.close();
+    const ok = await sendFile("owner", D.ownerPc, who.owner.id, D.ownerPhone, crypto.randomBytes(4 * MB), "after.bin");
+    assert.equal(ok.res.status, 201, "清理过期条目后可上传");
+    await fetch(`${base}/api/drop/items/${ok.body.item.id}`, { method: "DELETE", headers: hdr("owner") });
+    await sleep(100);
+    assert.ok(!listDataFiles().some((f) => f.startsWith(".tmp-")));
+  });
+
+  await test("24 小时 TTL：过期条目立即不可见，定时清理删除行与文件并推送删除事件", async () => {
+    const f = await sendFile("owner", D.ownerPc, who.family.id, D.familyPhone, Buffer.from("ttl payload"), "ttl.txt");
+    const t = await sendText("owner", D.ownerPc, who.owner.id, D.ownerPhone, "ttl 文字");
+    const db = openDb();
+    const row = db.prepare("SELECT storage_key, expires_at, created_at FROM drop_items WHERE id = ?").get(f.body.item.id);
+    assert.equal(Number(row.expires_at) - Number(row.created_at), 24 * 3600 * 1000);
+    db.prepare("UPDATE drop_items SET expires_at = ? WHERE id IN (?, ?)").run(Date.now() - 1, f.body.item.id, t.body.item.id);
+    db.close();
+    assert.ok(!(await list("family")).items.some((i) => i.id === f.body.item.id));
+    assert.equal((await fetch(`${base}${f.body.item.contentUrl}`, { headers: hdr("family") })).status, 404);
+    await famSse.waitFor((e) => e.event === "drop-delete" && e.data.id === f.body.item.id, 5000);
+    await phoneSse.waitFor((e) => e.event === "drop-delete" && e.data.id === t.body.item.id, 5000);
+    assert.ok(!fs.existsSync(path.join(dataDir, row.storage_key)));
+  });
+
+  await test("移除设备：断开该设备的实时连接，之后不能再作为发件或目标设备", async () => {
+    const temp = devId("own-temp");
+    await register("owner", temp, { platform: "android" });
+    const sse = await openSse({ Cookie: who.owner.cookie }, temp);
+    await sse.waitFor((e) => e.event === "ready");
+    assert.equal((await fetch(`${base}/api/drop/devices/${temp}`, { method: "DELETE", headers: hdr("owner") })).status, 200);
+    await sleep(200);
+    assert.equal(sse.ended, true);
+    assert.ok(sse.events.some((e) => e.event === "device_removed" && e.data.deviceId === temp), "断开前必须先发送 device_removed 终止事件");
+    assert.equal((await sendText("owner", temp, who.owner.id, D.ownerPhone, "x")).res.status, 400);
+    assert.equal((await sendText("owner", D.ownerPc, who.owner.id, temp, "x")).res.status, 404);
+  });
+
+  await test("启动清理：旧版令牌表与旧条目表被移除；过期条目、孤儿文件、陈旧临时文件与 90 天未用设备被清理", async () => {
+    for (const s of [phoneSse, pcSse, famSse, otherSse]) s.close();
+    const keep = await sendFile("owner", D.ownerPc, who.owner.id, D.ownerPhone, Buffer.from("keep me"), "keep.txt");
+    const gone = await sendFile("owner", D.ownerPc, who.owner.id, D.ownerPhone, Buffer.from("expire me"), "gone.txt");
+    const stale = devId("own-stale");
+    await register("owner", stale, { platform: "linux" });
+    const db = openDb();
+    const keepKey = db.prepare("SELECT storage_key FROM drop_items WHERE id = ?").get(keep.body.item.id).storage_key;
+    const goneKey = db.prepare("SELECT storage_key FROM drop_items WHERE id = ?").get(gone.body.item.id).storage_key;
+    db.prepare("UPDATE drop_items SET expires_at = ? WHERE id = ?").run(Date.now() - 1, gone.body.item.id);
+    db.prepare("UPDATE drop_devices SET last_seen_at = ? WHERE device_id = ?").run(Date.now() - 91 * 24 * 3600 * 1000, stale);
+    // 模拟早期令牌方案残留
+    db.exec("CREATE TABLE IF NOT EXISTS drop_tokens (id TEXT PRIMARY KEY, user_id TEXT, token_hash TEXT); INSERT INTO drop_tokens VALUES ('t1', 'u', 'h');");
+    db.close();
+    const orphan = path.join(dataDir, crypto.randomBytes(16).toString("hex"));
+    const staleTmp = path.join(dataDir, `.tmp-${crypto.randomBytes(16).toString("hex")}`);
+    const freshTmp = path.join(dataDir, `.tmp-${crypto.randomBytes(16).toString("hex")}`);
+    fs.writeFileSync(orphan, "orphan");
+    fs.writeFileSync(staleTmp, "stale");
+    fs.writeFileSync(freshTmp, "fresh");
+    const old = new Date(Date.now() - 2 * 3600 * 1000);
+    fs.utimesSync(staleTmp, old, old);
+    await ctx.restartHub();
+    const db2 = openDb();
+    const tables = db2.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'drop_%'").all().map((r) => r.name).sort();
+    db2.close();
+    assert.deepEqual(tables, ["drop_devices", "drop_items"], "旧版令牌表必须被移除");
+    assert.ok(fs.existsSync(path.join(dataDir, keepKey)));
+    assert.ok(!fs.existsSync(path.join(dataDir, goneKey)));
+    assert.ok(!fs.existsSync(orphan) && !fs.existsSync(staleTmp));
+    assert.ok(fs.existsSync(freshTmp));
+    fs.unlinkSync(freshTmp);
+    assert.ok(!(await devices("owner")).mine.some((d) => d.id === stale), "90 天未用的设备应被清理");
+    assert.equal(await (await fetch(`${base}${keep.body.item.contentUrl}`, { headers: hdr("owner") })).text(), "keep me");
+  });
+
+  await test("Service Worker：/drop 与 /api/drop/* 一律直连网络，不进入任何缓存", async () => {
+    const sw = fs.readFileSync(path.join(REPO_ROOT, "family-hub", "public", "family-sw.js"), "utf8");
+    const start = sw.indexOf("function isStrictlyNetworkOnlyRequest(");
+    let depth = 0;
+    let end = -1;
+    for (let i = sw.indexOf("{", start); i < sw.length; i++) {
+      if (sw[i] === "{") depth++;
+      else if (sw[i] === "}" && --depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+    const fn = vm.runInNewContext(`(${sw.slice(start, end)})`);
+    const req = { headers: new Headers() };
+    for (const p of ["/drop", "/drop/manifest.webmanifest", "/api/drop/items", "/api/drop/devices", `/api/drop/items/${"a".repeat(32)}/content`, "/api/drop/stream"]) {
+      assert.equal(fn(req, new URL(`https://hub.example.com${p}`)), true, p);
+    }
+  });
+
+  await test("Caddy：/drop、/api/drop/* 转发到 family-hub，/api/drop/stream 走 SSE 无缓冲通道", async () => {
+    const caddy = fs.readFileSync(path.join(REPO_ROOT, "Caddyfile"), "utf8");
+    const sse = caddy.match(/@family_hub_sse\s*\{\s*path\s+([^\n]+)\n/);
+    assert.ok(sse && sse[1].split(/\s+/).includes("/api/drop/stream"));
+    const hub = caddy.match(/@family_hub\s*\{\s*path\s+([^\n]+)\n/);
+    const globs = hub[1].trim().split(/\s+/);
+    for (const g of ["/drop", "/drop/*", "/api/drop", "/api/drop/*"]) assert.ok(globs.includes(g), g);
+    const sseHandle = caddy.slice(caddy.indexOf("handle @family_hub_sse"), caddy.indexOf("@family_hub {"));
+    assert.match(sseHandle, /flush_interval -1/);
+  });
+
+  console.log(`=== Orange Drop relay tests: ${passed} passed ===`);
+} finally {
+  await ctx.stop();
+}
