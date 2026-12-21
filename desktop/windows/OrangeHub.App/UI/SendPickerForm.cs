@@ -13,8 +13,10 @@ public sealed class SendPickerForm : Form
     private readonly DropCoordinator? _coordinator;
     private readonly DropDeviceList? _demoDirectory;
     private readonly SavedDropTarget? _demoRememberedTarget;
+    private readonly Icon _windowIcon;
 
     private readonly ModernButton _refreshBtn;
+    private readonly ModernButton _cancelSendBtn;
     private readonly Label _payloadHeaderLabel;
     private readonly TextBox _messageBox;
     private readonly Panel _filesSummaryPanel;
@@ -31,6 +33,7 @@ public sealed class SendPickerForm : Form
     private DropPayload _payload;
     private DropDeviceList? _directory;
     private DropTarget? _rememberedTarget;
+    private CancellationTokenSource? _sendCts;
     private bool _isSending;
 
     public SendPickerForm(
@@ -46,8 +49,9 @@ public sealed class SendPickerForm : Form
         _demoRememberedTarget = demoRememberedTarget;
         _payload = initialPayload ?? new DropPayload(DropPayloadKind.Empty);
 
+        _windowIcon = TrayIconFactory.CreateStatusIcon(DropConnectionState.Connected);
         Text = "小橘传书 · 选择目标设备";
-        Icon = TrayIconFactory.CreateStatusIcon(DropConnectionState.Connected);
+        Icon = _windowIcon;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -98,6 +102,18 @@ public sealed class SendPickerForm : Form
             AutoSize = true,
             Location = new Point(69, 41)
         });
+
+        _cancelSendBtn = new ModernButton
+        {
+            Primary = false,
+            Text = "取消发送",
+            Font = OrangeTheme.UiFont(8.3f),
+            Location = new Point(310, 22),
+            Size = new Size(80, 30),
+            Visible = false
+        };
+        _cancelSendBtn.Click += (_, _) => CancelActiveSend();
+        Controls.Add(_cancelSendBtn);
 
         _refreshBtn = new ModernButton
         {
@@ -314,6 +330,7 @@ public sealed class SendPickerForm : Form
         {
             if (e.KeyCode == Keys.Escape)
             {
+                CancelActiveSend();
                 Close();
             }
             else if (e.KeyCode == Keys.Enter && !_messageBox.Focused && _rememberedTarget is not null)
@@ -323,8 +340,22 @@ public sealed class SendPickerForm : Form
             }
         };
 
+        // P1-07: Abort remaining files cleanly when the picker window closes
+        FormClosing += (_, _) => CancelActiveSend();
+
         ApplyPayloadToUi();
         Load += async (_, _) => await LoadDevicesAsync();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            CancelActiveSend();
+            DisposeDynamicTargets();
+            _windowIcon.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     private async Task LoadDevicesAsync()
@@ -342,6 +373,8 @@ public sealed class SendPickerForm : Form
                 _directory = await _coordinator.FetchDevicesAsync();
             }
 
+            if (IsDisposed) return;
+
             if (_directory is not null)
             {
                 RenderTargets(_directory);
@@ -350,18 +383,19 @@ public sealed class SendPickerForm : Form
         }
         catch (Exception ex)
         {
-            SetFooter($"加载设备列表失败：{ex.Message}", isError: true);
+            if (!IsDisposed) SetFooter($"加载设备列表失败：{ex.Message}", isError: true);
         }
         finally
         {
-            _refreshBtn.Enabled = true;
+            if (!IsDisposed) _refreshBtn.Enabled = true;
         }
     }
 
     private void RenderTargets(DropDeviceList directory)
     {
         _targetsFlow.SuspendLayout();
-        _targetsFlow.Controls.Clear();
+        // P2-06: Explicitly dispose removed dynamic controls on every refresh
+        DisposeDynamicTargets();
 
         var remembered = _demoRememberedTarget ?? _configStore.Load().LastTarget;
         var resolution = TargetSelectionGuard.Resolve(remembered, directory);
@@ -401,14 +435,14 @@ public sealed class SendPickerForm : Form
             _targetsFlow.Controls.Add(CreateSectionHeader("我的设备"));
             foreach (var dev in myOther)
             {
-                var target = DropTarget.ForDevice(dev);
+                var target = DropTarget.ForOwnDevice(dev, directory.Me?.Id);
                 _targetsFlow.Controls.Add(CreateCard(
                     cardWidth,
                     PlatformGlyph(dev.Platform),
                     dev.Name,
                     dev.Online ? "在线 · 我的设备" : "离线 · 上线后仍可接收",
                     dev.Online,
-                    IsSameTarget(_rememberedTarget, target) ? "上次" : null,
+                    target.Matches(_rememberedTarget) ? "上次" : null,
                     target));
             }
         }
@@ -419,7 +453,7 @@ public sealed class SendPickerForm : Form
             _targetsFlow.Controls.Add(CreateSectionHeader("家人设备"));
             foreach (var dev in directory.FamilyDevices)
             {
-                var target = DropTarget.ForDevice(dev);
+                var target = DropTarget.ForFamilyDevice(dev);
                 var owner = string.IsNullOrWhiteSpace(dev.UserName) ? "家人" : dev.UserName;
                 _targetsFlow.Controls.Add(CreateCard(
                     cardWidth,
@@ -427,7 +461,7 @@ public sealed class SendPickerForm : Form
                     $"{owner} · {dev.Name}",
                     dev.Online ? "在线 · 定向发送到该设备" : "离线 · 定向发送到该设备",
                     dev.Online,
-                    IsSameTarget(_rememberedTarget, target) ? "上次" : null,
+                    target.Matches(_rememberedTarget) ? "上次" : null,
                     target));
             }
         }
@@ -445,7 +479,7 @@ public sealed class SendPickerForm : Form
                     member.DisplayName,
                     member.HasOnlineDevice ? "有设备在线 · 发给该成员全部设备" : "发给该成员（上线后查收）",
                     member.HasOnlineDevice,
-                    IsSameTarget(_rememberedTarget, target) ? "上次" : null,
+                    target.Matches(_rememberedTarget) ? "上次" : null,
                     target));
             }
         }
@@ -463,6 +497,16 @@ public sealed class SendPickerForm : Form
         }
 
         _targetsFlow.ResumeLayout();
+    }
+
+    private void DisposeDynamicTargets()
+    {
+        var oldControls = _targetsFlow.Controls.Cast<Control>().ToArray();
+        _targetsFlow.Controls.Clear();
+        foreach (var ctrl in oldControls)
+        {
+            ctrl.Dispose();
+        }
     }
 
     private static Label CreateSectionHeader(string text) => new()
@@ -511,10 +555,15 @@ public sealed class SendPickerForm : Form
             return;
         }
 
+        CancelActiveSend();
+        _sendCts = new CancellationTokenSource();
+        var ct = _sendCts.Token;
+
         _isSending = true;
         _targetsFlow.Enabled = false;
         _quickSendBtn.Enabled = false;
         _refreshBtn.Enabled = false;
+        _cancelSendBtn.Visible = true;
 
         try
         {
@@ -522,37 +571,77 @@ public sealed class SendPickerForm : Form
             {
                 case DropPayloadKind.Text:
                     SetFooter($"正在发送文字给 {target.DisplayName}…", isError: false);
-                    await _coordinator.SendTextAsync(target, _payload.Text!);
-                    break;
+                    await _coordinator.SendTextAsync(target, _payload.Text!, ct);
+                    if (!IsDisposed) { DialogResult = DialogResult.OK; Close(); }
+                    return;
 
                 case DropPayloadKind.Image:
                     SetFooter($"正在发送截图给 {target.DisplayName}…", isError: false);
-                    await _coordinator.SendBytesAsync(target, _payload.ImagePngBytes!, _payload.ImageFilename ?? "screenshot.png", "image/png");
-                    break;
+                    await _coordinator.SendBytesAsync(target, _payload.ImagePngBytes!, _payload.ImageFilename ?? "screenshot.png", "image/png", ct);
+                    if (!IsDisposed) { DialogResult = DialogResult.OK; Close(); }
+                    return;
 
                 case DropPayloadKind.Files:
                     var files = _payload.FilePaths ?? Array.Empty<string>();
-                    for (var i = 0; i < files.Count; i++)
-                    {
-                        SetFooter($"正在发送 ({i + 1}/{files.Count})：{Path.GetFileName(files[i])} → {target.DisplayName}…", isError: false);
-                        await _coordinator.SendFileAsync(target, files[i]);
-                    }
-                    break;
-            }
+                    // P1-07 & P1-08: Cancellation + partial-success tracking (retry only failed/unsent files)
+                    var batchResult = await MultiFileSendBatch.SendFilesAsync(
+                        files,
+                        (path, token) => _coordinator.SendFileAsync(target, path, token),
+                        onProgress: (index, total, name) =>
+                        {
+                            if (!IsDisposed) SetFooter($"正在发送 ({index}/{total})：{name} → {target.DisplayName}…", isError: false);
+                        },
+                        ct);
 
-            DialogResult = DialogResult.OK;
-            Close();
+                    if (IsDisposed) return;
+
+                    if (batchResult.AllSucceeded)
+                    {
+                        DialogResult = DialogResult.OK;
+                        Close();
+                        return;
+                    }
+
+                    // Keep ONLY unsent / failed files so next click never duplicates already-succeeded files
+                    _payload = batchResult.RemainingUnsentFiles.Count > 0
+                        ? new DropPayload(DropPayloadKind.Files, FilePaths: batchResult.RemainingUnsentFiles)
+                        : new DropPayload(DropPayloadKind.Empty);
+                    ApplyPayloadToUi();
+                    SetFooter(batchResult.BuildSummaryMessage(), isError: !batchResult.Cancelled);
+                    return;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!IsDisposed) SetFooter("已取消发送。", isError: false);
         }
         catch (Exception ex)
         {
-            SetFooter($"发送失败：{ex.Message}", isError: true);
+            if (!IsDisposed) SetFooter($"发送失败：{ex.Message}", isError: true);
         }
         finally
         {
             _isSending = false;
-            _targetsFlow.Enabled = true;
-            _quickSendBtn.Enabled = true;
-            _refreshBtn.Enabled = true;
+            var cts = _sendCts;
+            _sendCts = null;
+            cts?.Dispose();
+
+            if (!IsDisposed)
+            {
+                _targetsFlow.Enabled = true;
+                _quickSendBtn.Enabled = true;
+                _refreshBtn.Enabled = true;
+                _cancelSendBtn.Visible = false;
+            }
+        }
+    }
+
+    private void CancelActiveSend()
+    {
+        var cts = _sendCts;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
         }
     }
 
@@ -624,14 +713,6 @@ public sealed class SendPickerForm : Form
     {
         _statusFooterLabel.Text = text;
         _statusFooterLabel.ForeColor = isError ? OrangeTheme.DangerText : OrangeTheme.InkSecondary;
-    }
-
-    private static bool IsSameTarget(DropTarget? a, DropTarget? b)
-    {
-        if (a is null || b is null || a.Kind != b.Kind) return false;
-        return a.Kind == DropTargetKind.Device
-            ? string.Equals(a.DeviceId, b.DeviceId, StringComparison.Ordinal)
-            : string.Equals(a.UserId, b.UserId, StringComparison.Ordinal);
     }
 
     private static string PlatformGlyph(string platform) => platform.ToLowerInvariant() switch

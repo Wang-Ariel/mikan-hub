@@ -14,6 +14,9 @@ public sealed class OrangeHubHttpClient : IDisposable
     private CookieContainer _cookieContainer;
     private Uri? _baseUri;
     private string? _userDisplayName;
+    private bool _hasConfirmedSession;
+    private SessionLoadStatus _lastSessionLoadStatus = SessionLoadStatus.NotFound;
+    private string? _lastSessionLoadError;
     private bool _disposed;
 
     public TimeSpan DefaultRequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
@@ -49,7 +52,37 @@ public sealed class OrangeHubHttpClient : IDisposable
         get { lock (_sync) return _userDisplayName; }
     }
 
+    public SessionLoadStatus LastSessionLoadStatus
+    {
+        get { lock (_sync) return _lastSessionLoadStatus; }
+    }
+
+    public string? LastSessionLoadError
+    {
+        get { lock (_sync) return _lastSessionLoadError; }
+    }
+
+    /// <summary>
+    /// True only when a confirmed authenticated session (restored from DPAPI or approved via auth poll)
+    /// has active session cookies in the CookieContainer.
+    /// </summary>
     public bool HasSessionCookies
+    {
+        get
+        {
+            lock (_sync)
+            {
+                if (!_hasConfirmedSession || _baseUri is null) return false;
+                return CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri).Count > 0;
+            }
+        }
+    }
+
+    /// <summary>
+    /// True when the underlying CookieContainer currently holds any active cookie for BaseUri
+    /// (used internally by DesktopAuthClient right after verifying status == "approved").
+    /// </summary>
+    internal bool HasAnyCookiesForBaseUri
     {
         get
         {
@@ -65,7 +98,7 @@ public sealed class OrangeHubHttpClient : IDisposable
     {
         lock (_sync)
         {
-            if (_baseUri is null) return Array.Empty<StoredCookie>();
+            if (!_hasConfirmedSession || _baseUri is null) return Array.Empty<StoredCookie>();
             return CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
         }
     }
@@ -88,27 +121,44 @@ public sealed class OrangeHubHttpClient : IDisposable
             {
                 ResetCookieContainerLocked();
                 _userDisplayName = null;
+                _hasConfirmedSession = false;
                 _sessionStore.Clear();
             }
         }
     }
 
-    public bool RestoreSavedSession()
+    public SessionLoadResult RestoreSavedSession()
     {
-        var saved = _sessionStore.Load();
-        if (saved is null || string.IsNullOrWhiteSpace(saved.ServerUrl) || saved.Cookies.Count == 0)
+        var loadResult = _sessionStore.LoadDetailed();
+        lock (_sync)
         {
-            return false;
+            _lastSessionLoadStatus = loadResult.Status;
+            _lastSessionLoadError = loadResult.ErrorMessage;
         }
 
+        if (loadResult.Status != SessionLoadStatus.Loaded ||
+            loadResult.Session is null ||
+            string.IsNullOrWhiteSpace(loadResult.Session.ServerUrl) ||
+            loadResult.Session.Cookies.Count == 0)
+        {
+            return loadResult;
+        }
+
+        var saved = loadResult.Session;
         Uri savedUri;
         try
         {
             savedUri = new Uri(AppConfig.NormalizeServerUrl(saved.ServerUrl) + "/");
         }
-        catch
+        catch (Exception ex)
         {
-            return false;
+            var err = new SessionLoadResult(SessionLoadStatus.CorruptedOrUnreadable, null, $"本地登录配置中的服务器地址无效：{ex.Message}");
+            lock (_sync)
+            {
+                _lastSessionLoadStatus = err.Status;
+                _lastSessionLoadError = err.ErrorMessage;
+            }
+            return err;
         }
 
         lock (_sync)
@@ -118,28 +168,36 @@ public sealed class OrangeHubHttpClient : IDisposable
                     savedUri.GetLeftPart(UriPartial.Authority),
                     StringComparison.OrdinalIgnoreCase))
             {
-                return false;
+                return new SessionLoadResult(SessionLoadStatus.NotFound, null);
             }
 
             _baseUri ??= savedUri;
             CookieSnapshotHelper.ApplyCookies(_cookieContainer, _baseUri, saved.Cookies);
             _userDisplayName = saved.UserDisplayName;
-            return CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri).Count > 0;
+            _hasConfirmedSession = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri).Count > 0;
+            return loadResult;
         }
     }
 
-    public void PersistSession(string? userDisplayName = null)
+    /// <summary>
+    /// Marks the current CookieContainer session as confirmed (after explicit business approval)
+    /// and persists encrypted cookies via DPAPI.
+    /// </summary>
+    public void ConfirmAndPersistSession(string? userDisplayName = null)
     {
         lock (_sync)
         {
             if (_baseUri is null) return;
+            var cookies = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
+            if (cookies.Count == 0)
+            {
+                throw new InvalidOperationException("未检测到可保存的登录 Cookie");
+            }
+
             if (!string.IsNullOrWhiteSpace(userDisplayName))
             {
                 _userDisplayName = userDisplayName;
             }
-
-            var cookies = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
-            if (cookies.Count == 0) return;
 
             var snapshot = new StoredSession(
                 ServerUrl: _baseUri.ToString().TrimEnd('/'),
@@ -147,16 +205,62 @@ public sealed class OrangeHubHttpClient : IDisposable
                 UserDisplayName: _userDisplayName,
                 SavedAtUtc: DateTimeOffset.UtcNow);
             _sessionStore.Save(snapshot);
+            _hasConfirmedSession = true;
+            _lastSessionLoadStatus = SessionLoadStatus.Loaded;
+            _lastSessionLoadError = null;
         }
     }
 
+    public void PersistSession(string? userDisplayName = null) => ConfirmAndPersistSession(userDisplayName);
+
+    /// <summary>
+    /// Clears any unconfirmed cookies received during an incomplete or failed auth handshake
+    /// without touching confirmed session storage.
+    /// </summary>
+    internal void ClearUnconfirmedCookies()
+    {
+        lock (_sync)
+        {
+            if (_hasConfirmedSession) return;
+            ResetCookieContainerLocked();
+        }
+    }
+
+    /// <summary>
+    /// Clears in-memory cookies and deletes the persisted DPAPI session file.
+    /// Propagates IO/permission failures so logout callers never falsely report success.
+    /// </summary>
     public void ClearSession()
     {
         lock (_sync)
         {
             ResetCookieContainerLocked();
             _userDisplayName = null;
+            _hasConfirmedSession = false;
             _sessionStore.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Invalidates the local session upon 401 Unauthorized so all UI entry points consistently
+    /// switch to unauthenticated state. Returns an optional cleanup warning if file deletion failed.
+    /// </summary>
+    public string? InvalidateSessionOnUnauthorized()
+    {
+        lock (_sync)
+        {
+            ResetCookieContainerLocked();
+            _userDisplayName = null;
+            _hasConfirmedSession = false;
+            try
+            {
+                _sessionStore.Clear();
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return $"登录已失效，但清理本地过期凭据文件失败：{ex.Message}";
+            }
         }
     }
 
@@ -181,6 +285,7 @@ public sealed class OrangeHubHttpClient : IDisposable
         HttpRequestMessage request,
         HttpCompletionOption completionOption = HttpCompletionOption.ResponseContentRead,
         TimeSpan? timeout = null,
+        bool allowAutoPersistCookies = true,
         CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -195,22 +300,41 @@ public sealed class OrangeHubHttpClient : IDisposable
         if (effectiveTimeout == Timeout.InfiniteTimeSpan)
         {
             var resp = await client.SendAsync(request, completionOption, ct).ConfigureAwait(false);
-            MaybePersistRotatedCookies(resp);
+            MaybePersistRotatedCookies(resp, allowAutoPersistCookies);
             return resp;
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(effectiveTimeout);
         var response = await client.SendAsync(request, completionOption, timeoutCts.Token).ConfigureAwait(false);
-        MaybePersistRotatedCookies(response);
+        MaybePersistRotatedCookies(response, allowAutoPersistCookies);
         return response;
     }
 
-    private void MaybePersistRotatedCookies(HttpResponseMessage response)
+    private void MaybePersistRotatedCookies(HttpResponseMessage response, bool allowAutoPersistCookies)
     {
-        if (response.Headers.Contains("Set-Cookie") && HasSessionCookies)
+        if (!allowAutoPersistCookies || !response.Headers.Contains("Set-Cookie"))
         {
-            PersistSession();
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (!_hasConfirmedSession || _baseUri is null)
+            {
+                return;
+            }
+            var cookies = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
+            if (cookies.Count == 0)
+            {
+                return;
+            }
+            var snapshot = new StoredSession(
+                ServerUrl: _baseUri.ToString().TrimEnd('/'),
+                Cookies: cookies,
+                UserDisplayName: _userDisplayName,
+                SavedAtUtc: DateTimeOffset.UtcNow);
+            _sessionStore.Save(snapshot);
         }
     }
 

@@ -42,25 +42,65 @@ public sealed record DropTarget(
     DropTargetKind Kind,
     string? DeviceId,
     string? UserId,
-    string DisplayName
+    string DisplayName,
+    bool IsOwnDevice = false
 )
 {
-    public static DropTarget ForDevice(DropDevice device)
+    public static DropTarget ForOwnDevice(DropDevice device, string? ownerUserId = null)
+    {
+        ArgumentNullException.ThrowIfNull(device);
+        var uid = !string.IsNullOrWhiteSpace(device.UserId) ? device.UserId : ownerUserId;
+        return new DropTarget(DropTargetKind.Device, device.Id, uid, device.Name, IsOwnDevice: true);
+    }
+
+    public static DropTarget ForFamilyDevice(DropDevice device)
     {
         ArgumentNullException.ThrowIfNull(device);
         var label = string.IsNullOrWhiteSpace(device.UserName)
             ? device.Name
             : $"{device.UserName} · {device.Name}";
-        return new DropTarget(DropTargetKind.Device, device.Id, device.UserId, label);
+        return new DropTarget(DropTargetKind.Device, device.Id, device.UserId, label, IsOwnDevice: false);
+    }
+
+    public static DropTarget ForDevice(DropDevice device)
+    {
+        ArgumentNullException.ThrowIfNull(device);
+        var isOwn = string.IsNullOrWhiteSpace(device.UserName);
+        return isOwn ? ForOwnDevice(device) : ForFamilyDevice(device);
     }
 
     public static DropTarget ForFamilyMember(FamilyMember member)
     {
         ArgumentNullException.ThrowIfNull(member);
-        return new DropTarget(DropTargetKind.FamilyMember, null, member.UserId, member.DisplayName);
+        return new DropTarget(DropTargetKind.FamilyMember, null, member.UserId, member.DisplayName, IsOwnDevice: false);
     }
 
-    public SavedDropTarget ToSaved() => new(Kind, DeviceId, UserId, DisplayName);
+    public bool Matches(DropTarget? other)
+    {
+        if (other is null || Kind != other.Kind) return false;
+        if (Kind == DropTargetKind.FamilyMember)
+        {
+            return string.Equals(UserId, other.UserId, StringComparison.Ordinal);
+        }
+
+        if (IsOwnDevice != other.IsOwnDevice) return false;
+        if (!string.Equals(DeviceId, other.DeviceId, StringComparison.Ordinal)) return false;
+
+        if (!IsOwnDevice)
+        {
+            return !string.IsNullOrWhiteSpace(UserId) &&
+                   string.Equals(UserId, other.UserId, StringComparison.Ordinal);
+        }
+
+        if (!string.IsNullOrWhiteSpace(UserId) && !string.IsNullOrWhiteSpace(other.UserId))
+        {
+            return string.Equals(UserId, other.UserId, StringComparison.Ordinal);
+        }
+
+        return true;
+    }
+
+    public SavedDropTarget ToSaved() => new(Kind, DeviceId, UserId, DisplayName, IsOwnDevice);
 }
 
 public sealed record DropItem(

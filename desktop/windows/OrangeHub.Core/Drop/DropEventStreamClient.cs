@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -12,6 +13,8 @@ public sealed class DropEventStreamClient
 
     public TimeSpan InitialReconnectDelay { get; set; } = TimeSpan.FromSeconds(1);
     public TimeSpan MaxReconnectDelay { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan HeaderConnectTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan StableConnectionThreshold { get; set; } = TimeSpan.FromSeconds(15);
     public TimeSpan HeartbeatTimeout { get; set; } = TimeSpan.FromSeconds(90);
 
     public event Action<DropConnectionState>? ConnectionStateChanged;
@@ -20,6 +23,7 @@ public sealed class DropEventStreamClient
     public event Action<string?>? DeviceRemoved;
     public event Action? DevicesChanged;
     public event Action<DateTimeOffset>? HeartbeatObserved;
+    public event Action? UnauthorizedEncountered;
 
     public DropEventStreamClient(OrangeHubHttpClient http)
     {
@@ -40,11 +44,9 @@ public sealed class DropEventStreamClient
         {
             ConnectionStateChanged?.Invoke(attempt == 0 ? DropConnectionState.Connecting : DropConnectionState.Reconnecting);
 
-            var outcome = await ConnectOnceAsync(deviceId, () =>
-            {
-                attempt = 0;
-                currentDelay = InitialReconnectDelay;
-            }, ct).ConfigureAwait(false);
+            var connectedSw = new Stopwatch();
+            var outcome = await ConnectOnceAsync(deviceId, () => connectedSw.Start(), ct).ConfigureAwait(false);
+            connectedSw.Stop();
 
             if (outcome == StreamStopReason.Cancelled)
             {
@@ -53,6 +55,7 @@ public sealed class DropEventStreamClient
 
             if (outcome == StreamStopReason.Unauthorized)
             {
+                UnauthorizedEncountered?.Invoke();
                 ConnectionStateChanged?.Invoke(DropConnectionState.Unauthenticated);
                 return;
             }
@@ -63,7 +66,17 @@ public sealed class DropEventStreamClient
                 return;
             }
 
-            attempt++;
+            // P2-01: Only reset backoff when connection stayed stable beyond StableConnectionThreshold
+            if (connectedSw.Elapsed >= StableConnectionThreshold)
+            {
+                attempt = 0;
+                currentDelay = InitialReconnectDelay;
+            }
+            else
+            {
+                attempt++;
+            }
+
             ConnectionStateChanged?.Invoke(DropConnectionState.Reconnecting);
 
             try
@@ -82,7 +95,7 @@ public sealed class DropEventStreamClient
 
     private async Task<StreamStopReason> ConnectOnceAsync(
         string deviceId,
-        Action onConnected,
+        Action onHeadersConnected,
         CancellationToken ct)
     {
         try
@@ -93,11 +106,15 @@ public sealed class DropEventStreamClient
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
             req.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
 
+            // P2-01: Independent bounded timeout for waiting on initial SSE response headers
+            using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            headerCts.CancelAfter(HeaderConnectTimeout);
+
             using var resp = await _http.SendAsync(
                 req,
                 HttpCompletionOption.ResponseHeadersRead,
                 timeout: Timeout.InfiniteTimeSpan,
-                ct: ct).ConfigureAwait(false);
+                ct: headerCts.Token).ConfigureAwait(false);
 
             if (resp.StatusCode == HttpStatusCode.Unauthorized)
             {
@@ -109,7 +126,7 @@ public sealed class DropEventStreamClient
                 return StreamStopReason.RetryableError;
             }
 
-            onConnected();
+            onHeadersConnected();
             ConnectionStateChanged?.Invoke(DropConnectionState.Connected);
 
             await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -145,7 +162,6 @@ public sealed class DropEventStreamClient
 
                 if (line[0] == ':')
                 {
-                    // SSE comment / heartbeat ping
                     HeartbeatObserved?.Invoke(DateTimeOffset.UtcNow);
                     continue;
                 }
@@ -189,6 +205,11 @@ public sealed class DropEventStreamClient
         {
             return StreamStopReason.Cancelled;
         }
+        catch (OperationCanceledException)
+        {
+            // HeaderConnectTimeout fired
+            return StreamStopReason.RetryableError;
+        }
         catch (TimeoutException)
         {
             return StreamStopReason.RetryableError;
@@ -213,9 +234,6 @@ public sealed class DropEventStreamClient
         }
     }
 
-    /// <summary>
-    /// Returns true if the stream should stop because this device was removed.
-    /// </summary>
     private bool HandleSseFrame(string eventName, string data, string thisDeviceId)
     {
         if (string.Equals(eventName, "ready", StringComparison.OrdinalIgnoreCase))
@@ -247,7 +265,7 @@ public sealed class DropEventStreamClient
                 }
                 catch (JsonException)
                 {
-                    // Ignore malformed payload and treat as current device removed
+                    // Treat malformed device_removed payload conservatively as current device removed
                 }
             }
 

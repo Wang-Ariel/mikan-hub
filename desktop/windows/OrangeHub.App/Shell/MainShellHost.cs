@@ -16,6 +16,7 @@ public sealed class MainShellHost : IMainShellHost
     private readonly List<IBackgroundSyncWorker> _workers = new();
     private readonly object _sync = new();
     private IWebShellSurface? _mainSurface;
+    private bool _workersRunning;
 
     public MainShellHost(IConfigStore configStore, OrangeHubHttpClient httpClient)
     {
@@ -29,6 +30,11 @@ public sealed class MainShellHost : IMainShellHost
     public bool HasMainSurface
     {
         get { lock (_sync) return _mainSurface is not null; }
+    }
+
+    public bool AreBackgroundWorkersRunning
+    {
+        get { lock (_sync) return _workersRunning; }
     }
 
     public string MainSurfaceTitle
@@ -81,7 +87,15 @@ public sealed class MainShellHost : IMainShellHost
 
     public async Task StartBackgroundWorkersAsync(CancellationToken ct = default)
     {
-        foreach (var worker in BackgroundWorkers)
+        IBackgroundSyncWorker[] snapshot;
+        lock (_sync)
+        {
+            if (_workersRunning) return;
+            _workersRunning = true;
+            snapshot = _workers.ToArray();
+        }
+
+        foreach (var worker in snapshot)
         {
             await worker.StartAsync(_context, ct).ConfigureAwait(false);
         }
@@ -89,7 +103,15 @@ public sealed class MainShellHost : IMainShellHost
 
     public async Task StopBackgroundWorkersAsync(CancellationToken ct = default)
     {
-        foreach (var worker in BackgroundWorkers)
+        IBackgroundSyncWorker[] snapshot;
+        lock (_sync)
+        {
+            if (!_workersRunning) return;
+            _workersRunning = false;
+            snapshot = _workers.ToArray();
+        }
+
+        foreach (var worker in snapshot)
         {
             await worker.StopAsync(ct).ConfigureAwait(false);
         }

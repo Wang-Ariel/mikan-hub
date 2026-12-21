@@ -59,7 +59,15 @@ internal static class Program
             var cmd = sendPaths.Length > 0
                 ? new IpcCommand("send", sendPaths)
                 : new IpcCommand("activate", Array.Empty<string>());
-            bridge.TryForwardToPrimary(cmd);
+            // P2-05: Never silently drop failed IPC forwarding
+            if (!bridge.TryForwardToPrimary(cmd))
+            {
+                MessageBox.Show(
+                    "无法将请求转发到正在运行的 Orange Hub 实例，请从系统托盘打开「小橘传书」重试。",
+                    "小橘传书",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
             return;
         }
 
@@ -74,9 +82,24 @@ internal static class Program
         bridge.CommandReceived += cmd => trayController.HandleIpcCommand(cmd);
         bridge.StartListening();
 
-        _ = trayController.InitializeAsync(sendPaths);
+        // P1-05: Observe startup task cleanly via UI-thread synchronization
+        var initTask = trayController.InitializeAsync(sendPaths);
+        _ = initTask.ContinueWith(t =>
+        {
+            if (t.Exception is not null)
+            {
+                MessageBox.Show(
+                    $"Orange Hub 初始化遇到异常：{t.Exception.GetBaseException().Message}",
+                    "Orange Hub",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
+        }, TaskContinuationOptions.OnlyOnFaulted);
+
         Application.Run(trayController);
 
+        // P1-07 & P2-07: Cancel in-flight coordinator operations & stop all background workers on exit
+        coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
         shellHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 
@@ -109,7 +132,7 @@ internal static class Program
                 ThisDeviceId: "dev-win-self-0001",
                 MyDevices: new[]
                 {
-                    new DropDevice("dev-win-self-0001", "书房台式机", "windows", Online: true, IsThis: true, LastSeenAt: 1),
+                    new DropDevice("dev-win-self-0001", "书房台式机", "windows", Online: true, IsThis: true, LastSeenAt: 1, UserId: "user-me"),
                     new DropDevice("dev-phone-0002", "我的 iPhone 16 Pro", "iphone", Online: true, IsThis: false, LastSeenAt: 2, UserId: "user-me"),
                     new DropDevice("dev-ipad-0003", "客厅 iPad Air", "ipad", Online: false, IsThis: false, LastSeenAt: 1, UserId: "user-me")
                 },
@@ -125,8 +148,8 @@ internal static class Program
                 });
 
             var remembered = targetLost
-                ? new SavedDropTarget(DropTargetKind.Device, "dev-removed-9999", "user-me", "旧款安卓备用机")
-                : new SavedDropTarget(DropTargetKind.Device, "dev-phone-0002", "user-me", "我的 iPhone 16 Pro");
+                ? new SavedDropTarget(DropTargetKind.Device, "dev-removed-9999", "user-me", "旧款安卓备用机", IsOwnDevice: true)
+                : new SavedDropTarget(DropTargetKind.Device, "dev-phone-0002", "user-me", "我的 iPhone 16 Pro", IsOwnDevice: true);
 
             var payload = new DropPayload(
                 DropPayloadKind.Text,

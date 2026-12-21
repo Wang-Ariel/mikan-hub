@@ -13,7 +13,8 @@ public sealed record SavedDropTarget(
     [property: JsonPropertyName("kind")] DropTargetKind Kind,
     [property: JsonPropertyName("deviceId")] string? DeviceId,
     [property: JsonPropertyName("userId")] string? UserId,
-    [property: JsonPropertyName("displayName")] string DisplayName
+    [property: JsonPropertyName("displayName")] string DisplayName,
+    [property: JsonPropertyName("isOwnDevice")] bool? IsOwnDevice = null
 );
 
 public sealed class AppConfig

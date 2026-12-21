@@ -20,9 +20,23 @@ public sealed record StoredSession(
     [property: JsonPropertyName("savedAtUtc")] DateTimeOffset SavedAtUtc
 );
 
+public enum SessionLoadStatus
+{
+    Loaded,
+    NotFound,
+    CorruptedOrUnreadable
+}
+
+public sealed record SessionLoadResult(
+    SessionLoadStatus Status,
+    StoredSession? Session,
+    string? ErrorMessage = null
+);
+
 public interface ISessionStore
 {
     StoredSession? Load();
+    SessionLoadResult LoadDetailed();
     void Save(StoredSession session);
     void Clear();
 }

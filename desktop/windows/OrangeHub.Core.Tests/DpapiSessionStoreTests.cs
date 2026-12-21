@@ -1,4 +1,6 @@
 using System.Text;
+using OrangeHub.Core.Config;
+using OrangeHub.Core.Http;
 using OrangeHub.Core.Security;
 using Xunit;
 
@@ -18,6 +20,10 @@ public sealed class DpapiSessionStoreTests : IDisposable
     public void DpapiRoundTrip_EncryptsOnDiskAndRestoresExactCookies()
     {
         var store = new DpapiSessionStore(_tempDir);
+        var missing = store.LoadDetailed();
+        Assert.Equal(SessionLoadStatus.NotFound, missing.Status);
+        Assert.Null(missing.Session);
+
         var original = new StoredSession(
             ServerUrl: "https://orangehub.example.com",
             Cookies: new[]
@@ -40,7 +46,9 @@ public sealed class DpapiSessionStoreTests : IDisposable
         var rawBytes = File.ReadAllBytes(store.FilePath);
         Assert.DoesNotContain("opaque-session-cookie-value-98765", Encoding.UTF8.GetString(rawBytes));
 
-        var loaded = store.Load();
+        var loadedRes = store.LoadDetailed();
+        Assert.Equal(SessionLoadStatus.Loaded, loadedRes.Status);
+        var loaded = loadedRes.Session;
         Assert.NotNull(loaded);
         Assert.Equal(original.ServerUrl, loaded!.ServerUrl);
         Assert.Equal(original.UserDisplayName, loaded.UserDisplayName);
@@ -52,15 +60,47 @@ public sealed class DpapiSessionStoreTests : IDisposable
 
         store.Clear();
         Assert.False(File.Exists(store.FilePath));
-        Assert.Null(store.Load());
+        Assert.Equal(SessionLoadStatus.NotFound, store.LoadDetailed().Status);
     }
 
     [Fact]
-    public void DpapiLoad_CorruptedOrTamperedCiphertext_ReturnsNullSafely()
+    public void DpapiLoadDetailed_CorruptedCiphertext_ReportsCorruptedStatusAndError()
     {
         var store = new DpapiSessionStore(_tempDir);
         File.WriteAllBytes(store.FilePath, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9 });
-        Assert.Null(store.Load());
+
+        var res = store.LoadDetailed();
+        Assert.Equal(SessionLoadStatus.CorruptedOrUnreadable, res.Status);
+        Assert.Null(res.Session);
+        Assert.False(string.IsNullOrWhiteSpace(res.ErrorMessage));
+
+        // HttpClient surfaces structured corruption state instead of pretending never logged in
+        using var http = new OrangeHubHttpClient(store, "https://orangehub.example.com");
+        Assert.False(http.HasSessionCookies);
+        Assert.Equal(SessionLoadStatus.CorruptedOrUnreadable, http.LastSessionLoadStatus);
+        Assert.False(string.IsNullOrWhiteSpace(http.LastSessionLoadError));
+    }
+
+    [Fact]
+    public void DpapiClear_WhenFileIsLocked_ThrowsInsteadOfSilentlySwallowing()
+    {
+        var store = new DpapiSessionStore(_tempDir);
+        File.WriteAllBytes(store.FilePath, new byte[] { 10, 20, 30 });
+
+        using var lockStream = new FileStream(store.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        Assert.Throws<IOException>(() => store.Clear());
+    }
+
+    [Fact]
+    public void JsonConfigStore_CorruptedConfig_ReportsCorruptedAndCreatesBackup()
+    {
+        var cfgStore = new JsonConfigStore(_tempDir);
+        File.WriteAllText(cfgStore.ConfigPath, "{ not-valid-json");
+
+        var result = cfgStore.LoadDetailed();
+        Assert.Equal(ConfigLoadStatus.Corrupted, result.Status);
+        Assert.False(string.IsNullOrWhiteSpace(result.WarningMessage));
+        Assert.True(File.Exists(cfgStore.ConfigPath + ".corrupt"));
     }
 
     public void Dispose()

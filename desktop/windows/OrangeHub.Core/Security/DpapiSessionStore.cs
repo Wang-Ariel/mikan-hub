@@ -28,13 +28,15 @@ public sealed class DpapiSessionStore : ISessionStore
 
     public string FilePath => _filePath;
 
-    public StoredSession? Load()
+    public StoredSession? Load() => LoadDetailed().Session;
+
+    public SessionLoadResult LoadDetailed()
     {
         lock (_sync)
         {
             if (!File.Exists(_filePath))
             {
-                return null;
+                return new SessionLoadResult(SessionLoadStatus.NotFound, null);
             }
 
             try
@@ -42,24 +44,45 @@ public sealed class DpapiSessionStore : ISessionStore
                 var protectedBytes = File.ReadAllBytes(_filePath);
                 if (protectedBytes.Length == 0)
                 {
-                    return null;
+                    return new SessionLoadResult(
+                        SessionLoadStatus.CorruptedOrUnreadable,
+                        null,
+                        "本地加密登录文件为空，请重新登录。");
                 }
 
                 var plainBytes = ProtectedData.Unprotect(protectedBytes, Entropy, DataProtectionScope.CurrentUser);
                 var json = Encoding.UTF8.GetString(plainBytes);
-                return JsonSerializer.Deserialize<StoredSession>(json, JsonOptions);
+                var session = JsonSerializer.Deserialize<StoredSession>(json, JsonOptions);
+                if (session is null || string.IsNullOrWhiteSpace(session.ServerUrl))
+                {
+                    return new SessionLoadResult(
+                        SessionLoadStatus.CorruptedOrUnreadable,
+                        null,
+                        "本地登录状态内容损坏，请重新登录。");
+                }
+
+                return new SessionLoadResult(SessionLoadStatus.Loaded, session);
             }
-            catch (CryptographicException)
+            catch (CryptographicException ex)
             {
-                return null;
+                return new SessionLoadResult(
+                    SessionLoadStatus.CorruptedOrUnreadable,
+                    null,
+                    $"无法解密本地登录状态（文件已损坏或非当前 Windows 账户加密：{ex.Message}），请重新登录。");
             }
-            catch (JsonException)
+            catch (JsonException ex)
             {
-                return null;
+                return new SessionLoadResult(
+                    SessionLoadStatus.CorruptedOrUnreadable,
+                    null,
+                    $"本地登录状态格式损坏（{ex.Message}），请重新登录。");
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                return null;
+                return new SessionLoadResult(
+                    SessionLoadStatus.CorruptedOrUnreadable,
+                    null,
+                    $"无法读取本地登录文件（{ex.Message}），请检查文件权限或重新登录。");
             }
         }
     }
@@ -87,17 +110,13 @@ public sealed class DpapiSessionStore : ISessionStore
     {
         lock (_sync)
         {
-            if (File.Exists(_filePath))
+            if (!File.Exists(_filePath))
             {
-                try
-                {
-                    File.Delete(_filePath);
-                }
-                catch (IOException)
-                {
-                    // Best-effort cleanup
-                }
+                return;
             }
+
+            // Do NOT swallow IOException / UnauthorizedAccessException so logout never falsely reports cleared
+            File.Delete(_filePath);
         }
     }
 }

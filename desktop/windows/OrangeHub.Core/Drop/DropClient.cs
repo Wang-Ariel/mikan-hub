@@ -33,6 +33,8 @@ public sealed class DropClient
 
     private readonly OrangeHubHttpClient _http;
 
+    public TimeSpan DownloadIdleReadTimeout { get; set; } = AtomicFileDownloader.DefaultIdleReadTimeout;
+
     public DropClient(OrangeHubHttpClient http)
     {
         _http = http ?? throw new ArgumentNullException(nameof(http));
@@ -65,14 +67,14 @@ public sealed class DropClient
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
         var deviceEl = root.TryGetProperty("device", out var d) && d.ValueKind == JsonValueKind.Object ? d : root;
-        return ParseDevice(deviceEl, defaultUserId: null, defaultUserName: null, thisDeviceId: deviceId);
+        return ParseDevice(deviceEl, defaultUserId: null, defaultUserName: null, currentDeviceId: deviceId);
     }
 
-    public async Task<DropDeviceList> GetDevicesAsync(string? thisDeviceId = null, CancellationToken ct = default)
+    public async Task<DropDeviceList> GetDevicesAsync(string? currentDeviceId = null, CancellationToken ct = default)
     {
-        var path = string.IsNullOrWhiteSpace(thisDeviceId)
+        var path = string.IsNullOrWhiteSpace(currentDeviceId)
             ? "/api/drop/devices"
-            : $"/api/drop/devices?deviceId={Uri.EscapeDataString(thisDeviceId)}";
+            : $"/api/drop/devices?deviceId={Uri.EscapeDataString(currentDeviceId)}";
 
         using var req = _http.CreateRequest(HttpMethod.Get, path);
         using var resp = await _http.SendAsync(req, ct: ct).ConfigureAwait(false);
@@ -83,7 +85,7 @@ public sealed class DropClient
 
         var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(json);
-        return ParseDeviceList(doc.RootElement, thisDeviceId);
+        return ParseDeviceList(doc.RootElement, currentDeviceId);
     }
 
     public async Task<DropItem> SendTextAsync(
@@ -103,18 +105,9 @@ public sealed class DropClient
             ["fromDeviceId"] = fromDeviceId,
             ["text"] = text
         };
-
-        if (target.Kind == DropTargetKind.Device)
+        foreach (var (key, value) in BuildTargetFields(target))
         {
-            payload["toDeviceId"] = target.DeviceId;
-            if (!string.IsNullOrWhiteSpace(target.UserId))
-            {
-                payload["toUserId"] = target.UserId;
-            }
-        }
-        else
-        {
-            payload["toUserId"] = target.UserId;
+            payload[key] = value;
         }
 
         using var req = _http.CreateRequest(HttpMethod.Post, "/api/drop/items");
@@ -200,7 +193,29 @@ public sealed class DropClient
             destinationDirectory,
             item.Filename,
             expectedSize,
+            DownloadIdleReadTimeout,
             ct);
+    }
+
+    /// <summary>
+    /// Single encapsulated routing-field builder for Track A POST /api/drop/items contract:
+    /// - Specific device: sends toDeviceId (plus toUserId when present for composite (user_id, device_id) identity)
+    /// - Family member (any device): sends toUserId only (no toDeviceId)
+    /// </summary>
+    internal static IEnumerable<(string Key, string Value)> BuildTargetFields(DropTarget target)
+    {
+        if (target.Kind == DropTargetKind.Device)
+        {
+            yield return ("toDeviceId", target.DeviceId!);
+            if (!string.IsNullOrWhiteSpace(target.UserId))
+            {
+                yield return ("toUserId", target.UserId);
+            }
+        }
+        else
+        {
+            yield return ("toUserId", target.UserId!);
+        }
     }
 
     private async Task<DropItem> SendStreamAsync(
@@ -217,17 +232,9 @@ public sealed class DropClient
             form.Add(new StringContent(fromDeviceId, Encoding.UTF8), "fromDeviceId");
         }
 
-        if (target.Kind == DropTargetKind.Device)
+        foreach (var (key, value) in BuildTargetFields(target))
         {
-            form.Add(new StringContent(target.DeviceId!, Encoding.UTF8), "toDeviceId");
-            if (!string.IsNullOrWhiteSpace(target.UserId))
-            {
-                form.Add(new StringContent(target.UserId, Encoding.UTF8), "toUserId");
-            }
-        }
-        else
-        {
-            form.Add(new StringContent(target.UserId!, Encoding.UTF8), "toUserId");
+            form.Add(new StringContent(value, Encoding.UTF8), key);
         }
 
         form.Add(new StringContent(filename, Encoding.UTF8), "filename");
@@ -262,7 +269,7 @@ public sealed class DropClient
         }
     }
 
-    internal static DropDeviceList ParseDeviceList(JsonElement root, string? fallbackThisDeviceId)
+    internal static DropDeviceList ParseDeviceList(JsonElement root, string? fallbackCurrentDeviceId)
     {
         DropUser? me = null;
         if (root.TryGetProperty("me", out var meEl) && meEl.ValueKind == JsonValueKind.Object)
@@ -275,20 +282,22 @@ public sealed class DropClient
             }
         }
 
-        var thisDeviceId = GetString(root, "thisDeviceId") ?? fallbackThisDeviceId;
+        // P1-01: Prefer frozen contract field "currentDeviceId", falling back to legacy "thisDeviceId"
+        var currentDeviceId = GetString(root, "currentDeviceId")
+                              ?? GetString(root, "thisDeviceId")
+                              ?? fallbackCurrentDeviceId;
         var myDevices = new List<DropDevice>();
         var familyDevices = new List<DropDevice>();
         var familyMembers = new List<FamilyMember>();
         var seenMembers = new HashSet<string>(StringComparer.Ordinal);
 
-        // Track A contract: myDevices / familyDevices / familyMembers
         if (TryGetArray(root, "myDevices", out var myArr) || TryGetArray(root, "mine", out myArr))
         {
             foreach (var el in myArr.EnumerateArray())
             {
                 if (el.ValueKind == JsonValueKind.Object)
                 {
-                    myDevices.Add(ParseDevice(el, me?.Id, null, thisDeviceId));
+                    myDevices.Add(ParseDevice(el, me?.Id, null, currentDeviceId));
                 }
             }
         }
@@ -347,7 +356,6 @@ public sealed class DropClient
             }
         }
 
-        // Ensure any owner present in familyDevices also appears in familyMembers if server omitted them
         foreach (var fd in familyDevices)
         {
             if (!string.IsNullOrWhiteSpace(fd.UserId) && seenMembers.Add(fd.UserId))
@@ -359,7 +367,7 @@ public sealed class DropClient
             }
         }
 
-        return new DropDeviceList(me, thisDeviceId, myDevices, familyDevices, familyMembers);
+        return new DropDeviceList(me, currentDeviceId, myDevices, familyDevices, familyMembers);
     }
 
     internal static DropItem ParseItemResponse(string json)
@@ -422,18 +430,20 @@ public sealed class DropClient
             ExpiresAt: GetLong(el, "expiresAt") ?? 0);
     }
 
-    private static DropDevice ParseDevice(JsonElement el, string? defaultUserId, string? defaultUserName, string? thisDeviceId)
+    private static DropDevice ParseDevice(JsonElement el, string? defaultUserId, string? defaultUserName, string? currentDeviceId)
     {
         var id = GetString(el, "id") ?? GetString(el, "deviceId") ?? string.Empty;
         var name = GetString(el, "name") ?? GetString(el, "deviceName") ?? GetString(el, "displayName") ?? "未命名设备";
         var platform = GetString(el, "platform") ?? "other";
         var online = GetBool(el, "online") ?? false;
-        var isThis = GetBool(el, "isThis") ?? GetBool(el, "isCurrent") ?? (!string.IsNullOrEmpty(thisDeviceId) && string.Equals(id, thisDeviceId, StringComparison.Ordinal));
+        var isCurrent = GetBool(el, "isCurrent")
+                        ?? GetBool(el, "isThis")
+                        ?? (!string.IsNullOrEmpty(currentDeviceId) && string.Equals(id, currentDeviceId, StringComparison.Ordinal));
         var lastSeen = GetLong(el, "lastSeenAt") ?? 0;
         var userId = GetString(el, "userId") ?? GetString(el, "ownerUserId") ?? defaultUserId;
         var userName = GetString(el, "userName") ?? GetString(el, "ownerName") ?? GetString(el, "ownerDisplayName") ?? defaultUserName;
 
-        return new DropDevice(id, name, platform, online, isThis, lastSeen, userId, userName);
+        return new DropDevice(id, name, platform, online, isCurrent, lastSeen, userId, userName);
     }
 
     public static string GuessMimeType(string filename)

@@ -65,11 +65,11 @@ public sealed class DropSendAndTargetTests : IDisposable
                 await ctx.WriteJsonAsync(200, "OK", JsonSerializer.Serialize(new
                 {
                     me = new { id = "user-self", displayName = "我" },
-                    thisDeviceId = "dev-win-1234567890abcdef",
+                    currentDeviceId = "dev-win-1234567890abcdef",
                     myDevices = new object[]
                     {
-                        new { id = "dev-win-1234567890abcdef", name = "书房电脑", platform = "windows", online = true, isThis = true, lastSeenAt = 100 },
-                        new { id = "dev-phone-001122334455", name = "我的手机", platform = "iphone", online = true, isThis = false, lastSeenAt = 200, userId = "user-self" }
+                        new { id = "dev-win-1234567890abcdef", name = "书房电脑", platform = "windows", online = true, lastSeenAt = 100 },
+                        new { id = "dev-phone-001122334455", name = "我的手机", platform = "iphone", online = true, lastSeenAt = 200, userId = "user-self" }
                     },
                     familyDevices = new object[]
                     {
@@ -125,9 +125,10 @@ public sealed class DropSendAndTargetTests : IDisposable
 
         var store = new DpapiSessionStore(_tempDir);
         using var http = new OrangeHubHttpClient(store, server.BaseUrl);
-        // Seed authenticated session via poll
+        // Seed authenticated session via poll & confirm
         var seedReq = http.CreateRequest(HttpMethod.Post, "/api/desktop/auth/poll");
-        using (await http.SendAsync(seedReq)) { }
+        using (await http.SendAsync(seedReq, allowAutoPersistCookies: false)) { }
+        http.ConfirmAndPersistSession("我");
 
         var client = new DropClient(http);
 
@@ -136,14 +137,17 @@ public sealed class DropSendAndTargetTests : IDisposable
         Assert.Equal("windows", reg.Platform);
         Assert.Contains("\"platform\":\"windows\"", capturedRegisterBody);
 
-        // 2. Get devices (myDevices + familyDevices + familyMembers)
+        // 2. Get devices (myDevices + familyDevices + familyMembers + currentDeviceId contract)
         var list = await client.GetDevicesAsync("dev-win-1234567890abcdef");
+        Assert.Equal("dev-win-1234567890abcdef", list.ThisDeviceId);
+        Assert.True(list.MyDevices[0].IsThis);
+        Assert.False(list.MyDevices[1].IsThis);
         Assert.Equal(2, list.MyDevices.Count);
         Assert.Single(list.FamilyDevices);
         Assert.Equal(2, list.FamilyMembers.Count);
 
         // 3. Send text to specific device (toDeviceId)
-        var phoneTarget = DropTarget.ForDevice(list.MyDevices[1]);
+        var phoneTarget = DropTarget.ForOwnDevice(list.MyDevices[1], list.Me?.Id);
         var textItem = await client.SendTextAsync("dev-win-1234567890abcdef", phoneTarget, "买一箱橙子");
         Assert.Equal("item-text-1", textItem.Id);
 
@@ -213,14 +217,14 @@ public sealed class DropSendAndTargetTests : IDisposable
             });
 
         // Case 1: Remembered device still exists -> kept selected
-        var savedPresent = new SavedDropTarget(DropTargetKind.Device, "dev-other", "user-me", "我的另一台设备");
+        var savedPresent = new SavedDropTarget(DropTargetKind.Device, "dev-other", "user-me", "我的另一台设备", IsOwnDevice: true);
         var okRes = TargetSelectionGuard.Resolve(savedPresent, directory);
         Assert.False(okRes.PreviousTargetMissing);
         Assert.NotNull(okRes.SelectedTarget);
         Assert.Equal("dev-other", okRes.SelectedTarget!.DeviceId);
 
         // Case 2: Remembered device vanished -> MUST return null, NEVER silently pick dev-other or dev-mom!
-        var savedVanished = new SavedDropTarget(DropTargetKind.Device, "dev-deleted-9999", "user-me", "旧备用机");
+        var savedVanished = new SavedDropTarget(DropTargetKind.Device, "dev-deleted-9999", "user-me", "旧备用机", IsOwnDevice: true);
         var lostRes = TargetSelectionGuard.Resolve(savedVanished, directory);
         Assert.True(lostRes.PreviousTargetMissing);
         Assert.Null(lostRes.SelectedTarget);
@@ -232,6 +236,124 @@ public sealed class DropSendAndTargetTests : IDisposable
         Assert.True(memberLostRes.PreviousTargetMissing);
         Assert.Null(memberLostRes.SelectedTarget);
         Assert.Contains("叔叔", memberLostRes.WarningMessage);
+    }
+
+    [Fact]
+    public void TargetSelectionGuard_RejectsCrossUserSameDeviceId_NeverSilentlyRedirects()
+    {
+        // Composite identity (user_id, device_id): same deviceId under different users MUST NOT match!
+        var directory = new DropDeviceList(
+            Me: new DropUser("user-me", "我"),
+            ThisDeviceId: "dev-self",
+            MyDevices: new[]
+            {
+                new DropDevice("dev-self", "本机", "windows", true, true, 100, "user-me"),
+                new DropDevice("shared-dev-id-001", "我的备用机", "iphone", true, false, 200, "user-me")
+            },
+            FamilyDevices: new[]
+            {
+                new DropDevice("shared-dev-id-001", "爸爸手机", "android", true, false, 300, "user-dad", "爸爸")
+            },
+            FamilyMembers: new[]
+            {
+                new FamilyMember("user-dad", "爸爸", true)
+            });
+
+        // Remembered mom's device with ID "shared-dev-id-001" — mom's device is gone, even though dad & me have same deviceId!
+        var savedMomDevice = new SavedDropTarget(DropTargetKind.Device, "shared-dev-id-001", "user-mom", "妈妈 · Pixel", IsOwnDevice: false);
+        var resMom = TargetSelectionGuard.Resolve(savedMomDevice, directory);
+        Assert.True(resMom.PreviousTargetMissing);
+        Assert.Null(resMom.SelectedTarget);
+
+        // Remembered own device "only-family-has-id" vs family device with same ID -> MUST NOT cross-match!
+        var directory2 = new DropDeviceList(
+            Me: new DropUser("user-me", "我"),
+            ThisDeviceId: "dev-self",
+            MyDevices: new[] { new DropDevice("dev-self", "本机", "windows", true, true, 100, "user-me") },
+            FamilyDevices: new[] { new DropDevice("dev-collision-99", "爸爸电脑", "mac", true, false, 200, "user-dad", "爸爸") },
+            FamilyMembers: new[] { new FamilyMember("user-dad", "爸爸", true) });
+
+        var savedOwn = new SavedDropTarget(DropTargetKind.Device, "dev-collision-99", "user-me", "我的旧笔记本", IsOwnDevice: true);
+        var resOwn = TargetSelectionGuard.Resolve(savedOwn, directory2);
+        Assert.True(resOwn.PreviousTargetMissing);
+        Assert.Null(resOwn.SelectedTarget);
+
+        // DropTarget.Matches also distinguishes composite identity
+        var tOwn = DropTarget.ForOwnDevice(directory.MyDevices[1], "user-me");
+        var tDad = DropTarget.ForFamilyDevice(directory.FamilyDevices[0]);
+        Assert.False(tOwn.Matches(tDad));
+        Assert.True(tDad.Matches(DropTarget.ForFamilyDevice(directory.FamilyDevices[0])));
+    }
+
+    [Fact]
+    public void ParseDeviceList_PrefersCurrentDeviceIdAndSupportsLegacyThisDeviceIdFallback()
+    {
+        using var docCurrent = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            currentDeviceId = "dev-current-1111",
+            thisDeviceId = "dev-legacy-9999",
+            myDevices = new[]
+            {
+                new { id = "dev-current-1111", name = "本机", platform = "windows", online = true },
+                new { id = "dev-other-2222", name = "手机", platform = "iphone", online = true }
+            },
+            familyDevices = Array.Empty<object>(),
+            familyMembers = Array.Empty<object>()
+        }));
+        var parsed1 = DropClient.ParseDeviceList(docCurrent.RootElement, null);
+        Assert.Equal("dev-current-1111", parsed1.ThisDeviceId);
+        Assert.True(parsed1.MyDevices[0].IsThis);
+        Assert.False(parsed1.MyDevices[1].IsThis);
+
+        using var docLegacy = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            thisDeviceId = "dev-legacy-9999",
+            myDevices = new[] { new { id = "dev-legacy-9999", name = "旧本机", platform = "windows", online = true } },
+            familyDevices = Array.Empty<object>(),
+            familyMembers = Array.Empty<object>()
+        }));
+        var parsed2 = DropClient.ParseDeviceList(docLegacy.RootElement, null);
+        Assert.Equal("dev-legacy-9999", parsed2.ThisDeviceId);
+        Assert.True(parsed2.MyDevices[0].IsThis);
+    }
+
+    [Fact]
+    public async Task MultiFileSendBatch_PartialSuccess_ReportsCountsAndRetriesOnlyFailedFiles()
+    {
+        var attempts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var files = new[] { "a.txt", "b.txt", "c.txt" };
+
+        // First run: a.txt & b.txt succeed, c.txt fails
+        var firstResult = await MultiFileSendBatch.SendFilesAsync(files, (path, _) =>
+        {
+            attempts[path] = attempts.GetValueOrDefault(path) + 1;
+            if (path == "c.txt" && attempts[path] == 1)
+            {
+                throw new IOException("模拟网络波动");
+            }
+            return Task.CompletedTask;
+        });
+
+        Assert.False(firstResult.AllSucceeded);
+        Assert.Equal(2, firstResult.SucceededFiles.Count);
+        var failed = Assert.Single(firstResult.FailedFiles);
+        Assert.Equal("c.txt", failed.FilePath);
+        Assert.Equal(new[] { "c.txt" }, firstResult.RemainingUnsentFiles);
+        Assert.Contains("已成功 2 个", firstResult.BuildSummaryMessage());
+        Assert.Contains("失败 1 个", firstResult.BuildSummaryMessage());
+        Assert.Contains("c.txt", firstResult.BuildSummaryMessage());
+
+        // Retry using RemainingUnsentFiles MUST ONLY re-send c.txt (never a.txt or b.txt!)
+        var retryResult = await MultiFileSendBatch.SendFilesAsync(firstResult.RemainingUnsentFiles, (path, _) =>
+        {
+            attempts[path] = attempts.GetValueOrDefault(path) + 1;
+            return Task.CompletedTask;
+        });
+
+        Assert.True(retryResult.AllSucceeded);
+        Assert.Equal(1, attempts["a.txt"]);
+        Assert.Equal(1, attempts["b.txt"]);
+        Assert.Equal(2, attempts["c.txt"]);
     }
 
     [Fact]

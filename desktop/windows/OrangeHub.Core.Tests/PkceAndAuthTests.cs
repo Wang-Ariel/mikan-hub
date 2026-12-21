@@ -198,6 +198,74 @@ public sealed class PkceAndAuthTests : IDisposable
         Assert.Equal(AuthPollStatus.Expired, expired.Status);
     }
 
+    [Fact]
+    public async Task PollOnce_StrictFourStateMachine_RejectsUnknownStatusAndNeverPersistsCookiesPrematurely()
+    {
+        var responseMode = "pending_with_cookie";
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            if (req.Path == "/api/desktop/auth/start")
+            {
+                await ctx.WriteJsonAsync(200, "OK", JsonSerializer.Serialize(new
+                {
+                    pairId = "pair-strict",
+                    authorizeUrl = "/desktop-auth?pairId=pair-strict",
+                    expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds()
+                }));
+                return;
+            }
+
+            if (req.Path == "/api/desktop/auth/poll")
+            {
+                if (responseMode == "pending_with_cookie")
+                {
+                    await ctx.WriteJsonAsync(202, "Accepted", "{\"status\":\"pending\"}",
+                        new[] { ("Set-Cookie", "oh_session=premature-cookie; Path=/; HttpOnly") });
+                    return;
+                }
+
+                if (responseMode == "unknown_status")
+                {
+                    await ctx.WriteJsonAsync(200, "OK", "{\"status\":\"queued\"}",
+                        new[] { ("Set-Cookie", "oh_session=unapproved-cookie; Path=/; HttpOnly") });
+                    return;
+                }
+
+                if (responseMode == "missing_status")
+                {
+                    await ctx.WriteJsonAsync(200, "OK", "{\"ok\":true}",
+                        new[] { ("Set-Cookie", "oh_session=missing-status-cookie; Path=/; HttpOnly") });
+                    return;
+                }
+            }
+
+            await ctx.WriteJsonAsync(404, "Not Found", "{}");
+        });
+
+        var store = new DpapiSessionStore(_tempDir);
+        using var http = new OrangeHubHttpClient(store, server.BaseUrl);
+        var auth = new DesktopAuthClient(http);
+        var start = await auth.StartAsync("Win-PC");
+
+        // 1. 202 pending even with Set-Cookie MUST NOT persist DPAPI or mark authenticated
+        var pending = await auth.PollOnceAsync(start);
+        Assert.Equal(AuthPollStatus.Pending, pending.Status);
+        Assert.False(http.HasSessionCookies);
+        Assert.False(File.Exists(store.FilePath));
+
+        // 2. 200 OK with unknown status MUST throw and MUST NOT persist DPAPI
+        responseMode = "unknown_status";
+        await Assert.ThrowsAsync<InvalidOperationException>(() => auth.PollOnceAsync(start));
+        Assert.False(http.HasSessionCookies);
+        Assert.False(File.Exists(store.FilePath));
+
+        // 3. 200 OK without explicit status == "approved" MUST throw and MUST NOT persist DPAPI
+        responseMode = "missing_status";
+        await Assert.ThrowsAsync<InvalidOperationException>(() => auth.PollOnceAsync(start));
+        Assert.False(http.HasSessionCookies);
+        Assert.False(File.Exists(store.FilePath));
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_tempDir, true); } catch { }

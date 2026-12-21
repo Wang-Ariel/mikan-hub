@@ -4,11 +4,16 @@ using OrangeHub.Core.Http;
 namespace OrangeHub.Core.Drop;
 
 /// <summary>
-/// Downloads files via a temporary .part file, verifies Content-Length / expected byte length,
-/// cleans up .part on any failure (zero partial artifacts), and atomically moves into a collision-free filename.
+/// Downloads files via a temporary .part file with dual length verification (Content-Length AND expectedSize),
+/// idle + total transfer timeouts, zero-leftover cleanup on any failure/cancellation, reserved Windows device-name
+/// sanitization (including multi-extension names like CON.tar.gz), full-path length clamping (<= 240 chars),
+/// and atomic collision-safe rename.
 /// </summary>
 public static class AtomicFileDownloader
 {
+    public const int MaxSafeFullPathLength = 240;
+    public static readonly TimeSpan DefaultIdleReadTimeout = TimeSpan.FromSeconds(30);
+
     private static readonly HashSet<string> ReservedWindowsNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "CON", "PRN", "AUX", "NUL",
@@ -22,6 +27,7 @@ public static class AtomicFileDownloader
         string destinationDirectory,
         string? suggestedFilename,
         long? expectedSize = null,
+        TimeSpan? idleReadTimeout = null,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(http);
@@ -32,23 +38,26 @@ public static class AtomicFileDownloader
 
         Directory.CreateDirectory(destinationDirectory);
 
+        using var totalTransferCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (http.TransferTimeout != Timeout.InfiniteTimeSpan && http.TransferTimeout > TimeSpan.Zero)
+        {
+            totalTransferCts.CancelAfter(http.TransferTimeout);
+        }
+
+        var effectiveIdleTimeout = idleReadTimeout ?? DefaultIdleReadTimeout;
+        var transferToken = totalTransferCts.Token;
+
         using var req = http.CreateRequest(HttpMethod.Get, relativeDownloadUrl);
         using var resp = await http.SendAsync(
             req,
             HttpCompletionOption.ResponseHeadersRead,
-            timeout: http.TransferTimeout,
-            ct: ct).ConfigureAwait(false);
+            timeout: http.DefaultRequestTimeout,
+            ct: transferToken).ConfigureAwait(false);
 
         if (!resp.IsSuccessStatusCode)
         {
-            throw await ApiException.FromResponseAsync(resp, ct).ConfigureAwait(false);
+            throw await ApiException.FromResponseAsync(resp, transferToken).ConfigureAwait(false);
         }
-
-        var headerFilename = resp.Content.Headers.ContentDisposition?.FileNameStar
-                             ?? resp.Content.Headers.ContentDisposition?.FileName?.Trim('"');
-        var safeName = SanitizeFilename(
-            !string.IsNullOrWhiteSpace(suggestedFilename) ? suggestedFilename : headerFilename,
-            "drop-file.bin");
 
         var contentLength = resp.Content.Headers.ContentLength;
         if (contentLength is < 0)
@@ -56,13 +65,27 @@ public static class AtomicFileDownloader
             throw new IOException("响应 Content-Length 非法");
         }
 
-        var partName = $".{safeName}.{RandomHex(4)}.part";
+        // P1-06: Dual length consistency check — fail immediately before writing if header conflicts with metadata
+        if (contentLength.HasValue && expectedSize is > 0 && contentLength.Value != expectedSize.Value)
+        {
+            throw new IOException(
+                $"文件长度冲突：响应 Content-Length ({contentLength.Value} 字节) 与条目声明大小 ({expectedSize.Value} 字节) 不一致");
+        }
+
+        var headerFilename = resp.Content.Headers.ContentDisposition?.FileNameStar
+                             ?? resp.Content.Headers.ContentDisposition?.FileName?.Trim('"');
+        var safeName = SanitizeFilenameForDirectory(
+            !string.IsNullOrWhiteSpace(suggestedFilename) ? suggestedFilename : headerFilename,
+            destinationDirectory,
+            "drop-file.bin");
+
+        var partName = $".{RandomHex(8)}.part";
         var partPath = Path.Combine(destinationDirectory, partName);
 
         try
         {
             long bytesWritten = 0;
-            await using (var remoteStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+            await using (var remoteStream = await resp.Content.ReadAsStreamAsync(transferToken).ConfigureAwait(false))
             await using (var fileStream = new FileStream(
                 partPath,
                 FileMode.CreateNew,
@@ -74,28 +97,36 @@ public static class AtomicFileDownloader
                 var buffer = new byte[81920];
                 while (true)
                 {
-                    var read = await remoteStream.ReadAsync(buffer, ct).ConfigureAwait(false);
+                    var read = await ReadChunkWithIdleTimeoutAsync(remoteStream, buffer, effectiveIdleTimeout, transferToken)
+                        .ConfigureAwait(false);
                     if (read == 0) break;
-                    await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+
+                    await fileStream.WriteAsync(buffer.AsMemory(0, read), transferToken).ConfigureAwait(false);
                     bytesWritten += read;
 
                     if (contentLength.HasValue && bytesWritten > contentLength.Value)
                     {
                         throw new IOException($"下载字节数超出 Content-Length（预期 {contentLength.Value}，实际已接收 {bytesWritten}）");
                     }
+
+                    if (expectedSize is > 0 && bytesWritten > expectedSize.Value)
+                    {
+                        throw new IOException($"下载字节数超出条目声明大小（预期 {expectedSize.Value}，实际已接收 {bytesWritten}）");
+                    }
                 }
 
-                await fileStream.FlushAsync(ct).ConfigureAwait(false);
+                await fileStream.FlushAsync(transferToken).ConfigureAwait(false);
             }
 
+            // Verify BOTH Content-Length (if present) AND expectedSize (if present)
             if (contentLength.HasValue && bytesWritten != contentLength.Value)
             {
-                throw new IOException($"文件下载不完整（预期 {contentLength.Value} 字节，实际 {bytesWritten} 字节）");
+                throw new IOException($"文件下载不完整（Content-Length 为 {contentLength.Value} 字节，实际接收 {bytesWritten} 字节）");
             }
 
-            if (!contentLength.HasValue && expectedSize is > 0 && bytesWritten != expectedSize.Value)
+            if (expectedSize is > 0 && bytesWritten != expectedSize.Value)
             {
-                throw new IOException($"文件长度校验失败（预期 {expectedSize.Value} 字节，实际 {bytesWritten} 字节）");
+                throw new IOException($"文件长度校验失败（元数据为 {expectedSize.Value} 字节，实际接收 {bytesWritten} 字节）");
             }
 
             if (bytesWritten == 0 && (contentLength ?? expectedSize ?? 1) != 0)
@@ -105,6 +136,11 @@ public static class AtomicFileDownloader
 
             return MoveAtomicallyToUniquePath(partPath, destinationDirectory, safeName);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && totalTransferCts.IsCancellationRequested)
+        {
+            DeleteQuietly(partPath);
+            throw new TimeoutException("文件下载超过总传输时限，已自动清理临时文件");
+        }
         catch
         {
             DeleteQuietly(partPath);
@@ -112,7 +148,24 @@ public static class AtomicFileDownloader
         }
     }
 
-    public static string SanitizeFilename(string? rawName, string fallback = "drop-file.bin")
+    public static string SanitizeFilename(string? rawName, string fallback = "drop-file.bin") =>
+        SanitizeFilenameCore(rawName, maxNameLength: 160, fallback);
+
+    public static string SanitizeFilenameForDirectory(
+        string? rawName,
+        string destinationDirectory,
+        string fallback = "drop-file.bin",
+        int maxFullPathLength = MaxSafeFullPathLength)
+    {
+        var fullDir = Path.GetFullPath(destinationDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        // Reserve 1 separator + up to 8 chars for duplicate numbering suffix like " (9999)"
+        const int collisionReserve = 8;
+        var available = maxFullPathLength - fullDir.Length - 1 - collisionReserve;
+        var maxNameLen = Math.Clamp(available, 16, 160);
+        return SanitizeFilenameCore(rawName, maxNameLen, fallback);
+    }
+
+    private static string SanitizeFilenameCore(string? rawName, int maxNameLength, string fallback)
     {
         var name = (rawName ?? string.Empty).Trim();
         if (!string.IsNullOrEmpty(name))
@@ -139,22 +192,51 @@ public static class AtomicFileDownloader
             name = fallback;
         }
 
-        var stem = Path.GetFileNameWithoutExtension(name);
-        var ext = Path.GetExtension(name);
-        if (ReservedWindowsNames.Contains(stem))
+        // P2-03: Check reserved Windows device names against segment BEFORE THE FIRST DOT (e.g. CON.tar.gz)
+        var firstDot = name.IndexOf('.');
+        var beforeFirstDot = (firstDot >= 0 ? name[..firstDot] : name).TrimEnd(' ');
+        if (ReservedWindowsNames.Contains(beforeFirstDot))
         {
-            stem = "_" + stem;
-            name = stem + ext;
+            name = "_" + name;
         }
 
-        if (name.Length > 160)
+        if (name.Length > maxNameLength)
         {
-            var safeExt = ext.Length <= 20 ? ext : ext[..20];
-            var maxStem = Math.Max(1, 160 - safeExt.Length);
-            name = stem[..Math.Min(stem.Length, maxStem)] + safeExt;
+            var ext = Path.GetExtension(name);
+            var safeExt = ext.Length <= Math.Min(20, maxNameLength - 1) ? ext : string.Empty;
+            var stem = name[..(name.Length - safeExt.Length)];
+            var maxStem = Math.Max(1, maxNameLength - safeExt.Length);
+            name = stem[..Math.Min(stem.Length, maxStem)].TrimEnd(' ', '.') + safeExt;
+            if (string.IsNullOrWhiteSpace(name) || name == safeExt)
+            {
+                name = "file" + safeExt;
+            }
         }
 
         return name;
+    }
+
+    private static async Task<int> ReadChunkWithIdleTimeoutAsync(
+        Stream stream,
+        byte[] buffer,
+        TimeSpan idleTimeout,
+        CancellationToken outerToken)
+    {
+        if (idleTimeout == Timeout.InfiniteTimeSpan || idleTimeout <= TimeSpan.Zero)
+        {
+            return await stream.ReadAsync(buffer, outerToken).ConfigureAwait(false);
+        }
+
+        using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(outerToken);
+        idleCts.CancelAfter(idleTimeout);
+        try
+        {
+            return await stream.ReadAsync(buffer, idleCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!outerToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"文件下载接收数据超时（超过 {idleTimeout.TotalSeconds:F0} 秒无响应），已中止并清理临时文件");
+        }
     }
 
     internal static string MoveAtomicallyToUniquePath(string partPath, string directory, string safeName)
@@ -205,7 +287,7 @@ public static class AtomicFileDownloader
         }
         catch
         {
-            // Ignore cleanup failure
+            // Best-effort temp cleanup
         }
     }
 }

@@ -9,6 +9,7 @@ using OrangeHub.Core.Auth;
 using OrangeHub.Core.Config;
 using OrangeHub.Core.Drop;
 using OrangeHub.Core.Http;
+using OrangeHub.Core.Security;
 
 namespace OrangeHub.App.UI;
 
@@ -20,10 +21,12 @@ public sealed class TrayApplicationController : ApplicationContext
     private readonly MainShellHost _shellHost;
     private readonly GlobalHotkeyManager _hotkeyManager;
     private readonly SynchronizationContext _uiSync;
+    private readonly List<string> _pendingSendFilesQueue = new();
 
     private readonly NotifyIcon _notifyIcon;
     private readonly ContextMenuStrip _menu;
     private readonly ToolStripMenuItem _statusItem;
+    private readonly ToolStripMenuItem _hotkeyNoticeItem;
     private readonly ToolStripMenuItem _mainShellItem;
     private readonly ToolStripMenuItem _sendToToggleItem;
     private readonly ToolStripMenuItem _contextMenuToggleItem;
@@ -31,6 +34,7 @@ public sealed class TrayApplicationController : ApplicationContext
     private Icon? _currentIcon;
     private SendPickerForm? _activePicker;
     private LoginForm? _activeLogin;
+    private string? _hotkeyConflictMessage;
 
     public TrayApplicationController(
         IConfigStore configStore,
@@ -49,12 +53,22 @@ public sealed class TrayApplicationController : ApplicationContext
         _statusItem = new ToolStripMenuItem("Orange Hub · 正在初始化…") { Enabled = false };
         _menu.Items.Add(_statusItem);
 
+        _hotkeyNoticeItem = new ToolStripMenuItem(string.Empty) { Enabled = false, Visible = false };
+        _menu.Items.Add(_hotkeyNoticeItem);
+
         // Phase 2+ full desktop shell slot — hidden in Phase 1 when no surface module is registered
         _mainShellItem = new ToolStripMenuItem(_shellHost.MainSurfaceTitle, null, async (_, _) =>
         {
             if (_shellHost.HasMainSurface)
             {
-                await _shellHost.OpenMainShellAsync("/");
+                try
+                {
+                    await _shellHost.OpenMainShellAsync("/");
+                }
+                catch (Exception ex)
+                {
+                    ShowBalloon("Orange Hub", $"打开主界面失败：{ex.Message}", ToolTipIcon.Error);
+                }
             }
         })
         {
@@ -101,10 +115,12 @@ public sealed class TrayApplicationController : ApplicationContext
 
         _coordinator.ConnectionStateChanged += state => RunOnUi(() => ApplyConnectionState(state));
         _coordinator.IncomingDropReady += notification => RunOnUi(() => new NativeNotificationToast(notification).Show());
+        _coordinator.NonFatalWarning += msg => RunOnUi(() => ShowBalloon("小橘传书", msg, ToolTipIcon.Warning));
+        _coordinator.AuthenticationExpired += cleanupWarning => RunOnUi(() => HandleAuthenticationExpired(cleanupWarning));
         _coordinator.DeviceRemoved += _ => RunOnUi(() =>
         {
             ApplyConnectionState(DropConnectionState.DeviceRemoved);
-            _notifyIcon.ShowBalloonTip(5000, "小橘传书", "本机已在其他端被移除，停止自动重连。如需继续使用请重新登录。", ToolTipIcon.Warning);
+            ShowBalloon("小橘传书", "本机已在其他端被移除，停止自动重连。如需继续使用请重新登录。", ToolTipIcon.Warning);
         });
 
         ApplyConnectionState(_http.HasSessionCookies ? DropConnectionState.Connecting : DropConnectionState.Unauthenticated);
@@ -112,26 +128,49 @@ public sealed class TrayApplicationController : ApplicationContext
 
     public async Task InitializeAsync(string[]? initialSendFiles = null)
     {
-        var cfg = _configStore.Load();
-        _hotkeyManager.TryRegister(cfg.HotkeyModifiers, cfg.HotkeyVirtualKey);
-
-        if (_http.HasSessionCookies && !string.IsNullOrWhiteSpace(cfg.ServerUrl))
+        try
         {
-            await _coordinator.StartAsync();
-            if (_shellHost.BackgroundWorkers.Count > 0)
+            var loadResult = _configStore.LoadDetailed();
+            var cfg = loadResult.Config;
+
+            if (loadResult.Status == ConfigLoadStatus.Corrupted && !string.IsNullOrWhiteSpace(loadResult.WarningMessage))
             {
-                await _shellHost.StartBackgroundWorkersAsync();
+                RunOnUi(() => ShowBalloon("Orange Hub", loadResult.WarningMessage, ToolTipIcon.Warning));
+            }
+
+            // P2-04: Never ignore global hotkey registration conflicts
+            if (!_hotkeyManager.TryRegister(cfg.HotkeyModifiers, cfg.HotkeyVirtualKey))
+            {
+                _hotkeyConflictMessage = "提示：快捷键 Ctrl+Alt+V 已被其他程序占用，可使用托盘菜单或右键「发送到 → 小橘传书」";
+                RunOnUi(() => ShowBalloon("小橘传书", _hotkeyConflictMessage, ToolTipIcon.Warning));
             }
 
             if (initialSendFiles is { Length: > 0 })
             {
-                RunOnUi(() => OpenSendPickerForFiles(initialSendFiles));
+                EnqueuePendingFiles(initialSendFiles);
+            }
+
+            if (_http.HasSessionCookies && !string.IsNullOrWhiteSpace(cfg.ServerUrl))
+            {
+                await StartAuthenticatedServicesAsync();
+                var queued = DrainPendingFiles();
+                if (queued.Length > 0)
+                {
+                    RunOnUi(() => OpenSendPickerForFiles(queued));
+                }
+            }
+            else
+            {
+                ApplyConnectionState(DropConnectionState.Unauthenticated);
+                var notice = _http.LastSessionLoadStatus == SessionLoadStatus.CorruptedOrUnreadable
+                    ? _http.LastSessionLoadError
+                    : null;
+                RunOnUi(() => OpenLoginWindow(initialNotice: notice));
             }
         }
-        else
+        catch (Exception ex)
         {
-            ApplyConnectionState(DropConnectionState.Unauthenticated);
-            RunOnUi(() => OpenLoginWindow(pendingSendFiles: initialSendFiles));
+            RunOnUi(() => ShowBalloon("Orange Hub", $"初始化失败：{ex.Message}", ToolTipIcon.Error));
         }
     }
 
@@ -144,8 +183,16 @@ public sealed class TrayApplicationController : ApplicationContext
                 var existing = command.Paths.Where(File.Exists).ToArray();
                 if (existing.Length > 0)
                 {
-                    if (_http.HasSessionCookies) OpenSendPickerForFiles(existing);
-                    else OpenLoginWindow(pendingSendFiles: existing);
+                    if (_http.HasSessionCookies)
+                    {
+                        OpenSendPickerForFiles(existing);
+                    }
+                    else
+                    {
+                        // P2-05: Queue incoming files even when LoginForm is already open
+                        EnqueuePendingFiles(existing);
+                        OpenLoginWindow();
+                    }
                     return;
                 }
             }
@@ -155,10 +202,55 @@ public sealed class TrayApplicationController : ApplicationContext
         });
     }
 
+    private async Task StartAuthenticatedServicesAsync()
+    {
+        await _coordinator.StartAsync();
+        if (_shellHost.BackgroundWorkers.Count > 0)
+        {
+            try
+            {
+                await _shellHost.StartBackgroundWorkersAsync();
+            }
+            catch (Exception ex)
+            {
+                RunOnUi(() => ShowBalloon("Orange Hub", $"启动后台扩展服务失败：{ex.Message}", ToolTipIcon.Warning));
+            }
+        }
+    }
+
+    private void HandleAuthenticationExpired(string? cleanupWarning)
+    {
+        _ = StopBackgroundWorkersSafelyAsync();
+        ApplyConnectionState(DropConnectionState.Unauthenticated);
+        if (_activePicker is not null && !_activePicker.IsDisposed)
+        {
+            _activePicker.Close();
+        }
+        var msg = string.IsNullOrWhiteSpace(cleanupWarning)
+            ? "登录状态已失效，请重新登录 Orange Hub。"
+            : cleanupWarning;
+        ShowBalloon("Orange Hub", msg, ToolTipIcon.Warning);
+    }
+
+    private async Task StopBackgroundWorkersSafelyAsync()
+    {
+        try
+        {
+            await _shellHost.StopBackgroundWorkersAsync();
+        }
+        catch (Exception ex)
+        {
+            RunOnUi(() => ShowBalloon("Orange Hub", $"停止后台扩展服务失败：{ex.Message}", ToolTipIcon.Warning));
+        }
+    }
+
     private void RefreshMenuState()
     {
         _mainShellItem.Visible = _shellHost.HasMainSurface;
         _mainShellItem.Text = _shellHost.MainSurfaceTitle;
+
+        _hotkeyNoticeItem.Visible = !string.IsNullOrWhiteSpace(_hotkeyConflictMessage);
+        _hotkeyNoticeItem.Text = _hotkeyConflictMessage ?? string.Empty;
 
         _sendToToggleItem.Text = SendToIntegrator.IsSendToRegistered()
             ? "✓ 已注册「发送到 → 小橘传书」（点击移除）"
@@ -197,7 +289,12 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private void OpenSendPickerForFiles(string[] files)
     {
-        if (!_http.HasSessionCookies) { OpenLoginWindow(pendingSendFiles: files); return; }
+        if (!_http.HasSessionCookies)
+        {
+            EnqueuePendingFiles(files);
+            OpenLoginWindow();
+            return;
+        }
         ShowSendPicker(new DropPayload(DropPayloadKind.Files, FilePaths: files));
     }
 
@@ -233,7 +330,7 @@ public sealed class TrayApplicationController : ApplicationContext
         picker.Activate();
     }
 
-    private void OpenLoginWindow(string[]? pendingSendFiles = null)
+    private void OpenLoginWindow(string? initialNotice = null)
     {
         if (_activeLogin is not null && !_activeLogin.IsDisposed)
         {
@@ -241,17 +338,26 @@ public sealed class TrayApplicationController : ApplicationContext
             return;
         }
 
-        var form = new LoginForm(_configStore, _http);
+        var form = new LoginForm(_configStore, _http, demoMode: false, initialNotice: initialNotice);
         _activeLogin = form;
         form.FormClosed += async (_, _) =>
         {
             if (ReferenceEquals(_activeLogin, form)) _activeLogin = null;
             if (form.LoginSucceeded)
             {
-                await _coordinator.StartAsync();
-                if (pendingSendFiles is { Length: > 0 })
+                try
                 {
-                    RunOnUi(() => OpenSendPickerForFiles(pendingSendFiles));
+                    // P1-05 & P2-07: Start both coordinator and registered background workers on first login
+                    await StartAuthenticatedServicesAsync();
+                    var queued = DrainPendingFiles();
+                    if (queued.Length > 0)
+                    {
+                        RunOnUi(() => OpenSendPickerForFiles(queued));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    RunOnUi(() => ShowBalloon("Orange Hub", $"登录后启动服务失败：{ex.Message}", ToolTipIcon.Error));
                 }
             }
         };
@@ -261,14 +367,28 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private async Task LogoutAsync()
     {
-        _coordinator.Stop();
-        var auth = new DesktopAuthClient(_http);
-        await auth.LogoutAsync();
-        RunOnUi(() =>
+        await _coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3));
+        await StopBackgroundWorkersSafelyAsync();
+
+        try
         {
-            ApplyConnectionState(DropConnectionState.Unauthenticated);
-            _notifyIcon.ShowBalloonTip(3000, "Orange Hub", "已退出登录并清除本地 DPAPI 加密会话。", ToolTipIcon.Info);
-        });
+            var auth = new DesktopAuthClient(_http);
+            await auth.LogoutAsync();
+            RunOnUi(() =>
+            {
+                ApplyConnectionState(DropConnectionState.Unauthenticated);
+                ShowBalloon("Orange Hub", "已退出登录并清除本地加密会话。", ToolTipIcon.Info);
+            });
+        }
+        catch (Exception ex)
+        {
+            // P1-04: Never report logout succeeded when local DPAPI file removal failed
+            RunOnUi(() =>
+            {
+                ApplyConnectionState(DropConnectionState.Unauthenticated);
+                ShowBalloon("Orange Hub", $"退出登录时清理本地凭据文件失败：{ex.Message}", ToolTipIcon.Error);
+            });
+        }
     }
 
     private void OpenDownloadDirectory()
@@ -279,7 +399,10 @@ public sealed class TrayApplicationController : ApplicationContext
             Directory.CreateDirectory(dir);
             Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
         }
-        catch { }
+        catch (Exception ex)
+        {
+            ShowBalloon("小橘传书", $"无法打开收件目录：{ex.Message}", ToolTipIcon.Error);
+        }
     }
 
     private void ToggleSendToShortcut()
@@ -289,17 +412,17 @@ public sealed class TrayApplicationController : ApplicationContext
             if (SendToIntegrator.IsSendToRegistered())
             {
                 SendToIntegrator.UnregisterSendTo();
-                _notifyIcon.ShowBalloonTip(3000, "小橘传书", "已移除文件资源管理器「发送到 → 小橘传书」快捷方式。", ToolTipIcon.Info);
+                ShowBalloon("小橘传书", "已移除文件资源管理器「发送到 → 小橘传书」快捷方式。", ToolTipIcon.Info);
             }
             else
             {
                 SendToIntegrator.RegisterSendTo();
-                _notifyIcon.ShowBalloonTip(3000, "小橘传书", "已添加「发送到 → 小橘传书」，在任意文件上右键即可使用。", ToolTipIcon.Info);
+                ShowBalloon("小橘传书", "已添加「发送到 → 小橘传书」，在任意文件上右键即可使用。", ToolTipIcon.Info);
             }
         }
         catch (Exception ex)
         {
-            _notifyIcon.ShowBalloonTip(4000, "小橘传书", $"操作失败：{ex.Message}", ToolTipIcon.Error);
+            ShowBalloon("小橘传书", $"操作失败：{ex.Message}", ToolTipIcon.Error);
         }
     }
 
@@ -310,17 +433,56 @@ public sealed class TrayApplicationController : ApplicationContext
             if (SendToIntegrator.IsContextMenuRegistered())
             {
                 SendToIntegrator.UnregisterContextMenu();
-                _notifyIcon.ShowBalloonTip(3000, "小橘传书", "已移除用户级右键菜单「通过小橘传书发送」。", ToolTipIcon.Info);
+                ShowBalloon("小橘传书", "已移除用户级右键菜单「通过小橘传书发送」。", ToolTipIcon.Info);
             }
             else
             {
                 SendToIntegrator.RegisterContextMenu();
-                _notifyIcon.ShowBalloonTip(3000, "小橘传书", "已添加用户级右键菜单「通过小橘传书发送」（免管理员权限）。", ToolTipIcon.Info);
+                ShowBalloon("小橘传书", "已添加用户级右键菜单「通过小橘传书发送」（免管理员权限）。", ToolTipIcon.Info);
             }
         }
         catch (Exception ex)
         {
-            _notifyIcon.ShowBalloonTip(4000, "小橘传书", $"操作失败：{ex.Message}", ToolTipIcon.Error);
+            ShowBalloon("小橘传书", $"操作失败：{ex.Message}", ToolTipIcon.Error);
+        }
+    }
+
+    private void EnqueuePendingFiles(IEnumerable<string> paths)
+    {
+        lock (_pendingSendFilesQueue)
+        {
+            foreach (var p in paths)
+            {
+                if (!string.IsNullOrWhiteSpace(p) &&
+                    File.Exists(p) &&
+                    !_pendingSendFilesQueue.Contains(p, StringComparer.OrdinalIgnoreCase))
+                {
+                    _pendingSendFilesQueue.Add(p);
+                }
+            }
+        }
+    }
+
+    private string[] DrainPendingFiles()
+    {
+        lock (_pendingSendFilesQueue)
+        {
+            if (_pendingSendFilesQueue.Count == 0) return Array.Empty<string>();
+            var copy = _pendingSendFilesQueue.ToArray();
+            _pendingSendFilesQueue.Clear();
+            return copy;
+        }
+    }
+
+    private void ShowBalloon(string title, string text, ToolTipIcon icon)
+    {
+        try
+        {
+            _notifyIcon.ShowBalloonTip(4000, title, text, icon);
+        }
+        catch
+        {
+            // NotifyIcon may already be disposed during shutdown
         }
     }
 

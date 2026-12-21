@@ -13,6 +13,7 @@ public sealed class NativeNotificationToast : Form
     private readonly IncomingDropNotification _notification;
     private readonly System.Windows.Forms.Timer _dismissTimer;
     private readonly ModernButton _primaryBtn;
+    private readonly Label _subtitleLabel;
 
     protected override bool ShowWithoutActivation => true;
 
@@ -44,7 +45,7 @@ public sealed class NativeNotificationToast : Form
         };
         Controls.Add(title);
 
-        var subtitle = new Label
+        _subtitleLabel = new Label
         {
             Font = OrangeTheme.UiFont(8f),
             ForeColor = OrangeTheme.InkSecondary,
@@ -53,7 +54,7 @@ public sealed class NativeNotificationToast : Form
             Size = new Size(288, 16),
             AutoEllipsis = true
         };
-        Controls.Add(subtitle);
+        Controls.Add(_subtitleLabel);
 
         var closeBtn = new Label
         {
@@ -109,21 +110,22 @@ public sealed class NativeNotificationToast : Form
 
         if (notification.Item.IsText)
         {
-            subtitle.Text = "收到文字内容";
+            _subtitleLabel.Text = "收到文字内容";
             bodyLabel.Text = notification.Item.Text ?? string.Empty;
             _primaryBtn.Text = "一键复制";
             _primaryBtn.Click += (_, _) => CopyTextAndClose();
         }
         else if (!string.IsNullOrWhiteSpace(notification.DownloadError))
         {
-            subtitle.Text = "附件下载失败";
+            _subtitleLabel.Text = "附件下载失败";
+            _subtitleLabel.ForeColor = OrangeTheme.DangerText;
             bodyLabel.Text = $"{notification.Item.Filename ?? "文件"}：{notification.DownloadError}";
             _primaryBtn.Text = "知道了";
             _primaryBtn.Click += (_, _) => Close();
         }
         else if (!string.IsNullOrWhiteSpace(notification.LocalFilePath))
         {
-            subtitle.Text = $"已保存到 下载\\OrangeHub · {FormatSize(notification.Item.Size)}";
+            _subtitleLabel.Text = $"已保存到 下载\\OrangeHub · {FormatSize(notification.Item.Size)}";
             bodyLabel.Text = Path.GetFileName(notification.LocalFilePath);
             _primaryBtn.Text = "打开文件";
             _primaryBtn.Click += (_, _) => OpenFileAndClose();
@@ -133,7 +135,7 @@ public sealed class NativeNotificationToast : Form
         }
         else
         {
-            subtitle.Text = "收到新附件";
+            _subtitleLabel.Text = "收到新附件";
             bodyLabel.Text = notification.Item.Filename ?? "附件";
             _primaryBtn.Text = "知道了";
             _primaryBtn.Click += (_, _) => Close();
@@ -154,6 +156,16 @@ public sealed class NativeNotificationToast : Form
             Location = new Point(area.Right - Width - 16, area.Bottom - Height - 16);
             _dismissTimer.Start();
         };
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _dismissTimer.Stop();
+            _dismissTimer.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -177,51 +189,71 @@ public sealed class NativeNotificationToast : Form
                 _dismissTimer.Start();
                 return;
             }
+            Close();
         }
-        catch { }
-        Close();
+        catch (Exception ex)
+        {
+            _dismissTimer.Stop();
+            _subtitleLabel.Text = $"复制到剪贴板失败：{ex.Message}";
+            _subtitleLabel.ForeColor = OrangeTheme.DangerText;
+        }
     }
 
     private void OpenFileAndClose()
     {
         try
         {
-            if (!string.IsNullOrWhiteSpace(_notification.LocalFilePath) && File.Exists(_notification.LocalFilePath))
+            if (string.IsNullOrWhiteSpace(_notification.LocalFilePath) || !File.Exists(_notification.LocalFilePath))
             {
-                Process.Start(new ProcessStartInfo { FileName = _notification.LocalFilePath, UseShellExecute = true });
+                throw new FileNotFoundException("文件已不存在或被移动", _notification.LocalFilePath);
             }
+
+            Process.Start(new ProcessStartInfo { FileName = _notification.LocalFilePath, UseShellExecute = true });
+            Close();
         }
-        catch { }
-        Close();
+        catch (Exception ex)
+        {
+            _dismissTimer.Stop();
+            _subtitleLabel.Text = $"打开文件失败：{ex.Message}";
+            _subtitleLabel.ForeColor = OrangeTheme.DangerText;
+        }
     }
 
     private void RevealFolderAndClose()
     {
         try
         {
-            if (!string.IsNullOrWhiteSpace(_notification.LocalFilePath))
+            if (string.IsNullOrWhiteSpace(_notification.LocalFilePath))
             {
-                if (File.Exists(_notification.LocalFilePath))
-                {
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = "explorer.exe",
-                        Arguments = $"/select,\"{_notification.LocalFilePath}\"",
-                        UseShellExecute = true
-                    });
-                }
-                else
-                {
-                    var dir = Path.GetDirectoryName(_notification.LocalFilePath);
-                    if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
-                    {
-                        Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
-                    }
-                }
+                throw new InvalidOperationException("文件路径为空");
             }
+
+            if (File.Exists(_notification.LocalFilePath))
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"/select,\"{_notification.LocalFilePath}\"",
+                    UseShellExecute = true
+                });
+            }
+            else
+            {
+                var dir = Path.GetDirectoryName(_notification.LocalFilePath);
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                {
+                    throw new DirectoryNotFoundException("收件目录不存在");
+                }
+                Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
+            }
+            Close();
         }
-        catch { }
-        Close();
+        catch (Exception ex)
+        {
+            _dismissTimer.Stop();
+            _subtitleLabel.Text = $"打开目录失败：{ex.Message}";
+            _subtitleLabel.ForeColor = OrangeTheme.DangerText;
+        }
     }
 
     private static string BuildSenderLabel(DropItem item)

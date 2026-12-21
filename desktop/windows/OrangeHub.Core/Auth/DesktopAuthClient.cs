@@ -29,7 +29,7 @@ public sealed class DesktopAuthClient
             Platform: "windows",
             CodeChallenge: pkce.CodeChallenge));
 
-        using var resp = await _http.SendAsync(req, ct: ct).ConfigureAwait(false);
+        using var resp = await _http.SendAsync(req, allowAutoPersistCookies: false, ct: ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
         {
             throw await ApiException.FromResponseAsync(resp, ct).ConfigureAwait(false);
@@ -66,7 +66,8 @@ public sealed class DesktopAuthClient
             PairId: start.PairId,
             CodeVerifier: start.CodeVerifier));
 
-        using var resp = await _http.SendAsync(req, ct: ct).ConfigureAwait(false);
+        // Never auto-persist cookies before the strict 4-state business contract confirms "approved"
+        using var resp = await _http.SendAsync(req, allowAutoPersistCookies: false, ct: ct).ConfigureAwait(false);
         var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
 
         string? status = null;
@@ -90,13 +91,15 @@ public sealed class DesktopAuthClient
             }
             catch (JsonException)
             {
-                // Non-JSON payload handled via status code
+                // Handled below — never implicitly treated as approved
             }
         }
 
+        // Strict 4-state machine: pending | approved | denied | expired
         if (resp.StatusCode == HttpStatusCode.Accepted ||
             string.Equals(status, "pending", StringComparison.OrdinalIgnoreCase))
         {
+            _http.ClearUnconfirmedCookies();
             return new DesktopAuthPollResult(AuthPollStatus.Pending, Message: message ?? "等待浏览器确认授权…", RetryAfterMs: retryAfterMs);
         }
 
@@ -104,6 +107,7 @@ public sealed class DesktopAuthClient
             string.Equals(status, "denied", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(status, "rejected", StringComparison.OrdinalIgnoreCase))
         {
+            _http.ClearUnconfirmedCookies();
             return new DesktopAuthPollResult(AuthPollStatus.Denied, Message: message ?? "浏览器端已拒绝本次登录授权");
         }
 
@@ -111,20 +115,29 @@ public sealed class DesktopAuthClient
             resp.StatusCode == HttpStatusCode.NotFound ||
             string.Equals(status, "expired", StringComparison.OrdinalIgnoreCase))
         {
+            _http.ClearUnconfirmedCookies();
             return new DesktopAuthPollResult(AuthPollStatus.Expired, Message: message ?? "登录授权请求已过期，请重试");
         }
 
         if (resp.IsSuccessStatusCode)
         {
-            if (!_http.HasSessionCookies)
+            if (!string.Equals(status, "approved", StringComparison.OrdinalIgnoreCase))
+            {
+                _http.ClearUnconfirmedCookies();
+                throw new InvalidOperationException(
+                    $"服务器返回了无法识别的授权状态（status={status ?? "空"}），已拒绝建立登录态，请重试。");
+            }
+
+            if (!_http.HasAnyCookiesForBaseUri)
             {
                 throw new InvalidOperationException("授权已通过但服务器未下发有效登录 Cookie");
             }
 
-            _http.PersistSession(userName);
+            _http.ConfirmAndPersistSession(userName);
             return new DesktopAuthPollResult(AuthPollStatus.Approved, UserDisplayName: userName, Message: "登录成功");
         }
 
+        _http.ClearUnconfirmedCookies();
         throw new ApiException(resp.StatusCode, status ?? ((int)resp.StatusCode).ToString(),
             message ?? $"轮询登录状态失败 ({(int)resp.StatusCode})", body);
     }
@@ -171,6 +184,10 @@ public sealed class DesktopAuthClient
         }
     }
 
+    /// <summary>
+    /// Best-effort server logout followed by mandatory local DPAPI session deletion.
+    /// Throws if deleting the local DPAPI file fails so callers never falsely claim logout succeeded.
+    /// </summary>
     public async Task LogoutAsync(CancellationToken ct = default)
     {
         if (_http.BaseUri is not null && _http.HasSessionCookies)
@@ -178,16 +195,16 @@ public sealed class DesktopAuthClient
             try
             {
                 using var req = _http.CreateRequest(HttpMethod.Post, "/api/desktop/auth/logout");
-                using var resp = await _http.SendAsync(req, ct: ct).ConfigureAwait(false);
+                using var resp = await _http.SendAsync(req, allowAutoPersistCookies: false, ct: ct).ConfigureAwait(false);
                 if (resp.StatusCode == HttpStatusCode.NotFound)
                 {
                     using var fallbackReq = _http.CreateRequest(HttpMethod.Post, "/api/auth/logout");
-                    using var _ = await _http.SendAsync(fallbackReq, ct: ct).ConfigureAwait(false);
+                    using var _ = await _http.SendAsync(fallbackReq, allowAutoPersistCookies: false, ct: ct).ConfigureAwait(false);
                 }
             }
             catch
             {
-                // Always proceed to clear local credentials even if network revoke fails
+                // Still clear local credentials even if remote revoke is unreachable
             }
         }
 

@@ -9,8 +9,9 @@ public sealed record TargetResolutionResult(
 );
 
 /// <summary>
-/// Resolves a remembered target against the latest device/member directory.
-/// Strictly refuses to silently redirect when a previously chosen device or family member disappears.
+/// Resolves a remembered target against the latest device/member directory using composite
+/// (ownership/userId, deviceId) identity. Strictly refuses to silently redirect when a
+/// previously chosen device disappears or when another user happens to share the same deviceId.
 /// </summary>
 public static class TargetSelectionGuard
 {
@@ -25,25 +26,75 @@ public static class TargetSelectionGuard
 
         if (remembered.Kind == DropTargetKind.Device && !string.IsNullOrWhiteSpace(remembered.DeviceId))
         {
-            var myMatch = directory.MyDevices.FirstOrDefault(d =>
-                !d.IsThis && string.Equals(d.Id, remembered.DeviceId, StringComparison.Ordinal));
-            if (myMatch is not null)
+            var meId = directory.Me?.Id;
+
+            if (remembered.IsOwnDevice == true)
             {
-                return new TargetResolutionResult(DropTarget.ForDevice(myMatch), PreviousTargetMissing: false, WarningMessage: null);
+                var myMatch = directory.MyDevices.FirstOrDefault(d =>
+                    !d.IsThis &&
+                    string.Equals(d.Id, remembered.DeviceId, StringComparison.Ordinal) &&
+                    OwnUserMatches(remembered.UserId, d.UserId ?? meId));
+
+                if (myMatch is not null)
+                {
+                    return new TargetResolutionResult(
+                        DropTarget.ForOwnDevice(myMatch, meId),
+                        PreviousTargetMissing: false,
+                        WarningMessage: null);
+                }
+
+                return MissingDeviceResult(remembered.DisplayName);
             }
 
-            var familyMatch = directory.FamilyDevices.FirstOrDefault(d =>
-                string.Equals(d.Id, remembered.DeviceId, StringComparison.Ordinal) &&
-                (string.IsNullOrWhiteSpace(remembered.UserId) || string.Equals(d.UserId, remembered.UserId, StringComparison.Ordinal)));
-            if (familyMatch is not null)
+            if (remembered.IsOwnDevice == false)
             {
-                return new TargetResolutionResult(DropTarget.ForDevice(familyMatch), PreviousTargetMissing: false, WarningMessage: null);
+                if (!string.IsNullOrWhiteSpace(remembered.UserId))
+                {
+                    var familyMatch = directory.FamilyDevices.FirstOrDefault(d =>
+                        string.Equals(d.Id, remembered.DeviceId, StringComparison.Ordinal) &&
+                        string.Equals(d.UserId, remembered.UserId, StringComparison.Ordinal));
+
+                    if (familyMatch is not null)
+                    {
+                        return new TargetResolutionResult(
+                            DropTarget.ForFamilyDevice(familyMatch),
+                            PreviousTargetMissing: false,
+                            WarningMessage: null);
+                    }
+                }
+
+                return MissingDeviceResult(remembered.DisplayName);
             }
 
-            return new TargetResolutionResult(
-                SelectedTarget: null,
-                PreviousTargetMissing: true,
-                WarningMessage: $"上次选择的设备「{remembered.DisplayName}」已消失或被移除，请重新选择目标设备（不会自动改发给其他设备）。");
+            // Legacy saved target without explicit IsOwnDevice flag: require strict UserId match
+            if (!string.IsNullOrWhiteSpace(remembered.UserId))
+            {
+                var myMatch = directory.MyDevices.FirstOrDefault(d =>
+                    !d.IsThis &&
+                    string.Equals(d.Id, remembered.DeviceId, StringComparison.Ordinal) &&
+                    string.Equals(d.UserId ?? meId, remembered.UserId, StringComparison.Ordinal));
+                if (myMatch is not null)
+                {
+                    return new TargetResolutionResult(
+                        DropTarget.ForOwnDevice(myMatch, meId),
+                        PreviousTargetMissing: false,
+                        WarningMessage: null);
+                }
+
+                var familyMatch = directory.FamilyDevices.FirstOrDefault(d =>
+                    string.Equals(d.Id, remembered.DeviceId, StringComparison.Ordinal) &&
+                    string.Equals(d.UserId, remembered.UserId, StringComparison.Ordinal));
+                if (familyMatch is not null)
+                {
+                    return new TargetResolutionResult(
+                        DropTarget.ForFamilyDevice(familyMatch),
+                        PreviousTargetMissing: false,
+                        WarningMessage: null);
+                }
+            }
+
+            // Fail closed on ambiguous/missing ownership instead of risking cross-user misdelivery
+            return MissingDeviceResult(remembered.DisplayName);
         }
 
         if (remembered.Kind == DropTargetKind.FamilyMember && !string.IsNullOrWhiteSpace(remembered.UserId))
@@ -52,7 +103,10 @@ public static class TargetSelectionGuard
                 string.Equals(m.UserId, remembered.UserId, StringComparison.Ordinal));
             if (memberMatch is not null)
             {
-                return new TargetResolutionResult(DropTarget.ForFamilyMember(memberMatch), PreviousTargetMissing: false, WarningMessage: null);
+                return new TargetResolutionResult(
+                    DropTarget.ForFamilyMember(memberMatch),
+                    PreviousTargetMissing: false,
+                    WarningMessage: null);
             }
 
             return new TargetResolutionResult(
@@ -70,4 +124,18 @@ public static class TargetSelectionGuard
         var check = Resolve(target.ToSaved(), directory);
         return check.SelectedTarget is not null;
     }
+
+    private static bool OwnUserMatches(string? rememberedUserId, string? actualOwnUserId)
+    {
+        if (string.IsNullOrWhiteSpace(rememberedUserId) || string.IsNullOrWhiteSpace(actualOwnUserId))
+        {
+            return true;
+        }
+        return string.Equals(rememberedUserId, actualOwnUserId, StringComparison.Ordinal);
+    }
+
+    private static TargetResolutionResult MissingDeviceResult(string displayName) => new(
+        SelectedTarget: null,
+        PreviousTargetMissing: true,
+        WarningMessage: $"上次选择的设备「{displayName}」已消失或被移除，请重新选择目标设备（不会自动改发给其他设备）。");
 }

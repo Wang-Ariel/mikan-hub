@@ -15,6 +15,7 @@ public sealed class LoginForm : Form
     private readonly OrangeHubHttpClient _http;
     private readonly DesktopAuthClient _authClient;
     private readonly bool _demoMode;
+    private readonly Icon _windowIcon;
 
     private readonly TextBox _serverUrlBox;
     private readonly TextBox _deviceNameBox;
@@ -31,15 +32,16 @@ public sealed class LoginForm : Form
 
     public bool LoginSucceeded { get; private set; }
 
-    public LoginForm(IConfigStore configStore, OrangeHubHttpClient http, bool demoMode = false)
+    public LoginForm(IConfigStore configStore, OrangeHubHttpClient http, bool demoMode = false, string? initialNotice = null)
     {
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _http = http ?? throw new ArgumentNullException(nameof(http));
         _authClient = new DesktopAuthClient(http);
         _demoMode = demoMode;
 
+        _windowIcon = TrayIconFactory.CreateStatusIcon(DropConnectionState.Connected);
         Text = "Orange Hub · 登录授权";
-        Icon = TrayIconFactory.CreateStatusIcon(DropConnectionState.Connected);
+        Icon = _windowIcon;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -127,11 +129,11 @@ public sealed class LoginForm : Form
         };
         notePanel.Controls.Add(new Label
         {
-            Text = "采用浏览器一键 PKCE (S256) 授权登录，无需复制令牌；\r\n会话 Cookie 仅通过本机 Windows DPAPI (CurrentUser) 加密保存。",
-            Font = OrangeTheme.UiFont(8.2f),
+            Text = "点下方按钮在浏览器确认即可登录，无需输入密码或复制令牌，\r\n登录状态仅安全保存在本机。",
+            Font = OrangeTheme.UiFont(8.4f),
             ForeColor = OrangeTheme.InkSecondary,
-            Location = new Point(11, 8),
-            Size = new Size(354, 38)
+            Location = new Point(12, 8),
+            Size = new Size(352, 38)
         });
         card.Controls.Add(notePanel);
 
@@ -182,7 +184,7 @@ public sealed class LoginForm : Form
         _statusPanel.Controls.AddRange(new Control[] { _statusLabel, _reopenBtn, _cancelWaitBtn });
         Controls.Add(_statusPanel);
 
-        // Error label
+        // Error / notice label
         _errorLabel = new Label
         {
             Text = string.Empty,
@@ -225,7 +227,22 @@ public sealed class LoginForm : Form
         _serverUrlBox.Text = cfg.ServerUrl;
         _deviceNameBox.Text = cfg.DeviceName;
 
+        if (!string.IsNullOrWhiteSpace(initialNotice))
+        {
+            ShowError(initialNotice);
+        }
+
         FormClosed += (_, _) => CancelAuthFlow();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            CancelAuthFlow();
+            _windowIcon.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     private async Task StartAuthorizeAsync()
@@ -249,7 +266,7 @@ public sealed class LoginForm : Form
 
         if (_demoMode)
         {
-            SetBusyState(true, "演示模式：已生成 PKCE S256 挑战，等待浏览器点击「允许登录」…");
+            SetBusyState(true, "演示模式：等待浏览器点击「允许登录」…");
             return;
         }
 
@@ -257,7 +274,7 @@ public sealed class LoginForm : Form
         _authCts = new CancellationTokenSource();
         var ct = _authCts.Token;
 
-        SetBusyState(true, "正在发起 PKCE 授权请求…");
+        SetBusyState(true, "正在发起登录授权请求…");
 
         try
         {

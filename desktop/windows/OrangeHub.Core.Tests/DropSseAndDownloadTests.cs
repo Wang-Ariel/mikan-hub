@@ -252,7 +252,8 @@ public sealed class DropSseAndDownloadTests : IDisposable
 
         var sessionStore = new DpapiSessionStore(_tempDir);
         using var http = new OrangeHubHttpClient(sessionStore, server.BaseUrl);
-        using (await http.SendAsync(http.CreateRequest(HttpMethod.Post, "/api/desktop/auth/poll"))) { }
+        using (await http.SendAsync(http.CreateRequest(HttpMethod.Post, "/api/desktop/auth/poll"), allowAutoPersistCookies: false)) { }
+        http.ConfirmAndPersistSession("测试用户");
 
         using var coordinator = new DropCoordinator(configStore, http);
         var notifications = new List<IncomingDropNotification>();
@@ -329,6 +330,313 @@ public sealed class DropSseAndDownloadTests : IDisposable
         var safeLong = AtomicFileDownloader.SanitizeFilename(veryLong);
         Assert.True(safeLong.Length <= 160);
         Assert.EndsWith(".pdf", safeLong);
+
+        // P2-03: Multi-extension reserved names (before FIRST dot) + full path <= 240
+        Assert.Equal("_CON.tar.gz", AtomicFileDownloader.SanitizeFilename("CON.tar.gz"));
+        Assert.Equal("_nul.backup.zip", AtomicFileDownloader.SanitizeFilename("nul.backup.zip"));
+        Assert.Equal("_LPT1.a.b", AtomicFileDownloader.SanitizeFilename("LPT1.a.b"));
+
+        var deepDir = Path.Combine(Path.GetPathRoot(_tempDir) ?? "C:\\", new string('d', 60), new string('e', 60), new string('f', 50));
+        var safeForDir = AtomicFileDownloader.SanitizeFilenameForDirectory(new string('a', 180) + ".pdf", deepDir);
+        var fullCombined = Path.Combine(deepDir, safeForDir);
+        Assert.True(fullCombined.Length <= AtomicFileDownloader.MaxSafeFullPathLength,
+            $"Expected full path <= 240, got {fullCombined.Length}");
+        Assert.EndsWith(".pdf", safeForDir);
+    }
+
+    [Fact]
+    public async Task AtomicDownload_MetadataVsContentLengthConflict_AndStalledReadTimeout_ZeroLeftover()
+    {
+        var halfMb = new byte[512 * 1024];
+        await using var server = new MockOrangeHubServer(async (req, ctx, ct) =>
+        {
+            if (req.Path == "/api/drop/items/conflict-item/file")
+            {
+                // Server declares 512 KB Content-Length, while DropItem metadata declares 1 MB!
+                await ctx.WriteBytesAsync(200, "OK", halfMb, "application/octet-stream");
+                return;
+            }
+            if (req.Path == "/api/drop/items/stalled-item/file")
+            {
+                // Send headers + 10 bytes of a 1000-byte body, then hang indefinitely
+                await ctx.WriteBytesAsync(200, "OK", Encoding.UTF8.GetBytes("0123456789"),
+                    "application/octet-stream", overrideContentLength: 1000);
+                // Keep socket open until client times out
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                return;
+            }
+            await ctx.WriteJsonAsync(404, "Not Found", "{}");
+        });
+
+        var store = new DpapiSessionStore(_tempDir);
+        using var http = new OrangeHubHttpClient(store, server.BaseUrl);
+        var client = new DropClient(http)
+        {
+            DownloadIdleReadTimeout = TimeSpan.FromMilliseconds(180)
+        };
+
+        // P1-06: 1 MB metadata vs 512 KB Content-Length conflict -> fail with ZERO leftover files
+        var conflictDir = Path.Combine(_tempDir, "conflict-dir");
+        var conflictItem = new DropItem("conflict-item", "file", null, "archive.zip", "application/zip", 1024 * 1024,
+            null, null, null, null, null, null, null, null, false, true, true, 0, 0);
+        await Assert.ThrowsAsync<IOException>(() => client.DownloadItemFileAsync(conflictItem, conflictDir));
+        Assert.Empty(Directory.GetFiles(conflictDir));
+
+        // P2-02: Stalled body stream hits idle timeout quickly and leaves ZERO .part files
+        var stallDir = Path.Combine(_tempDir, "stall-dir");
+        var stallItem = new DropItem("stalled-item", "file", null, "slow.bin", "application/octet-stream", 1000,
+            null, null, null, null, null, null, null, null, false, true, true, 0, 0);
+        await Assert.ThrowsAnyAsync<Exception>(() => client.DownloadItemFileAsync(stallItem, stallDir));
+        Assert.Empty(Directory.GetFiles(stallDir));
+    }
+
+    [Fact]
+    public async Task SseStream_RapidFlapDoesNotResetBackoff()
+    {
+        var timestamps = new List<long>();
+        var sw = Stopwatch.StartNew();
+        var count = 0;
+
+        await using var server = new MockOrangeHubServer(async (req, ctx, ct) =>
+        {
+            if (req.Path != "/api/drop/events")
+            {
+                await ctx.WriteJsonAsync(404, "Not Found", "{}");
+                return;
+            }
+            var n = Interlocked.Increment(ref count);
+            lock (timestamps) timestamps.Add(sw.ElapsedMilliseconds);
+
+            await ctx.BeginSseAsync();
+            if (n <= 3)
+            {
+                // Immediately close after 200 OK (rapid flap < StableConnectionThreshold)
+                await ctx.WriteSseRawAsync("event: ready\ndata: {}\n\n", ct);
+                return;
+            }
+
+            await ctx.WriteSseRawAsync("event: device_removed\ndata: {\"deviceId\":\"dev-flap-123456\"}\n\n", ct);
+        });
+
+        var store = new DpapiSessionStore(_tempDir);
+        using var http = new OrangeHubHttpClient(store, server.BaseUrl);
+        var streamClient = new DropEventStreamClient(http)
+        {
+            InitialReconnectDelay = TimeSpan.FromMilliseconds(70),
+            MaxReconnectDelay = TimeSpan.FromMilliseconds(500),
+            StableConnectionThreshold = TimeSpan.FromSeconds(5)
+        };
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await streamClient.RunAsync("dev-flap-123456", cts.Token);
+
+        Assert.Equal(4, count);
+        var gap1 = timestamps[1] - timestamps[0];
+        var gap2 = timestamps[2] - timestamps[1];
+        var gap3 = timestamps[3] - timestamps[2];
+        Assert.True(gap2 > gap1, $"Expected rapid flap backoff to escalate: gap1={gap1}ms, gap2={gap2}ms");
+        Assert.True(gap3 > gap2, $"Expected rapid flap backoff to escalate: gap2={gap2}ms, gap3={gap3}ms");
+    }
+
+    [Fact]
+    public async Task Coordinator_RegistrationRetry_401Invalidation_StopCancellation_AndNonFatalPreferenceSave()
+    {
+        var regAttempts = 0;
+        var sseStarted = 0;
+        var downloadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var server = new MockOrangeHubServer(async (req, ctx, ct) =>
+        {
+            if (req.Path == "/api/desktop/auth/poll")
+            {
+                await ctx.WriteJsonAsync(200, "OK", "{\"status\":\"approved\"}",
+                    new[] { ("Set-Cookie", "oh_session=retry-session; Path=/; HttpOnly") });
+                return;
+            }
+            if (req.Path == "/api/drop/devices/register")
+            {
+                var n = Interlocked.Increment(ref regAttempts);
+                if (n <= 2)
+                {
+                    await ctx.WriteJsonAsync(503, "Service Unavailable", "{\"error\":\"busy\"}");
+                    return;
+                }
+                await ctx.WriteJsonAsync(200, "OK", "{\"device\":{\"id\":\"dev-rec-00001111\",\"name\":\"PC\",\"platform\":\"windows\",\"online\":true}}");
+                return;
+            }
+            if (req.Path == "/api/drop/items" && req.Method == "POST")
+            {
+                await ctx.WriteJsonAsync(201, "Created", "{\"item\":{\"id\":\"delivered-ok-1\",\"kind\":\"text\",\"text\":\"hi\",\"fromDeviceId\":\"dev-rec-00001111\"}}");
+                return;
+            }
+            if (req.Path == "/api/drop/items/slow-file-1/file")
+            {
+                downloadStarted.TrySetResult();
+                await ctx.WriteBytesAsync(200, "OK", Encoding.UTF8.GetBytes("PARTIAL"),
+                    "application/octet-stream", overrideContentLength: 5000);
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                return;
+            }
+            if (req.Path == "/api/drop/events")
+            {
+                Interlocked.Increment(ref sseStarted);
+                await ctx.BeginSseAsync();
+                await ctx.WriteSseRawAsync("event: ready\ndata: {\"ok\":true}\n\n", ct);
+                await ctx.WriteSseRawAsync("event: drop\ndata: {\"id\":\"slow-file-1\",\"kind\":\"file\",\"filename\":\"big.bin\",\"size\":5000,\"fromDeviceId\":\"dev-other\",\"toDeviceId\":\"dev-rec-00001111\",\"incoming\":true,\"toThisDevice\":true}\n\n", ct);
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return;
+            }
+
+            await ctx.WriteJsonAsync(404, "Not Found", "{}");
+        });
+
+        var baseConfigStore = new JsonConfigStore(_tempDir);
+        var cfg = baseConfigStore.Load();
+        cfg.ServerUrl = server.BaseUrl;
+        cfg.DeviceId = "dev-rec-00001111";
+        cfg.DeviceName = "PC";
+        cfg.DownloadDirectory = _downloadDir;
+        baseConfigStore.Save(cfg);
+
+        var failingSaveStore = new FailingSaveConfigStore(baseConfigStore);
+        var sessionStore = new DpapiSessionStore(_tempDir);
+        using var http = new OrangeHubHttpClient(sessionStore, server.BaseUrl);
+        using (await http.SendAsync(http.CreateRequest(HttpMethod.Post, "/api/desktop/auth/poll"), allowAutoPersistCookies: false)) { }
+        http.ConfirmAndPersistSession("测试用户");
+
+        using var coordinator = new DropCoordinator(failingSaveStore, http)
+        {
+            InitialRegisterRetryDelay = TimeSpan.FromMilliseconds(40),
+            MaxRegisterRetryDelay = TimeSpan.FromMilliseconds(120)
+        };
+
+        var warnings = new List<string>();
+        coordinator.NonFatalWarning += w => { lock (warnings) warnings.Add(w); };
+
+        // P1-05: Register retries past two 503s and reaches SSE + starts slow download
+        await coordinator.StartAsync();
+        await downloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(3, regAttempts);
+        Assert.True(sseStarted >= 1);
+
+        // P1-08: SendText succeeds even though IConfigStore.Save throws IOException!
+        var target = new DropTarget(DropTargetKind.Device, "dev-phone", "user-me", "iPhone", IsOwnDevice: true);
+        var sentItem = await coordinator.SendTextAsync(target, "hi");
+        Assert.Equal("delivered-ok-1", sentItem.Id);
+        Assert.Contains(warnings, w => w.Contains("已成功发送"));
+
+        // P1-07: StopAndWait cancels in-flight slow download cleanly and leaves ZERO .part files
+        await coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Empty(Directory.GetFiles(_downloadDir));
+    }
+
+    [Fact]
+    public async Task Coordinator_401OnRegister_InvalidatesSessionConsistently()
+    {
+        var regCalls = 0;
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            if (req.Path == "/api/desktop/auth/poll")
+            {
+                await ctx.WriteJsonAsync(200, "OK", "{\"status\":\"approved\"}",
+                    new[] { ("Set-Cookie", "oh_session=expired-cookie; Path=/; HttpOnly") });
+                return;
+            }
+            if (req.Path == "/api/drop/devices/register")
+            {
+                Interlocked.Increment(ref regCalls);
+                await ctx.WriteJsonAsync(401, "Unauthorized", "{\"error\":\"auth_required\"}");
+                return;
+            }
+            await ctx.WriteJsonAsync(404, "Not Found", "{}");
+        });
+
+        var cfgStore = new JsonConfigStore(_tempDir);
+        var cfg = cfgStore.Load();
+        cfg.ServerUrl = server.BaseUrl;
+        cfg.DeviceId = "dev-401-00001111";
+        cfgStore.Save(cfg);
+
+        var sessionStore = new DpapiSessionStore(_tempDir);
+        using var http = new OrangeHubHttpClient(sessionStore, server.BaseUrl);
+        using (await http.SendAsync(http.CreateRequest(HttpMethod.Post, "/api/desktop/auth/poll"), allowAutoPersistCookies: false)) { }
+        http.ConfirmAndPersistSession("测试用户");
+        Assert.True(http.HasSessionCookies);
+
+        using var coordinator = new DropCoordinator(cfgStore, http);
+        var expiredTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.AuthenticationExpired += _ => expiredTcs.TrySetResult();
+
+        await coordinator.StartAsync();
+        await expiredTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        Assert.Equal(1, regCalls);
+        Assert.False(http.HasSessionCookies);
+        Assert.False(File.Exists(sessionStore.FilePath));
+        Assert.Equal(DropConnectionState.Unauthenticated, coordinator.State);
+    }
+
+    [Fact]
+    public async Task Coordinator_StopDuringInflightRegister_NeverStartsSse()
+    {
+        var regStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReg = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sseCalls = 0;
+
+        await using var server = new MockOrangeHubServer(async (req, ctx, ct) =>
+        {
+            if (req.Path == "/api/desktop/auth/poll")
+            {
+                await ctx.WriteJsonAsync(200, "OK", "{\"status\":\"approved\"}",
+                    new[] { ("Set-Cookie", "oh_session=stop-race; Path=/; HttpOnly") });
+                return;
+            }
+            if (req.Path == "/api/drop/devices/register")
+            {
+                regStarted.TrySetResult();
+                await releaseReg.Task.WaitAsync(ct);
+                await ctx.WriteJsonAsync(200, "OK", "{\"device\":{\"id\":\"dev-stop-race-001\",\"name\":\"PC\",\"platform\":\"windows\",\"online\":true}}");
+                return;
+            }
+            if (req.Path == "/api/drop/events")
+            {
+                Interlocked.Increment(ref sseCalls);
+                await ctx.BeginSseAsync();
+                return;
+            }
+            await ctx.WriteJsonAsync(404, "Not Found", "{}");
+        });
+
+        var cfgStore = new JsonConfigStore(_tempDir);
+        var cfg = cfgStore.Load();
+        cfg.ServerUrl = server.BaseUrl;
+        cfg.DeviceId = "dev-stop-race-001";
+        cfgStore.Save(cfg);
+
+        var sessionStore = new DpapiSessionStore(_tempDir);
+        using var http = new OrangeHubHttpClient(sessionStore, server.BaseUrl);
+        using (await http.SendAsync(http.CreateRequest(HttpMethod.Post, "/api/desktop/auth/poll"), allowAutoPersistCookies: false)) { }
+        http.ConfirmAndPersistSession("测试用户");
+
+        using var coordinator = new DropCoordinator(cfgStore, http);
+        await coordinator.StartAsync();
+        await regStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        // Stop while register is still in-flight, then release the server response
+        await coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(2));
+        releaseReg.TrySetResult();
+        await Task.Delay(150);
+
+        Assert.Equal(0, sseCalls);
+    }
+
+    private sealed class FailingSaveConfigStore : IConfigStore
+    {
+        private readonly IConfigStore _inner;
+        public FailingSaveConfigStore(IConfigStore inner) => _inner = inner;
+        public AppConfig Load() => _inner.Load();
+        public ConfigLoadResult LoadDetailed() => _inner.LoadDetailed();
+        public void Save(AppConfig config) => throw new IOException("模拟磁盘只读");
     }
 
     public void Dispose()
