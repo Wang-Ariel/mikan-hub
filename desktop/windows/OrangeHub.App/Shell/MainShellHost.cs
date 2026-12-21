@@ -1,0 +1,106 @@
+using OrangeHub.Core.Config;
+using OrangeHub.Core.Http;
+using OrangeHub.Core.Shell;
+
+namespace OrangeHub.App.Shell;
+
+/// <summary>
+/// Concrete Phase 2+ extension host for the full Orange Hub Windows desktop shell.
+/// Holds the exact OrangeHub.Core config & authenticated HttpClient/CookieContainer so future
+/// modules (system WebView2 main window, local folder auto-backup worker, cloud photos) plug in
+/// cleanly without rewriting authentication or tray infrastructure.
+/// </summary>
+public sealed class MainShellHost : IMainShellHost
+{
+    private readonly MainShellContext _context;
+    private readonly List<IBackgroundSyncWorker> _workers = new();
+    private readonly object _sync = new();
+    private IWebShellSurface? _mainSurface;
+
+    public MainShellHost(IConfigStore configStore, OrangeHubHttpClient httpClient)
+    {
+        _context = new MainShellContext(
+            configStore ?? throw new ArgumentNullException(nameof(configStore)),
+            httpClient ?? throw new ArgumentNullException(nameof(httpClient)));
+    }
+
+    public MainShellContext Context => _context;
+
+    public bool HasMainSurface
+    {
+        get { lock (_sync) return _mainSurface is not null; }
+    }
+
+    public string MainSurfaceTitle
+    {
+        get { lock (_sync) return _mainSurface?.DisplayTitle ?? "打开 Orange Hub 主界面"; }
+    }
+
+    public IReadOnlyList<IBackgroundSyncWorker> BackgroundWorkers
+    {
+        get { lock (_sync) return _workers.ToArray(); }
+    }
+
+    public void RegisterMainSurface(IWebShellSurface surface)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+        lock (_sync)
+        {
+            _mainSurface = surface;
+        }
+    }
+
+    public void RegisterBackgroundWorker(IBackgroundSyncWorker worker)
+    {
+        ArgumentNullException.ThrowIfNull(worker);
+        lock (_sync)
+        {
+            if (_workers.Any(w => string.Equals(w.WorkerId, worker.WorkerId, StringComparison.Ordinal)))
+            {
+                return;
+            }
+            _workers.Add(worker);
+        }
+    }
+
+    public async Task OpenMainShellAsync(string relativeRoute = "/", CancellationToken ct = default)
+    {
+        IWebShellSurface? surface;
+        lock (_sync)
+        {
+            surface = _mainSurface;
+        }
+
+        if (surface is null)
+        {
+            throw new InvalidOperationException("尚未注册主界面模块（Phase 2 WebView2 扩展壳槽位）");
+        }
+
+        await surface.OpenRouteAsync(relativeRoute, _context, ct).ConfigureAwait(false);
+    }
+
+    public async Task StartBackgroundWorkersAsync(CancellationToken ct = default)
+    {
+        foreach (var worker in BackgroundWorkers)
+        {
+            await worker.StartAsync(_context, ct).ConfigureAwait(false);
+        }
+    }
+
+    public async Task StopBackgroundWorkersAsync(CancellationToken ct = default)
+    {
+        foreach (var worker in BackgroundWorkers)
+        {
+            await worker.StopAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopBackgroundWorkersAsync().ConfigureAwait(false);
+        foreach (var worker in BackgroundWorkers)
+        {
+            await worker.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+}

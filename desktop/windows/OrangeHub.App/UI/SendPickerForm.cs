@@ -1,0 +1,651 @@
+using System.Drawing;
+using System.IO;
+using System.Windows.Forms;
+using OrangeHub.App.Native;
+using OrangeHub.Core.Config;
+using OrangeHub.Core.Drop;
+
+namespace OrangeHub.App.UI;
+
+public sealed class SendPickerForm : Form
+{
+    private readonly IConfigStore _configStore;
+    private readonly DropCoordinator? _coordinator;
+    private readonly DropDeviceList? _demoDirectory;
+    private readonly SavedDropTarget? _demoRememberedTarget;
+
+    private readonly ModernButton _refreshBtn;
+    private readonly Label _payloadHeaderLabel;
+    private readonly TextBox _messageBox;
+    private readonly Panel _filesSummaryPanel;
+    private readonly Label _filesSummaryLabel;
+    private readonly Label _filesNamesLabel;
+    private readonly RoundedPanel _targetLostBanner;
+    private readonly Label _targetLostLabel;
+    private readonly RoundedPanel _quickSendBanner;
+    private readonly Label _quickSendNameLabel;
+    private readonly ModernButton _quickSendBtn;
+    private readonly FlowLayoutPanel _targetsFlow;
+    private readonly Label _statusFooterLabel;
+
+    private DropPayload _payload;
+    private DropDeviceList? _directory;
+    private DropTarget? _rememberedTarget;
+    private bool _isSending;
+
+    public SendPickerForm(
+        IConfigStore configStore,
+        DropCoordinator? coordinator,
+        DropPayload initialPayload,
+        DropDeviceList? demoDirectory = null,
+        SavedDropTarget? demoRememberedTarget = null)
+    {
+        _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
+        _coordinator = coordinator;
+        _demoDirectory = demoDirectory;
+        _demoRememberedTarget = demoRememberedTarget;
+        _payload = initialPayload ?? new DropPayload(DropPayloadKind.Empty);
+
+        Text = "小橘传书 · 选择目标设备";
+        Icon = TrayIconFactory.CreateStatusIcon(DropConnectionState.Connected);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = OrangeTheme.PaperBg;
+        Font = OrangeTheme.UiFont(9.5f);
+        ClientSize = new Size(480, 692);
+        DoubleBuffered = true;
+        KeyPreview = true;
+        AllowDrop = true;
+
+        // 1. Header
+        var badge = new OrangeLogoBadge { Size = new Size(38, 38), Location = new Point(20, 18) };
+        Controls.Add(badge);
+
+        Controls.Add(new Label
+        {
+            Text = "小橘传书",
+            Font = OrangeTheme.UiFont(13.5f, FontStyle.Bold),
+            ForeColor = OrangeTheme.InkPrimary,
+            AutoSize = true,
+            Location = new Point(68, 15)
+        });
+
+        var pill = new RoundedPanel
+        {
+            FillColor = OrangeTheme.AccentOrangeSoft,
+            BorderColor = OrangeTheme.AccentOrangeSoft,
+            CornerRadius = 6,
+            Location = new Point(156, 18),
+            Size = new Size(64, 21)
+        };
+        pill.Controls.Add(new Label
+        {
+            Text = "单点即发",
+            Font = OrangeTheme.UiFont(7.8f, FontStyle.Bold),
+            ForeColor = OrangeTheme.AccentOrange,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleCenter
+        });
+        Controls.Add(pill);
+
+        Controls.Add(new Label
+        {
+            Text = "点选下方设备或家人即可立即发送",
+            Font = OrangeTheme.UiFont(8.5f),
+            ForeColor = OrangeTheme.InkSecondary,
+            AutoSize = true,
+            Location = new Point(69, 41)
+        });
+
+        _refreshBtn = new ModernButton
+        {
+            Primary = false,
+            Text = "刷新",
+            Font = OrangeTheme.UiFont(8.5f),
+            Location = new Point(398, 22),
+            Size = new Size(62, 30)
+        };
+        _refreshBtn.Click += async (_, _) => await LoadDevicesAsync();
+        Controls.Add(_refreshBtn);
+
+        // 2. Payload Card
+        var payloadCard = new RoundedPanel
+        {
+            Location = new Point(20, 72),
+            Size = new Size(440, 114),
+            CornerRadius = 12
+        };
+        Controls.Add(payloadCard);
+
+        _payloadHeaderLabel = new Label
+        {
+            Text = "待发送内容",
+            Font = OrangeTheme.UiFont(8.8f, FontStyle.Bold),
+            ForeColor = OrangeTheme.InkPrimary,
+            AutoSize = true,
+            Location = new Point(14, 11)
+        };
+        payloadCard.Controls.Add(_payloadHeaderLabel);
+
+        var clipBtn = new ModernButton
+        {
+            Primary = false,
+            Text = "读取剪贴板",
+            Font = OrangeTheme.UiFont(8f),
+            Location = new Point(256, 7),
+            Size = new Size(88, 26)
+        };
+        clipBtn.Click += (_, _) => ReadClipboardIntoPayload();
+        payloadCard.Controls.Add(clipBtn);
+
+        var pickFilesBtn = new ModernButton
+        {
+            Primary = false,
+            Text = "选文件…",
+            Font = OrangeTheme.UiFont(8f),
+            Location = new Point(350, 7),
+            Size = new Size(76, 26)
+        };
+        pickFilesBtn.Click += (_, _) => PickFilesIntoPayload();
+        payloadCard.Controls.Add(pickFilesBtn);
+
+        _messageBox = new TextBox
+        {
+            Location = new Point(14, 40),
+            Size = new Size(412, 62),
+            Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+            Font = OrangeTheme.UiFont(9f),
+            BorderStyle = BorderStyle.FixedSingle,
+            PlaceholderText = "输入要传书的文字/链接，或拖入文件、点击右上角读取剪贴板…"
+        };
+        payloadCard.Controls.Add(_messageBox);
+
+        _filesSummaryPanel = new Panel
+        {
+            Location = new Point(14, 40),
+            Size = new Size(412, 62),
+            BackColor = OrangeTheme.PaperBg,
+            Visible = false
+        };
+        _filesSummaryLabel = new Label
+        {
+            Font = OrangeTheme.UiFont(8.8f, FontStyle.Bold),
+            ForeColor = OrangeTheme.InkPrimary,
+            Location = new Point(10, 7),
+            Size = new Size(330, 20),
+            AutoEllipsis = true
+        };
+        _filesNamesLabel = new Label
+        {
+            Font = OrangeTheme.UiFont(8.2f),
+            ForeColor = OrangeTheme.InkSecondary,
+            Location = new Point(10, 29),
+            Size = new Size(392, 26),
+            AutoEllipsis = true
+        };
+        var clearBtn = new ModernButton
+        {
+            Primary = false,
+            Text = "清空",
+            Font = OrangeTheme.UiFont(7.8f),
+            Location = new Point(350, 5),
+            Size = new Size(54, 24)
+        };
+        clearBtn.Click += (_, _) =>
+        {
+            _payload = new DropPayload(DropPayloadKind.Empty);
+            ApplyPayloadToUi();
+        };
+        _filesSummaryPanel.Controls.AddRange(new Control[] { _filesSummaryLabel, _filesNamesLabel, clearBtn });
+        payloadCard.Controls.Add(_filesSummaryPanel);
+
+        // 3. Target-Lost Safety Banner (NEVER silently redirects!)
+        _targetLostBanner = new RoundedPanel
+        {
+            FillColor = OrangeTheme.WarningBg,
+            BorderColor = OrangeTheme.WarningBorder,
+            CornerRadius = 10,
+            Location = new Point(20, 196),
+            Size = new Size(440, 52),
+            Visible = false
+        };
+        _targetLostLabel = new Label
+        {
+            Font = OrangeTheme.UiFont(8.4f, FontStyle.Bold),
+            ForeColor = OrangeTheme.WarningText,
+            Location = new Point(12, 7),
+            Size = new Size(416, 38)
+        };
+        _targetLostBanner.Controls.Add(_targetLostLabel);
+        Controls.Add(_targetLostBanner);
+
+        // 4. Quick-Send Remembered Target Banner
+        _quickSendBanner = new RoundedPanel
+        {
+            FillColor = OrangeTheme.AccentOrangeSoft,
+            BorderColor = OrangeTheme.AccentOrange,
+            CornerRadius = 11,
+            Location = new Point(20, 196),
+            Size = new Size(440, 54),
+            Visible = false
+        };
+        _quickSendBanner.Controls.Add(new Label
+        {
+            Text = "上次发送目标",
+            Font = OrangeTheme.UiFont(7.8f, FontStyle.Bold),
+            ForeColor = OrangeTheme.AccentOrange,
+            AutoSize = true,
+            Location = new Point(13, 7)
+        });
+        _quickSendNameLabel = new Label
+        {
+            Text = string.Empty,
+            Font = OrangeTheme.UiFont(9.8f, FontStyle.Bold),
+            ForeColor = OrangeTheme.InkPrimary,
+            Location = new Point(13, 25),
+            Size = new Size(276, 22),
+            AutoEllipsis = true
+        };
+        _quickSendBtn = new ModernButton
+        {
+            Primary = true,
+            Text = "立即发送 (Enter)",
+            Font = OrangeTheme.UiFont(8.5f, FontStyle.Bold),
+            Location = new Point(296, 10),
+            Size = new Size(132, 34)
+        };
+        _quickSendBtn.Click += async (_, _) =>
+        {
+            if (_rememberedTarget is not null)
+            {
+                await SendToTargetAsync(_rememberedTarget);
+            }
+        };
+        _quickSendBanner.Controls.AddRange(new Control[] { _quickSendNameLabel, _quickSendBtn });
+        Controls.Add(_quickSendBanner);
+
+        // 5. Scrollable Grouped Target List
+        _targetsFlow = new FlowLayoutPanel
+        {
+            Location = new Point(20, 260),
+            Size = new Size(440, 396),
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoScroll = true,
+            BackColor = OrangeTheme.PaperBg
+        };
+        Controls.Add(_targetsFlow);
+
+        // 6. Status / Error footer
+        _statusFooterLabel = new Label
+        {
+            Text = string.Empty,
+            Font = OrangeTheme.UiFont(8.4f),
+            ForeColor = OrangeTheme.InkSecondary,
+            Location = new Point(22, 662),
+            Size = new Size(436, 22),
+            AutoEllipsis = true
+        };
+        Controls.Add(_statusFooterLabel);
+
+        DragEnter += (_, e) =>
+        {
+            if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true)
+            {
+                e.Effect = DragDropEffects.Copy;
+            }
+        };
+        DragDrop += (_, e) =>
+        {
+            if (e.Data?.GetData(DataFormats.FileDrop) is string[] files)
+            {
+                var existing = files.Where(File.Exists).ToArray();
+                if (existing.Length > 0)
+                {
+                    _payload = new DropPayload(DropPayloadKind.Files, FilePaths: existing);
+                    ApplyPayloadToUi();
+                }
+            }
+        };
+        KeyDown += async (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                Close();
+            }
+            else if (e.KeyCode == Keys.Enter && !_messageBox.Focused && _rememberedTarget is not null)
+            {
+                e.Handled = true;
+                await SendToTargetAsync(_rememberedTarget);
+            }
+        };
+
+        ApplyPayloadToUi();
+        Load += async (_, _) => await LoadDevicesAsync();
+    }
+
+    private async Task LoadDevicesAsync()
+    {
+        SetFooter("正在刷新设备列表…", isError: false);
+        _refreshBtn.Enabled = false;
+        try
+        {
+            if (_demoDirectory is not null)
+            {
+                _directory = _demoDirectory;
+            }
+            else if (_coordinator is not null)
+            {
+                _directory = await _coordinator.FetchDevicesAsync();
+            }
+
+            if (_directory is not null)
+            {
+                RenderTargets(_directory);
+                SetFooter("小橘传书已就绪 · 支持文字、截图及 ≤ 50 MB 多文件", isError: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            SetFooter($"加载设备列表失败：{ex.Message}", isError: true);
+        }
+        finally
+        {
+            _refreshBtn.Enabled = true;
+        }
+    }
+
+    private void RenderTargets(DropDeviceList directory)
+    {
+        _targetsFlow.SuspendLayout();
+        _targetsFlow.Controls.Clear();
+
+        var remembered = _demoRememberedTarget ?? _configStore.Load().LastTarget;
+        var resolution = TargetSelectionGuard.Resolve(remembered, directory);
+        _rememberedTarget = resolution.SelectedTarget;
+
+        if (resolution.PreviousTargetMissing && !string.IsNullOrWhiteSpace(resolution.WarningMessage))
+        {
+            _targetLostLabel.Text = resolution.WarningMessage;
+            _targetLostBanner.Visible = true;
+            _quickSendBanner.Visible = false;
+            _targetsFlow.Location = new Point(20, 258);
+            _targetsFlow.Size = new Size(440, 398);
+        }
+        else if (_rememberedTarget is not null)
+        {
+            _targetLostBanner.Visible = false;
+            _quickSendNameLabel.Text = _rememberedTarget.DisplayName;
+            _quickSendBanner.Visible = true;
+            _targetsFlow.Location = new Point(20, 260);
+            _targetsFlow.Size = new Size(440, 396);
+        }
+        else
+        {
+            _targetLostBanner.Visible = false;
+            _quickSendBanner.Visible = false;
+            _targetsFlow.Location = new Point(20, 196);
+            _targetsFlow.Size = new Size(440, 460);
+        }
+
+        var cardWidth = _targetsFlow.ClientSize.Width - 20;
+        var myOther = directory.MyDevices.Where(d => !d.IsThis).ToList();
+        var any = false;
+
+        if (myOther.Count > 0)
+        {
+            any = true;
+            _targetsFlow.Controls.Add(CreateSectionHeader("我的设备"));
+            foreach (var dev in myOther)
+            {
+                var target = DropTarget.ForDevice(dev);
+                _targetsFlow.Controls.Add(CreateCard(
+                    cardWidth,
+                    PlatformGlyph(dev.Platform),
+                    dev.Name,
+                    dev.Online ? "在线 · 我的设备" : "离线 · 上线后仍可接收",
+                    dev.Online,
+                    IsSameTarget(_rememberedTarget, target) ? "上次" : null,
+                    target));
+            }
+        }
+
+        if (directory.FamilyDevices.Count > 0)
+        {
+            any = true;
+            _targetsFlow.Controls.Add(CreateSectionHeader("家人设备"));
+            foreach (var dev in directory.FamilyDevices)
+            {
+                var target = DropTarget.ForDevice(dev);
+                var owner = string.IsNullOrWhiteSpace(dev.UserName) ? "家人" : dev.UserName;
+                _targetsFlow.Controls.Add(CreateCard(
+                    cardWidth,
+                    PlatformGlyph(dev.Platform),
+                    $"{owner} · {dev.Name}",
+                    dev.Online ? "在线 · 定向发送到该设备" : "离线 · 定向发送到该设备",
+                    dev.Online,
+                    IsSameTarget(_rememberedTarget, target) ? "上次" : null,
+                    target));
+            }
+        }
+
+        if (directory.FamilyMembers.Count > 0)
+        {
+            any = true;
+            _targetsFlow.Controls.Add(CreateSectionHeader("发给家人（不限设备）"));
+            foreach (var member in directory.FamilyMembers)
+            {
+                var target = DropTarget.ForFamilyMember(member);
+                _targetsFlow.Controls.Add(CreateCard(
+                    cardWidth,
+                    "家",
+                    member.DisplayName,
+                    member.HasOnlineDevice ? "有设备在线 · 发给该成员全部设备" : "发给该成员（上线后查收）",
+                    member.HasOnlineDevice,
+                    IsSameTarget(_rememberedTarget, target) ? "上次" : null,
+                    target));
+            }
+        }
+
+        if (!any)
+        {
+            _targetsFlow.Controls.Add(new Label
+            {
+                Text = "暂时没有其他已登记的设备或家人，请在手机或另一台电脑登录 Orange Hub。",
+                Font = OrangeTheme.UiFont(8.8f),
+                ForeColor = OrangeTheme.InkSecondary,
+                Size = new Size(cardWidth, 44),
+                Margin = new Padding(4, 12, 0, 0)
+            });
+        }
+
+        _targetsFlow.ResumeLayout();
+    }
+
+    private static Label CreateSectionHeader(string text) => new()
+    {
+        Text = text,
+        Font = OrangeTheme.UiFont(8.4f, FontStyle.Bold),
+        ForeColor = OrangeTheme.InkSecondary,
+        AutoSize = true,
+        Margin = new Padding(2, 6, 0, 5)
+    };
+
+    private DeviceTargetCard CreateCard(int width, string glyph, string title, string subtitle, bool online, string? badge, DropTarget target)
+    {
+        var card = new DeviceTargetCard
+        {
+            Width = width,
+            GlyphText = glyph,
+            DeviceTitle = title,
+            DeviceSubtitle = subtitle,
+            IsOnline = online,
+            BadgeText = badge,
+            Target = target
+        };
+        card.Click += async (_, _) => await SendToTargetAsync(target);
+        return card;
+    }
+
+    private async Task SendToTargetAsync(DropTarget target)
+    {
+        if (_isSending) return;
+
+        if (_payload.Kind is DropPayloadKind.Empty or DropPayloadKind.Text)
+        {
+            var text = _messageBox.Text;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                SetFooter("请先输入文字、读取剪贴板或选择要发送的文件。", isError: true);
+                return;
+            }
+            _payload = new DropPayload(DropPayloadKind.Text, Text: text);
+        }
+
+        if (_demoDirectory is not null || _coordinator is null)
+        {
+            SetFooter($"演示模式：已准备通过「小橘传书」发送给 {target.DisplayName}", isError: false);
+            return;
+        }
+
+        _isSending = true;
+        _targetsFlow.Enabled = false;
+        _quickSendBtn.Enabled = false;
+        _refreshBtn.Enabled = false;
+
+        try
+        {
+            switch (_payload.Kind)
+            {
+                case DropPayloadKind.Text:
+                    SetFooter($"正在发送文字给 {target.DisplayName}…", isError: false);
+                    await _coordinator.SendTextAsync(target, _payload.Text!);
+                    break;
+
+                case DropPayloadKind.Image:
+                    SetFooter($"正在发送截图给 {target.DisplayName}…", isError: false);
+                    await _coordinator.SendBytesAsync(target, _payload.ImagePngBytes!, _payload.ImageFilename ?? "screenshot.png", "image/png");
+                    break;
+
+                case DropPayloadKind.Files:
+                    var files = _payload.FilePaths ?? Array.Empty<string>();
+                    for (var i = 0; i < files.Count; i++)
+                    {
+                        SetFooter($"正在发送 ({i + 1}/{files.Count})：{Path.GetFileName(files[i])} → {target.DisplayName}…", isError: false);
+                        await _coordinator.SendFileAsync(target, files[i]);
+                    }
+                    break;
+            }
+
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+        catch (Exception ex)
+        {
+            SetFooter($"发送失败：{ex.Message}", isError: true);
+        }
+        finally
+        {
+            _isSending = false;
+            _targetsFlow.Enabled = true;
+            _quickSendBtn.Enabled = true;
+            _refreshBtn.Enabled = true;
+        }
+    }
+
+    private void ApplyPayloadToUi()
+    {
+        if (_payload.Kind == DropPayloadKind.Files && _payload.FilePaths is { Count: > 0 })
+        {
+            _payloadHeaderLabel.Text = "待发送文件";
+            _messageBox.Visible = false;
+            _filesSummaryPanel.Visible = true;
+            long totalBytes = 0;
+            var names = new List<string>();
+            foreach (var p in _payload.FilePaths)
+            {
+                var fi = new FileInfo(p);
+                if (fi.Exists) totalBytes += fi.Length;
+                names.Add(fi.Name);
+            }
+            _filesSummaryLabel.Text = $"已选 {_payload.FilePaths.Count} 个文件 · 共 {FormatSize(totalBytes)}";
+            _filesNamesLabel.Text = string.Join("、", names);
+        }
+        else if (_payload.Kind == DropPayloadKind.Image && _payload.ImagePngBytes is { Length: > 0 })
+        {
+            _payloadHeaderLabel.Text = "待发送剪贴板截图";
+            _messageBox.Visible = false;
+            _filesSummaryPanel.Visible = true;
+            var dims = _payload.ImageDimensions is { } sz ? $"{sz.Width}×{sz.Height} · " : string.Empty;
+            _filesSummaryLabel.Text = _payload.ImageFilename ?? "screenshot.png";
+            _filesNamesLabel.Text = $"PNG 截图 · {dims}{FormatSize(_payload.ImagePngBytes.Length)}";
+        }
+        else
+        {
+            _payloadHeaderLabel.Text = "待发送文字 / 链接";
+            _filesSummaryPanel.Visible = false;
+            _messageBox.Visible = true;
+            _messageBox.Text = _payload.Text ?? string.Empty;
+        }
+    }
+
+    private void ReadClipboardIntoPayload()
+    {
+        var clip = ClipboardInspector.ReadCurrentClipboard();
+        if (clip.IsEmpty)
+        {
+            SetFooter("当前剪贴板为空，或内容暂不支持发送。", isError: true);
+            return;
+        }
+        _payload = clip;
+        ApplyPayloadToUi();
+        SetFooter("已读取剪贴板内容，点选目标即可发送。", isError: false);
+    }
+
+    private void PickFilesIntoPayload()
+    {
+        using var dlg = new OpenFileDialog
+        {
+            Title = "小橘传书 · 选择要发送的文件（单文件 ≤ 50 MB）",
+            Multiselect = true
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK && dlg.FileNames.Length > 0)
+        {
+            _payload = new DropPayload(DropPayloadKind.Files, FilePaths: dlg.FileNames);
+            ApplyPayloadToUi();
+            SetFooter($"已选择 {dlg.FileNames.Length} 个文件，点选目标即可发送。", isError: false);
+        }
+    }
+
+    private void SetFooter(string text, bool isError)
+    {
+        _statusFooterLabel.Text = text;
+        _statusFooterLabel.ForeColor = isError ? OrangeTheme.DangerText : OrangeTheme.InkSecondary;
+    }
+
+    private static bool IsSameTarget(DropTarget? a, DropTarget? b)
+    {
+        if (a is null || b is null || a.Kind != b.Kind) return false;
+        return a.Kind == DropTargetKind.Device
+            ? string.Equals(a.DeviceId, b.DeviceId, StringComparison.Ordinal)
+            : string.Equals(a.UserId, b.UserId, StringComparison.Ordinal);
+    }
+
+    private static string PlatformGlyph(string platform) => platform.ToLowerInvariant() switch
+    {
+        "iphone" or "android" or "harmony" => "机",
+        "ipad" => "板",
+        "windows" or "mac" or "linux" => "电",
+        _ => "端"
+    };
+
+    private static string FormatSize(long bytes)
+    {
+        if (bytes < 1024) return $"{bytes} B";
+        if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
+        return $"{bytes / (1024.0 * 1024.0):F1} MB";
+    }
+}

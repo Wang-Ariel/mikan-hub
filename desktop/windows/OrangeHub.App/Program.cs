@@ -1,0 +1,226 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Windows.Forms;
+using OrangeHub.App.Native;
+using OrangeHub.App.Notifications;
+using OrangeHub.App.Shell;
+using OrangeHub.App.UI;
+using OrangeHub.Core.Config;
+using OrangeHub.Core.Drop;
+using OrangeHub.Core.Http;
+using OrangeHub.Core.Security;
+
+namespace OrangeHub.App;
+
+internal static class Program
+{
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        ApplicationConfiguration.Initialize();
+
+        if (args.Contains("--register-sendto", StringComparer.OrdinalIgnoreCase))
+        {
+            SendToIntegrator.RegisterSendTo();
+            return;
+        }
+
+        if (args.Contains("--unregister-sendto", StringComparer.OrdinalIgnoreCase))
+        {
+            SendToIntegrator.UnregisterSendTo();
+            return;
+        }
+
+        var screenshotPath = GetArgValue(args, "--demo-screenshot");
+
+        if (args.Contains("--demo-login", StringComparer.OrdinalIgnoreCase))
+        {
+            RunDemoLogin(screenshotPath);
+            return;
+        }
+
+        if (args.Contains("--demo-picker", StringComparer.OrdinalIgnoreCase))
+        {
+            RunDemoPicker(args.Contains("--demo-target-lost", StringComparer.OrdinalIgnoreCase), screenshotPath);
+            return;
+        }
+
+        if (args.Contains("--demo-toast", StringComparer.OrdinalIgnoreCase))
+        {
+            RunDemoToast(screenshotPath);
+            return;
+        }
+
+        var sendPaths = ParseSendFileArgs(args);
+        using var bridge = new SingleInstanceBridge();
+        if (!bridge.IsPrimaryInstance)
+        {
+            var cmd = sendPaths.Length > 0
+                ? new IpcCommand("send", sendPaths)
+                : new IpcCommand("activate", Array.Empty<string>());
+            bridge.TryForwardToPrimary(cmd);
+            return;
+        }
+
+        var configStore = new JsonConfigStore();
+        var cfg = configStore.Load();
+        var sessionStore = new DpapiSessionStore();
+        using var http = new OrangeHubHttpClient(sessionStore, string.IsNullOrWhiteSpace(cfg.ServerUrl) ? null : cfg.ServerUrl);
+        using var coordinator = new DropCoordinator(configStore, http);
+        var shellHost = new MainShellHost(configStore, http);
+        using var trayController = new TrayApplicationController(configStore, http, coordinator, shellHost);
+
+        bridge.CommandReceived += cmd => trayController.HandleIpcCommand(cmd);
+        bridge.StartListening();
+
+        _ = trayController.InitializeAsync(sendPaths);
+        Application.Run(trayController);
+
+        shellHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+
+    private static void RunDemoLogin(string? screenshotPath)
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "OrangeHubDemo-" + Environment.ProcessId);
+        try
+        {
+            var configStore = new JsonConfigStore(tempDir);
+            var sessionStore = new DpapiSessionStore(tempDir);
+            using var http = new OrangeHubHttpClient(sessionStore);
+            using var form = new LoginForm(configStore, http, demoMode: true);
+            AttachScreenshotHook(form, screenshotPath);
+            Application.Run(form);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private static void RunDemoPicker(bool targetLost, string? screenshotPath)
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "OrangeHubDemo-" + Environment.ProcessId);
+        try
+        {
+            var configStore = new JsonConfigStore(tempDir);
+            var demoDirectory = new DropDeviceList(
+                Me: new DropUser("user-me", "小橘家庭成员"),
+                ThisDeviceId: "dev-win-self-0001",
+                MyDevices: new[]
+                {
+                    new DropDevice("dev-win-self-0001", "书房台式机", "windows", Online: true, IsThis: true, LastSeenAt: 1),
+                    new DropDevice("dev-phone-0002", "我的 iPhone 16 Pro", "iphone", Online: true, IsThis: false, LastSeenAt: 2, UserId: "user-me"),
+                    new DropDevice("dev-ipad-0003", "客厅 iPad Air", "ipad", Online: false, IsThis: false, LastSeenAt: 1, UserId: "user-me")
+                },
+                FamilyDevices: new[]
+                {
+                    new DropDevice("dev-fam-0004", "Pixel 9", "android", Online: true, IsThis: false, LastSeenAt: 3, UserId: "user-family-1", UserName: "妈妈"),
+                    new DropDevice("dev-fam-0005", "MacBook Air", "mac", Online: false, IsThis: false, LastSeenAt: 1, UserId: "user-family-2", UserName: "爸爸")
+                },
+                FamilyMembers: new[]
+                {
+                    new FamilyMember("user-family-1", "妈妈", HasOnlineDevice: true),
+                    new FamilyMember("user-family-2", "爸爸", HasOnlineDevice: false)
+                });
+
+            var remembered = targetLost
+                ? new SavedDropTarget(DropTargetKind.Device, "dev-removed-9999", "user-me", "旧款安卓备用机")
+                : new SavedDropTarget(DropTargetKind.Device, "dev-phone-0002", "user-me", "我的 iPhone 16 Pro");
+
+            var payload = new DropPayload(
+                DropPayloadKind.Text,
+                Text: "周末全家露营装备清单：帐篷、露营灯、便携咖啡壶，周六上午 9 点出发！");
+
+            using var form = new SendPickerForm(configStore, coordinator: null, payload, demoDirectory, remembered);
+            AttachScreenshotHook(form, screenshotPath);
+            Application.Run(form);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private static void RunDemoToast(string? screenshotPath)
+    {
+        var sampleItem = new DropItem(
+            Id: "demo-toast-1",
+            Kind: "text",
+            Text: "菜鸟驿站取件码：8-3-2041，下午顺路一起拿回家～",
+            Filename: null,
+            MimeType: null,
+            Size: 64,
+            FromUserId: "user-family-1",
+            FromUserName: "妈妈",
+            FromDeviceId: "dev-fam-0004",
+            FromDeviceName: "Pixel 9",
+            ToUserId: "user-me",
+            ToUserName: "我",
+            ToDeviceId: "dev-win-self-0001",
+            ToDeviceName: "书房台式机",
+            Outgoing: false,
+            Incoming: true,
+            ToThisDevice: true,
+            CreatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            ExpiresAt: DateTimeOffset.UtcNow.AddHours(24).ToUnixTimeMilliseconds());
+
+        using var toast = new NativeNotificationToast(new IncomingDropNotification(sampleItem));
+        AttachScreenshotHook(toast, screenshotPath);
+        Application.Run(toast);
+    }
+
+    private static void AttachScreenshotHook(Form form, string? screenshotPath)
+    {
+        if (string.IsNullOrWhiteSpace(screenshotPath)) return;
+        form.Shown += (_, _) =>
+        {
+            var timer = new System.Windows.Forms.Timer { Interval = 250 };
+            timer.Tick += (_, _) =>
+            {
+                timer.Stop();
+                timer.Dispose();
+                form.Refresh();
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(screenshotPath))!);
+                using var bmp = new Bitmap(form.Width, form.Height, PixelFormat.Format32bppArgb);
+                form.DrawToBitmap(bmp, new Rectangle(0, 0, form.Width, form.Height));
+                bmp.Save(screenshotPath, ImageFormat.Png);
+                form.Close();
+            };
+            timer.Start();
+        };
+    }
+
+    private static string? GetArgValue(string[] args, string key)
+    {
+        for (var i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(args[i], key, StringComparison.OrdinalIgnoreCase))
+            {
+                return args[i + 1];
+            }
+        }
+        return null;
+    }
+
+    private static string[] ParseSendFileArgs(string[] args)
+    {
+        if (args.Length == 0) return Array.Empty<string>();
+        var files = new List<string>();
+        var inSendMode = false;
+        foreach (var arg in args)
+        {
+            if (string.Equals(arg, "--send", StringComparison.OrdinalIgnoreCase))
+            {
+                inSendMode = true;
+                continue;
+            }
+            if (arg.StartsWith("--", StringComparison.Ordinal)) continue;
+            if ((inSendMode || File.Exists(arg)) && File.Exists(arg))
+            {
+                files.Add(Path.GetFullPath(arg));
+            }
+        }
+        return files.ToArray();
+    }
+}

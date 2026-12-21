@@ -1,0 +1,205 @@
+using System.Text;
+using System.Text.Json;
+using OrangeHub.Core.Auth;
+using OrangeHub.Core.Http;
+using OrangeHub.Core.Security;
+using Xunit;
+
+namespace OrangeHub.Core.Tests;
+
+public sealed class PkceAndAuthTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public PkceAndAuthTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), "OrangeHubTests-Auth-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    [Fact]
+    public void PkceGenerator_ProducesValidRfc7636S256Pair()
+    {
+        var pair = PkceGenerator.CreateS256();
+        Assert.Equal(43, pair.CodeVerifier.Length);
+        Assert.DoesNotContain("=", pair.CodeVerifier);
+        Assert.DoesNotContain("+", pair.CodeVerifier);
+        Assert.DoesNotContain("/", pair.CodeVerifier);
+
+        var recomputed = PkceGenerator.ComputeS256Challenge(pair.CodeVerifier);
+        Assert.Equal(pair.CodeChallenge, recomputed);
+    }
+
+    [Fact]
+    public async Task BrowserPkceAuthFlow_StartPollSetCookiePersistAndLogout_EndToEnd()
+    {
+        string? capturedChallenge = null;
+        string? capturedPairId = null;
+        int pollCount = 0;
+        bool logoutCalled = false;
+
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            if (req.Method == "POST" && req.Path == "/api/desktop/auth/start")
+            {
+                using var doc = JsonDocument.Parse(req.BodyText);
+                Assert.Equal("windows", doc.RootElement.GetProperty("platform").GetString());
+                Assert.Equal("Study-PC", doc.RootElement.GetProperty("deviceName").GetString());
+                capturedChallenge = doc.RootElement.GetProperty("codeChallenge").GetString();
+                capturedPairId = "pair-test-0001";
+
+                var expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds();
+                await ctx.WriteJsonAsync(200, "OK", JsonSerializer.Serialize(new
+                {
+                    pairId = capturedPairId,
+                    authorizeUrl = $"/desktop-auth?pairId={capturedPairId}",
+                    expiresAt
+                }));
+                return;
+            }
+
+            if (req.Method == "POST" && req.Path == "/api/desktop/auth/poll")
+            {
+                using var doc = JsonDocument.Parse(req.BodyText);
+                var pairId = doc.RootElement.GetProperty("pairId").GetString();
+                var verifier = doc.RootElement.GetProperty("codeVerifier").GetString();
+                Assert.Equal(capturedPairId, pairId);
+                Assert.Equal(capturedChallenge, PkceGenerator.ComputeS256Challenge(verifier!));
+
+                pollCount++;
+                if (pollCount == 1)
+                {
+                    await ctx.WriteJsonAsync(202, "Accepted", JsonSerializer.Serialize(new
+                    {
+                        status = "pending",
+                        retryAfterMs = 100
+                    }));
+                    return;
+                }
+
+                await ctx.WriteJsonAsync(200, "OK", JsonSerializer.Serialize(new
+                {
+                    status = "approved",
+                    user = new { id = "u-1", displayName = "测试家人" }
+                }), new[]
+                {
+                    ("Set-Cookie", "oh_session=mock-session-value-xyz; Path=/; HttpOnly; SameSite=Lax")
+                });
+                return;
+            }
+
+            if (req.Method == "POST" && req.Path == "/api/desktop/auth/logout")
+            {
+                var cookie = req.GetHeader("Cookie");
+                Assert.NotNull(cookie);
+                Assert.Contains("oh_session=mock-session-value-xyz", cookie);
+                logoutCalled = true;
+                await ctx.WriteJsonAsync(200, "OK", "{\"ok\":true}");
+                return;
+            }
+
+            await ctx.WriteJsonAsync(404, "Not Found", "{\"error\":\"not_found\"}");
+        });
+
+        var store = new DpapiSessionStore(_tempDir);
+        using var http = new OrangeHubHttpClient(store, server.BaseUrl);
+        var auth = new DesktopAuthClient(http)
+        {
+            DefaultPollInterval = TimeSpan.FromMilliseconds(50)
+        };
+
+        var start = await auth.StartAsync("Study-PC");
+        Assert.Equal("pair-test-0001", start.PairId);
+        Assert.Equal($"{server.BaseUrl}/desktop-auth?pairId=pair-test-0001", start.FullAuthorizeUri.ToString());
+
+        var result = await auth.WaitForApprovalAsync(start);
+        Assert.Equal(AuthPollStatus.Approved, result.Status);
+        Assert.Equal("测试家人", result.UserDisplayName);
+        Assert.Equal(2, pollCount);
+        Assert.True(http.HasSessionCookies);
+        Assert.True(File.Exists(store.FilePath));
+
+        // Verify raw DPAPI file on disk does NOT contain plaintext session cookie
+        var rawDiskText = Encoding.UTF8.GetString(File.ReadAllBytes(store.FilePath));
+        Assert.DoesNotContain("mock-session-value-xyz", rawDiskText);
+
+        // Reload in a fresh HttpClient to verify DPAPI restoration
+        using var freshHttp = new OrangeHubHttpClient(store, server.BaseUrl);
+        Assert.True(freshHttp.HasSessionCookies);
+        Assert.Equal("测试家人", freshHttp.UserDisplayName);
+
+        // Logout revokes server-side and deletes local DPAPI store
+        var freshAuth = new DesktopAuthClient(freshHttp);
+        await freshAuth.LogoutAsync();
+        Assert.True(logoutCalled);
+        Assert.False(freshHttp.HasSessionCookies);
+        Assert.False(File.Exists(store.FilePath));
+    }
+
+    [Fact]
+    public void ResolveSafeAuthorizeUri_BlocksCrossOriginAndUnsafeSchemes()
+    {
+        var baseUri = new Uri("https://orangehub.example.com/");
+
+        var ok = DesktopAuthClient.ResolveSafeAuthorizeUri(baseUri, "/desktop-auth?pairId=abc");
+        Assert.Equal("https://orangehub.example.com/desktop-auth?pairId=abc", ok.ToString());
+
+        Assert.Throws<InvalidOperationException>(() =>
+            DesktopAuthClient.ResolveSafeAuthorizeUri(baseUri, "https://evil.example.net/steal"));
+        Assert.Throws<InvalidOperationException>(() =>
+            DesktopAuthClient.ResolveSafeAuthorizeUri(baseUri, "javascript:alert(1)"));
+        Assert.Throws<InvalidOperationException>(() =>
+            DesktopAuthClient.ResolveSafeAuthorizeUri(baseUri, "file:///C:/Windows/win.ini"));
+    }
+
+    [Fact]
+    public async Task PollOnce_HandlesDeniedAndExpiredCleanly()
+    {
+        var mode = "denied";
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            if (req.Path == "/api/desktop/auth/start")
+            {
+                await ctx.WriteJsonAsync(200, "OK", JsonSerializer.Serialize(new
+                {
+                    pairId = "pair-err",
+                    authorizeUrl = "/desktop-auth?pairId=pair-err",
+                    expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds()
+                }));
+                return;
+            }
+
+            if (req.Path == "/api/desktop/auth/poll")
+            {
+                if (mode == "denied")
+                {
+                    await ctx.WriteJsonAsync(403, "Forbidden", "{\"status\":\"denied\",\"message\":\"用户拒绝授权\"}");
+                }
+                else
+                {
+                    await ctx.WriteJsonAsync(410, "Gone", "{\"status\":\"expired\",\"message\":\"已过期\"}");
+                }
+                return;
+            }
+
+            await ctx.WriteJsonAsync(404, "Not Found", "{}");
+        });
+
+        var store = new DpapiSessionStore(_tempDir);
+        using var http = new OrangeHubHttpClient(store, server.BaseUrl);
+        var auth = new DesktopAuthClient(http);
+        var start = await auth.StartAsync("Win-PC");
+
+        var denied = await auth.PollOnceAsync(start);
+        Assert.Equal(AuthPollStatus.Denied, denied.Status);
+
+        mode = "expired";
+        var expired = await auth.PollOnceAsync(start);
+        Assert.Equal(AuthPollStatus.Expired, expired.Status);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_tempDir, true); } catch { }
+    }
+}
