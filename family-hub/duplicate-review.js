@@ -527,8 +527,16 @@ async function resolve(ctx, id, body) {
   }
   const ids = [...members].filter(member => !keep.has(member));
   if (!ids.length) return [];
-  try { return await trash(ctx.request, ids); }
-  finally { ctx.invalidate(ids); }
+  // 全部核对通过后才读取待删成员指纹；读取期间账号或绑定变化同样拒绝写入。
+  const tombstones = await ctx.prepareTombstones(ids);
+  ctx.checkSession();
+  let trashed = null;
+  try { return (trashed = await trash(ctx.request, ids)); }
+  finally {
+    // 回执未确认时按全部请求保守记录；资产若仍在云端，记录不会导致丢图。
+    tombstones.commit(trashed || undefined);
+    ctx.invalidate(ids, Boolean(trashed));
+  }
 }
 
 function install(app, deps) {
@@ -536,9 +544,11 @@ function install(app, deps) {
   const endpoint = '/api/family/photos/duplicates';
   function context(user, row, snap, live) {
     const account = hash([snap.userId, snap.immichUserId]);
-    const binding = hash([account, snap.updatedAt, snap.bindingGen, snap.mediaRev]);
+    // reviewRev 随媒体版本及本人每次删除轮转：删除不再清空缩略图缓存，但已提交的分组版本仍不可重放。
+    const reviewRev = deps.rev(user);
+    const binding = hash([account, snap.updatedAt, snap.bindingGen, reviewRev]);
     const check = () => {
-      if (!deps.verify(user, snap).ok || deps.rev(user) !== snap.mediaRev) throw stale();
+      if (!deps.verify(user, snap).ok || deps.rev(user) !== reviewRev) throw stale();
     };
     return {
       scope: { account, binding, userId: snap.userId },
@@ -558,7 +568,8 @@ function install(app, deps) {
         return candidates(groups, snap.immichUserId, source);
       },
       request(route, options) { check(); return deps.request(route, row.api_key, options); },
-      invalidate(ids) { deps.invalidate(user.id, snap.immichUserId, ids); },
+      prepareTombstones(ids) { return deps.tombstones(user, row, ids); },
+      invalidate(ids, confirmed) { deps.invalidate(user.id, snap.immichUserId, ids, confirmed); },
     };
   }
   const handler = deps.wrap(async (req, res) => {
@@ -585,7 +596,7 @@ function install(app, deps) {
         try {
           const trashedIds = await resolve(ctx, id, req.body);
           if (!deps.verify(user, snap).ok) throw stale();
-          return res.json({ ok: true, action: req.body.action, trashedCount: trashedIds.length, trashedIds, mediaRev: deps.rev(user) });
+          return res.json({ ok: true, action: req.body.action, trashedCount: trashedIds.length, trashedIds, mediaRev: deps.mediaRev(user) });
         } finally { release(); }
       }
       if (!reads.has(binding)) reads.set(binding, scan(ctx).finally(() => reads.delete(binding)));

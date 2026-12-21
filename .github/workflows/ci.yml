@@ -220,6 +220,8 @@ jobs:
             node album-meta.mjs
             node duplicate-review.mjs
             node vision-picker.mjs
+            node sw-thumb-cache.mjs
+            node delete-tombstones.mjs
           ) > "$LANE_A_LOG" 2>&1 &
           LANE_A_PID=$!
 

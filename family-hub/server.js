@@ -42,6 +42,7 @@ const duplicateReview = require("./duplicate-review");
 const { atomicWrite: writeDuplicateHistory } = require("./duplicate-worker");
 const albumMeta = require("./album-meta");
 const familyShare = require("./family-share");
+const deleteTombstones = require("./delete-tombstones");
 
 const PORT = parseInt(process.env.PORT || "3100", 10);
 const PDFJS_LEGACY_DIR = path.dirname(require.resolve("pdfjs-dist/legacy/build/pdf.min.mjs"));
@@ -519,6 +520,7 @@ function initHubDb() {
   `);
 
   albumReview.init(hubDb);
+  deleteTombstones.init(hubDb);
   const notifDevCols = hubDb.prepare("PRAGMA table_info(notification_devices)").all().map((c) => c.name);
   if (!notifDevCols.includes("generation")) {
     hubDb.exec("ALTER TABLE notification_devices ADD COLUMN generation INTEGER NOT NULL DEFAULT 1;");
@@ -2865,6 +2867,34 @@ function bumpUserMediaRevision(userId) {
   userMediaRevisions.set(uid, mediaRevisionSeq);
 }
 
+// 删除不轮转 mediaRev（缩略图缓存按资产精准清除），但整理分组版本必须随每次删除失效，防止旧版本被重放。
+let deleteRevisionSeq = 0;
+let deleteRevisionFloor = 0;
+const userDeleteRevisions = new Map();
+
+function bumpUserDeleteRevision(userId) {
+  deleteRevisionSeq += 1;
+  const uid = String(userId || "").trim();
+  if (!uid) {
+    deleteRevisionFloor = deleteRevisionSeq;
+    userDeleteRevisions.clear();
+    return;
+  }
+  if (userDeleteRevisions.size >= MAX_USER_MEDIA_REVS) {
+    deleteRevisionSeq += 1;
+    deleteRevisionFloor = deleteRevisionSeq;
+    userDeleteRevisions.clear();
+  }
+  userDeleteRevisions.set(uid, deleteRevisionSeq);
+}
+
+function getUserReviewRev(user) {
+  const mediaRev = getUserMediaRev(user);
+  if (!mediaRev) return "";
+  const uid = String(user.id).trim();
+  return `${mediaRev}:d${Math.max(userDeleteRevisions.get(uid) || 0, deleteRevisionFloor)}`;
+}
+
 function getUserMediaRev(user) {
   if (!user || !user.id) return "";
   const uid = String(user.id).trim();
@@ -2999,6 +3029,11 @@ function invalidateUserPhotosReadCache(userId, opts) {
   }
   if (mediaChanged) {
     bumpUserMediaRevision(uid || "");
+  }
+  // 已确认删除的资产只需失效服务端归属缓存；前端随后精准清除这些缩略图，
+  // 不再为单张/批量删除轮转 mediaRev（那会清空该账号全部缩略图缓存）。
+  if (mediaChanged || (opts && opts.assetsRemoved)) {
+    bumpUserDeleteRevision(uid || "");
     if (typeof invalidateOwnedAssetCache === "function") {
       invalidateOwnedAssetCache(opts && opts.immichUserId ? String(opts.immichUserId) : "", opts && opts.assetIds);
     }
@@ -6443,6 +6478,84 @@ app.put("/api/family/photos/assets/bulk", asyncHandler(async (req, res) => {
 
 const PHOTO_BULK_DELETE_MAX_IDS = 500;
 
+// 删除防回传：删除前读取指纹，按删除结果写入本人黑名单；任何缺失都记日志，不阻断删除本身。
+async function prepareDeleteTombstones(user, row, ids) {
+  const total = Array.isArray(ids) ? ids.length : 0;
+  let lookup = { entries: [], missing: [] };
+  try {
+    lookup = await deleteTombstones.lookupChecksums({
+      ids,
+      owner: String((row && row.immich_user_id) || "").trim(),
+      lookup: (id) => fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/assets/${id}`, row.api_key, undefined, 5000),
+    });
+  } catch (err) {
+    console.warn(`[delete-tombstone] user=${user.id} 读取指纹失败 (${total} 项): ${err && err.message}`);
+  }
+  if (lookup.missing.length > 0) {
+    const reasons = {};
+    for (const m of lookup.missing) reasons[m.reason] = (reasons[m.reason] || 0) + 1;
+    console.warn(`[delete-tombstone] user=${user.id} 未取得 ${lookup.missing.length}/${total} 项指纹 ${JSON.stringify(reasons)}`);
+  }
+  return {
+    missing: total - lookup.entries.length,
+    // 不传 confirmedIds 时按全部请求记录：删除结果未确认时保守记录，资产若仍在云端，记录不会导致丢图。
+    commit(confirmedIds) {
+      const allow = Array.isArray(confirmedIds) ? new Set(confirmedIds.map((x) => String(x).trim().toLowerCase())) : null;
+      const rows = allow ? lookup.entries.filter((x) => allow.has(x.assetId)) : lookup.entries;
+      try {
+        return deleteTombstones.record(hubDb, user.id, rows);
+      } catch (err) {
+        console.error(`[delete-tombstone] user=${user.id} 写入 ${rows.length} 项失败: ${err && err.message}`);
+        return 0;
+      }
+    },
+  };
+}
+
+// 回收站恢复自愈：按 ID 恢复直接撤销对应指纹；全部恢复时逐条核对本人记录。失败只记日志，不影响恢复结果。
+async function clearRestoredTombstones(user, row, restoredIds) {
+  try {
+    if (restoredIds) return deleteTombstones.forgetAssets(hubDb, user.id, restoredIds);
+    const out = await deleteTombstones.reconcileRestored({
+      db: hubDb,
+      userId: user.id,
+      owner: String(row.immich_user_id || "").trim(),
+      lookup: (id) =>
+        fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/assets/${id}`, row.api_key, undefined, 5000).catch((err) => {
+          if (err && err.code === "IMMICH_NOT_FOUND") return null;
+          throw err;
+        }),
+    });
+    if (out.unresolved > 0 || out.skipped > 0) {
+      console.warn(`[delete-tombstone] user=${user.id} 全部恢复后 ${out.unresolved} 项未能核对、${out.skipped} 项超出单次上限，保留原记录`);
+    }
+    return out.removed;
+  } catch (err) {
+    console.error(`[delete-tombstone] user=${user.id} 恢复后清理指纹失败: ${err && err.message}`);
+    return 0;
+  }
+}
+
+// 备份端查重：登录态或本人已绑定的云相册密钥均可调用，只返回请求指纹与本人黑名单的交集。
+deleteTombstones.install(app, {
+  db: () => hubDb,
+  auth: getAuthUser,
+  userForApiKey: (key) => {
+    try {
+      const row = hubDb
+        .prepare("SELECT pingvin_user_id, api_key FROM immich_backup_keys WHERE api_key = ? AND pingvin_user_id IS NOT NULL")
+        .get(key);
+      if (!row) return null;
+      const uid = String(row.pingvin_user_id).trim();
+      const exists = withPingvinDb((db) => Boolean(db.prepare("SELECT 1 FROM User WHERE id = ?").get(uid)));
+      return exists ? { userId: uid, apiKey: String(row.api_key) } : null;
+    } catch (err) {
+      console.error(`[delete-tombstone] 备份密钥身份校验失败: ${err && err.message}`);
+      return null;
+    }
+  },
+});
+
 function isImmichTimeoutOrAbortError(err) {
   let cur = err;
   for (let i = 0; i < 4 && cur; i++) {
@@ -6488,6 +6601,7 @@ app.post("/api/family/photos/assets/bulk-delete", asyncHandler(async (req, res) 
     });
   }
   const force = Boolean(req.body && req.body.force === true);
+  const tombstones = await prepareDeleteTombstones(user, row, ids);
   try {
     const r = await fetchImmichNoRedirect(`${IMMICH_INTERNAL_URL}/api/assets`, row.api_key, {
       method: "DELETE",
@@ -6498,6 +6612,7 @@ app.post("/api/family/photos/assets/bulk-delete", asyncHandler(async (req, res) 
     if (!r.ok && r.status !== 204) {
       const b = await readImmichErrorBody(r);
       if (r.status === 408 || r.status === 504) {
+        tombstones.commit();
         if (typeof invalidateUserPhotosReadCache === "function") invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true, mediaChanged: true, immichUserId: row.immich_user_id, assetIds: ids });
         return res.status(r.status).json({ statusCode: r.status, error: "immich_timeout", message: b.message || `删除超时 (${r.status})` });
       }
@@ -6509,11 +6624,13 @@ app.post("/api/family/photos/assets/bulk-delete", asyncHandler(async (req, res) 
       }
       return res.status(502).json({ statusCode: 502, error: "immich_delete_failed", message: b.message || `删除失败 (${r.status})` });
     }
-    if (typeof invalidateUserPhotosReadCache === "function") invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true, mediaChanged: true, immichUserId: row.immich_user_id, assetIds: ids });
+    const recorded = tombstones.commit();
+    if (typeof invalidateUserPhotosReadCache === "function") invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true, assetsRemoved: true, immichUserId: row.immich_user_id, assetIds: ids });
     else invalidatePhotoRecCache(user.id);
-    return res.json({ ok: true, count: ids.length, deletedIds: ids, force });
+    return res.json({ ok: true, count: ids.length, deletedIds: ids, force, tombstones: { recorded, missing: tombstones.missing } });
   } catch (err) {
     if (isImmichTimeoutOrAbortError(err)) {
+      tombstones.commit();
       if (typeof invalidateUserPhotosReadCache === "function") invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true, mediaChanged: true, immichUserId: row.immich_user_id, assetIds: ids });
       return res.status(504).json({ statusCode: 504, error: "immich_timeout", message: "删除请求超时，云相册可能仍在处理" });
     }
@@ -6531,9 +6648,11 @@ app.post("/api/family/photos/trash/restore", asyncHandler(async (req, res) => {
   const rawIds = req.body && Array.isArray(req.body.ids) ? req.body.ids : null;
   try {
     let r;
+    let restoredIds = null;
     if (rawIds && rawIds.length > 0) {
       const ids = [...new Set(rawIds.map((x) => String(x || "").trim()).filter((x) => UUID_RE.test(x)))].slice(0, 500);
       if (ids.length === 0) return res.status(400).json({ statusCode: 400, error: "invalid_ids", message: "无效的照片 ID" });
+      restoredIds = ids;
       r = await fetchImmichNoRedirect(`${IMMICH_INTERNAL_URL}/api/trash/restore/assets`, row.api_key, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -6551,7 +6670,8 @@ app.post("/api/family/photos/trash/restore", asyncHandler(async (req, res) => {
       return res.status(502).json({ statusCode: 502, error: "immich_restore_failed", message: b.message || `恢复失败 (${r.status})` });
     }
     invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true });
-    return res.json({ ok: true });
+    const tombstonesCleared = await clearRestoredTombstones(user, row, restoredIds);
+    return res.json({ ok: true, tombstonesCleared });
   } catch (err) {
     return res.status(502).json({ statusCode: 502, error: "immich_unreachable", message: `恢复失败：${err.message}` });
   }
@@ -6602,6 +6722,7 @@ app.delete("/api/family/photos/assets/:id", asyncHandler(async (req, res) => {
   if (!ctx) return;
   const owned = await assertOwnedPhotoAsset(req, res, ctx);
   if (!owned) return;
+  const tombstones = await prepareDeleteTombstones(ctx.user, ctx.row, [ctx.id]);
   try {
     const r = await fetchImmichNoRedirect(`${IMMICH_INTERNAL_URL}/api/assets`, ctx.row.api_key, {
       method: "DELETE",
@@ -6616,14 +6737,16 @@ app.delete("/api/family/photos/assets/:id", asyncHandler(async (req, res) => {
       const body = await r.json().catch(() => ({}));
       return res.status(502).json({ statusCode: 502, error: "immich_delete_failed", message: body.message || `删除失败 (${r.status})` });
     }
+    const recorded = tombstones.commit();
     invalidateUserPhotosReadCache(ctx.user.id, {
       allUsersAlbums: true,
-      mediaChanged: true,
+      assetsRemoved: true,
       immichUserId: ctx.row.immich_user_id,
       assetIds: [ctx.id],
     });
-    return res.json({ ok: true, id: ctx.id, trashed: true });
+    return res.json({ ok: true, id: ctx.id, trashed: true, tombstones: { recorded, missing: tombstones.missing } });
   } catch (err) {
+    if (isImmichTimeoutOrAbortError(err)) tombstones.commit();
     return res.status(502).json({ statusCode: 502, error: "immich_unreachable", message: `删除失败：${err.message}` });
   }
 }));
@@ -10551,12 +10674,13 @@ const reviewBackground = duplicateReview.install(app, {
   exists: id => withPingvinDb(db => Boolean(db.prepare('SELECT 1 FROM User WHERE id=?').get(id))),
   lookup: lookupDuplicateStatus,
   wrap: asyncHandler, auth: getAuthUser, binding: getUserImmichKeyRow,
-  snapshot: captureImmichBindingSnapshot, verify: verifyImmichBindingSnapshot, rev: getUserMediaRev,
+  snapshot: captureImmichBindingSnapshot, verify: verifyImmichBindingSnapshot, rev: getUserReviewRev, mediaRev: getUserMediaRev,
   cacheDir: path.join(path.dirname(HUB_DB_PATH), "duplicate-features"),
   list: key => fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/duplicates`, key, undefined, 20000, 32 * 1024 * 1024),
   request: (route, key, options) => fetchImmichNoRedirect(IMMICH_INTERNAL_URL + route, key, options),
-  invalidate: (uid, owner, ids) => invalidateUserPhotosReadCache(uid, {
-    allUsersAlbums: true, mediaChanged: true, immichUserId: owner, assetIds: ids,
+  tombstones: prepareDeleteTombstones,
+  invalidate: (uid, owner, ids, confirmed) => invalidateUserPhotosReadCache(uid, {
+    allUsersAlbums: true, mediaChanged: !confirmed, assetsRemoved: true, immichUserId: owner, assetIds: ids,
   }),
 });
 
@@ -10929,19 +11053,27 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
         const latest = await listCurrent(true);
         if (!matchesView(latest) || res.destroyed || getAuthUser(req)?.id !== user.id) return changed();
         if (bindingChanged()) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
+        // 核对通过后读取待删成员指纹；读取期间账号或绑定变化同样拒绝写入。
+        const tombstones = await prepareDeleteTombstones(user, row, toTrashIds);
+        if (res.destroyed || getAuthUser(req)?.id !== user.id) return changed();
+        if (bindingChanged()) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
         beforeTrash = group.assets;
         // 旧客户端也要核对逐项回执，部分成功时保留分组标记并使旧缓存失效。
+        let confirmed = false;
         try {
           trashedIds = await duplicateReview.trash(
             (route, options) => fetchImmichNoRedirect(IMMICH_INTERNAL_URL + route, row.api_key, options), toTrashIds
           );
           trashedCount = trashedIds.length;
+          confirmed = true;
         } catch (err) {
           if (bindingChanged()) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
           return res.status(502).json({ ...err.payload, error: "immich_dup_trash_failed" });
         } finally {
+          // 回执未确认时按全部请求保守记录，并轮转 mediaRev 让各端重新核对。
+          tombstones.commit(confirmed ? trashedIds : undefined);
           invalidateUserPhotosReadCache(user.id, {
-            allUsersAlbums: true, mediaChanged: true, immichUserId: row.immich_user_id, assetIds: toTrashIds,
+            allUsersAlbums: true, mediaChanged: !confirmed, assetsRemoved: true, immichUserId: row.immich_user_id, assetIds: toTrashIds,
           });
         }
       }

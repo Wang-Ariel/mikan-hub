@@ -254,7 +254,7 @@ bash scripts/ci-local.sh
 
 Before pushing, check both Web and Android impact and follow the [design guidelines](DESIGN_GUIDELINES.md) and [engineering guide](AGENTS.md). **Auto-CD is off by default**: eligible `main` pushes require `vars.ENABLE_AUTO_CD == 'true'` and a configured host. The [deployment helper](scripts/ci-deploy-to-vm.py) uses `VM_SSH_KEY`, pinned `VM_SSH_KNOWN_HOSTS`, an exclusive host lock, candidate validation and rollback.
 
-Keep release keystores on the build host, never in Git or CI secrets. The [Android build](android/app/build.gradle.kts) starts at `0.1.0` with `baseVersionCode = 1`. For upgrade continuity set a nonnegative `ANDROID_VERSION_CODE_OFFSET` or a positive `ANDROID_VERSION_CODE_OVERRIDE` (takes precedence) in the build environment or the release host's `.keystore-v2.env`.
+Keep release keystores on the build host, never in Git or CI secrets. The [Android build](android/app/build.gradle.kts) is currently `0.1.1` with `baseVersionCode = 2`; every change under `android/` bumps `baseVersionCode`. For upgrade continuity set a nonnegative `ANDROID_VERSION_CODE_OFFSET` or a positive `ANDROID_VERSION_CODE_OVERRIDE` (takes precedence) in the build environment or the release host's `.keystore-v2.env`.
 
 ## License
 

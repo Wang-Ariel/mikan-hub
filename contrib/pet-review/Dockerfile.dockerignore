@@ -8,6 +8,7 @@
 !family-hub/vision-picker.js
 !family-hub/vision-client.js
 !family-hub/album-meta.js
+!family-hub/delete-tombstones.js
 !family-hub/package.json
 !family-hub/package-lock.json
 !family-hub/public/

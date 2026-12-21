@@ -1382,6 +1382,24 @@ object PhotoBackupPrefs {
         return hashPrefs(ctx).getBoolean(uploadedCacheKey(binding, cacheKey), false)
     }
 
+    private fun deletedSkipKey(binding: String, cacheKey: String): String =
+        "skipdel:${binding.trim().lowercase(Locale.ROOT)}:$cacheKey"
+
+    /** 本地照片的指纹命中过本人删除黑名单：同一绑定下不再重复查询或上传。 */
+    fun isDeletedSkipped(ctx: Context, binding: String, cacheKey: String): Boolean {
+        if (binding.isBlank()) return false
+        return hashPrefs(ctx).getBoolean(deletedSkipKey(binding, cacheKey), false)
+    }
+
+    fun markDeletedSkippedBatch(ctx: Context, binding: String, cacheKeys: Collection<String>) {
+        if (binding.isBlank() || cacheKeys.isEmpty()) return
+        val editor = hashPrefs(ctx).edit()
+        for (k in cacheKeys) {
+            editor.putBoolean(deletedSkipKey(binding, k), true)
+        }
+        editor.apply()
+    }
+
     fun markUploadedAssetsBatch(ctx: Context, binding: String, cacheKeys: Collection<String>) {
         if (binding.isBlank() || cacheKeys.isEmpty()) return
         val editor = hashPrefs(ctx).edit()

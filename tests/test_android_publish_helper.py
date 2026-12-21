@@ -14,6 +14,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HELPER_PATH = REPO_ROOT / "scripts" / "android-publish-helper.py"
+# android/ 源码变更须同步递增 baseVersionCode（PR 门禁），日常小修只升 patch。
+GRADLE_VERSION_NAME = "0.1.1"
+GRADLE_BASE_VERSION_CODE = 2
 
 
 def load_helper():
@@ -339,33 +342,33 @@ class TestAndroidVersionDecoupling(unittest.TestCase):
         cls.ci_deploy = importlib.util.module_from_spec(ci_deploy_spec)
         ci_deploy_spec.loader.exec_module(cls.ci_deploy)
 
-    def test_gradle_defaults_are_v010_and_base_vc_1(self):
+    def test_gradle_defaults_are_v011_and_base_vc_2(self):
         gradle_text = self.gradle_path.read_text(encoding="utf-8")
         ver_name, base_code = self.mod.parse_gradle_version_defaults(gradle_text)
-        self.assertEqual(ver_name, "0.1.0")
-        self.assertEqual(base_code, 1)
+        self.assertEqual(ver_name, GRADLE_VERSION_NAME)
+        self.assertEqual(base_code, GRADLE_BASE_VERSION_CODE)
 
         eff_unset, off_unset, ovr_unset = self.mod.resolve_effective_version_code(base_code)
-        self.assertEqual((eff_unset, off_unset, ovr_unset), (1, 0, None))
+        self.assertEqual((eff_unset, off_unset, ovr_unset), (GRADLE_BASE_VERSION_CODE, 0, None))
 
         eff_zero, off_zero, ovr_zero = self.mod.resolve_effective_version_code(base_code, offset_raw="0")
-        self.assertEqual((eff_zero, off_zero, ovr_zero), (1, 0, None))
+        self.assertEqual((eff_zero, off_zero, ovr_zero), (GRADLE_BASE_VERSION_CODE, 0, None))
 
-    def test_offset_13_produces_vc_14_for_seamless_upgrade_over_vc_13(self):
+    def test_offset_13_upgrades_seamlessly_over_vc_13(self):
         gradle_text = self.gradle_path.read_text(encoding="utf-8")
         ver_name, base_code = self.mod.parse_gradle_version_defaults(gradle_text)
         eff_code, off, ovr = self.mod.resolve_effective_version_code(base_code, offset_raw="13")
-        self.assertEqual(ver_name, "0.1.0")
-        self.assertEqual(eff_code, 14)
+        self.assertEqual(ver_name, GRADLE_VERSION_NAME)
+        self.assertEqual(eff_code, GRADLE_BASE_VERSION_CODE + 13)
         self.assertGreater(eff_code, 13)
         self.assertEqual(off, 13)
         self.assertIsNone(ovr)
 
         # ci-deploy-to-vm.py must compute the identical effective versionCode
-        self.assertEqual(self.ci_deploy.read_gradle_version_code(str(REPO_ROOT)), 1)
+        self.assertEqual(self.ci_deploy.read_gradle_version_code(str(REPO_ROOT)), GRADLE_BASE_VERSION_CODE)
         self.assertEqual(
             self.ci_deploy.read_gradle_version_code(str(REPO_ROOT), offset_raw="13"),
-            14,
+            GRADLE_BASE_VERSION_CODE + 13,
         )
 
     def test_override_precedence_and_invalid_input_rejection(self):
@@ -522,7 +525,7 @@ class TestAndroidVersionDecoupling(unittest.TestCase):
                 offset_raw=parsed["version_code_offset"],
                 override_raw=parsed["version_code_override"],
             )
-            self.assertEqual(eff_code, 14)
+            self.assertEqual(eff_code, GRADLE_BASE_VERSION_CODE + 13)
 
     def test_release_android_sh_rejects_invalid_local_offset_and_override(self):
         bash_bin = self.ci_deploy.resolve_bash_bin()
@@ -584,8 +587,8 @@ class TestAndroidVersionDecoupling(unittest.TestCase):
             self.assertEqual(cfg["buildDir"], "/opt/home-hub/android-build")
             self.assertEqual(cfg["pingvinDb"], "/opt/home-hub/data/pingvin/data/pingvin-share.db")
             self.assertEqual(cfg["uploadsDir"], "/opt/home-hub/data/pingvin/data/uploads/shares")
-            self.assertEqual(cfg["versionName"], "0.1.0")
-            self.assertEqual(cfg["baseVersionCode"], 1)
+            self.assertEqual(cfg["versionName"], GRADLE_VERSION_NAME)
+            self.assertEqual(cfg["baseVersionCode"], GRADLE_BASE_VERSION_CODE)
 
     def test_detect_android_changes_schedules_offset_and_override_bumps_and_rejects_lower_code(self):
         """Regression for ANDROID-03: offset-only / override-only changes must schedule release; lower code must fail."""
@@ -639,20 +642,21 @@ class TestAndroidVersionDecoupling(unittest.TestCase):
                 parsed = dict(line.split("=", 1) for line in p.stdout.splitlines() if "=" in line)
                 return p, parsed
 
-            # 1. Identical fingerprint AND identical effective code (14 == 14) -> android_changed=false
-            p_eq, out_eq = run_case(14, "ANDROID_VERSION_CODE_OFFSET=13\n")
+            offset_code = GRADLE_BASE_VERSION_CODE + 13
+            # 1. Identical fingerprint AND identical effective code (base + 13 on both sides) -> android_changed=false
+            p_eq, out_eq = run_case(offset_code, "ANDROID_VERSION_CODE_OFFSET=13\n")
             self.assertEqual(p_eq.returncode, 0, p_eq.stderr)
             self.assertEqual(out_eq.get("android_changed"), "false")
-            self.assertEqual(out_eq.get("effective_version_code"), "14")
+            self.assertEqual(out_eq.get("effective_version_code"), str(offset_code))
 
-            # 2. Identical fingerprint, offset-only bump (published 13 -> candidate 14) -> android_changed=true
+            # 2. Identical fingerprint, offset-only bump (published 13 -> candidate base + 13) -> android_changed=true
             p_off, out_off = run_case(13, "ANDROID_VERSION_CODE_OFFSET=13\n")
             self.assertEqual(p_off.returncode, 0, p_off.stderr)
             self.assertEqual(out_off.get("android_changed"), "true")
-            self.assertEqual(out_off.get("effective_version_code"), "14")
+            self.assertEqual(out_off.get("effective_version_code"), str(offset_code))
 
-            # 3. Identical fingerprint, override-only bump (published 14 -> candidate 20) -> android_changed=true
-            p_ovr, out_ovr = run_case(14, "ANDROID_VERSION_CODE_OFFSET=13\n", {"ANDROID_VERSION_CODE_OVERRIDE": "20"})
+            # 3. Identical fingerprint, override-only bump (published base + 13 -> candidate 20) -> android_changed=true
+            p_ovr, out_ovr = run_case(offset_code, "ANDROID_VERSION_CODE_OFFSET=13\n", {"ANDROID_VERSION_CODE_OVERRIDE": "20"})
             self.assertEqual(p_ovr.returncode, 0, p_ovr.stderr)
             self.assertEqual(out_ovr.get("android_changed"), "true")
             self.assertEqual(out_ovr.get("effective_version_code"), "20")
@@ -862,8 +866,8 @@ class TestAndroidVersionDecoupling(unittest.TestCase):
         self.assertIn("ANDROID_VERSION_CODE_OFFSET=13", rec_upgrade["build_cmd"])
         self.assertFalse(any("ANDROID_VERSION_CODE_OVERRIDE=" in a for a in rec_upgrade["build_cmd"]))
         self.assertIsNotNone(rec_upgrade["pub_cfg"])
-        self.assertEqual(rec_upgrade["pub_cfg"]["versionName"], "0.1.0")
-        self.assertEqual(rec_upgrade["pub_cfg"]["versionCode"], 14)
+        self.assertEqual(rec_upgrade["pub_cfg"]["versionName"], GRADLE_VERSION_NAME)
+        self.assertEqual(rec_upgrade["pub_cfg"]["versionCode"], GRADLE_BASE_VERSION_CODE + 13)
         self.assertEqual(rec_upgrade["pub_cfg"]["relayUrl"], "https://hub.example.test")
 
         # 2. Public default build (offset unset -> vc=1, compile-only)

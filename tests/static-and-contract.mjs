@@ -1230,10 +1230,41 @@ step("Cache Phase 1 R4 contracts: SW strict EOF/pre-put fence & >10MiB zero-leak
     /await cache\.delete\(cacheKeyUrl\)[\s\S]{0,200}if\s*\(!isFenceValid\(\)\)\s*return;[\s\S]{0,80}await cache\.put\(cacheKeyUrl,\s*wrapped\)/.test(swJs),
     "R2-B02: storeThumbBuffer must re-verify owner/epoch/mediaRev IMMEDIATELY before cache.put()"
   );
+  // Cache-perf: cache hits only touch in-memory LRU metadata (zero read/delete/re-put); eviction never walks entries with cache.match().
+  assert.ok(!swJs.includes("function touchThumbEntryLru"), "Cache-perf: SW thumbnail hits must NOT rewrite CacheStorage entries");
+  assert.ok(/touchThumbMeta\(bucketName, cacheKeyUrl\);/.test(swJs), "Cache-perf: SW thumbnail hits must update in-memory lastAccess");
+  const evictFn = swJs.slice(swJs.indexOf("async function evictThumbBucketLruLocked"), swJs.indexOf("function evictSingleThumbEntry"));
+  assert.ok(evictFn.includes("loadThumbMetaLocked") && !evictFn.includes("readEntryByteSize"), "Cache-perf: LRU eviction must use thumbMetaByBucket, not per-entry cache.match()");
+  const ttlMatch = swJs.match(/const SESSION_VERIFY_TTL_MS = (\d+) \* 1000;/);
+  assert.ok(ttlMatch && Number(ttlMatch[1]) >= 15 && Number(ttlMatch[1]) <= 30, "Cache-perf: session verify TTL must stay within 15-30s");
+  for (const anchor of [
+    /function purgeAllThumbBuckets\(\) \{\s*invalidateSessionVerifyTtl\(\);/,
+    /msg\.type === "FAMILY_HUB_AUTH_SYNC"\) \{\s*invalidateSessionVerifyTtl\(\);/,
+    /msg\.type === "FAMILY_HUB_AUTH_CLEAR"\) \{\s*invalidateSessionVerifyTtl\(\);/,
+    /isAuthStatePath\(url\.pathname\)\) invalidateSessionVerifyTtl\(\);/,
+  ]) {
+    assert.ok(anchor.test(swJs), `Cache-perf: session TTL must be dropped at auth boundary: ${anchor}`);
+  }
+  assert.ok(/res\.status === 401 \|\| res\.status === 403\)\) invalidateSessionVerifyTtl\(\)/.test(swJs), "Cache-perf: 401/403 media responses must drop the session TTL");
+  assert.ok(!/await fetch\(request\.url/.test(swJs), "Cache-perf: every protected media fetch must go through fetchProtectedMedia");
+  assert.ok(/if \(payload && payload\.kind === "photo_delete"\) evictSwThumbsForAssets\(payload\.assetIds\);/.test(appJs), "Cache-perf: confirmed deletes must evict exactly those SW thumbnails");
+  const invalidatorStart = appJs.indexOf("function invalidateSwrForMutationUrl(");
+  const mutationInvalidator = appJs.slice(invalidatorStart, appJs.indexOf("\n  function ", invalidatorStart + 10));
+  const firstWipe = mutationInvalidator.indexOf("clearSwThumbCache()");
+  assert.ok(invalidatorStart > 0 && firstWipe > 0, "Cache-perf: invalidateSwrForMutationUrl must still wipe on rebinding / emptying trash");
+  const wipeBlock = mutationInvalidator.slice(Math.max(0, firstWipe - 260), firstWipe);
   assert.ok(
-    /await cache\.delete\(cacheKeyUrl\)[\s\S]{0,200}if\s*\(!isFenceValid\(\)\)\s*return;[\s\S]{0,80}await cache\.put\(cacheKeyUrl,\s*rewrapped\)/.test(swJs),
-    "R2-B02: touchThumbEntryLru must re-verify owner/epoch/mediaRev IMMEDIATELY before cache.put()"
+    wipeBlock.includes('pathname === "/api/family/photos/binding"') && wipeBlock.includes("/api/family/photos/trash/empty") &&
+      !wipeBlock.includes("bulk-delete") && !wipeBlock.includes("/duplicates") && !wipeBlock.includes('m === "DELETE"'),
+    "Cache-perf: only rebinding / emptying trash may wipe the SW thumbnail bucket; deletes evict per asset"
   );
+  // Anti-orphan: the cache-perf & delete-tombstone suites must run in both remote CI and the local lane.
+  const ciYml = read(".github/workflows/ci.yml");
+  const ciLocal = read("scripts/ci-local.sh");
+  for (const suite of ["sw-thumb-cache.mjs", "delete-tombstones.mjs"]) {
+    assert.ok(fs.existsSync(path.join(ROOT, "tests", suite)), `Missing test suite tests/${suite}`);
+    assert.ok(ciYml.includes(`node ${suite}`) && ciLocal.includes(`node ${suite}`), `tests/${suite} must be wired into ci.yml and scripts/ci-local.sh`);
+  }
   assert.ok(
     /await cache\.delete\(cacheKeyUrl\)[\s\S]{0,200}if\s*\(!isFenceValid\(\)\)\s*return false;[\s\S]{0,80}await cache\.put\(cacheKeyUrl,/.test(swJs),
     "R2-B02: applyThumb304Update must re-verify owner/epoch/mediaRev IMMEDIATELY before cache.put()"

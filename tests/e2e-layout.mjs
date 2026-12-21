@@ -11,6 +11,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright";
@@ -12602,6 +12603,222 @@ try {
       console.log("  [PASS] [Scenario 11H] 390px avatar 502/404 zero-broken-image fallback, topbar recovery on tab/online, retry cap & 409 cursor auto-recovery verified");
     } finally {
       await bctxAv.close();
+    }
+  }
+
+  // === Scenario 11I: [Cache-perf] Long timeline content-visibility (no blank / scroll jump at 390px & 1280px), Set-based selection & precise SW thumbnail eviction on delete ===
+  {
+    const urlObj = new URL(ctx.baseUrl);
+    const shotDir = process.env.TIMELINE_SCREENSHOT_DIR || path.join(os.tmpdir(), "orange-hub-timeline-shots");
+    fs.mkdirSync(shotDir, { recursive: true });
+    const ownerCookieValue = ctx.ownerCookie.replace("access_token=", "");
+
+    // Part 1: 24 months of synthetic tiles (variable heights) layered over the real first timeline page.
+    for (const vp of [
+      { label: "mobile", width: 390, height: 844 },
+      { label: "desktop", width: 1280, height: 800 },
+    ]) {
+      const bctxTl = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, serviceWorkers: "block" });
+      await mockAvatars(bctxTl);
+      await bctxTl.addCookies([{ name: "access_token", value: ownerCookieValue, domain: urlObj.hostname, path: "/" }]);
+      let expandedCount = 0;
+      await bctxTl.route("**/api/family/photos/timeline*", async (route) => {
+        const reqUrl = new URL(route.request().url());
+        const res = await route.fetch();
+        const json = await res.json();
+        if (reqUrl.searchParams.get("bucket") || !Array.isArray(json.items) || json.items.length === 0) {
+          return route.fulfill({ response: res, json });
+        }
+        const items = [];
+        for (let m = 0; m < 24; m++) {
+          const year = 2026 - Math.floor(m / 12);
+          const month = String(12 - (m % 12)).padStart(2, "0");
+          const count = 4 + ((m * 7) % 23);
+          for (let k = 0; k < count; k++) {
+            const tpl = json.items.find((x) => x.type === "IMAGE") || json.items[0];
+            const id = `44444444-4444-4444-8444-${String(m * 100 + k).padStart(12, "0")}`;
+            items.push({
+              ...tpl,
+              id,
+              type: "IMAGE",
+              isFavorite: false,
+              fileCreatedAt: `${year}-${month}-15T10:00:00.000Z`,
+              thumbUrl: `/api/family/photos/assets/${id}/thumbnail`,
+              viewUrl: String(tpl.viewUrl).split(tpl.id).join(id),
+              downloadUrl: String(tpl.downloadUrl).split(tpl.id).join(id),
+            });
+          }
+        }
+        expandedCount = items.length;
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          headers: { "cache-control": "private, no-store" },
+          body: JSON.stringify({ ...json, items, totalCount: items.length, hasMore: false, nextBucket: null, nextOffset: 0, truncated: false }),
+        });
+      });
+      await bctxTl.route("**/api/family/photos/assets/44444444-*/thumbnail*", (route) =>
+        route.fulfill({ status: 200, contentType: "image/png", headers: { "cache-control": "private, max-age=60" }, body: TINY_PNG })
+      );
+      const pageTl = await bctxTl.newPage();
+      const tlErrors = [];
+      pageTl.on("pageerror", (e) => tlErrors.push(e.message));
+      try {
+        await pageTl.goto(`${ctx.baseUrl}/#tab=photos`, { waitUntil: "networkidle" });
+        await pageTl.waitForFunction(() => document.querySelectorAll(".photo-month-group").length >= 24, null, { timeout: 15000 });
+        assert.ok(expandedCount > 300, `Expected a long synthetic timeline, got ${expandedCount}`);
+        const style = await pageTl.evaluate(() => {
+          const g = document.querySelector(".photo-month-group");
+          const cs = getComputedStyle(g);
+          return { cv: cs.contentVisibility, cis: cs.containIntrinsicSize || cs.containIntrinsicHeight, groups: document.querySelectorAll(".photo-month-group").length };
+        });
+        assert.equal(style.cv, "auto", `[${vp.label}] month groups must use content-visibility:auto`);
+        assert.ok(String(style.cis).includes("400px"), `[${vp.label}] month groups must reserve contain-intrinsic-size 400px, got ${style.cis}`);
+        assert.equal(style.groups, 24);
+
+        const probe = () =>
+          pageTl.evaluate(() => {
+            const vh = window.innerHeight;
+            const header = document.querySelector(".topbar");
+            const top = header ? Math.max(0, header.getBoundingClientRect().bottom) : 0;
+            const tiles = Array.from(document.querySelectorAll(".photo-tile")).filter((t) => {
+              const r = t.getBoundingClientRect();
+              return r.bottom > top + 1 && r.top < vh - 1 && r.width > 0 && r.height > 0;
+            });
+            const midY = Math.round((top + vh) / 2);
+            const midEl = document.elementFromPoint(Math.round(window.innerWidth / 2), midY);
+            return {
+              y: window.scrollY,
+              max: document.documentElement.scrollHeight - vh,
+              visibleTiles: tiles.length,
+              midInGallery: Boolean(midEl && midEl.closest("#photo-gallery-groups, #photo-load-more-slot, .photo-gallery")),
+              hOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+            };
+          });
+
+        const shots = [];
+        let maxDrift = 0;
+        let minVisible = Infinity;
+        for (const direction of ["down", "up"]) {
+          for (let i = 0; i < 60; i++) {
+            const before = await probe();
+            const atEnd = direction === "down" ? before.y >= before.max - 1 : before.y <= 0;
+            if (atEnd) break;
+            const target = direction === "down" ? Math.min(before.max, before.y + Math.round(vp.height * 0.8)) : Math.max(0, before.y - Math.round(vp.height * 0.8));
+            await pageTl.evaluate((y) => window.scrollTo(0, y), target);
+            await pageTl.waitForTimeout(120);
+            const settled = await probe();
+            await pageTl.waitForTimeout(200);
+            const later = await probe();
+            maxDrift = Math.max(maxDrift, Math.abs(later.y - settled.y));
+            if (later.y > 400 && later.y < later.max - 400) minVisible = Math.min(minVisible, later.visibleTiles);
+            assert.ok(later.visibleTiles > 0, `[${vp.label}] blank viewport while scrolling ${direction} at y=${later.y}`);
+            assert.ok(!later.hOverflow, `[${vp.label}] horizontal overflow at y=${later.y}`);
+            if (direction === "down" && i === 6) {
+              const out = path.join(shotDir, `timeline-${vp.label}-mid.png`);
+              await pageTl.screenshot({ path: out });
+              shots.push(out);
+            }
+          }
+          if (direction === "down") {
+            const out = path.join(shotDir, `timeline-${vp.label}-bottom.png`);
+            await pageTl.screenshot({ path: out });
+            shots.push(out);
+          }
+        }
+        assert.ok(maxDrift <= 2, `[${vp.label}] scroll position must not jump after content-visibility rendering (drift ${maxDrift}px)`);
+        assert.ok(minVisible >= 3, `[${vp.label}] mid-list viewports must stay filled with tiles (min ${minVisible})`);
+        const topShot = path.join(shotDir, `timeline-${vp.label}-top.png`);
+        await pageTl.screenshot({ path: topShot });
+        shots.push(topShot);
+
+        // Set-based selection: "全选本月" marks exactly that month's tiles and flips to "取消本月".
+        await pageTl.click('[data-action="photo-toggle-select"]');
+        const monthBtn = pageTl.locator('[data-action="photo-toggle-month"]').first();
+        await monthBtn.click();
+        const sel = await pageTl.evaluate(() => {
+          const g = document.querySelector(".photo-month-group");
+          return {
+            selected: g.querySelectorAll(".photo-tile.is-selected").length,
+            total: g.querySelectorAll(".photo-tile").length,
+            btn: g.querySelector('[data-action="photo-toggle-month"]').textContent.trim(),
+            otherSelected: document.querySelectorAll(".photo-month-group:not(:first-child) .photo-tile.is-selected").length,
+          };
+        });
+        assert.equal(sel.selected, sel.total, `[${vp.label}] select-month must select every tile of that month`);
+        assert.equal(sel.btn, "取消本月");
+        assert.equal(sel.otherSelected, 0, `[${vp.label}] other months must stay unselected`);
+        const selShot = path.join(shotDir, `timeline-${vp.label}-select.png`);
+        await pageTl.screenshot({ path: selShot });
+        shots.push(selShot);
+        if (vp.label === "mobile") await assertCleanMobileLayout(pageTl, "Mobile 390px Long Timeline Select Mode");
+        assert.deepEqual(tlErrors, [], `Unexpected pageerror in Scenario 11I (${vp.label}): ${tlErrors.join("; ")}`);
+        console.log(`  [PASS] [Scenario 11I] ${vp.label} ${vp.width}px long timeline (24 months / ${expandedCount} tiles): content-visibility auto, no blank viewport, drift ${maxDrift}px, Set-based month selection; screenshots: ${shots.join(", ")}`);
+      } finally {
+        await bctxTl.close();
+      }
+    }
+
+    // Part 2: real SW — deleting one photo evicts only its thumbnail, keeps mediaRev and every other cached thumbnail.
+    {
+      const bctxDel = await browser.newContext({ viewport: { width: 390, height: 844 } });
+      await mockAvatars(bctxDel);
+      await bctxDel.addCookies([{ name: "access_token", value: ownerCookieValue, domain: urlObj.hostname, path: "/" }]);
+      const pageDel = await bctxDel.newPage();
+      const delErrors = [];
+      pageDel.on("pageerror", (e) => delErrors.push(e.message));
+      const bucket = `fh-thumbs-v1-u-${ctx.owner.id}`;
+      try {
+        await pageDel.goto(`${ctx.baseUrl}/#tab=photos`, { waitUntil: "networkidle" });
+        await pageDel.waitForSelector(".photo-tile img");
+        await pageDel.waitForFunction(() => Boolean(navigator.serviceWorker && navigator.serviceWorker.controller), null, { timeout: 10000 });
+        const tiles = await pageDel.evaluate(() =>
+          Array.from(document.querySelectorAll(".photo-tile"))
+            .map((t) => ({ id: t.getAttribute("data-id"), src: t.querySelector("img").getAttribute("src") }))
+            .filter((t) => t.id && t.src && t.src.includes("/thumbnail"))
+            .slice(0, 4)
+        );
+        assert.ok(tiles.length >= 3, "Need at least 3 owner tiles");
+        for (const t of tiles) {
+          assert.equal(await pageDel.evaluate(async (u) => (await fetch(u, { credentials: "include" })).status, t.src), 200);
+        }
+        await pageDel.waitForTimeout(300);
+        const cachedBefore = await pageDel.evaluate(async (b) => (await (await caches.open(b)).keys()).map((r) => r.url), bucket);
+        for (const t of tiles) assert.ok(cachedBefore.some((u) => u.includes(`/assets/${t.id}/`)), `Thumbnail ${t.id} must be cached before delete`);
+        const revBefore = (await pageDel.evaluate(async () => (await (await fetch("/api/family/me", { credentials: "include" })).json()).mediaRev));
+        const victim = tiles[0];
+        await pageDel.click('[data-action="photo-toggle-select"]');
+        await pageDel.click(`.photo-tile[data-id="${victim.id}"]`);
+        await pageDel.click('.photo-select-bar-actions [data-action="photo-batch-delete"]');
+        await pageDel.waitForSelector("#fh-dialog-ok");
+        await pageDel.click("#fh-dialog-ok");
+        await pageDel.waitForFunction((id) => !document.querySelector(`.photo-tile[data-id="${id}"]`), victim.id, { timeout: 10000 });
+        await pageDel.waitForFunction(
+          async ({ b, id }) => !(await (await caches.open(b)).keys()).some((r) => r.url.includes(`/assets/${id}/`)),
+          { b: bucket, id: victim.id },
+          { timeout: 5000 }
+        );
+        const cachedAfter = await pageDel.evaluate(async (b) => (await (await caches.open(b)).keys()).map((r) => r.url), bucket);
+        for (const t of tiles.slice(1)) {
+          assert.ok(cachedAfter.some((u) => u.includes(`/assets/${t.id}/`)), `Unrelated thumbnail ${t.id} must survive the delete (no bucket wipe)`);
+        }
+        const revAfter = (await pageDel.evaluate(async () => (await (await fetch("/api/family/me", { credentials: "include" })).json()).mediaRev));
+        assert.equal(revAfter, revBefore, "Confirmed delete must not rotate mediaRev");
+        const db = new DatabaseSync(ctx.hubDbPath);
+        try {
+          const row = db.prepare("SELECT checksum_sha1 FROM deleted_checksums WHERE user_id = ? AND asset_id = ?").get(ctx.owner.id, victim.id.toLowerCase());
+          assert.ok(row && /^[0-9a-f]{40}$/.test(row.checksum_sha1), "Deleted photo checksum must be tombstoned for the owner");
+        } finally {
+          db.close();
+        }
+        const delShot = path.join(shotDir, "timeline-mobile-after-delete.png");
+        await pageDel.screenshot({ path: delShot });
+        await assertCleanMobileLayout(pageDel, "Mobile 390px Timeline After Delete");
+        assert.deepEqual(delErrors, [], `Unexpected pageerror in Scenario 11I delete: ${delErrors.join("; ")}`);
+        console.log(`  [PASS] [Scenario 11I] 390px delete evicts only the deleted thumbnail from SW cache (${cachedBefore.length} -> ${cachedAfter.length}), mediaRev unchanged, checksum tombstoned; screenshot: ${delShot}`);
+      } finally {
+        await bctxDel.close();
+      }
     }
   }
 

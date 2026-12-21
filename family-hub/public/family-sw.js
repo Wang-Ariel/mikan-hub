@@ -7,6 +7,10 @@ let THUMB_MAX_ENTRIES = 400;
 let THUMB_MAX_BYTES = 40 * 1024 * 1024;
 const THUMB_MAX_SINGLE_BYTES = 10 * 1024 * 1024;
 const THUMB_FRESH_MAX_AGE_MS = 86400 * 1000;
+// 连续滑图时复用最近一次 /api/family/me 校验结果的时长；任何认证边界都会立即作废。
+const SESSION_VERIFY_TTL_MS = 20 * 1000;
+const AUTH_SYNC_CHANNEL_NAME = "family-hub-auth-v1";
+const AUTH_STATE_PATH_PREFIXES = ["/api/auth", "/api/oauth", "/api/family/auth", "/api/family/mobile", "/api/family/photos/binding"];
 const AVATAR_MAX_ENTRIES = 64;
 const AVATAR_MAX_SINGLE_BYTES = 2 * 1024 * 1024;
 const AVATAR_FRESH_MAX_AGE_MS = 86400 * 1000;
@@ -26,7 +30,127 @@ let sessionVerifyInFlight = null;
 let sessionVerifyInFlightEpoch = -1;
 let sessionVerifySeq = 0;
 let authSyncSeq = 0;
+let sessionVerifiedAt = 0;
+let sessionVerifiedEpoch = -1;
 const activeThumbReaders = new Set();
+// 缩略图 LRU 元数据只放内存：bucket -> { entries: Map(key -> { bytes, lastAccess }), totalBytes }。
+// SW 重启后首次写入/淘汰时懒加载一次；命中只更新 lastAccess，不再读出重写 CacheStorage。
+const thumbMetaByBucket = new Map();
+const pendingThumbTouches = new Map();
+const PENDING_THUMB_TOUCH_MAX = 2000;
+let thumbAccessSeq = 0;
+
+function invalidateSessionVerifyTtl() {
+  sessionVerifiedAt = 0;
+  sessionVerifiedEpoch = -1;
+}
+
+function isSessionVerifyFresh() {
+  return (
+    Boolean(verifiedThumbUserId) &&
+    Boolean(verifiedMediaRev) &&
+    sessionVerifiedEpoch === thumbAuthEpoch &&
+    sessionVerifiedAt > 0 &&
+    Date.now() - sessionVerifiedAt < SESSION_VERIFY_TTL_MS
+  );
+}
+
+function isAuthStatePath(pathname) {
+  const p = String(pathname || "");
+  return AUTH_STATE_PATH_PREFIXES.some((prefix) => p === prefix || p.startsWith(`${prefix}/`));
+}
+
+// 受保护媒体请求出现 401/403 时立即作废会话 TTL，下一次请求必须重新校验 /api/family/me。
+async function fetchProtectedMedia(input, init) {
+  const res = await fetch(input, init);
+  if (res && (res.status === 401 || res.status === 403)) invalidateSessionVerifyTtl();
+  return res;
+}
+
+function dropThumbMeta(bucketName) {
+  if (bucketName) {
+    thumbMetaByBucket.delete(bucketName);
+    pendingThumbTouches.delete(bucketName);
+  } else {
+    thumbMetaByBucket.clear();
+    pendingThumbTouches.clear();
+  }
+}
+
+function setThumbMetaEntry(meta, key, bytes, lastAccess) {
+  const prev = meta.entries.get(key);
+  if (prev) meta.totalBytes = Math.max(0, meta.totalBytes - prev.bytes);
+  const size = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  meta.entries.set(key, { bytes: size, lastAccess });
+  meta.totalBytes += size;
+}
+
+function removeThumbMetaEntry(bucketName, key) {
+  const meta = thumbMetaByBucket.get(bucketName);
+  if (!meta) return;
+  const prev = meta.entries.get(key);
+  if (!prev) return;
+  meta.entries.delete(key);
+  meta.totalBytes = Math.max(0, meta.totalBytes - prev.bytes);
+}
+
+function touchThumbMeta(bucketName, key) {
+  const seq = ++thumbAccessSeq;
+  const meta = thumbMetaByBucket.get(bucketName);
+  if (meta) {
+    const entry = meta.entries.get(key);
+    if (entry) entry.lastAccess = seq;
+    return;
+  }
+  let pending = pendingThumbTouches.get(bucketName);
+  if (!pending) {
+    pending = new Map();
+    pendingThumbTouches.set(bucketName, pending);
+  }
+  pending.delete(key);
+  pending.set(key, seq);
+  if (pending.size > PENDING_THUMB_TOUCH_MAX) pending.delete(pending.keys().next().value);
+}
+
+// 必须在 enqueueThumbOp 锁内调用。冷启动按 CacheStorage 插入顺序给出早于任何命中的访问序号。
+async function loadThumbMetaLocked(cache, bucketName) {
+  const existing = thumbMetaByBucket.get(bucketName);
+  if (existing) return existing;
+  const meta = { entries: new Map(), totalBytes: 0 };
+  const keys = await cache.keys();
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i].url;
+    setThumbMetaEntry(meta, key, await readEntryByteSize(cache, keys[i]), i - keys.length);
+  }
+  const pending = pendingThumbTouches.get(bucketName);
+  if (pending) {
+    for (const [key, seq] of pending) {
+      const entry = meta.entries.get(key);
+      if (entry) entry.lastAccess = seq;
+    }
+    pendingThumbTouches.delete(bucketName);
+  }
+  thumbMetaByBucket.set(bucketName, meta);
+  return meta;
+}
+
+// 超限时用一次 keys() 对齐其它上下文（如页面侧整桶清理）造成的偏差；正常情况下不再读取任何条目。
+async function reconcileThumbMetaLocked(cache, meta) {
+  const keys = await cache.keys();
+  const live = new Set();
+  for (const reqKey of keys) {
+    live.add(reqKey.url);
+    if (!meta.entries.has(reqKey.url)) {
+      setThumbMetaEntry(meta, reqKey.url, await readEntryByteSize(cache, reqKey), -Number.MAX_SAFE_INTEGER);
+    }
+  }
+  for (const [key, entry] of Array.from(meta.entries)) {
+    if (!live.has(key)) {
+      meta.entries.delete(key);
+      meta.totalBytes = Math.max(0, meta.totalBytes - entry.bytes);
+    }
+  }
+}
 
 function cancelActiveThumbReaders(opts) {
   const forceAll = Boolean(opts && opts.all);
@@ -132,6 +256,7 @@ function purgeThumbBucketsExcept(keepUserId) {
     const keys = await caches.keys();
     const targets = keys.filter((k) => k.startsWith(THUMB_CACHE_PREFIX) && k !== keepName);
     await Promise.all(targets.map((k) => caches.delete(k).catch(() => false)));
+    for (const k of targets) dropThumbMeta(k);
     return targets.length;
   });
 }
@@ -147,6 +272,7 @@ function purgeAvatarBucketsExcept(keepUserId) {
 }
 
 function purgeAllThumbBuckets() {
+  invalidateSessionVerifyTtl();
   thumbAuthEpoch += 1;
   sessionVerifySeq += 1;
   sessionVerifyInFlight = null;
@@ -168,6 +294,7 @@ function advanceThumbMediaRev(uid, nextMediaRev, expectedEpoch) {
   if (verifiedThumbUserId !== uid || verifiedMediaRev === cleanRev) {
     return { advanced: false, epoch: thumbAuthEpoch, purgePromise: Promise.resolve(0) };
   }
+  invalidateSessionVerifyTtl();
   thumbAuthEpoch += 1;
   const nextEpoch = thumbAuthEpoch;
   sessionVerifySeq += 1;
@@ -185,6 +312,7 @@ function purgeStaleMediaRevEntries(uid, expectedMediaRev, expectedEpoch) {
     if (expectedEpoch !== thumbAuthEpoch || verifiedThumbUserId !== uid) return 0;
     if (!expectedMediaRev) {
       await caches.delete(bucket).catch(() => false);
+      dropThumbMeta(bucket);
       return 1;
     }
     const hasBucket = await caches.has(bucket).catch(() => false);
@@ -200,6 +328,7 @@ function purgeStaleMediaRevEntries(uid, expectedMediaRev, expectedEpoch) {
       const hitMediaRev = String(resp.headers.get("x-fh-thumb-media-rev") || "").trim();
       if (hitOwner !== uid || !hitMediaRev || hitMediaRev !== expectedMediaRev) {
         await cache.delete(reqKey).catch(() => false);
+        removeThumbMetaEntry(bucket, reqKey.url);
         removed += 1;
       }
     }
@@ -236,6 +365,11 @@ function ensureVerifiedSession(opts) {
     if (detailed) return res;
     return res && res.status === "ok" ? { uid: res.uid, epoch: res.epoch, mediaRev: res.mediaRev } : null;
   };
+  if (!force && isSessionVerifyFresh()) {
+    return Promise.resolve(
+      unwrap({ status: "ok", uid: verifiedThumbUserId, epoch: thumbAuthEpoch, mediaRev: verifiedMediaRev })
+    );
+  }
   if (!force && sessionVerifyInFlight && sessionVerifyInFlightEpoch === thumbAuthEpoch) {
     return sessionVerifyInFlight.then(unwrap);
   }
@@ -252,6 +386,7 @@ function ensureVerifiedSession(opts) {
     }
     if (!isStillCurrent()) return { status: "superseded" };
     if (!res || res.status === 401) {
+      invalidateSessionVerifyTtl();
       if (!isStillCurrent()) return { status: "superseded" };
       const prevOwner = verifiedThumbUserId;
       const purgeWork = purgeAllThumbBuckets();
@@ -348,7 +483,21 @@ function ensureVerifiedSession(opts) {
       return { status: "ok", uid, epoch: activeEpoch, mediaRev: nextMediaRev };
     }
     return { status: "ok", uid: verifiedThumbUserId, epoch: thumbAuthEpoch, mediaRev: verifiedMediaRev };
-  })().finally(() => {
+  })()
+    .then((res) => {
+      if (
+        res &&
+        res.status === "ok" &&
+        res.epoch === thumbAuthEpoch &&
+        res.uid === verifiedThumbUserId &&
+        res.mediaRev === verifiedMediaRev
+      ) {
+        sessionVerifiedAt = Date.now();
+        sessionVerifiedEpoch = res.epoch;
+      }
+      return res;
+    })
+    .finally(() => {
     if (sessionVerifyInFlight === run) {
       sessionVerifyInFlight = null;
       sessionVerifyInFlightEpoch = -1;
@@ -454,26 +603,15 @@ async function evictThumbBucketLruLocked(bucketName, maxEntries, maxBytes, isFen
   if (isFenceValid && !isFenceValid()) return;
   const cache = await caches.open(bucketName);
   if (isFenceValid && !isFenceValid()) return;
-  const keys = await cache.keys();
-  if (keys.length === 0) return;
-
-  const sizes = [];
-  let totalBytes = 0;
-  for (let i = 0; i < keys.length; i++) {
+  const meta = await loadThumbMetaLocked(cache, bucketName);
+  if (meta.entries.size <= maxEntries && meta.totalBytes <= maxBytes) return;
+  if (isFenceValid && !isFenceValid()) return;
+  await reconcileThumbMetaLocked(cache, meta);
+  const victims = Array.from(meta.entries).sort((a, b) => a[1].lastAccess - b[1].lastAccess);
+  for (let i = 0; i < victims.length && (meta.entries.size > maxEntries || meta.totalBytes > maxBytes); i++) {
     if (isFenceValid && !isFenceValid()) return;
-    const sz = await readEntryByteSize(cache, keys[i]);
-    sizes.push(sz);
-    totalBytes += sz;
-  }
-
-  let idx = 0;
-  let remaining = keys.length;
-  while (idx < keys.length && (remaining > maxEntries || totalBytes > maxBytes)) {
-    if (isFenceValid && !isFenceValid()) return;
-    await cache.delete(keys[idx]).catch(() => false);
-    totalBytes = Math.max(0, totalBytes - sizes[idx]);
-    remaining -= 1;
-    idx += 1;
+    await cache.delete(victims[i][0]).catch(() => false);
+    removeThumbMetaEntry(bucketName, victims[i][0]);
   }
 }
 
@@ -483,6 +621,7 @@ function evictSingleThumbEntry(bucketName, cacheKeyUrl, expectedUid, expectedEpo
     const cache = await caches.open(bucketName);
     if (expectedEpoch !== thumbAuthEpoch || verifiedThumbUserId !== expectedUid) return;
     await cache.delete(cacheKeyUrl).catch(() => false);
+    removeThumbMetaEntry(bucketName, cacheKeyUrl);
   });
 }
 
@@ -515,6 +654,8 @@ async function storeThumbBuffer(bucketName, cacheKeyUrl, buf, headersSource, sta
     // R2-B02: Re-verify owner / epoch / mediaRev IMMEDIATELY before cache.put() after async open/delete
     if (!isFenceValid()) return;
     await cache.put(cacheKeyUrl, wrapped);
+    const meta = await loadThumbMetaLocked(cache, bucketName);
+    setThumbMetaEntry(meta, cacheKeyUrl, buf.byteLength, ++thumbAccessSeq);
     if (!isFenceValid()) return;
     await evictThumbBucketLruLocked(bucketName, THUMB_MAX_ENTRIES, THUMB_MAX_BYTES, isFenceValid);
   });
@@ -714,43 +855,6 @@ async function deliverVerifiedThumbNetworkResponse(event, res, opts) {
   });
 }
 
-function touchThumbEntryLru(bucketName, cacheKeyUrl, expectedUid, expectedEpoch, expectedMediaRev) {
-  const isFenceValid = () =>
-    expectedEpoch === thumbAuthEpoch &&
-    verifiedThumbUserId === expectedUid &&
-    verifiedMediaRev === expectedMediaRev;
-  return enqueueThumbOp(async () => {
-    if (!isFenceValid()) return;
-    const cache = await caches.open(bucketName);
-    if (!isFenceValid()) return;
-    const existing = await cache.match(cacheKeyUrl);
-    if (!existing || !isFenceValid()) return;
-    const hitMediaRev = String(existing.headers.get("x-fh-thumb-media-rev") || "").trim();
-    if (!expectedMediaRev || hitMediaRev !== expectedMediaRev) {
-      await cache.delete(cacheKeyUrl).catch(() => false);
-      return;
-    }
-    let buf;
-    try {
-      buf = await existing.arrayBuffer();
-    } catch {
-      return;
-    }
-    if (!isFenceValid()) return;
-    const headers = new Headers(existing.headers);
-    if (!headers.has("x-fh-thumb-bytes")) headers.set("x-fh-thumb-bytes", String(buf.byteLength));
-    const rewrapped = new Response(buf, {
-      status: existing.status,
-      statusText: existing.statusText,
-      headers,
-    });
-    await cache.delete(cacheKeyUrl).catch(() => false);
-    // R2-B02: Re-verify owner / epoch / mediaRev IMMEDIATELY before cache.put()
-    if (!isFenceValid()) return;
-    await cache.put(cacheKeyUrl, rewrapped);
-  });
-}
-
 function applyThumb304Update(
   bucketName,
   cacheKeyUrl,
@@ -786,6 +890,8 @@ function applyThumb304Update(
     // R2-B02: Re-verify owner / epoch / mediaRev IMMEDIATELY before cache.put()
     if (!isFenceValid()) return false;
     await cache.put(cacheKeyUrl, new Response(buf, { status: 200, statusText: cur.statusText, headers: h }));
+    const meta = thumbMetaByBucket.get(bucketName);
+    if (meta) setThumbMetaEntry(meta, cacheKeyUrl, buf.byteLength, ++thumbAccessSeq);
     return true;
   });
 }
@@ -818,7 +924,7 @@ async function revalidateThumbInBackground(request, bucketName, cacheKeyUrl, cac
     const fetchInit = { credentials: "same-origin", cache: "no-store" };
     if (bgController) fetchInit.signal = bgController.signal;
     if (sentEtag) fetchInit.headers = { "If-None-Match": sentEtag };
-    netRes = await fetch(request.url, fetchInit);
+    netRes = await fetchProtectedMedia(request.url, fetchInit);
     if (netRes.status === 401) {
       cancelThumbResponseBody(netRes);
       await purgeThumbBucketsIfEpoch(expectedEpoch, "http_401", expectedUid);
@@ -897,7 +1003,7 @@ async function handleThumbFetch(event, request, url) {
       return buildStaleAuthThumbResponse(startUserId ? "session_invalidated" : "stale_auth_epoch");
     }
     const fallbackEpoch = verifyResult.epoch;
-    const res = await fetch(request.url, { credentials: "same-origin", cache: "no-store" });
+    const res = await fetchProtectedMedia(request.url, { credentials: "same-origin", cache: "no-store" });
     if (res.status === 401) {
       event.waitUntil(purgeThumbBucketsIfEpoch(fallbackEpoch, "http_401", ""));
       return res;
@@ -959,7 +1065,7 @@ async function handleThumbFetch(event, request, url) {
       const cachedRev = cached.headers.get("x-fh-thumb-rev") || "";
       const fetchInit = { credentials: "same-origin", cache: "no-store" };
       if (sentEtag) fetchInit.headers = { "If-None-Match": sentEtag };
-      const netRes = await fetch(request.url, fetchInit);
+      const netRes = await fetchProtectedMedia(request.url, fetchInit);
       if (netRes.status === 401) {
         event.waitUntil(purgeThumbBucketsIfEpoch(epoch, "http_401", uid));
         return netRes;
@@ -994,7 +1100,7 @@ async function handleThumbFetch(event, request, url) {
           if (nextEpoch !== thumbAuthEpoch || verifiedThumbUserId !== uid || verifiedMediaRev !== respMediaRev) {
             return buildStaleAuthThumbResponse("stale_auth_epoch");
           }
-          const retryRes = await fetch(request.url, { credentials: "same-origin", cache: "no-store" });
+          const retryRes = await fetchProtectedMedia(request.url, { credentials: "same-origin", cache: "no-store" });
           if (retryRes.status === 401) {
             event.waitUntil(purgeThumbBucketsIfEpoch(nextEpoch, "http_401", uid));
             return retryRes;
@@ -1065,16 +1171,15 @@ async function handleThumbFetch(event, request, url) {
     }
     const cachedAt = parseInt(cached.headers.get("x-fh-thumb-at") || "0", 10) || 0;
     const isStale = cachedAt > 0 && Date.now() - cachedAt > THUMB_FRESH_MAX_AGE_MS;
-    event.waitUntil(
-      touchThumbEntryLru(bucketName, cacheKeyUrl, uid, epoch, mediaRev).then(() =>
-        isStale ? revalidateThumbInBackground(request, bucketName, cacheKeyUrl, cached, uid, epoch, mediaRev) : undefined
-      )
-    );
+    touchThumbMeta(bucketName, cacheKeyUrl);
+    if (isStale) {
+      event.waitUntil(revalidateThumbInBackground(request, bucketName, cacheKeyUrl, cached, uid, epoch, mediaRev));
+    }
     return cached;
   }
 
   // B-02: Always bypass browser HTTP cache on SW misses so purged or revoked bytes can never be restored from HTTP cache
-  const res = await fetch(request.url, { credentials: "same-origin", cache: "no-store" });
+  const res = await fetchProtectedMedia(request.url, { credentials: "same-origin", cache: "no-store" });
   if (res.status === 401) {
     event.waitUntil(purgeThumbBucketsIfEpoch(epoch, "http_401", uid));
     return res;
@@ -1224,7 +1329,7 @@ async function revalidateAvatarInBackground(request, bucketName, cacheKeyUrl, pa
     const fetchInit = { credentials: "same-origin", cache: "no-store" };
     if (bgController) fetchInit.signal = bgController.signal;
     if (sentEtag) fetchInit.headers = { "If-None-Match": sentEtag };
-    netRes = await fetch(request.url, fetchInit);
+    netRes = await fetchProtectedMedia(request.url, fetchInit);
     if (netRes.status === 401) {
       cancelThumbResponseBody(netRes);
       await purgeThumbBucketsIfEpoch(expectedEpoch, "http_401", expectedUid);
@@ -1283,7 +1388,7 @@ async function handleAvatarFetch(event, request, url) {
       return buildStaleAuthThumbResponse(startUserId ? "session_invalidated" : "stale_auth_epoch");
     }
     const fallbackEpoch = verifyResult.epoch;
-    const res = await fetch(request.url, { credentials: "same-origin", cache: "no-store" });
+    const res = await fetchProtectedMedia(request.url, { credentials: "same-origin", cache: "no-store" });
     if (res.status === 401) {
       event.waitUntil(purgeThumbBucketsIfEpoch(fallbackEpoch, "http_401", ""));
       return res;
@@ -1352,7 +1457,7 @@ async function handleAvatarFetch(event, request, url) {
     return cached;
   }
 
-  const res = await fetch(request.url, { credentials: "same-origin", cache: "no-store" });
+  const res = await fetchProtectedMedia(request.url, { credentials: "same-origin", cache: "no-store" });
   if (res.status === 401) {
     event.waitUntil(purgeThumbBucketsIfEpoch(epoch, "http_401", uid));
     return res;
@@ -1440,10 +1545,10 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (url.origin === self.location.origin && isAuthStatePath(url.pathname)) invalidateSessionVerifyTtl();
   if (event.request.method !== "GET") return;
   if (event.request.mode === "navigate") return;
-
-  const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
   // Never cache /, auth, one-time ?code= handoff pages, share pages, original downloads, APK streams, SSE, or Pingvin routes.
   if (url.searchParams.has("code")) return;
@@ -1658,6 +1763,17 @@ function sanitizeNotificationTarget(rawTarget) {
   return "/";
 }
 
+// 跨标签页登出、切号、换绑广播：立即作废会话 TTL（缓存清理仍由页面消息驱动）。
+try {
+  if (typeof BroadcastChannel === "function") {
+    const authChannel = new BroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
+    authChannel.onmessage = (event) => {
+      const type = event && event.data && event.data.type;
+      if (type === "auth_clear" || type === "auth_sync" || type === "photo_binding_changed") invalidateSessionVerifyTtl();
+    };
+  }
+} catch {}
+
 const SW_NAV_ACK_TIMEOUT_MS = 350;
 const SW_NAV_QUEUED_ACK_TIMEOUT_MS = 20000;
 const readyRouterClientIds = new Set();
@@ -1668,6 +1784,7 @@ self.addEventListener("message", (event) => {
   if (!msg || typeof msg !== "object") return;
   const replyPort = event.ports && event.ports[0] ? event.ports[0] : null;
   if (msg.type === "FAMILY_HUB_AUTH_SYNC") {
+    invalidateSessionVerifyTtl();
     const mySyncSeq = ++authSyncSeq;
     const requestedUid = sanitizeThumbUserId(msg.userId);
     const work = (async () => {
@@ -1739,6 +1856,7 @@ self.addEventListener("message", (event) => {
     return;
   }
   if (msg.type === "FAMILY_HUB_AUTH_CLEAR") {
+    invalidateSessionVerifyTtl();
     authSyncSeq += 1;
     const work = purgeAllThumbBuckets();
     const clearedEpoch = thumbAuthEpoch;
@@ -1779,6 +1897,7 @@ self.addEventListener("message", (event) => {
               const lowerUrl = String(reqKey.url || "").toLowerCase();
               if (assetIds.some((id) => lowerUrl.includes(`/assets/${id}/`))) {
                 await cache.delete(reqKey).catch(() => false);
+                removeThumbMetaEntry(thumbBucketName(uid), reqKey.url);
                 removed += 1;
               }
             }

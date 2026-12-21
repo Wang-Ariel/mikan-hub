@@ -6,7 +6,7 @@ COPY contrib/pet-review/requirements.txt /opt/pet-review/
 RUN /opt/pet-env/bin/pip install --no-cache-dir --only-binary=:all: -r /opt/pet-review/requirements.txt
 COPY family-hub/package.json family-hub/package-lock.json ./
 RUN npm ci --omit=dev
-COPY family-hub/server.js family-hub/album-review.js family-hub/family-share.js family-hub/duplicate-review.js family-hub/duplicate-worker.js family-hub/vision-picker.js family-hub/vision-client.js family-hub/album-meta.js ./
+COPY family-hub/server.js family-hub/album-review.js family-hub/family-share.js family-hub/duplicate-review.js family-hub/duplicate-worker.js family-hub/vision-picker.js family-hub/vision-client.js family-hub/album-meta.js family-hub/delete-tombstones.js ./
 COPY family-hub/desktop-uploader ./desktop-uploader
 COPY family-hub/public ./public
 COPY contrib/pet-review/worker.py contrib/pet-review/recognition.py contrib/pet-review/features.py /opt/pet-review/

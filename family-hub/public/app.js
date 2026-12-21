@@ -2017,7 +2017,17 @@
     const uid = String(expectedOwner || getCurrentAccountKey() || "").trim();
     if (!uid || signOutInProgress) return;
     if (expectedOwner && getCurrentAccountKey() !== uid) return;
+    if (payload && payload.kind === "photo_delete") evictSwThumbsForAssets(payload.assetIds);
     broadcastAuthEvent("local_mutation", Object.assign({}, payload || {}, { userId: uid, owner: uid }));
+  }
+
+  // 已确认删除的照片只从 SW 缩略图缓存中精准移除（SW 为同源各标签页共享，无需跨标签重复发送）。
+  function evictSwThumbsForAssets(assetIds) {
+    const ids = Array.isArray(assetIds) ? assetIds.map((x) => String(x || "").trim()).filter(Boolean) : [];
+    if (ids.length === 0) return;
+    for (let i = 0; i < ids.length; i += 500) {
+      postSwMessageWithAckData({ type: "FAMILY_HUB_THUMB_EVICT", assetIds: ids.slice(i, i + 500) }, 3000).catch(() => null);
+    }
   }
 
   function invalidateSwrScopes(scopes, opts) {
@@ -2423,15 +2433,18 @@
             }
           : undefined
       );
-      if (
-        pathname === "/api/family/photos/binding" ||
-        pathname.startsWith("/api/family/photos/trash/empty") ||
-        pathname.startsWith("/api/family/photos/assets/bulk-delete") ||
-        pathname.startsWith("/api/family/photos/duplicates") ||
-        (m === "DELETE" && pathname.startsWith("/api/family/photos/assets/"))
-      ) {
+      // 换绑与清空回收站仍整桶清除缩略图；单张/批量删除与整理只在确认后按资产精准清除（evictSwThumbsForAssets）。
+      if (pathname === "/api/family/photos/binding" || pathname.startsWith("/api/family/photos/trash/empty")) {
         clearSwThumbCache().catch(() => {});
         if (isAfter) fetchServerCacheRev().catch(() => {});
+      } else if (
+        isAfter &&
+        (pathname.startsWith("/api/family/photos/assets/bulk-delete") ||
+          pathname.startsWith("/api/family/photos/duplicates") ||
+          (m === "DELETE" && pathname.startsWith("/api/family/photos/assets/")))
+      ) {
+        // 结果未确认时服务端会轮转 mediaRev：对齐一次 cache-rev，缩略图 URL 与 SW 随之整体失效。
+        fetchServerCacheRev().catch(() => {});
       }
       return;
     }
@@ -12204,7 +12217,7 @@
         const progress = document.getElementById("photo-review-progress");
         if (progress) progress.textContent = `正在清理 ${batch.index} / ${total} 组…`;
         else render();
-        // 每次成功都会轮转账号媒体版本。只读重取完整版本，绝不重放 409 或接纳变更后的分组。
+        // 每次成功都会轮转同源分组版本。只读重取完整版本；账号媒体版本变化即停止，绝不重放 409 或接纳变更后的分组。
         if (expectedRev) {
           const data = await fetchReviewGroups();
           if (!canWrite() || data.mediaRev !== expectedRev) break;
@@ -13427,9 +13440,15 @@
     }
   }
 
-  function renderPhotoTileHtml(item, index, source) {
+  // 渲染期临时 Set：网格内逐张判断选中状态为 O(1)，避免 includes 的 O(N×M)。
+  function photoSelectedIdSet() {
+    return state.photoSelectMode ? new Set(state.photoSelectedIds || []) : null;
+  }
+
+  function renderPhotoTileHtml(item, index, source, selectedSet) {
     if (!item || typeof item !== "object" || typeof item.id !== "string" || !item.id) return "";
-    const selected = state.photoSelectMode && state.photoSelectedIds.includes(item.id);
+    const selected =
+      state.photoSelectMode && (selectedSet ? selectedSet.has(item.id) : state.photoSelectedIds.includes(item.id));
     const srcAttr = source && source !== "timeline" ? ` data-source="${esc(source)}"` : "";
     return `<button type="button" class="photo-tile ${selected ? "is-selected" : ""}" data-action="open-photo-lightbox" data-idx="${index}" data-id="${esc(item.id)}"${srcAttr} aria-label="${esc(formatPhotoDateLabel(item) || item.filename || "照片")}">
       <img src="${esc(withMediaRevUrl(item.thumbUrl || ""))}" alt="" loading="lazy" decoding="async" />
@@ -13479,6 +13498,7 @@
         groupByLabel.set(g.getAttribute("data-month-label"), g);
       }
       const tpl = document.createElement("template");
+      const selectedSet = photoSelectedIdSet();
       for (let i = 0; i < addedItems.length; i++) {
         const item = addedItems[i];
         const idx = startIndex + i;
@@ -13500,7 +13520,7 @@
         }
         const gridNode = groupNode.querySelector(".photo-month-grid");
         if (gridNode) {
-          tpl.innerHTML = renderPhotoTileHtml(item, idx).trim();
+          tpl.innerHTML = renderPhotoTileHtml(item, idx, undefined, selectedSet).trim();
           const tileNode = tpl.content.firstElementChild;
           if (tileNode) gridNode.appendChild(tileNode);
         }
@@ -13814,9 +13834,10 @@
         }
         grp.entries.push({ item, index: i });
       }
+      const selectedSet = photoSelectedIdSet();
       const groupsHtml = groups
         .map((g) => {
-          const allSelected = state.photoSelectMode && g.entries.every(({ item }) => state.photoSelectedIds.includes(item.id));
+          const allSelected = Boolean(selectedSet) && g.entries.every(({ item }) => selectedSet.has(item.id));
           return `
             <div class="photo-month-group" data-month-label="${esc(g.label)}">
               <div class="photo-month-title-row">
@@ -13828,7 +13849,7 @@
                 }
               </div>
               <div class="photo-month-grid">
-                ${g.entries.map(({ item, index }) => renderPhotoTileHtml(item, index)).join("")}
+                ${g.entries.map(({ item, index }) => renderPhotoTileHtml(item, index, undefined, selectedSet)).join("")}
               </div>
             </div>`;
         })
@@ -15511,7 +15532,7 @@
               ? renderPhotoGridSkeleton(9)
               : state.photoSearchItems.length === 0
               ? `<div class="photo-state-box"><div class="photo-state-msg">未找到匹配的照片，换个关键词试试</div></div>`
-              : `<div class="photo-month-grid">${state.photoSearchItems.map((item, idx) => renderPhotoTileHtml(item, idx, "explore")).join("")}</div>`
+              : `<div class="photo-month-grid">${((set) => state.photoSearchItems.map((item, idx) => renderPhotoTileHtml(item, idx, "explore", set)).join(""))(photoSelectedIdSet())}</div>`
           }
         </section>
       `;
@@ -15697,7 +15718,7 @@
           ${
             items.length === 0
               ? `<div class="photo-state-box"><div class="photo-state-msg">这个相册还没有照片${canEdit ? "，可在「照片」页选择并加入相册" : ""}</div></div>`
-              : `<div class="photo-month-grid">${items.map((item, idx) => renderPhotoTileHtml(item, idx, "album")).join("")}</div>`
+              : `<div class="photo-month-grid">${((set) => items.map((item, idx) => renderPhotoTileHtml(item, idx, "album", set)).join(""))(photoSelectedIdSet())}</div>`
           }
         </section>
       `;

@@ -5385,6 +5385,7 @@ print("R3B1_CONCURRENT_GUARD_OK")
           getUserImmichKey: () => ({ api_key: "test-key" }),
           UUID_RE: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
           PHOTO_BULK_DELETE_MAX_IDS: 500,
+          prepareDeleteTombstones: async () => ({ missing: 0, commit: () => 0 }),
           IMMICH_INTERNAL_URL: `http://127.0.0.1:${stallPort}`,
           fetchImmichNoRedirect: (url, _key, opts) =>
             fetch(url, {
@@ -16377,7 +16378,21 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
       });
       assert.equal(resolveDup.status, 200);
       const revAfterDup = await (await fetch(`${liveCtx.baseUrl}/api/family/me`, { headers: { Cookie: liveCtx.ownerCookie } })).json();
-      assert.notEqual(revAfterDup.mediaRev, revBeforeDup.mediaRev, "Duplicate resolution that trashes photos MUST advance mediaRev");
+      // Cache-perf: confirmed cleanup no longer rotates mediaRev (that wiped every cached thumbnail); the client evicts
+      // exactly the trashed assets instead, and the trashed checksum is tombstoned for the owner only.
+      assert.equal(revAfterDup.mediaRev, revBeforeDup.mediaRev, "Confirmed duplicate cleanup must NOT rotate mediaRev");
+      const dupStoneDb = new DatabaseSync(liveCtx.hubDbPath);
+      try {
+        const stones = dupStoneDb.prepare("SELECT user_id, checksum_sha1, asset_id FROM deleted_checksums").all();
+        const expectedHex = Buffer.from(liveCtx.mockImmich.assetChecksum(trashId), "base64").toString("hex");
+        assert.deepEqual(
+          stones.map((r) => [r.user_id, r.checksum_sha1, r.asset_id]),
+          [[liveCtx.owner.id, expectedHex, trashId.toLowerCase()]],
+          "Duplicate cleanup must tombstone exactly the trashed checksum for the owner"
+        );
+      } finally {
+        dupStoneDb.close();
+      }
 
       // 4B. B-07: Upstream shared-album membership revocation MUST take effect immediately within 8s TTL (without Hub write!)
       const sharedAlbId = liveCtx.mockImmich.sharedAlbumId;
@@ -16697,6 +16712,13 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
           },
         };
       };
+      // Cache-perf: the SW reuses a verified session for SESSION_VERIFY_TTL_MS (20s). Probes that model a *new*
+      // /api/family/me verification racing an auth change first move the SW clock past that TTL.
+      let swClockOffsetMs = 0;
+      const expireSessionTtl = () => { swClockOffsetMs += 21_000; };
+      class SwClock extends Date {
+        static now() { return Date.now() + swClockOffsetMs; }
+      }
       const bootSwVm = (mockCaches, fetchImpl, clientsMatchAllImpl) => {
         const listeners = {};
         const swSelf = {
@@ -16715,6 +16737,7 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
           Response,
           Request,
           ReadableStream,
+          Date: SwClock,
           caches: mockCaches,
           fetch: fetchImpl,
           setTimeout,
@@ -17018,7 +17041,8 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         });
         await Promise.all(wuInit);
 
-        // Start thumbnail fetch for user-A and HOLD its preceding /api/family/me verification!
+        // Start thumbnail fetch for user-A (session TTL expired) and HOLD its preceding /api/family/me verification!
+        expireSessionTtl();
         holdNextMe = true;
         let heldRespPromise = null;
         const wuHeld = [];
@@ -17116,7 +17140,8 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         });
         await Promise.all(wuA);
 
-        // Trigger a thumbnail fetch whose /me returns 401 -> purges user-A -> holds inside clients.matchAll()!
+        // Trigger a thumbnail fetch (session TTL expired) whose /me returns 401 -> purges user-A -> holds inside clients.matchAll()!
+        expireSessionTtl();
         meMode = "401";
         holdMatchAll = true;
         let resp401Promise = null;
@@ -17682,7 +17707,8 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
 
       // 1A. Real cache.put write count === 0 when auth fence trips AFTER caches.open() OR AFTER cache.delete() immediately before cache.put()
       for (const tripStage of ["after_open", "after_delete"]) {
-        for (const opKind of ["storeThumbBuffer", "touchThumbEntryLru", "applyThumb304Update"]) {
+        // Cache-perf: the cache-hit path no longer writes at all (in-memory LRU), so only real write paths are fenced here.
+        for (const opKind of ["storeThumbBuffer", "applyThumb304Update"]) {
           const store = new Map();
           let putCount = 0;
           let armed = false;
@@ -17778,7 +17804,7 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
           });
           await Promise.all(wuInit);
 
-          // For touchThumbEntryLru & applyThumb304Update, seed 1 cached entry BEFORE arming the spy!
+          // For applyThumb304Update, seed 1 cached entry BEFORE arming the spy!
           if (opKind !== "storeThumbBuffer") {
             let seedP = null;
             const wuSeed = [];
@@ -17846,8 +17872,6 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
             assert.equal(armedFetchCount, 1, `R4-THUMB-AFTER-OPEN-TEST-GAP (storeThumbBuffer/${tripStage}): Network fetch must have completed before write-side fence`);
           } else if (opKind === "applyThumb304Update") {
             assert.equal(armed304Count, 1, `R4-THUMB-AFTER-OPEN-TEST-GAP (applyThumb304Update/${tripStage}): 304 revalidation must have completed before write-side fence`);
-          } else if (opKind === "touchThumbEntryLru") {
-            assert.equal(opResp.status, 200, `R4-THUMB-AFTER-OPEN-TEST-GAP (touchThumbEntryLru/${tripStage}): Read-side cache hit must have been served`);
           }
           assert.equal(
             putCount,

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
@@ -254,6 +255,9 @@ const mock = http.createServer(async (req, res) => {
   }
   const detail = /^\/api\/assets\/([^/]+)$/.exec(req.url);
   if (detail && statusChecks.has(detail[1]) && req.method === 'GET') return send(statusChecks.get(detail[1])());
+  // 删除前读取指纹（删除防回传）：只回答当前列表中的本人资产，其余仍计入 unexpected。
+  const known = detail && req.method === 'GET' && raw.flatMap(g => g.assets).find(a => a.id === detail[1]);
+  if (known) return send({ id: known.id, ownerId: known.ownerId, isTrashed: Boolean(known.isTrashed), checksum: sha1(known.id, 'base64') });
   if (req.url === '/api/assets' && req.method === 'DELETE') {
     const data = [];
     for await (const chunk of req) data.push(chunk);
@@ -272,6 +276,15 @@ const mock = http.createServer(async (req, res) => {
   unexpected.push(req.method);
   return send({}, 404);
 });
+function sha1(value, encoding) {
+  return createHash('sha1').update(value).digest(encoding);
+}
+function tombstonesFor(userId) {
+  const db = new DatabaseSync(ctx.hubDbPath);
+  try {
+    return db.prepare('SELECT checksum_sha1, asset_id FROM deleted_checksums WHERE user_id = ?').all(userId);
+  } finally { db.close(); }
+}
 function groupForOther() {
   return { duplicateId: source.duplicateId, assets: exact.map(a => ({ ...a, ownerId: other })) };
 }
@@ -417,6 +430,12 @@ try {
     }
   }
   assert.equal(writes.length, 6);
+  // 每次确认回收的成员都按本人隔离写入删除指纹（Immich base64 统一为小写 hex）。
+  const stones = new Map(tombstonesFor(ctx.owner.id).map(r => [r.asset_id, r.checksum_sha1]));
+  for (const write of writes.slice(-6)) {
+    for (const id of write.body.ids) assert.equal(stones.get(id.toLowerCase()), sha1(id, 'hex'));
+  }
+  assert.equal(tombstonesFor(ctx.familyUser.id).length, 0);
   const target = find(await api(), exact[0]);
   hold = true;
   const inFlight = cleanup(target, []);

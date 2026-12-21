@@ -374,7 +374,10 @@ async function startMockImmichServer() {
   let albumsGetHook = null;
   let memoriesGetHook = null;
   let assetThumbHook = null;
+  let assetMetaHook = null;
   let omitThumbEtag = false;
+  // Immich 资产详情的 checksum 为内容 SHA-1 的 base64；夹具按资产 ID 派生，便于断言删除防回传指纹。
+  const mockAssetChecksum = (id) => crypto.createHash("sha1").update(String(id)).digest("base64");
 
   const server = http.createServer(async (req, res) => {
     const urlObj = new URL(req.url, "http://127.0.0.1");
@@ -1412,6 +1415,10 @@ async function startMockImmichServer() {
     }
 
     const assetMetaMatch = urlObj.pathname.match(/^\/api\/assets\/([^/]+)$/);
+    if (assetMetaMatch && typeof assetMetaHook === "function") {
+      const handled = await assetMetaHook({ id: assetMetaMatch[1], apiKey, req, res });
+      if (handled || res.writableEnded) return;
+    }
     if (assetMetaMatch) {
       const id = assetMetaMatch[1];
       const ownerSpecials = new Set([
@@ -1438,6 +1445,7 @@ async function startMockImmichServer() {
             isTrashed: false,
             type: id.includes("94") || id.includes("95") || id.includes("96") || id.includes("99") ? "VIDEO" : "IMAGE",
             originalFileName: `special-${id}.bin`,
+            checksum: mockAssetChecksum(id),
           })
         );
         return;
@@ -1456,6 +1464,7 @@ async function startMockImmichServer() {
           isTrashed: false,
           type: visible.isImage ? "IMAGE" : "VIDEO",
           originalFileName: visible.filename,
+          checksum: mockAssetChecksum(visible.id),
         })
       );
       return;
@@ -1772,6 +1781,10 @@ async function startMockImmichServer() {
     setAssetThumbHook(fn) {
       assetThumbHook = fn || null;
     },
+    setAssetMetaHook(fn) {
+      assetMetaHook = fn || null;
+    },
+    assetChecksum: mockAssetChecksum,
     setOmitThumbEtag(val) {
       omitThumbEtag = Boolean(val);
     },

@@ -233,7 +233,7 @@ bash scripts/ci-local.sh
 
 推送前评估 Web 和 Android 两端影响，遵循[设计规范](DESIGN_GUIDELINES.md)和[工程指南](AGENTS.md)。**自动部署默认关闭**。只有符合条件的 `main` 推送，且设置 `vars.ENABLE_AUTO_CD == 'true'` 并配置部署主机后才会触发。[部署程序](scripts/ci-deploy-to-vm.py)使用 `VM_SSH_KEY`、固定主机密钥 `VM_SSH_KNOWN_HOSTS`、主机独占锁、候选版本验证和回滚机制。
 
-正式签名密钥库仅保存在构建主机，不要提交到 Git 或 CI Secrets。[Android 构建](android/app/build.gradle.kts)公开起点为 `0.1.0`、`baseVersionCode = 1`。需延续既有升级序号时，在构建环境或发布主机的 `.keystore-v2.env` 中设置非负整数 `ANDROID_VERSION_CODE_OFFSET`，或用正整数 `ANDROID_VERSION_CODE_OVERRIDE` 优先覆盖。
+正式签名密钥库仅保存在构建主机，不要提交到 Git 或 CI Secrets。[Android 构建](android/app/build.gradle.kts)当前为 `0.1.1`、`baseVersionCode = 2`，`android/` 有改动时须递增 `baseVersionCode`。需延续既有升级序号时，在构建环境或发布主机的 `.keystore-v2.env` 中设置非负整数 `ANDROID_VERSION_CODE_OFFSET`，或用正整数 `ANDROID_VERSION_CODE_OVERRIDE` 优先覆盖。
 
 ## 开源许可
 
