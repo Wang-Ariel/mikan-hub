@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   detect-changes:
     name: Detect Android & Release Eligibility (Zero-Secret Community Default)
@@ -127,6 +131,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            family-hub/package-lock.json
+            tests/package-lock.json
 
       - name: Gate 1 — 阻断生产及测试依赖中的 High / Critical 风险
         timeout-minutes: 3
@@ -134,14 +142,36 @@ jobs:
           set -euo pipefail
           npm --prefix family-hub audit --omit=dev --audit-level=high
           npm --prefix family-hub audit --audit-level=high
-          npm --prefix tests install --ignore-scripts --no-audit
+          npm --prefix tests ci --ignore-scripts --no-audit
           npm --prefix tests audit --audit-level=high
+
+      - name: Set up Docker Buildx (GHA layer cache)
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build standard image (hub-standard-ci)
+        uses: docker/build-push-action@v6
+        with:
+          context: family-hub
+          tags: hub-standard-ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=hub-standard
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=hub-standard' || '' }}
+
+      - name: Build optional pet image (hub-pet-ci)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: contrib/pet-review/Dockerfile
+          tags: hub-pet-ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=hub-pet
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=hub-pet' || '' }}
 
       - name: 验证标准和可选镜像可加载整理模块
         run: |
           set -euo pipefail
-          docker build -t hub-standard-ci family-hub
-          docker build -f contrib/pet-review/Dockerfile -t hub-pet-ci .
           for image in hub-standard-ci hub-pet-ci; do
             docker run --rm --network none "$image" node -e '
               const assert = require("node:assert/strict");
@@ -176,27 +206,56 @@ jobs:
           ANDROID_VERSION_CODE_OVERRIDE: ${{ needs.detect-changes.outputs.version_code_override }}
         run: node static-and-contract.mjs
 
-      - name: Deployment rollback and pet runtime regression tests
+      - name: Gate 3 — Backend API, Deployment & Pet Runtime Regression Tests (2 Parallel Lanes)
         working-directory: tests
         run: |
-          python3 -B test_deploy_helpers.py
-          node album-review.mjs
-          node shared-family.mjs
-          node album-meta.mjs
+          set -euo pipefail
+          LANE_A_LOG="${RUNNER_TEMP}/gate3-lane-a.log"
+          (
+            set -euo pipefail
+            python3 -B test_deploy_helpers.py
+            python3 -B test_android_publish_helper.py
+            node album-review.mjs
+            node shared-family.mjs
+            node album-meta.mjs
+            node duplicate-review.mjs
+            node vision-picker.mjs
+          ) > "$LANE_A_LOG" 2>&1 &
+          LANE_A_PID=$!
 
-      - name: Gate 3 — Backend API Integration Tests
-        working-directory: tests
-        run: |
-          node duplicate-review.mjs
-          node vision-picker.mjs
-          node api-integration.mjs
+          API_RC=0
+          node api-integration.mjs || API_RC=$?
+
+          LANE_A_RC=0
+          wait "$LANE_A_PID" || LANE_A_RC=$?
+
+          echo "=== Gate 3 Lane A (Deploy/Android/Pet/Album/Duplicate/Vision) exit=${LANE_A_RC} ==="
+          cat "$LANE_A_LOG"
+          if [ "$API_RC" -ne 0 ] || [ "$LANE_A_RC" -ne 0 ]; then
+            echo "Gate 3 failed (api-integration=${API_RC}, lane-a=${LANE_A_RC})" >&2
+            exit 1
+          fi
+
+      - name: Cache Playwright Chromium browser
+        id: playwright-cache
+        if: needs.detect-changes.outputs.ui_changed != 'false'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('tests/package-lock.json') }}
 
       - name: Install Playwright Chromium for Gate 4
         if: needs.detect-changes.outputs.ui_changed != 'false'
         working-directory: tests
-        run: npx playwright install --with-deps chromium
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
 
-      - name: Gate 4 — Mobile (390x844) & Desktop E2E + Layout Tests
+      - name: Gate 4 — Mobile (390x844) & Desktop E2E + Layout Tests (2 Parallel Lanes)
         if: needs.detect-changes.outputs.ui_changed != 'false'
         working-directory: tests
         env:
@@ -204,10 +263,29 @@ jobs:
           PHOTOS_GRID_SCREENSHOT: ${{ runner.temp }}/photos-mobile-grid.png
           PHOTOS_LIGHTBOX_SCREENSHOT: ${{ runner.temp }}/photos-mobile-lightbox.png
         run: |
-          node e2e-layout.mjs --full
-          node shared-family-ui.mjs
-          node duplicate-review-ui.mjs
-          node album-organize-ui.mjs
+          set -euo pipefail
+          FEATURE_UI_LOG="${RUNNER_TEMP}/gate4-feature-ui.log"
+          (
+            set -euo pipefail
+            node shared-family-ui.mjs
+            node duplicate-review-ui.mjs
+            node album-organize-ui.mjs
+            node album-review-ui.mjs
+          ) > "$FEATURE_UI_LOG" 2>&1 &
+          FEATURE_PID=$!
+
+          LAYOUT_RC=0
+          node e2e-layout.mjs --full || LAYOUT_RC=$?
+
+          FEATURE_RC=0
+          wait "$FEATURE_PID" || FEATURE_RC=$?
+
+          echo "=== Gate 4 Lane B (Feature UI E2E) exit=${FEATURE_RC} ==="
+          cat "$FEATURE_UI_LOG"
+          if [ "$LAYOUT_RC" -ne 0 ] || [ "$FEATURE_RC" -ne 0 ]; then
+            echo "Gate 4 failed (e2e-layout=${LAYOUT_RC}, feature-ui=${FEATURE_RC})" >&2
+            exit 1
+          fi
 
       - name: Gate 4 — Skipped (+0s, no UI/E2E files changed)
         if: needs.detect-changes.outputs.ui_changed == 'false'

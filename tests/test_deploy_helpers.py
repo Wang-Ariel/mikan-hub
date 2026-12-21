@@ -629,6 +629,7 @@ class PetDeploymentTest(unittest.TestCase):
             run = stack.enter_context(mock.patch.object(subprocess, 'run'))
             probe = stack.enter_context(mock.patch.object(p, 'probe'))
             stack.enter_context(mock.patch.object(p, 'check_models'))
+            stack.enter_context(mock.patch.object(p, 'verify_disk'))
             mount = stack.enter_context(mock.patch.object(subprocess, 'check_output', return_value=''))
             state.write_text('{"deployState":"pending"}')
             with self.assertRaisesRegex(RuntimeError, 'verified'):
@@ -653,7 +654,6 @@ class PetDeploymentTest(unittest.TestCase):
                        image='hub-family-hub-pet:local', volumes=[dict(target='/models', read_only=True,
                        source=str(root / '.pet-models'))])
             config = SimpleNamespace(stdout=json.dumps({'services': {'family-hub': hub}}))
-            stack.enter_context(mock.patch.object(p, 'verify_disk'))
             for rc in (0, 10, 11, 12, 13, 14, 15, 16, 17, 125):
                 run.reset_mock()
                 run.side_effect = [config, None, config, SimpleNamespace(returncode=rc)]

@@ -437,6 +437,7 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
     assert.fail(`Community privacy-guard found ${res.findings.length} violation(s):\n  ${summary}`);
   }
   const lockText = read("family-hub/package-lock.json");
+  const testsLockText = read("tests/package-lock.json");
   for (const dir of ["family-hub", "tests"]) {
     const pkg = JSON.parse(read(`${dir}/package.json`));
     for (const deps of [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies]) {
@@ -444,17 +445,86 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
         `${dir} 不得重新引入旧版 xlsx`);
     }
   }
-  for (const [key, pkg] of Object.entries(JSON.parse(lockText).packages)) {
-    assert.ok(!key.endsWith("node_modules/xlsx") && pkg.name !== "xlsx", `禁止锁定旧版 xlsx: ${key}`);
+  for (const [label, text] of [["family-hub/package-lock.json", lockText], ["tests/package-lock.json", testsLockText]]) {
+    for (const [key, pkg] of Object.entries(JSON.parse(text).packages)) {
+      assert.ok(!key.endsWith("node_modules/xlsx") && pkg.name !== "xlsx", `禁止锁定旧版 xlsx (${label}): ${key}`);
+    }
+    assert.ok(!/pkgs\.visualstudio\.com|pkgs\.dev\.azure\.com/i.test(text), `${label} must use public npm registry`);
   }
   const ci = read(".github/workflows/ci.yml");
+  const ciLocal = read("scripts/ci-local.sh");
   for (const flags of ["family-hub audit --omit=dev", "family-hub audit", "tests audit"]) {
     assert.ok(ci.split(/\r?\n/).some(line => line.trim() === `npm --prefix ${flags} --audit-level=high`),
       `缺少强制依赖审计: ${flags}`);
   }
+  assert.ok(
+    ci.split(/\r?\n/).some(line => line.trim() === "npm --prefix tests ci --ignore-scripts --no-audit"),
+    "ci.yml must install pinned tests/ dependencies via npm --prefix tests ci --ignore-scripts --no-audit"
+  );
   assert.ok(ci.includes("hub-pet-ci sh -ec") && ci.includes("exec node /tests/pet-image-e2e.mjs"),
     "必须在真实宠物镜像中执行离线端到端测试");
-  assert.ok(!/pkgs\.visualstudio\.com|pkgs\.dev\.azure\.com/i.test(lockText), "family-hub/package-lock.json must use public npm registry");
+  // Prevent silent test orphaning across ci.yml, scripts/ci-local.sh, and detect-ui-changes.mjs
+  const activeLines = (text) =>
+    text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#"))
+      .map((line) => line.replace(/\s+#.*$/, "").trim());
+  const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const hasNodeCommand = (lines, cmdArgs) => {
+    const re = new RegExp(`(?:^|[;&|\\s])node\\s+${escapeRegExp(cmdArgs)}(?:$|[;&|\\s])`);
+    return lines.some((line) => re.test(line));
+  };
+  const hasPythonTestCommand = (lines, file) => {
+    const re = new RegExp(`(?:^|[;&|\\s])(?:python3?|"?\\$PY_BIN"?)\\s+(?:-B\\s+)?${escapeRegExp(file)}(?:$|[;&|\\s])`);
+    return lines.some((line) => re.test(line));
+  };
+  const ciActiveLines = activeLines(ci);
+  const ciLocalActiveLines = activeLines(ciLocal);
+
+  let testEntries = [];
+  try {
+    const raw = execFileSync("git", ["ls-files", "--", "tests"], {
+      cwd: ROOT,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    testEntries = raw
+      .split(/\r?\n/)
+      .map((p) => p.trim())
+      .filter((p) => p.startsWith("tests/") && !p.slice("tests/".length).includes("/"))
+      .map((p) => p.slice("tests/".length));
+  } catch {
+    testEntries = [];
+  }
+  if (testEntries.length === 0) {
+    testEntries = fs.readdirSync(path.join(ROOT, "tests"));
+  }
+
+  assert.ok(hasNodeCommand(ciActiveLines, "e2e-layout.mjs --full"), "ci.yml Gate 4 must execute tests/e2e-layout.mjs --full");
+  assert.ok(hasNodeCommand(ciLocalActiveLines, "e2e-layout.mjs --full"), "scripts/ci-local.sh Gate 4 must execute tests/e2e-layout.mjs --full");
+  assert.equal(
+    detectUiChanges({ overrideChangedFiles: "tests/e2e-layout.mjs\n" }).uiChanged,
+    true,
+    "scripts/detect-ui-changes.mjs must trigger Gate 4 when tests/e2e-layout.mjs changes"
+  );
+  for (const file of testEntries.filter((f) => f.endsWith("-ui.mjs")).sort()) {
+    assert.ok(hasNodeCommand(ciActiveLines, file), `ci.yml Gate 4 must execute tests/${file}`);
+    assert.ok(hasNodeCommand(ciLocalActiveLines, file), `scripts/ci-local.sh Gate 4 must execute tests/${file}`);
+    assert.equal(
+      detectUiChanges({ overrideChangedFiles: `tests/${file}\n` }).uiChanged,
+      true,
+      `scripts/detect-ui-changes.mjs must trigger Gate 4 when tests/${file} changes`
+    );
+  }
+  for (const file of testEntries.filter((f) => /^test_.*\.py$/.test(f)).sort()) {
+    assert.ok(hasPythonTestCommand(ciActiveLines, file), `ci.yml must execute tests/${file}`);
+    assert.ok(hasPythonTestCommand(ciLocalActiveLines, file), `scripts/ci-local.sh must execute tests/${file}`);
+  }
+  for (const file of ["album-review.mjs", "shared-family.mjs", "album-meta.mjs", "duplicate-review.mjs", "vision-picker.mjs", "api-integration.mjs"]) {
+    assert.ok(hasNodeCommand(ciActiveLines, file), `ci.yml Gate 3 must execute tests/${file}`);
+    assert.ok(hasNodeCommand(ciLocalActiveLines, file), `scripts/ci-local.sh Gate 3 must execute tests/${file}`);
+  }
   const dockerfile = read("family-hub/Dockerfile");
   assert.ok(dockerfile.includes("package-lock.json") && dockerfile.includes("npm ci --omit=dev"), "family-hub/Dockerfile must install via npm ci --omit=dev with package-lock.json");
   const petDockerfile = read("contrib/pet-review/Dockerfile");

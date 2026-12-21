@@ -117,6 +117,7 @@ if [ -z "$PY_BIN" ]; then
 fi
 PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B test_deploy_helpers.py
 PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B test_android_publish_helper.py
+node album-review.mjs
 node shared-family.mjs
 node duplicate-review.mjs
 node vision-picker.mjs
@@ -154,6 +155,7 @@ if [ -d "${REPO_ROOT}/tests/node_modules/playwright" ]; then
   node shared-family-ui.mjs
   node duplicate-review-ui.mjs
   node album-organize-ui.mjs
+  node album-review-ui.mjs
   echo "=== Local CI Summary: Gates 1-4 ALL PASSED ==="
 else
   echo "ERROR: Gate 4 Playwright E2E was selected (${GATE4_REASON}) but playwright is not installed in tests/node_modules." >&2
