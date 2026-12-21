@@ -189,12 +189,12 @@ class DropShareActivity : Activity() {
                     }
                     ok++
                 } catch (e: DropHttpException) {
-                    failures.add("$label（${e.message}）")
                     if (e.status == 401) {
-                        // 登录失效：其余条目不再尝试，如实计入未发
-                        notSentAfterAuthLoss = total - idx - 1
+                        // 登录失效：本项与其余条目不再尝试，如实计入「因登录失效未发」（不混入先前的其他失败）
+                        notSentAfterAuthLoss = total - idx
                         break
                     }
+                    failures.add("$label（${e.message}）")
                 } catch (e: Exception) {
                     failures.add("$label（${e.message ?: "发送失败"}）")
                 }

@@ -554,7 +554,7 @@ function isStrictlyNetworkOnlyRequest(request, url) {
   if (p === "/api/family/photos/desktop-uploader.zip") return true;
   // 小橘传书（/drop PWA 与 /api/drop/*）与桌面端登录配对：条目、文件内容、SSE 与登录确认一律直连网络，绝不进入任何缓存。
   if (p === "/drop" || p.startsWith("/drop/") || p === "/api/drop" || p.startsWith("/api/drop/")) return true;
-  if (p === "/api/desktop" || p.startsWith("/api/desktop/") || p === "/desktop-auth" || p.startsWith("/desktop-auth/")) return true;
+  if (p === "/api/desktop" || p.startsWith("/api/desktop/") || p === "/desktop-auth") return true;
   if (/^\/api\/family\/photos\/assets\/[^/]+\/download$/i.test(p)) return true;
   const accept = (request.headers && request.headers.get("accept")) || "";
   if (accept.toLowerCase().includes("text/event-stream")) return true;

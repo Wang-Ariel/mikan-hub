@@ -523,16 +523,16 @@ try {
     await person.waitFor();
     await person.click();
     assert.equal(await person.getAttribute("aria-pressed"), "true");
+    // 缺字段的「部分响应」用预先取好的真实快照构造静态响应，避免路由处理中途 unroute 时响应被释放
+    const partial = await (await page.request.get(`${base}/api/drop/devices?device=${encodeURIComponent(page.deviceId)}`)).json();
+    delete partial.familyMembers;
+    delete partial.familyDevices;
     for (const mode of ["503", "partial"]) {
-      await page.route("**/api/drop/devices?**", async (route) => {
-        if (mode === "503") {
-          return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ statusCode: 503, error: "family_unavailable", message: "家人列表暂时无法加载" }) });
-        }
-        const real = await (await route.fetch()).json();
-        delete real.familyMembers;
-        delete real.familyDevices;
-        return route.fulfill({ json: real });
-      });
+      await page.route("**/api/drop/devices?**", (route) =>
+        mode === "503"
+          ? route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ statusCode: 503, error: "family_unavailable", message: "家人列表暂时无法加载" }) })
+          : route.fulfill({ json: partial })
+      );
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await page.locator("#drop-toast", { hasText: "家人列表加载失败" }).waitFor();
       assert.equal(await page.locator(".drop-tip-warn").count(), 0, `${mode}: 不得提示目标已移除`);

@@ -1550,13 +1550,13 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   // 绝不缓存：SW 网络直连、API no-store
   const sw = read("family-hub/public/family-sw.js");
   assert.ok(sw.includes('p === "/drop" || p.startsWith("/drop/") || p === "/api/drop" || p.startsWith("/api/drop/")'), "family-sw.js must bypass /drop and /api/drop*");
-  assert.ok(sw.includes('p === "/api/desktop" || p.startsWith("/api/desktop/") || p === "/desktop-auth" || p.startsWith("/desktop-auth/")'), "family-sw.js must bypass desktop sign-in");
+  assert.ok(sw.includes('p === "/api/desktop" || p.startsWith("/api/desktop/") || p === "/desktop-auth"'), "family-sw.js must bypass desktop sign-in");
   assert.ok(/app\.use\("\/api\/drop", noStore\)/.test(relay), "all /api/drop responses must be private, no-store");
   assert.ok(/app\.use\(\["\/api\/desktop", "\/desktop-auth"\][\s\S]{0,120}no-store/.test(desk), "desktop sign-in responses must be no-store");
   // 部署接线
   const caddy = read("Caddyfile");
   assert.ok(/path \/api\/family\/notifications\/stream \/api\/drop\/stream \/api\/drop\/events\r?\n/.test(caddy), "Caddy SSE matcher must include /api/drop/stream and /api/drop/events");
-  assert.ok(caddy.includes("/drop /drop/* /api/drop /api/drop/* /desktop-auth /desktop-auth/* /api/desktop /api/desktop/*"), "Caddy family_hub matcher must route /drop, /api/drop/*, /desktop-auth(/*) and /api/desktop/*");
+  assert.ok(caddy.includes("/drop /drop/* /api/drop /api/drop/* /desktop-auth /api/desktop /api/desktop/*"), "Caddy family_hub matcher must route /drop, /api/drop/*, /desktop-auth and /api/desktop/*");
   const dockerfile = read("family-hub/Dockerfile");
   assert.ok(dockerfile.includes("COPY drop-relay.js desktop-auth.js ./"), "family-hub image must ship the drop and desktop-auth modules");
   const petDocker = read("contrib/pet-review/Dockerfile");
@@ -1580,11 +1580,14 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   assert.ok(/const PAIR_TTL_MS = 5 \* 60 \* 1000;/.test(desk), "pairing requests expire after 5 minutes");
   const issue = server.slice(server.indexOf("function issueDesktopSession("), server.indexOf("const desktopAuthService"));
   assert.ok(/res\.cookie\("access_token", accessToken, \{[\s\S]*?httpOnly: true,/.test(issue) && /desktopApp: true/.test(issue), "desktop session must be the standard access_token cookie, HttpOnly");
-  // 复审 P1-5：浏览确认页不写回跳记号；只有经 /desktop-auth/login 发起、flow nonce 与配对记号一致的登录才回到确认页
-  const viewPage = desk.slice(desk.indexOf('app.get("/desktop-auth", (req, res)'), desk.indexOf('app.get("/desktop-auth/login"'));
-  assert.ok(viewPage.length > 0 && !/res\.cookie\(/.test(viewPage), "viewing /desktop-auth must not set any return cookie");
-  assert.ok(/res\.redirect\(302, `\/api\/family\/auth\/start\?\$\{q\}&flow=\$\{encodeURIComponent\(nonce\)\}`\)/.test(desk), "/desktop-auth/login starts the standard login with its own flow nonce");
-  assert.ok(/if \(!CSRF_RE\.test\(nonce\) \|\| !safeEqual\(nonce, flow\)\) return null;/.test(desk), "return to /desktop-auth only when the completed login flow matches the pairing nonce");
+  // 复审 P1-5（跨标签并行登录彻底解耦）：确认页不写任何 Cookie、首页不做任何桌面配对回跳；未登录时「去登录」在新标签打开，本页无脚本自动刷新
+  for (const needle of ["res.cookie(", "clearCookie(", "family_auth_flow", "family_desktop_pair", "pendingReturnPath", "/desktop-auth/login"]) {
+    assert.ok(!desk.includes(needle), `desktop-auth must not use any return cookie or touch the shared login flow (${needle})`);
+  }
+  for (const needle of ["desktopAuthService.pendingReturnPath", "family_desktop_pair"]) {
+    assert.ok(!server.includes(needle), `the hub home page must never redirect to /desktop-auth (${needle})`);
+  }
+  assert.ok(desk.includes('<a class="btn primary" href="/" target="_blank" rel="noopener">去登录</a>') && /refreshSeconds: ANON_REFRESH_SECONDS/.test(desk) && /http-equiv="refresh"/.test(desk), "anonymous confirm page opens login in a new tab and auto-refreshes without scripts");
   // 复审 Android P1-1 / P1-2 / P2-6
   const inboxKt = read("android/app/src/main/java/org/orangehub/app/DropInbox.kt");
   const clientKt = read("android/app/src/main/java/org/orangehub/app/DropClient.kt");

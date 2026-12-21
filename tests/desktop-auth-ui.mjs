@@ -89,7 +89,7 @@ async function assertHealthy(page, viewport, label) {
 try {
   browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}) });
 
-  await test("390px 未登录：提示先登录且浏览本页不留回跳记号；从这里「去登录」完成后访问首页自动带回确认页，其他标签页的普通登录不受影响", async () => {
+  await test("390px 未登录：不写任何 Cookie；「去登录」在新标签打开正常登录；另一标签完成登录后本页自动刷新出确认按钮；普通登录标签留在首页不被劫走", async () => {
     const vp = { width: 390, height: 844 };
     const p = await newPair("书房的 Windows 电脑");
     const { context, page } = await newPage(vp, "");
@@ -97,32 +97,23 @@ try {
     assert.equal(await page.locator("h1").textContent(), "请先登录 Orange Hub");
     await assertHealthy(page, vp, "anon-390");
     await shot(page, "desktop-auth-login-first-390.png");
-    assert.ok(!(await context.cookies()).some((c) => c.name === "family_desktop_pair"), "仅浏览确认页不写回跳记号");
-    // 另一标签页的普通登录：不被带到确认页
+    assert.equal((await context.cookies()).length, 0, "确认页不写任何 Cookie");
+    const login = page.locator(".actions a");
+    assert.equal(await login.getAttribute("href"), "/");
+    assert.equal(await login.getAttribute("target"), "_blank");
+    // 点「去登录」：新标签打开正常首页登录，确认页本身留在原标签
+    const [tab] = await Promise.all([context.waitForEvent("page"), login.click()]);
+    await tab.waitForLoadState("domcontentloaded");
+    assert.equal(new URL(tab.url()).pathname, "/");
+    // 新标签完成登录（会话 Cookie 写入同一浏览器）后回到首页：仍是首页，不被带去 /desktop-auth
     const [name, value] = ctx.ownerCookie.split("=");
-    const other = await newPage(vp, ctx.ownerCookie);
-    await other.page.goto(`${base}/`);
-    assert.equal(new URL(other.page.url()).pathname, "/");
-    await other.context.close();
-    // 从确认页点「去登录」：经 /desktop-auth/login 以一次性 nonce 发起标准登录（OAuth 跳转本身在夹具外，按 Set-Cookie 逐跳走完）
-    const href = await page.locator(".actions a").first().getAttribute("href");
-    assert.match(href, /^\/desktop-auth\/login\?pair=/);
-    const hop1 = await context.request.get(`${base}${href}`, { maxRedirects: 0 });
-    assert.equal(hop1.status(), 302);
-    const hop2 = await context.request.get(new URL(hop1.headers().location, base).href, { maxRedirects: 0 });
-    assert.equal(hop2.status(), 302);
-    const cookies = await context.cookies();
-    const pairCookie = cookies.find((c) => c.name === "family_desktop_pair");
-    const flowCookie = cookies.find((c) => c.name === "family_auth_flow");
-    assert.ok(pairCookie && pairCookie.httpOnly && flowCookie && decodeURIComponent(pairCookie.value) === `${p.pairId}.${flowCookie.value}`);
-    // 模拟 OAuth 完成：带上会话后回到首页
     await context.addCookies([{ name, value, domain: host, path: "/" }]);
-    await page.goto(`${base}/`);
+    await tab.goto(`${base}/`);
+    assert.equal(new URL(tab.url()).pathname, "/", "登录标签页留在首页");
+    // 原确认页无脚本自动刷新，出现「允许登录」
+    await page.locator("h1", { hasText: "允许「书房的 Windows 电脑」登录 Orange Hub？" }).waitFor({ timeout: 12000 });
     assert.equal(new URL(page.url()).pathname, "/desktop-auth");
-    assert.equal(new URL(page.url()).searchParams.get("pair"), p.pairId);
-    assert.equal(await page.locator("h1").textContent(), "允许「书房的 Windows 电脑」登录 Orange Hub？");
-    const after = await context.cookies();
-    assert.ok(!after.some((c) => c.name === "family_desktop_pair" || c.name === "family_auth_flow"), "带回后清除记号");
+    assert.deepEqual((await page.locator("button").allTextContents()).map((t) => t.trim()), ["取消", "允许登录"]);
     await context.close();
   });
 

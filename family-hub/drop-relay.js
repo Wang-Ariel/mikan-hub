@@ -439,6 +439,7 @@ function install(app, deps) {
       );
       CREATE INDEX IF NOT EXISTS idx_drop_items_from ON drop_items(from_user_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_drop_items_to ON drop_items(to_user_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_drop_items_to_device ON drop_items(to_user_id, to_device_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_drop_items_expires ON drop_items(expires_at);
     `);
   }
@@ -951,10 +952,19 @@ function install(app, deps) {
     const limit = clampInt(req.query.limit, 100, 1, 200);
     // ?direction=incoming（或 inbox=1）只拉发给本人的条目：原生端离线收件不会被自己的大量发件挤出 limit
     const incomingOnly = req.query.direction === "incoming" || req.query.inbox === "1";
+    // 带 device 时把「发给本机或发给本人全部设备」的过滤下推到 SQL（LIMIT 之前），别的设备的大量收件挤不掉本机的
+    const inboxDevice = incomingOnly && getDevice(user.id, thisDevice) ? thisDevice : "";
     const rows = incomingOnly
-      ? db()
-          .prepare("SELECT * FROM drop_items WHERE expires_at > ? AND to_user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
-          .all(Date.now(), user.id, limit)
+      ? inboxDevice
+        ? db()
+            .prepare(
+              `SELECT * FROM drop_items WHERE expires_at > ? AND to_user_id = ? AND (to_device_id = '' OR to_device_id IS NULL OR to_device_id = ?)
+               ORDER BY created_at DESC, rowid DESC LIMIT ?`
+            )
+            .all(Date.now(), user.id, inboxDevice, limit)
+        : db()
+            .prepare("SELECT * FROM drop_items WHERE expires_at > ? AND to_user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+            .all(Date.now(), user.id, limit)
       : db()
           .prepare(
             `SELECT * FROM drop_items WHERE expires_at > ? AND (from_user_id = ? OR to_user_id = ?)

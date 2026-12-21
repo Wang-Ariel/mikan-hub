@@ -159,66 +159,49 @@ try {
     assert.ok(!(await same.text()).includes("不同的网络"));
   });
 
-  await test("未登录打开确认页：只给出「去登录」入口、浏览页面本身不留任何回跳记号；经 /desktop-auth/login 发起的登录（flow nonce 匹配）完成后才带回确认页", async () => {
+  await test("未登录打开确认页：不写任何 Cookie；「去登录」在新标签打开正常登录，本页无脚本自动刷新，登录完成后本页即显示确认按钮", async () => {
     const p = await newPair("客厅电脑");
     const anon = await page(p.pairId);
     assert.equal(anon.res.status, 200);
     assert.ok(anon.html.includes("请先登录 Orange Hub"));
     assert.ok(!anon.html.includes('name="csrf"'), "未登录不渲染确认表单");
-    assert.ok(!setCookies(anon.res).some((c) => c.startsWith("family_desktop_pair=")), "仅浏览确认页不得写回跳记号（否则会劫持其他标签页的登录）");
-    const links = [...anon.html.matchAll(/href="(\/desktop-auth\/login\?[^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, "&"));
-    assert.ok(links.length >= 1, "提供经桌面配对发起的登录入口");
-    // 点「去登录」：记下 pairId.nonce，并以同一 nonce 作为标准登录 flow 发起登录
-    const start = await fetch(`${base}${links[0]}`, { redirect: "manual" });
-    assert.equal(start.status, 302);
-    const loc = new URL(start.headers.get("location"), base);
-    assert.equal(loc.pathname, "/api/family/auth/start");
-    const nonce = loc.searchParams.get("flow");
-    assert.match(nonce || "", /^[A-Za-z0-9_-]{43}$/);
-    const sc = setCookies(start).find((c) => c.startsWith("family_desktop_pair="));
-    assert.ok(sc && /HttpOnly/i.test(sc) && /SameSite=Lax/i.test(sc) && /Max-Age=\d+/i.test(sc), sc);
-    const pairCookie = sc.split(";")[0];
-    assert.equal(decodeURIComponent(pairCookie.split("=")[1]), `${p.pairId}.${nonce}`);
-    const flowStart = await fetch(`${base}${loc.pathname}${loc.search}`, { redirect: "manual" });
-    const flowCookie = setCookies(flowStart).find((c) => c.startsWith("family_auth_flow="));
-    assert.ok(flowCookie && flowCookie.split(";")[0] === `family_auth_flow=${nonce}`, "标准登录 flow 记号与 nonce 一致");
-    await flowStart.arrayBuffer();
-    const home = await fetch(`${base}/`, { headers: { Cookie: `${ctx.ownerCookie}; ${pairCookie}; family_auth_flow=${nonce}` }, redirect: "manual" });
-    assert.equal(home.status, 302);
-    assert.equal(home.headers.get("location"), `/desktop-auth?pair=${encodeURIComponent(p.pairId)}`);
-    assert.ok(setCookies(home).some((c) => /^family_desktop_pair=;/.test(c)), "跳回后立即清除配对记号");
-    assert.ok(setCookies(home).some((c) => /^family_auth_flow=;/.test(c)), "跳回后清除已用掉的 flow 记号");
-    // 未登录访问 "/" 不跳转；失效 / 伪造配对不跳转
-    const anonHome = await fetch(`${base}/`, { headers: { Cookie: `${pairCookie}; family_auth_flow=${nonce}` }, redirect: "manual" });
-    assert.equal(anonHome.status, 200);
-    await anonHome.text();
-    for (const fake of [`family_desktop_pair=${b64url(crypto.randomBytes(32))}.${nonce}`, "family_desktop_pair=..%2F..%2Fevil"]) {
-      const r = await fetch(`${base}/`, { headers: { Cookie: `${ctx.ownerCookie}; ${fake}; family_auth_flow=${nonce}` }, redirect: "manual" });
-      assert.equal(r.status, 200, fake);
-      await r.text();
-    }
-    // 无效配对不能发起登录
-    assert.equal((await fetch(`${base}/desktop-auth/login?pair=${b64url(crypto.randomBytes(32))}&provider=google`, { redirect: "manual" })).status, 410);
+    assert.equal(setCookies(anon.res).filter(Boolean).length, 0, "确认页不写任何 Cookie（不依赖跨标签共享的回跳记号）");
+    assert.match(anon.html, /<meta http-equiv="refresh" content="\d+" \/>/, "未登录时本页自动刷新，等待另一标签页完成登录");
+    assert.match(anon.html, /<a class="btn primary" href="\/" target="_blank" rel="noopener">去登录<\/a>/, "去登录在新标签打开正常登录");
+    assert.ok(!/<script/i.test(anon.html));
+    // 另一标签页登录完成后（会话 Cookie 共享），本页刷新即出现确认按钮，且确认页不再自动刷新
+    const authed = await page(p.pairId, ctx.ownerCookie);
+    assert.equal(authed.res.status, 200);
+    assert.match(csrfOf(authed.html), /^[A-Za-z0-9_-]{43}$/);
+    assert.ok(!/http-equiv="refresh"/.test(authed.html), "确认页不自动刷新");
+    // 失效配对：410 且不再刷新
+    const db = openDb();
+    db.prepare("UPDATE desktop_auth_pairs SET expires_at = ? WHERE pair_id = ?").run(Date.now() - 1, p.pairId);
+    db.close();
+    const gone = await page(p.pairId);
+    assert.equal(gone.res.status, 410);
+    assert.ok(!/http-equiv="refresh"/.test(gone.html));
+    // 旧的回跳入口已移除
+    assert.equal((await fetch(`${base}/desktop-auth/login?pair=${p.pairId}&provider=google`, { redirect: "manual" })).status, 404);
   });
 
-  await test("P1-5 存在未确认的桌面配对时，普通登录（无 flow 或其他标签页的 authFlowId）仍回到正常首页与原 authFlowId 目标，不被劫持到 /desktop-auth", async () => {
+  await test("P1-5 跨标签并行登录彻底解耦：标签 2 走过桌面确认流程、标签 1 的普通登录回到 \"/\" 时，不论共享 Cookie 是什么都不被劫走，authFlowId 原样交还", async () => {
     const p = await newPair("别人的电脑");
+    const nonce = b64url(crypto.randomBytes(32));
     const otherFlow = b64url(crypto.randomBytes(24));
-    const pendingNonce = b64url(crypto.randomBytes(32));
-    for (const pairValue of [p.pairId, `${p.pairId}.${pendingNonce}`]) {
-      const pairCookie = `family_desktop_pair=${encodeURIComponent(pairValue)}`;
-      // 另一标签页带 authFlowId 的普通登录完成：回到首页并把 authFlowId 交还给页面
-      const withFlow = await fetch(`${base}/`, { headers: { Cookie: `${ctx.ownerCookie}; ${pairCookie}; family_auth_flow=${otherFlow}` }, redirect: "manual" });
-      assert.equal(withFlow.status, 200, `${pairValue}: 不得劫持带其他 authFlowId 的登录`);
-      const html = await withFlow.text();
-      assert.ok(html.includes(`"authFlowId":"${otherFlow}"`), "原 authFlowId 目标必须交还给首页");
-      // 不带 flow 的普通登录：同样留在首页
-      const plain = await fetch(`${base}/`, { headers: { Cookie: `${ctx.ownerCookie}; ${pairCookie}` }, redirect: "manual" });
-      assert.equal(plain.status, 200, `${pairValue}: 不得劫持普通登录`);
-      await plain.text();
+    for (const [pairValue, flow] of [
+      [`${p.pairId}.${nonce}`, nonce], // 标签 2 的桌面流程覆盖了共享的 family_auth_flow，标签 1 先完成登录
+      [`${p.pairId}.${nonce}`, otherFlow],
+      [p.pairId, otherFlow],
+      [`${p.pairId}.${nonce}`, ""],
+    ]) {
+      const cookie = `${ctx.ownerCookie}; family_desktop_pair=${encodeURIComponent(pairValue)}${flow ? `; family_auth_flow=${flow}` : ""}`;
+      const r = await fetch(`${base}/`, { headers: { Cookie: cookie }, redirect: "manual" });
+      assert.equal(r.status, 200, `${pairValue} / ${flow || "无 flow"}: 首页不得跳到 /desktop-auth`);
+      const html = await r.text();
+      if (flow) assert.ok(html.includes(`"authFlowId":"${flow}"`), "原 authFlowId 必须交还给发起它的首页");
     }
-    // 该配对仍待确认，用户从桌面端重新打开确认页仍可继续
-    assert.equal((await page(p.pairId, ctx.ownerCookie)).res.status, 200);
+    assert.equal((await page(p.pairId, ctx.ownerCookie)).res.status, 200, "配对仍待确认，用户可在原确认页继续");
   });
 
   await test("允许登录：必须已登录、Origin 同源且存在、Sec-Fetch-Site 同源、表单令牌正确；成功后 poll 一次性下发 HttpOnly 会话并可调用 API", async () => {

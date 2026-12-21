@@ -808,6 +808,28 @@ try {
     for (const id of [...sent, got]) await fetch(`${base}/api/drop/items/${id}`, { method: "DELETE", headers: hdr("owner") });
   });
 
+  await test("P2-3（SQL 下推）同账号设备 A 收到 1 条后设备 B 又收到 100 条：A 用 ?direction=incoming&device=A 仍能拉到自己的那条（设备过滤在 LIMIT 之前）", async () => {
+    const forA = (await sendNative("family", { fromDeviceId: D.familyPhone, toUserId: who.owner.id, toDeviceId: D.ownerPhone, text: "只发给设备 A" })).body.item.id;
+    const anyDev = (await sendNative("family", { fromDeviceId: D.familyPhone, toUserId: who.owner.id, text: "发给我全部设备" })).body.item.id;
+    const forB = [];
+    for (let i = 0; i < 100; i++) {
+      const r = await sendNative("family", { fromDeviceId: D.familyPhone, toUserId: who.owner.id, toDeviceId: D.ownerPc, text: `只发给设备 B #${i}` });
+      assert.equal(r.res.status, 201);
+      forB.push(r.body.item.id);
+    }
+    const a = await json(await fetch(`${base}/api/drop/items?direction=incoming&limit=100&device=${D.ownerPhone}`, { headers: hdr("owner") }));
+    assert.ok(a.items.some((x) => x.id === forA), "设备 A 自己的收件不得被设备 B 的 100 条挤掉");
+    assert.ok(a.items.some((x) => x.id === anyDev), "发给本人全部设备的条目设备 A 也要收到");
+    assert.ok(a.items.every((x) => x.toThisDevice), "按设备拉收件时只返回发给本机（或本人全部设备）的条目");
+    assert.ok(!a.items.some((x) => forB.includes(x.id)), "发给设备 B 的条目不出现在 A 的收件里");
+    const b = await json(await fetch(`${base}/api/drop/items?inbox=1&limit=100&device=${D.ownerPc}`, { headers: hdr("owner") }));
+    assert.equal(b.items.length, 100, "设备 B 按 limit 拿满 100 条");
+    assert.ok(b.items.every((x) => x.toThisDevice));
+    const db = openDb();
+    db.prepare("DELETE FROM drop_items WHERE id IN (" + [forA, anyDev, ...forB].map(() => "?").join(",") + ")").run(forA, anyDev, ...forB);
+    db.close();
+  });
+
   await test("Android 版本号：0.1.2 / baseVersionCode 相对 4031e6b（0.1.1 / 2）精确 +1，加 CI 的 ANDROID_VERSION_CODE_OFFSET=13 后为 16", async () => {
     const gradle = fs.readFileSync(path.join(REPO_ROOT, "android", "app", "build.gradle.kts"), "utf8");
     const baseCode = Number((gradle.match(/val baseVersionCode = (\d+)/) || [])[1]);

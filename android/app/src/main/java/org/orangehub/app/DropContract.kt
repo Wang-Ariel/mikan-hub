@@ -493,9 +493,12 @@ object DropCreated {
 object DropSendSummary {
     fun message(title: String, sent: Int, failures: List<String>, notSentAfterAuthLoss: Int, appName: String = "Orange Hub"): String {
         if (notSentAfterAuthLoss > 0) {
-            val rest = failures.size + notSentAfterAuthLoss
-            return if (sent > 0) "已发送 $sent 项，其余 $rest 项因登录失效未发，请打开 $appName 重新登录"
-            else "登录已失效，$rest 项均未发出，请打开 $appName 重新登录"
+            // failures 只含 401 之前非登录原因的失败，单独列出，不归成登录失效
+            val parts = ArrayList<String>(3)
+            if (sent > 0) parts.add("已发送 $sent 项")
+            if (failures.isNotEmpty()) parts.add("失败 ${failures.size} 项：" + failures.joinToString("；"))
+            if (parts.isEmpty()) return "登录已失效，$notSentAfterAuthLoss 项均未发出，请打开 $appName 重新登录"
+            return parts.joinToString("，") + "，其余 $notSentAfterAuthLoss 项因登录失效未发，请打开 $appName 重新登录"
         }
         return when {
             failures.isEmpty() -> "已发送 $sent 项到「$title」"

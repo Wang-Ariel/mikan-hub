@@ -322,8 +322,18 @@ class DropContractTest {
     @Test
     fun sendSummaryCountsItemsSkippedAfterAuthLoss() {
         assertEquals("已发送 3 项到「书房电脑」", DropSendSummary.message("书房电脑", sent = 3, failures = emptyList(), notSentAfterAuthLoss = 0))
-        assertEquals("已发送 1 项，其余 4 项因登录失效未发，请打开 Orange Hub 重新登录", DropSendSummary.message("书房电脑", sent = 1, failures = listOf("b.jpg（请先登录）"), notSentAfterAuthLoss = 3))
-        assertEquals("登录已失效，5 项均未发出，请打开 Orange Hub 重新登录", DropSendSummary.message("书房电脑", sent = 0, failures = listOf("a（请先登录）"), notSentAfterAuthLoss = 4))
+        // failures 只含非登录失效的失败；notSentAfterAuthLoss 含遇到 401 的那一项与其后全部未尝试的条目
+        assertEquals("已发送 1 项，其余 4 项因登录失效未发，请打开 Orange Hub 重新登录", DropSendSummary.message("书房电脑", sent = 1, failures = emptyList(), notSentAfterAuthLoss = 4))
+        assertEquals("登录已失效，5 项均未发出，请打开 Orange Hub 重新登录", DropSendSummary.message("书房电脑", sent = 0, failures = emptyList(), notSentAfterAuthLoss = 5))
+        // 401 之前已有非登录原因的失败：分开提示，不把先前失败归成登录失效
+        assertEquals(
+            "已发送 2 项，失败 1 项：c.bin（超过 50 MB），其余 3 项因登录失效未发，请打开 Orange Hub 重新登录",
+            DropSendSummary.message("书房电脑", sent = 2, failures = listOf("c.bin（超过 50 MB）"), notSentAfterAuthLoss = 3)
+        )
+        assertEquals(
+            "失败 1 项：a（网络异常），其余 2 项因登录失效未发，请打开 Orange Hub 重新登录",
+            DropSendSummary.message("书房电脑", sent = 0, failures = listOf("a（网络异常）"), notSentAfterAuthLoss = 2)
+        )
         assertEquals("已发送 2 项，1 项失败：c.bin（超过 50 MB）", DropSendSummary.message("书房电脑", sent = 2, failures = listOf("c.bin（超过 50 MB）"), notSentAfterAuthLoss = 0))
         assertEquals("发送失败：c.bin（网络异常）", DropSendSummary.message("书房电脑", sent = 0, failures = listOf("c.bin（网络异常）"), notSentAfterAuthLoss = 0))
     }

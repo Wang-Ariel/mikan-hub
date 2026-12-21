@@ -12,10 +12,7 @@ const PAIR_RETAIN_MS = 10 * 60 * 1000;
 const MAX_PENDING_TOTAL = 500;
 const MAX_PENDING_PER_IP = 20;
 const POLL_INTERVAL_MS = 2000;
-const RETURN_COOKIE = "family_desktop_pair";
-// 与 server.js 的标准网页登录 flow 记号同名：/desktop-auth/login 用自己的一次性 nonce 发起登录，回到 "/" 时只认这一个
-const AUTH_FLOW_COOKIE = "family_auth_flow";
-const PROVIDER_RE = /^[a-z][a-z0-9-]{1,31}$/;
+const ANON_REFRESH_SECONDS = 4;
 
 const PAIR_ID_RE = /^[A-Za-z0-9_-]{43}$/;
 const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
@@ -119,15 +116,6 @@ function install(app, deps) {
   const issueSession = deps.issueSession;
   const wrap = deps.wrap;
   const appName = String(deps.appName || "Orange Hub");
-  const isHttps = typeof deps.isHttps === "function" ? deps.isHttps : () => false;
-  const loginProviders = () => {
-    try {
-      const list = typeof deps.loginProviders === "function" ? deps.loginProviders() : [];
-      return Array.isArray(list) ? list.filter((p) => PROVIDER_RE.test(String(p))) : [];
-    } catch (_e) {
-      return [];
-    }
-  };
   let started = false;
 
   function db() {
@@ -177,10 +165,6 @@ function install(app, deps) {
     return res.status(status).json({ statusCode: status, error, message });
   }
 
-  function returnCookieOpts(req) {
-    return { path: "/", httpOnly: true, sameSite: "lax", secure: isHttps(req) };
-  }
-
   app.use(["/api/desktop", "/desktop-auth"], (_req, res, next) => {
     res.set("Cache-Control", "private, no-store");
     res.set("Vary", "Cookie");
@@ -224,7 +208,7 @@ function install(app, deps) {
   });
 
   // ---------- 浏览器确认页 ----------
-  function renderPage({ title, lines = [], tone = "", actions = "" }) {
+  function renderPage({ title, lines = [], tone = "", actions = "", refreshSeconds = 0 }) {
     const body = lines.map((l) => `<p class="${l.cls || ""}">${escHtml(l.text)}</p>`).join("\n      ");
     return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -233,7 +217,8 @@ function install(app, deps) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
   <meta name="referrer" content="same-origin" />
-  <meta name="color-scheme" content="light dark" />
+  <meta name="color-scheme" content="light dark" />${refreshSeconds > 0 ? `
+  <meta http-equiv="refresh" content="${Number(refreshSeconds) | 0}" />` : ""}
   <title>${escHtml(title)} · ${escHtml(appName)}</title>
   <style>
     :root { --bg: #faf8f4; --card: #ffffff; --text: #0f172a; --muted: #64748b; --line: #e7e2d9; --primary: #ea580c; --warn: #b45309; }
@@ -249,7 +234,6 @@ function install(app, deps) {
     p.ok { color: var(--text); }
     .actions { display: flex; gap: 10px; margin-top: 20px; }
     .actions form { flex: 1; margin: 0; }
-    .actions.stack { flex-direction: column; }
     button, a.btn { display: block; width: 100%; min-height: 44px; border-radius: 12px; font: inherit; font-weight: 600; cursor: pointer; text-align: center; text-decoration: none; line-height: 44px; padding: 0 12px; }
     .primary { background: var(--primary); color: #fff; border: 1px solid var(--primary); }
     .secondary { background: transparent; color: var(--text); border: 1px solid var(--line); }
@@ -300,17 +284,15 @@ function install(app, deps) {
     if (!row || publicStatus(row) !== "pending") return expiredPage(res);
     const user = getAuthUser(req);
     if (!user) {
-      // 只给入口、不写任何回跳记号：仅当用户从这里点「去登录」（/desktop-auth/login）时才登记本次登录的 flow nonce，
-      // 其他标签页的普通登录永远不会被带到这里
-      const base = `/desktop-auth/login?pair=${encodeURIComponent(row.pair_id)}`;
-      const providers = loginProviders();
-      const links = providers.length
-        ? providers.map((p) => ({ href: `${base}&provider=${encodeURIComponent(p)}`, label: providers.length > 1 ? `用 ${providerLabel(p)} 登录` : "去登录" }))
-        : [{ href: `${base}&mode=local`, label: "去登录" }];
+      // 不写任何 Cookie、不在首页做回跳：「去登录」在新标签打开正常登录（与其他标签页的登录互不干扰），
+      // 本页无脚本自动刷新，登录完成后（会话 Cookie 共享）下一次刷新即显示确认按钮
       return sendPage(res, 200, {
         title: "请先登录 Orange Hub",
-        lines: [{ text: `登录后将返回本页，确认是否允许「${row.device_name}」登录。` }],
-        actions: `<div class="actions stack">${links.map((l) => `<a class="btn primary" href="${escHtml(l.href)}">${escHtml(l.label)}</a>`).join("")}</div>`,
+        lines: [
+          { text: `请在新打开的标签页登录 Orange Hub，完成后本页会自动刷新，再确认是否允许「${row.device_name}」登录。` },
+        ],
+        actions: `<div class="actions"><a class="btn primary" href="/" target="_blank" rel="noopener">去登录</a></div>`,
+        refreshSeconds: ANON_REFRESH_SECONDS,
       });
     }
     const lines = [
@@ -322,23 +304,6 @@ function install(app, deps) {
       lines.push({ text: "注意：该登录请求来自与当前浏览器不同的网络。如果不是你本人发起，请点「取消」。", cls: "warn" });
     }
     return sendPage(res, 200, { title: `允许「${row.device_name}」登录 Orange Hub？`, lines, actions: confirmForms(row) });
-  });
-
-  function providerLabel(p) {
-    return { microsoft: "Microsoft", google: "Google", github: "GitHub", discord: "Discord", oidc: "单点登录" }[p] || p;
-  }
-
-  // 从确认页发起登录：记下 pairId.nonce，并以同一 nonce 作为标准网页登录 flow；登录完成回到 "/" 时 nonce 对上才带回确认页
-  app.get("/desktop-auth/login", (req, res) => {
-    const row = getPair(typeof req.query.pair === "string" ? req.query.pair : "");
-    if (!row || publicStatus(row) !== "pending") return expiredPage(res);
-    const provider = typeof req.query.provider === "string" ? req.query.provider : "";
-    const local = req.query.mode === "local";
-    if (!local && !PROVIDER_RE.test(provider)) return expiredPage(res);
-    const nonce = randomToken();
-    res.cookie(RETURN_COOKIE, `${row.pair_id}.${nonce}`, Object.assign(returnCookieOpts(req), { maxAge: Math.max(1000, Number(row.expires_at) - Date.now()) }));
-    const q = local ? "mode=local" : `provider=${encodeURIComponent(provider)}`;
-    return res.redirect(302, `/api/family/auth/start?${q}&flow=${encodeURIComponent(nonce)}`);
   });
 
   function decide(decision) {
@@ -357,7 +322,6 @@ function install(app, deps) {
         .prepare("UPDATE desktop_auth_pairs SET status = ?, user_id = ?, decided_at = ? WHERE pair_id = ? AND status = 'pending' AND expires_at > ?")
         .run(decision, decision === "approved" ? user.id : null, now, row.pair_id, now);
       if (Number(r.changes) !== 1) return expiredPage(res);
-      res.clearCookie(RETURN_COOKIE, returnCookieOpts(req));
       if (decision === "approved") {
         return sendPage(res, 200, {
           title: "已允许登录",
@@ -409,22 +373,7 @@ function install(app, deps) {
     },
     sweep,
     // 未登录打开确认页 → 去 "/" 登录 → 回到 "/" 时带回仍待确认的确认页；其余情况一律清掉记号
-    // 只认「由 /desktop-auth/login 发起、flow nonce 一致」的那次登录；普通登录、其他标签页的 authFlowId 与移动端登录一律不碰
-    pendingReturnPath(req, res) {
-      const cookies = req.cookies || {};
-      const raw = typeof cookies[RETURN_COOKIE] === "string" ? cookies[RETURN_COOKIE] : "";
-      const flow = typeof cookies[AUTH_FLOW_COOKIE] === "string" ? cookies[AUTH_FLOW_COOKIE].trim() : "";
-      const dot = raw.indexOf(".");
-      if (!started || dot <= 0 || !flow) return null;
-      const pairId = raw.slice(0, dot);
-      const nonce = raw.slice(dot + 1);
-      if (!CSRF_RE.test(nonce) || !safeEqual(nonce, flow)) return null;
-      res.clearCookie(RETURN_COOKIE, returnCookieOpts(req));
-      res.clearCookie(AUTH_FLOW_COOKIE, { path: "/" });
-      const row = getPair(pairId);
-      return row && publicStatus(row) === "pending" ? `/desktop-auth?pair=${encodeURIComponent(row.pair_id)}` : null;
-    },
   };
 }
 
-module.exports = { install, s256, PAIR_TTL_MS, RETURN_COOKIE };
+module.exports = { install, s256, PAIR_TTL_MS };

@@ -14420,10 +14420,8 @@ const desktopAuthService = desktopAuth.install(app, {
   db: () => hubDb,
   auth: getAuthUser,
   issueSession: issueDesktopSession,
-  loginProviders: () => getPingvinRuntimeConfig().oauthProviders,
   wrap: asyncHandler,
   appName: CANONICAL_APP_NAME,
-  isHttps: isHttpsRequest,
 });
 
 app.get(["/", "/family", "/family/*", "/store", "/store/*"], (req, res) => {
@@ -14439,13 +14437,6 @@ app.get(["/", "/family", "/family/*", "/store", "/store/*"], (req, res) => {
       .prepare("INSERT INTO mobile_auth_codes (code, user_id, expires_at) VALUES (?, ?, ?)")
       .run(code, user.id, Date.now() + 60 * 1000);
     return res.type("html").send(renderMobileHandoffPage(code));
-  }
-
-  // 桌面端登录确认页「先登录再回来」：只有经 /desktop-auth/login 发起、flow nonce 与配对记号一致的那次登录才回到确认页；
-  // 其余（普通登录、其他标签页的 authFlowId）原样走下面的正常流程
-  if (user && req.path === "/") {
-    const desktopReturn = desktopAuthService.pendingReturnPath(req, res);
-    if (desktopReturn) return res.redirect(302, desktopReturn);
   }
 
   // Never redirect based on origin-wide cookies (prevents cross-tab/cross-account target disclosure).
