@@ -178,6 +178,116 @@ await step("[P1-06] Web surfaces tombstone gaps (missing/failed) in the delete t
   }
 });
 
+await step("[R3-1] Restore reconcile only revokes the row version it verified; a re-delete during the check survives", async () => {
+  const db = new DatabaseSync(":memory:");
+  tomb.init(db);
+  const a = { assetId: id(21), checksum: sha1("r3-a", "hex") };
+  const b = { assetId: id(22), checksum: sha1("r3-b", "hex") };
+  tomb.record(db, "user-1", [a, b], 1000);
+  const live = (assetId) => ({ id: assetId, ownerId: "immich-u-1", isTrashed: false, deletedAt: null });
+  const out = await tomb.reconcileRestored({
+    db,
+    userId: "user-1",
+    owner: "immich-u-1",
+    lookup: async (assetId) => {
+      // While the restore check for A is in flight, the same photo is deleted again (same clock tick on purpose).
+      if (assetId === a.assetId) tomb.record(db, "user-1", [a], 1000);
+      return live(assetId);
+    },
+  });
+  assert.equal(out.removed, 1, "Only B (unchanged since it was read) is revoked");
+  assert.deepEqual(tomb.check(db, "user-1", [a.checksum, b.checksum]), [a.checksum], "The newer tombstone for A must not be cleared by the stale check");
+  const row = db.prepare("SELECT deleted_at FROM deleted_checksums WHERE checksum_sha1 = ?").get(a.checksum);
+  assert.ok(row.deleted_at > 1000, "A re-delete always advances deleted_at so row versions are unambiguous");
+});
+
+await step("[R3-2] Resume cursor never skips an unresolved record; complete only when nothing is left unverified", async () => {
+  const db = new DatabaseSync(":memory:");
+  tomb.init(db);
+  const rows = [31, 32, 33, 34, 35].map((n) => ({ assetId: id(n), checksum: sha1(`r3-${n}`, "hex") }));
+  tomb.record(db, "user-1", rows);
+  let failing = new Set([id(32)]);
+  const lookup = async (assetId) => {
+    if (failing.has(assetId)) throw new Error("immich down");
+    return { id: assetId, ownerId: "immich-u-1", isTrashed: false, deletedAt: null };
+  };
+  const first = await tomb.reconcileRestored({ db, userId: "user-1", owner: "immich-u-1", lookup });
+  assert.deepEqual({ removed: first.removed, unresolved: first.unresolved, complete: first.complete, remaining: first.remaining },
+    { removed: 4, unresolved: 1, complete: false, remaining: 1 });
+  const stillDown = await tomb.reconcileRestored({ db, userId: "user-1", owner: "immich-u-1", lookup, afterRowId: first.cursor });
+  assert.equal(stillDown.checked, 1, "Resuming from the returned cursor re-checks the unresolved record");
+  assert.equal(stillDown.complete, false, "Still-unverified records never report complete");
+  failing = new Set();
+  const healed = await tomb.reconcileRestored({ db, userId: "user-1", owner: "immich-u-1", lookup, afterRowId: stillDown.cursor });
+  assert.deepEqual({ removed: healed.removed, complete: healed.complete }, { removed: 1, complete: true });
+  assert.equal(tomb.check(db, "user-1", rows.map((r) => r.checksum)).length, 0);
+});
+
+await step("[R3-2] Web restore-all resumes an incomplete reconcile (bounded) and reports what is still unverified", async () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "family-hub/public/app.js"), "utf8");
+  const start = appSrc.indexOf("async function finishTombstoneReconcile(");
+  const end = appSrc.indexOf("async function emptyPhotoTrash(", start);
+  assert.ok(start > 0 && end > start, "app.js must resume incomplete restore reconciles");
+  const run = async (reconcileReplies) => {
+    const toasts = [];
+    const calls = [];
+    const sandbox = {
+      state: {},
+      showToast: (msg) => toasts.push(msg),
+      apiFetch: async (url, opts) => {
+        calls.push({ url, body: opts && opts.body ? JSON.parse(opts.body) : null });
+        if (url === "/api/family/photos/trash/restore") {
+          return new Response(JSON.stringify({ ok: true, tombstones: { cleared: 3, unresolved: 1, remaining: 2, complete: false, cursor: 7 } }), { status: 200 });
+        }
+        const next = reconcileReplies.shift() || { ok: true, complete: false, unresolved: 1, remaining: 2, cursor: 7 };
+        return new Response(JSON.stringify(next), { status: 200 });
+      },
+      JSON,
+      Number,
+      Math,
+    };
+    const { restoreTrashPhotos } = vm.runInNewContext(`${appSrc.slice(start, end)}; ({ restoreTrashPhotos })`, sandbox);
+    const ok = await restoreTrashPhotos(null);
+    return { ok, toasts, calls };
+  };
+  const healed = await run([{ ok: true, complete: false, unresolved: 1, remaining: 1, cursor: 9 }, { ok: true, complete: true, unresolved: 0, remaining: 0, cursor: 12 }]);
+  assert.equal(healed.ok, true);
+  assert.deepEqual(healed.calls.slice(1).map((c) => c.body), [{ afterRowId: 7 }, { afterRowId: 9 }], "Each resume continues from the server cursor");
+  assert.equal(healed.toasts.at(-1), "已恢复全部照片");
+  const stuck = await run([]);
+  assert.equal(stuck.calls.filter((c) => c.url.endsWith("/reconcile")).length, 3, "Resume attempts are bounded");
+  assert.equal(stuck.toasts.at(-1), "已恢复全部照片；2 项删除记录待核对，稍后会自动重试", "Unfinished reconcile must be reported, never shown as fully done");
+});
+
+await step("[R3-3] Partial-success and exception paths keep the tombstone gap note (bulk delete + single duplicate group)", async () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "family-hub/public/app.js"), "utf8");
+  const helpers = appSrc.slice(appSrc.indexOf("function countTombstoneGaps("), appSrc.indexOf("// 已确认删除的照片只从缩略图缓存中精准移除"));
+  const bulkStart = appSrc.indexOf("const PHOTO_BULK_DELETE_BATCH_SIZE = 500;");
+  const bulk = appSrc.slice(bulkStart, appSrc.indexOf("async function restoreTrashPhotos(", bulkStart));
+  const toasts = [];
+  let batchNo = 0;
+  const sandbox = {
+    state: { photoBatchBusy: false },
+    showToast: (msg) => toasts.push(msg),
+    apiFetch: async (_url, opts) => {
+      batchNo += 1;
+      const ids = JSON.parse(opts.body).ids;
+      if (batchNo === 2) throw new Error("network dropped after the first batch");
+      return new Response(JSON.stringify({ ok: true, count: ids.length, deletedIds: ids, tombstones: { recorded: ids.length - 2, missing: 2, failed: 0 } }), { status: 200 });
+    },
+    Set, Array, Boolean, String, Number, Math, JSON,
+  };
+  const bulkDeletePhotos = vm.runInNewContext(`${helpers}\n${bulk}\nbulkDeletePhotos;`, sandbox);
+  const ids = Array.from({ length: 501 }, (_, i) => `77777777-7777-4777-8777-${String(i).padStart(12, "0")}`);
+  const res = await bulkDeletePhotos(ids, false);
+  assert.equal(res.uncertain, true);
+  assert.equal(res.deletedIds.length, 500);
+  assert.ok(toasts.at(-1).endsWith("；2 张未记录删除，手机备份可能重新上传"), `Exception after a partial success must keep the gap note, got: ${toasts.at(-1)}`);
+  const resolveFn = appSrc.slice(appSrc.indexOf("async function resolveDuplicateGroup("), appSrc.indexOf("function reviewBatchPlan("));
+  const earlyReturn = resolveFn.slice(resolveFn.indexOf("if (!complete) {"), resolveFn.indexOf("return;", resolveFn.indexOf("if (!complete) {")));
+  assert.ok(earlyReturn.includes("dup.notice += tombstoneGapNote(receipt.tombstones);"), "Single-group partial/unconfirmed cleanup must keep the gap note");
+});
+
 await step("parseChecksumList enforces array shape, 40-hex format and the per-request cap", () => {
   assert.equal(tomb.parseChecksumList({}).error, "invalid_checksums");
   assert.equal(tomb.parseChecksumList({ checksums: "x" }).error, "invalid_checksums");

@@ -129,7 +129,8 @@ function record(db, userId, entries, now = Date.now()) {
   if (!uid || rows.length === 0) return 0;
   const stmt = db.prepare(
     `INSERT INTO deleted_checksums (user_id, checksum_sha1, asset_id, deleted_at) VALUES (?, ?, ?, ?)
-     ON CONFLICT(user_id, checksum_sha1) DO UPDATE SET asset_id = excluded.asset_id, deleted_at = excluded.deleted_at`
+     ON CONFLICT(user_id, checksum_sha1) DO UPDATE SET asset_id = excluded.asset_id,
+       deleted_at = MAX(excluded.deleted_at, deleted_checksums.deleted_at + 1)`
   );
   return inTransaction(db, () => {
     for (const e of rows) stmt.run(uid, e.checksum, String(e.assetId || ''), now);
@@ -186,18 +187,34 @@ function check(db, userId, checksums) {
   return hits;
 }
 
-// 全部恢复时 Immich 不回传资产清单：按 rowid 游标分页遍历本人全部记录（无条数上限），仍存在且未在回收站的即撤销。
-// 查询失败的记录保留并计入 unresolved；到达时限时返回 cursor 与 remaining，可用同一游标安全续跑或从头重跑。
+// 只撤销核对时读到的那一版记录：核对期间同一内容被重新删除（deleted_at 前移或 asset_id 变化）的新记录绝不误删。
+function forgetSnapshots(db, userId, snapshots) {
+  const uid = String(userId || '').trim();
+  const rows = Array.isArray(snapshots) ? snapshots : [];
+  if (!uid || rows.length === 0) return 0;
+  const stmt = db.prepare('DELETE FROM deleted_checksums WHERE rowid = ? AND user_id = ? AND asset_id = ? AND deleted_at = ?');
+  return inTransaction(db, () => {
+    let removed = 0;
+    for (const r of rows) removed += Number(stmt.run(r.rid, uid, r.assetId, r.deletedAt).changes || 0);
+    if (removed > 0) bumpRev(db, uid);
+    return removed;
+  });
+}
+
+// 全部恢复时 Immich 不回传资产清单：按 rowid 游标分页遍历本人全部记录（无条数上限），仍存在且未在回收站的即按行快照撤销。
+// 查询失败的记录保留并计入 unresolved；返回的 cursor 绝不越过最早的失败项，只要还有失败项或未遍历完就不会 complete。
 async function reconcileRestored({ db, userId, owner, lookup, afterRowId = 0, concurrency = LOOKUP_CONCURRENCY, deadlineMs = RECONCILE_DEADLINE_MS }) {
   const uid = String(userId || '').trim();
   const out = { checked: 0, removed: 0, unresolved: 0, remaining: 0, complete: true, cursor: Number(afterRowId) || 0 };
   if (!uid) return out;
   const deadline = Date.now() + deadlineMs;
   const pageStmt = db.prepare(
-    "SELECT rowid AS rid, asset_id FROM deleted_checksums WHERE user_id = ? AND asset_id != '' AND rowid > ? ORDER BY rowid LIMIT ?"
+    "SELECT rowid AS rid, asset_id, deleted_at FROM deleted_checksums WHERE user_id = ? AND asset_id != '' AND rowid > ? ORDER BY rowid LIMIT ?"
   );
+  let scanned = out.cursor;
+  let firstUnresolved = Infinity;
   for (;;) {
-    const page = pageStmt.all(uid, out.cursor, RECONCILE_PAGE);
+    const page = pageStmt.all(uid, scanned, RECONCILE_PAGE);
     if (page.length === 0) break;
     if (Date.now() > deadline) {
       out.complete = false;
@@ -207,7 +224,8 @@ async function reconcileRestored({ db, userId, owner, lookup, afterRowId = 0, co
     let next = 0;
     async function worker() {
       while (next < page.length) {
-        const id = String(page[next++].asset_id || '').trim().toLowerCase();
+        const row = page[next++];
+        const id = String(row.asset_id || '').trim().toLowerCase();
         if (!UUID_RE.test(id)) continue;
         out.checked += 1;
         let meta = null;
@@ -215,25 +233,28 @@ async function reconcileRestored({ db, userId, owner, lookup, afterRowId = 0, co
           meta = await lookup(id);
         } catch {
           out.unresolved += 1;
+          firstUnresolved = Math.min(firstUnresolved, Number(row.rid));
           continue;
         }
         if (!meta || typeof meta !== 'object') continue;
         const sameAsset = String(meta.id || '').trim().toLowerCase() === id;
         const sameOwner = !owner || String(meta.ownerId || '').trim() === owner;
         const live = meta.isTrashed === false && meta.deletedAt == null;
-        if (sameAsset && sameOwner && live) restored.push(id);
+        if (sameAsset && sameOwner && live) restored.push({ rid: Number(row.rid), assetId: row.asset_id, deletedAt: row.deleted_at });
       }
     }
     await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, page.length)) }, worker));
-    out.removed += forgetAssets(db, uid, restored);
-    out.cursor = Number(page[page.length - 1].rid);
+    out.removed += forgetSnapshots(db, uid, restored);
+    scanned = Number(page[page.length - 1].rid);
   }
+  // 续跑位置停在最早失败项之前（或未遍历部分的起点），保证失败项与剩余记录都会被再次核对。
+  out.cursor = Number.isFinite(firstUnresolved) ? Math.min(firstUnresolved - 1, scanned) : scanned;
+  out.complete = out.complete && out.unresolved === 0;
   if (!out.complete) {
     out.remaining = Number(
       db.prepare("SELECT COUNT(*) AS n FROM deleted_checksums WHERE user_id = ? AND asset_id != '' AND rowid > ?").get(uid, out.cursor).n || 0
     );
   }
-  out.complete = out.complete && out.unresolved === 0;
   return out;
 }
 

@@ -11094,14 +11094,15 @@
       }
       uncertain = true;
       const failedCount = Math.max(0, uniqueIds.length - confirmedDeletedIds.length);
+      const gapNote = typeof tombstoneGapNote === "function" ? tombstoneGapNote(tombstoneStatuses) : "";
       if (confirmedDeletedIds.length > 0) {
         showToast(
-          force
+          (force
             ? `已永久删除 ${confirmedDeletedIds.length} 项，其余 ${failedCount} 项超时或网络异常，正在刷新同步`
-            : `已将 ${confirmedDeletedIds.length} 项移入回收站，其余 ${failedCount} 项超时或网络异常，正在刷新同步`
+            : `已将 ${confirmedDeletedIds.length} 项移入回收站，其余 ${failedCount} 项超时或网络异常，正在刷新同步`) + gapNote
         );
       } else {
-        showToast("删除请求超时或网络异常，结果可能已生效，正在刷新列表");
+        showToast("删除请求超时或网络异常，结果可能已生效，正在刷新列表" + gapNote);
       }
       result = { ok: false, deletedIds: confirmedDeletedIds, failedCount, uncertain: true };
     } finally {
@@ -11151,6 +11152,28 @@
     return result;
   }
 
+  // 全部恢复后删除记录核对未完成时，按服务端游标有界续跑；仍未完成则返回剩余未核对条数供如实提示。
+  async function finishTombstoneReconcile(status, isCurrent) {
+    let st = status;
+    for (let i = 0; i < 3 && st && st.complete === false; i++) {
+      if (!isCurrent()) return 0;
+      try {
+        const res = await apiFetch("/api/family/photos/deleted-checksums/reconcile", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Number.isSafeInteger(st.cursor) && st.cursor >= 0 ? { afterRowId: st.cursor } : {}),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || data.ok !== true) break;
+        st = data;
+      } catch (_e) {
+        break;
+      }
+    }
+    if (!st || st.complete !== false) return 0;
+    return Math.max(1, Number(st.remaining) || 0, Number(st.unresolved) || 0);
+  }
+
   async function restoreTrashPhotos(ids) {
     const bindEpoch = typeof photoBindingEpoch === "number" ? photoBindingEpoch : 0;
     const originUid = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
@@ -11177,7 +11200,14 @@
         showToast(data.message || "恢复失败");
         return false;
       }
-      showToast(ids && ids.length ? `已恢复 ${ids.length} 项` : "已恢复全部照片");
+      const tombstoneStatus = data && data.tombstones;
+      const pending =
+        tombstoneStatus && tombstoneStatus.complete === false && typeof finishTombstoneReconcile === "function"
+          ? await finishTombstoneReconcile(tombstoneStatus, isBindingCurrent)
+          : 0;
+      if (!isBindingCurrent()) return false;
+      const restoredMsg = ids && ids.length ? `已恢复 ${ids.length} 项` : "已恢复全部照片";
+      showToast(pending > 0 ? `${restoredMsg}；${pending} 项删除记录待核对，稍后会自动重试` : restoredMsg);
       return true;
     } catch (_e) {
       if (!isBindingCurrent()) return false;
@@ -12174,6 +12204,7 @@
       if (!complete) {
         dup.notice = status === 409 ? "分组已变化，请重新核对" : ignore ? "忽略失败，请核对列表" :
           moved.length ? `部分处理完成，已回收 ${moved.length} 张，请核对` : "清理未能确认，请核对回收站";
+        dup.notice += tombstoneGapNote(receipt.tombstones);
         showToast(dup.notice);
         await loadPhotoDuplicates(true);
         return;
