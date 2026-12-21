@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -89,6 +90,94 @@ await step("record / check / forget are strictly isolated per user and idempoten
   assert.equal(tomb.check(db, "user-3", many.map((m) => m.checksum)).length, 450, "Chunked IN queries cover > 200 items");
 });
 
+await step("[P1-03] tombstoneRev increases monotonically on every write, restore-forget and explicit clear (per user only)", () => {
+  const db = new DatabaseSync(":memory:");
+  tomb.init(db);
+  assert.equal(tomb.getRev(db, "user-1"), 0);
+  tomb.record(db, "user-1", [{ assetId: id(1), checksum: sha1("r1", "hex") }]);
+  assert.equal(tomb.getRev(db, "user-1"), 1);
+  tomb.record(db, "user-1", [{ assetId: id(2), checksum: sha1("r2", "hex") }]);
+  assert.equal(tomb.getRev(db, "user-1"), 2);
+  assert.equal(tomb.forgetAssets(db, "user-1", [id(9)]), 0);
+  assert.equal(tomb.getRev(db, "user-1"), 2, "A no-op restore does not invalidate device markers");
+  tomb.forgetAssets(db, "user-1", [id(1)]);
+  assert.equal(tomb.getRev(db, "user-1"), 3);
+  tomb.forgetChecksums(db, "user-1", [sha1("r2", "hex")]);
+  assert.equal(tomb.getRev(db, "user-1"), 4);
+  assert.equal(tomb.getRev(db, "user-2"), 0, "Revisions are per user");
+});
+
+await step("[P1-04] Restore-all reconcile pages through every record (2,001 rows, no hard cap) and reports resumable progress", async () => {
+  const db = new DatabaseSync(":memory:");
+  tomb.init(db);
+  const many = Array.from({ length: 2001 }, (_, i) => {
+    const assetId = `55555555-5555-4555-8555-${String(i).padStart(12, "0")}`;
+    return { assetId, checksum: sha1(assetId, "hex") };
+  });
+  tomb.record(db, "user-1", many);
+  tomb.record(db, "user-2", [many[0]]);
+  const live = async (assetId) => ({ id: assetId, ownerId: "immich-u-1", isTrashed: false, deletedAt: null });
+  const full = await tomb.reconcileRestored({ db, userId: "user-1", owner: "immich-u-1", lookup: live });
+  assert.deepEqual({ removed: full.removed, checked: full.checked, unresolved: full.unresolved, remaining: full.remaining, complete: full.complete },
+    { removed: 2001, checked: 2001, unresolved: 0, remaining: 0, complete: true });
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM deleted_checksums WHERE user_id = 'user-1'").get().n, 0, "Row 2,001+ must not survive");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM deleted_checksums WHERE user_id = 'user-2'").get().n, 1, "Other users untouched");
+
+  // Deadline hit mid-way -> explicit cursor/remaining, then a resumed run finishes the job.
+  tomb.record(db, "user-1", many);
+  const slow = async (assetId) => { await new Promise((r) => setTimeout(r, 2)); return live(assetId); };
+  const partial = await tomb.reconcileRestored({ db, userId: "user-1", owner: "immich-u-1", lookup: slow, deadlineMs: 30 });
+  assert.equal(partial.complete, false);
+  assert.ok(partial.remaining > 0 && partial.cursor > 0, `expected resumable progress, got ${JSON.stringify(partial)}`);
+  const resumed = await tomb.reconcileRestored({ db, userId: "user-1", owner: "immich-u-1", lookup: live, afterRowId: partial.cursor });
+  assert.equal(resumed.complete, true);
+  assert.equal(partial.removed + resumed.removed, 2001);
+
+  // Upstream lookup failures keep the rows, are counted, and make the run explicitly incomplete.
+  tomb.record(db, "user-1", many.slice(0, 3));
+  const flaky = async (assetId) => { if (assetId === many[1].assetId) throw new Error("immich down"); return live(assetId); };
+  const failed = await tomb.reconcileRestored({ db, userId: "user-1", owner: "immich-u-1", lookup: flaky });
+  assert.deepEqual({ removed: failed.removed, unresolved: failed.unresolved, complete: failed.complete }, { removed: 2, unresolved: 1, complete: false });
+  assert.equal(tomb.check(db, "user-1", [many[1].checksum]).length, 1);
+});
+
+await step("[P1-06] Checksum prefetch for a full 500-photo batch finishes inside the deadline even with slow upstream lookups", async () => {
+  const ids = Array.from({ length: 500 }, (_, i) => `66666666-6666-4666-8666-${String(i).padStart(12, "0")}`);
+  const started = Date.now();
+  const out = await tomb.lookupChecksums({
+    ids,
+    owner: "immich-u-1",
+    lookup: async (assetId) => {
+      await new Promise((r) => setTimeout(r, 100));
+      return { id: assetId, ownerId: "immich-u-1", checksum: sha1(assetId, "base64") };
+    },
+  });
+  assert.equal(out.missing.length, 0, `Slow (100ms) lookups must not be dropped by the prefetch deadline (missing ${out.missing.length})`);
+  assert.equal(out.entries.length, 500);
+  assert.ok(Date.now() - started < 8000);
+});
+
+await step("[P1-06] Web surfaces tombstone gaps (missing/failed) in the delete toasts instead of swallowing them", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "family-hub/public/app.js"), "utf8");
+  const start = appSrc.indexOf("function countTombstoneGaps(");
+  const end = appSrc.indexOf("// 已确认删除的照片只从缩略图缓存中精准移除", start);
+  assert.ok(start > 0 && end > start, "app.js must define the tombstone gap helpers");
+  const { tombstoneGapNote } = vm.runInNewContext(`${appSrc.slice(start, end)}; ({ tombstoneGapNote })`, { Array, Math, Number });
+  assert.equal(tombstoneGapNote({ recorded: 3, missing: 0, failed: 0 }), "");
+  assert.equal(tombstoneGapNote(null), "");
+  assert.equal(tombstoneGapNote([{ recorded: 1, missing: 2, failed: 0 }, { recorded: 0, missing: 0, failed: 1 }]), "；3 张未记录删除，手机备份可能重新上传");
+  for (const needle of [
+    'showToast((isTrashed ? "已永久删除" : "已移入回收站") + gapNote)',
+    'const gapNote = typeof tombstoneGapNote === "function" ? tombstoneGapNote(data && data.tombstones) : "";',
+    'const gapNote = typeof tombstoneGapNote === "function" ? tombstoneGapNote(tombstoneStatuses) : "";',
+    "const showGapToast = (msg) => showToast(msg + gapNote);",
+    "张移入回收站${tombstoneGapNote(receipt.tombstones)}",
+    "+ tombstoneGapNote(tombstoneStatuses);",
+  ]) {
+    assert.ok(appSrc.includes(needle), `Delete flow must append the tombstone gap note: ${needle}`);
+  }
+});
+
 await step("parseChecksumList enforces array shape, 40-hex format and the per-request cap", () => {
   assert.equal(tomb.parseChecksumList({}).error, "invalid_checksums");
   assert.equal(tomb.parseChecksumList({ checksums: "x" }).error, "invalid_checksums");
@@ -130,10 +219,10 @@ try {
     const rev0 = await me();
     const single = await fetch(`${hub}/api/family/photos/assets/${id(1)}`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie } });
     assert.equal(single.status, 200);
-    assert.deepEqual((await single.json()).tombstones, { recorded: 1, missing: 0 });
+    assert.deepEqual((await single.json()).tombstones, { recorded: 1, missing: 0, failed: 0 });
     const soft = await post("/api/family/photos/assets/bulk-delete", { ids: [id(2), id(3)], force: false }, { Cookie: ctx.ownerCookie });
     assert.equal(soft.status, 200);
-    assert.deepEqual((await soft.json()).tombstones, { recorded: 2, missing: 0 });
+    assert.deepEqual((await soft.json()).tombstones, { recorded: 2, missing: 0, failed: 0 });
     const hard = await post("/api/family/photos/assets/bulk-delete", { ids: [id(4)], force: true }, { Cookie: ctx.ownerCookie });
     assert.equal(hard.status, 200);
     assert.deepEqual(stones(owner), [1, 2, 3, 4].map((n) => ({ checksum_sha1: expectHex(id(n)), asset_id: id(n) })));
@@ -156,6 +245,46 @@ try {
     assert.notEqual(await me(), rev, "Uncertain outcome keeps the global mediaRev reconciliation");
   });
 
+  await step("[P1-05] Single delete: upstream 408/504 is the same unknown state as a timeout (504, conservative tombstone, mediaRev rotated); 500 writes nothing", async () => {
+    const single = (assetId) => fetch(`${hub}/api/family/photos/assets/${assetId}`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie } });
+    for (const status of [408, 504]) {
+      const target = status === 408 ? id(8) : id(9);
+      const rev = await me();
+      ctx.mockImmich.setDeleteResponseOverride({ status, body: { message: "slow" } });
+      const r = await single(target);
+      ctx.mockImmich.setDeleteResponseOverride(null);
+      assert.equal(r.status, 504, `Upstream ${status} must surface as unknown (504)`);
+      const body = await r.json();
+      assert.equal(body.error, "immich_timeout");
+      assert.deepEqual(body.tombstones, { recorded: 1, missing: 0, failed: 0 });
+      assert.ok(stones(owner).some((x) => x.asset_id === target));
+      assert.notEqual(await me(), rev, "Unknown single delete must invalidate caches like bulk delete");
+    }
+    const before = stones(owner).length;
+    ctx.mockImmich.setDeleteResponseOverride({ status: 500, body: { message: "boom" } });
+    const failed = await single(id(10));
+    ctx.mockImmich.setDeleteResponseOverride(null);
+    assert.equal(failed.status, 502);
+    assert.equal(stones(owner).length, before, "Definite single-delete failure must not blacklist");
+  });
+
+  await step("[P1-06] Tombstone write failures are reported as failed (never silently swallowed)", async () => {
+    const db = new DatabaseSync(ctx.hubDbPath);
+    try {
+      db.exec("CREATE TRIGGER fail_tomb_write BEFORE INSERT ON deleted_checksums BEGIN SELECT RAISE(ABORT, 'simulated disk failure'); END;");
+    } finally {
+      db.close();
+    }
+    try {
+      const r = await post("/api/family/photos/assets/bulk-delete", { ids: [id(6), id(7)] }, { Cookie: ctx.ownerCookie });
+      assert.equal(r.status, 200, "The delete itself still succeeds");
+      assert.deepEqual((await r.json()).tombstones, { recorded: 0, missing: 0, failed: 2 });
+    } finally {
+      const db2 = new DatabaseSync(ctx.hubDbPath);
+      try { db2.exec("DROP TRIGGER fail_tomb_write;"); } finally { db2.close(); }
+    }
+  });
+
   await step("Missing upstream checksum is counted and never silently dropped; delete itself still succeeds", async () => {
     ctx.mockImmich.setAssetMetaHook(({ id: assetId, res }) => {
       if (assetId !== id(6)) return false;
@@ -166,7 +295,7 @@ try {
     try {
       const r = await post("/api/family/photos/assets/bulk-delete", { ids: [id(6), id(7)] }, { Cookie: ctx.ownerCookie });
       assert.equal(r.status, 200);
-      assert.deepEqual((await r.json()).tombstones, { recorded: 1, missing: 1 });
+      assert.deepEqual((await r.json()).tombstones, { recorded: 1, missing: 1, failed: 0 });
     } finally {
       ctx.mockImmich.setAssetMetaHook(null);
     }
@@ -178,7 +307,11 @@ try {
     const viaCookie = await check(probe, { Cookie: ctx.ownerCookie });
     assert.equal(viaCookie.status, 200);
     assert.equal(viaCookie.headers.get("cache-control"), "private, no-store");
-    assert.deepEqual((await viaCookie.json()).deleted.sort(), hits.sort());
+    const cookieBody = await viaCookie.json();
+    assert.deepEqual(cookieBody.deleted.sort(), hits.sort());
+    assert.ok(Number.isSafeInteger(cookieBody.tombstoneRev) && cookieBody.tombstoneRev > 0, "check must expose the owner's tombstoneRev");
+    const revOnly = await (await check([], { "x-api-key": ctx.mockImmich.ownerKey })).json();
+    assert.deepEqual({ deleted: revOnly.deleted, rev: revOnly.tombstoneRev }, { deleted: [], rev: cookieBody.tombstoneRev }, "Empty probe returns just the revision");
     const viaKey = await check(probe.map((c) => c.toUpperCase()), { "x-api-key": ctx.mockImmich.ownerKey });
     assert.equal(viaKey.status, 200);
     assert.deepEqual((await viaKey.json()).deleted.sort(), hits.sort());
@@ -196,17 +329,43 @@ try {
   });
 
   await step("Restore by IDs clears exactly those tombstones; restore-all self-heals restored assets and keeps hard-deleted ones", async () => {
+    const revBefore = (await (await check([], { Cookie: ctx.ownerCookie })).json()).tombstoneRev;
     const r = await post("/api/family/photos/trash/restore", { ids: [id(2)] }, { Cookie: ctx.ownerCookie });
     assert.equal(r.status, 200);
-    assert.equal((await r.json()).tombstonesCleared, 1);
+    assert.deepEqual((await r.json()).tombstones, { cleared: 1, unresolved: 0, remaining: 0, complete: true });
     assert.ok(!stones(owner).some((x) => x.asset_id === id(2)));
+    const revAfter = (await (await check([], { Cookie: ctx.ownerCookie })).json()).tombstoneRev;
+    assert.ok(revAfter > revBefore, "[P1-03] Restore must bump tombstoneRev so devices re-check their skip markers");
     const goneId = "99999999-9999-4999-8999-999999999999";
     seed(owner, [{ assetId: goneId, checksum: sha1(goneId, "hex") }]);
     seed(ctx.familyUser.id, [{ assetId: id(3), checksum: expectHex(id(3)) }]);
-    const all = await post("/api/family/photos/trash/restore", {}, { Cookie: ctx.ownerCookie });
-    assert.equal(all.status, 200);
+    // One upstream lookup failure -> explicit incomplete status, then the resumable reconcile endpoint finishes the job.
+    const flakyId = stones(owner).find((x) => x.asset_id !== goneId).asset_id;
+    ctx.mockImmich.setAssetMetaHook(({ id: assetId, res }) => {
+      if (assetId !== flakyId) return false;
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end("{}");
+      return true;
+    });
+    let allBody;
+    try {
+      const all = await post("/api/family/photos/trash/restore", {}, { Cookie: ctx.ownerCookie });
+      assert.equal(all.status, 200);
+      allBody = await all.json();
+    } finally {
+      ctx.mockImmich.setAssetMetaHook(null);
+    }
+    assert.equal(allBody.tombstones.complete, false);
+    assert.equal(allBody.tombstones.unresolved, 1);
+    assert.deepEqual(stones(owner).map((x) => x.asset_id).sort(), [flakyId, goneId].sort(), "The unverified record is kept, never silently dropped");
+    const retry = await post("/api/family/photos/deleted-checksums/reconcile", {}, { Cookie: ctx.ownerCookie });
+    assert.equal(retry.status, 200);
+    const retryBody = await retry.json();
+    assert.deepEqual({ removed: retryBody.removed, complete: retryBody.complete }, { removed: 1, complete: true });
     const left = stones(owner).map((x) => x.asset_id);
     assert.deepEqual(left, [goneId], "Live restored assets are cleared; the permanently deleted one stays blacklisted");
+    assert.equal((await post("/api/family/photos/deleted-checksums/reconcile", { afterRowId: -1 }, { Cookie: ctx.ownerCookie })).status, 400);
+    assert.equal((await post("/api/family/photos/deleted-checksums/reconcile", {})).status, 401);
     assert.equal(stones(ctx.familyUser.id).length, 1, "Restore-all never touches another member's records");
   });
 
@@ -234,17 +393,19 @@ await step("Android worker consults the delete blacklist before Immich dedup/upl
   const dedupCall = worker.indexOf("val toUpload = filterMissingAssets(");
   assert.ok(gateCall > 0 && dedupCall > gateCall, "Blacklist lookup must run before bulk-upload-check / upload");
   assert.ok(
-    gate.includes('CHECK_PATH = "/api/family/photos/deleted-checksums/check"') && worker.includes("${NativeBridgeSecurity.BASE_URL}${DeletedChecksumGate.CHECK_PATH}"),
+    gate.includes('CHECK_PATH = "/api/family/photos/deleted-checksums/check"') && worker.includes("${OriginGuard.BASE_URL}${DeletedChecksumGate.CHECK_PATH}"),
     "Worker must call the hub check endpoint on the pinned hub origin"
   );
   assert.ok(worker.includes("validateTrustedHubUrl"), "Hub endpoint must be origin-pinned like the photos endpoint");
-  assert.ok(worker.includes("PhotoBackupPrefs.markDeletedSkippedBatch("), "Hits must be marked locally to avoid re-asking every run");
-  assert.ok(worker.includes("PhotoBackupPrefs.isDeletedSkipped("), "Marked hits must be skipped before hashing/dedup next time");
+  assert.ok(worker.includes("PhotoBackupPrefs.putDeletedSkipMarkers(") && worker.includes("DeletedChecksumGate.encodeSkipMarker(rev,"), "Hits are marked locally with the server tombstoneRev");
+  assert.ok(worker.includes("DeletedChecksumGate.shouldSkip(") && worker.includes("currentTombstoneRev"), "Local markers are honoured only while the server revision is unchanged");
+  assert.ok(worker.indexOf("val revProbe = queryDeletedChecksums(") > 0 && worker.indexOf("val revProbe = queryDeletedChecksums(") < worker.indexOf("var batchStart = 0"), "Each run probes the current tombstoneRev before using local markers");
+  assert.ok(!worker.includes("isDeletedSkipped(") && !prefs.includes("putBoolean(deletedSkipKey"), "No permanent boolean skip markers");
   assert.ok(/Log\.w\(TAG, "[^"]*删除记录/.test(worker), "Unreachable blacklist must be logged, never swallowed");
   assert.ok(worker.includes("deletedGateDegraded"), "Degraded runs must surface in the final status");
   assert.ok(gate.includes("MAX_BATCH = 500") && gate.includes("fun parseDeletedResponse") && gate.includes("fun normalizeSha1"), "Pure gate helpers");
   assert.ok(prefs.includes('"skipdel:'), "Local skip marker is namespaced per binding");
-  for (const name of ["hitsAreSkippedAndOnlyRequestedChecksumsCount", "malformedResponseDegradesWithoutBlocking", "batchesNeverExceedServerCap", "normalizesAndDeduplicatesHex"]) {
+  for (const name of ["hitsAreSkippedAndOnlyRequestedChecksumsCount", "malformedResponseDegradesWithoutBlocking", "malformedArrayItemsDegradeInsteadOfBeingSkipped", "batchesNeverExceedServerCap", "normalizesAndDeduplicatesHex", "restoreOrClearRevisionRevalidatesAndAllowsUploadOnSecondRound", "skipMarkersExpireAndRejectGarbage"]) {
     assert.ok(unit.includes(`fun ${name}(`), `Missing Android unit test ${name}`);
   }
 });

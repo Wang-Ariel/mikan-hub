@@ -738,7 +738,7 @@ class PhotoBackupWorker(
             ) {
                 throw SecurityException("Untrusted hub origin: $host")
             }
-            return "${NativeBridgeSecurity.BASE_URL}${DeletedChecksumGate.CHECK_PATH}"
+            return "${OriginGuard.BASE_URL}${DeletedChecksumGate.CHECK_PATH}"
         }
 
         fun validateTrustedPhotosServerUrl(rawUrl: String): String {
@@ -1350,6 +1350,19 @@ class PhotoBackupWorker(
             }
             notifyStatus()
 
+            // 删除防回传：本次运行先取一次本人黑名单修订号，据此判断本地跳过标记是否仍可信（恢复/清除后会变化）。
+            val revProbe = queryDeletedChecksums(
+                ctx = ctx,
+                apiKey = apiKey,
+                checksums = emptyList(),
+                expectedGen = expectedGen,
+                expectedBinding = expectedBinding,
+                requireEnabled = requireEnabled,
+                handle = handle
+            )
+            if (revProbe == null) deletedGateDegraded = true
+            var currentTombstoneRev: Long? = revProbe?.tombstoneRev
+
             // Streaming pipeline (newest first): small first batch (20) for instant upload feedback, then 40 per batch
             var batchStart = 0
             while (batchStart < totalCandidates) {
@@ -1370,7 +1383,12 @@ class PhotoBackupWorker(
                         skippedInBatch++
                         continue
                     }
-                    if (PhotoBackupPrefs.isDeletedSkipped(ctx, expectedBinding, cand.cacheKey)) {
+                    if (DeletedChecksumGate.shouldSkip(
+                            PhotoBackupPrefs.getDeletedSkipMarker(ctx, expectedBinding, cand.cacheKey),
+                            currentTombstoneRev,
+                            System.currentTimeMillis()
+                        )
+                    ) {
                         skippedDeleted++
                         processed++
                         skippedInBatch++
@@ -1452,7 +1470,7 @@ class PhotoBackupWorker(
 
                 // 删除防回传：先查本人在 Orange Hub 删除过的指纹，命中直接跳过并本地标记；
                 // 查询失败时本批不跳过任何照片（新图照常备份），原因记录日志并在结果中提示。
-                val deletedHits = queryDeletedChecksums(
+                val deletedLookup = queryDeletedChecksums(
                     ctx = ctx,
                     apiKey = apiKey,
                     checksums = toCheck.map { it.sha1Hex },
@@ -1463,14 +1481,25 @@ class PhotoBackupWorker(
                 )
                 ensureSessionActive(ctx, expectedGen, expectedBinding, apiKey, requireEnabled, handle)
                 var toDedup: List<MediaItem> = toCheck
-                if (deletedHits == null) {
+                if (deletedLookup == null) {
                     deletedGateDegraded = true
-                } else if (deletedHits.isNotEmpty()) {
-                    val (blocked, rest) = DeletedChecksumGate.partition(toCheck, deletedHits) { it.sha1Hex }
-                    PhotoBackupPrefs.markDeletedSkippedBatch(ctx, expectedBinding, blocked.map { it.cacheKey })
-                    skippedDeleted += blocked.size
-                    processed += blocked.size
-                    toDedup = rest
+                } else {
+                    deletedLookup.tombstoneRev?.let { currentTombstoneRev = it }
+                    if (deletedLookup.hits.isNotEmpty()) {
+                        val (blocked, rest) = DeletedChecksumGate.partition(toCheck, deletedLookup.hits) { it.sha1Hex }
+                        val rev = deletedLookup.tombstoneRev
+                        if (rev != null) {
+                            PhotoBackupPrefs.putDeletedSkipMarkers(
+                                ctx,
+                                expectedBinding,
+                                blocked.map { it.cacheKey },
+                                DeletedChecksumGate.encodeSkipMarker(rev, System.currentTimeMillis())
+                            )
+                        }
+                        skippedDeleted += blocked.size
+                        processed += blocked.size
+                        toDedup = rest
+                    }
                 }
                 if (toDedup.isEmpty()) continue
 
@@ -1872,9 +1901,11 @@ class PhotoBackupWorker(
         }
     }
 
+    private data class DeletedLookup(val hits: Set<String>, val tombstoneRev: Long?)
+
     /**
-     * 返回命中本人删除黑名单的指纹（小写 hex）。服务端不可达、鉴权失败或响应异常时返回 null 并告警，
-     * 调用方本批不跳过任何照片；取消与账号切换照常中止。
+     * 返回命中本人删除黑名单的指纹（小写 hex）及服务端修订号；checksums 为空时只取修订号。
+     * 服务端不可达、鉴权失败或响应异常时返回 null 并告警，调用方本批不跳过任何照片；取消与账号切换照常中止。
      */
     private fun queryDeletedChecksums(
         ctx: Context,
@@ -1884,16 +1915,17 @@ class PhotoBackupWorker(
         expectedBinding: String,
         requireEnabled: Boolean,
         handle: BackupCancellationHandle
-    ): Set<String>? {
-        if (checksums.isEmpty()) return emptySet()
+    ): DeletedLookup? {
         val target = try {
-            validateTrustedHubUrl("${NativeBridgeSecurity.BASE_URL}${DeletedChecksumGate.CHECK_PATH}")
+            validateTrustedHubUrl("${OriginGuard.BASE_URL}${DeletedChecksumGate.CHECK_PATH}")
         } catch (e: SecurityException) {
             Log.w(TAG, "删除记录查询地址校验失败，本次按常规备份：${e.message}")
             return null
         }
         val hits = HashSet<String>()
-        for (batch in DeletedChecksumGate.batches(checksums)) {
+        var rev: Long? = null
+        val batches = DeletedChecksumGate.batches(checksums).ifEmpty { listOf(emptyList<String>()) }
+        for (batch in batches) {
             ensureSessionActive(ctx, expectedGen, expectedBinding, apiKey, requireEnabled, handle)
             val result = try {
                 val r = BackupHttpExecutor.executeJsonPost(
@@ -1914,14 +1946,17 @@ class PhotoBackupWorker(
                 DeletedChecksumGate.BatchResult.Degraded("网络异常 ${e.javaClass.simpleName}")
             }
             when (result) {
-                is DeletedChecksumGate.BatchResult.Ok -> hits.addAll(result.deleted)
+                is DeletedChecksumGate.BatchResult.Ok -> {
+                    hits.addAll(result.deleted)
+                    if (result.tombstoneRev != null) rev = result.tombstoneRev
+                }
                 is DeletedChecksumGate.BatchResult.Degraded -> {
                     Log.w(TAG, "删除记录查询失败（${result.reason}），本批不跳过任何照片，按常规去重备份")
                     return null
                 }
             }
         }
-        return hits
+        return DeletedLookup(hits, rev)
     }
 
     private fun filterMissingAssets(

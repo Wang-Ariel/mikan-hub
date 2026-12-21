@@ -1385,17 +1385,24 @@ object PhotoBackupPrefs {
     private fun deletedSkipKey(binding: String, cacheKey: String): String =
         "skipdel:${binding.trim().lowercase(Locale.ROOT)}:$cacheKey"
 
-    /** 本地照片的指纹命中过本人删除黑名单：同一绑定下不再重复查询或上传。 */
-    fun isDeletedSkipped(ctx: Context, binding: String, cacheKey: String): Boolean {
-        if (binding.isBlank()) return false
-        return hashPrefs(ctx).getBoolean(deletedSkipKey(binding, cacheKey), false)
+    /**
+     * 本地照片命中本人删除黑名单时记下「修订号:时间」标记（见 DeletedChecksumGate.shouldSkip）；
+     * 服务端修订号变化或超过 TTL 即失效并重新核对，恢复或清除后可再次备份。
+     */
+    fun getDeletedSkipMarker(ctx: Context, binding: String, cacheKey: String): String? {
+        if (binding.isBlank()) return null
+        return try {
+            hashPrefs(ctx).getString(deletedSkipKey(binding, cacheKey), null)
+        } catch (_: ClassCastException) {
+            null
+        }
     }
 
-    fun markDeletedSkippedBatch(ctx: Context, binding: String, cacheKeys: Collection<String>) {
+    fun putDeletedSkipMarkers(ctx: Context, binding: String, cacheKeys: Collection<String>, marker: String) {
         if (binding.isBlank() || cacheKeys.isEmpty()) return
         val editor = hashPrefs(ctx).edit()
         for (k in cacheKeys) {
-            editor.putBoolean(deletedSkipKey(binding, k), true)
+            editor.putString(deletedSkipKey(binding, k), marker)
         }
         editor.apply()
     }

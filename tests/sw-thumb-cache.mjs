@@ -31,6 +31,7 @@ function viewUrl(n) {
 
 function makeCaches() {
   const store = new Map();
+  let failDelete = null;
   const stats = { open: 0, keys: 0, match: 0, put: 0, delete: 0 };
   const bucket = (name) => {
     if (!store.has(name)) store.set(name, new Map());
@@ -48,6 +49,7 @@ function makeCaches() {
       },
       async delete(req) {
         stats.delete += 1;
+        if (failDelete && failDelete(keyOf(req))) throw new Error("simulated CacheStorage failure");
         return m.delete(keyOf(req));
       },
       async put(req, resp) {
@@ -63,6 +65,9 @@ function makeCaches() {
     stats,
     reset() {
       for (const k of Object.keys(stats)) stats[k] = 0;
+    },
+    setFailDelete(fn) {
+      failDelete = fn;
     },
     api: {
       async keys() {
@@ -86,7 +91,8 @@ function bootSw({ caches, clock, meUser = OWNER, thumbStatus = () => 200, bytesF
   const listeners = {};
   const channels = [];
   const counters = { me: 0, thumbs: 0 };
-  const state = { meUser, thumbStatus, bytesFor };
+  const warnings = [];
+  const state = { meUser, thumbStatus, bytesFor, thumbGate: null };
   class FakeDate extends Date {
     static now() {
       return clock.now;
@@ -111,6 +117,7 @@ function bootSw({ caches, clock, meUser = OWNER, thumbStatus = () => 200, bytesF
       return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
     }
     counters.thumbs += 1;
+    if (state.thumbGate) await state.thumbGate(u);
     const status = state.thumbStatus(u);
     if (status !== 200) {
       const r = new Response(JSON.stringify({ statusCode: status }), { status, headers: { "Content-Type": "application/json" } });
@@ -151,6 +158,7 @@ function bootSw({ caches, clock, meUser = OWNER, thumbStatus = () => 200, bytesF
     setTimeout,
     clearTimeout,
     Promise,
+    console: { log() {}, info() {}, error: (...a) => warnings.push(a.join(" ")), warn: (...a) => warnings.push(a.join(" ")) },
   });
 
   async function message(data) {
@@ -183,7 +191,17 @@ function bootSw({ caches, clock, meUser = OWNER, thumbStatus = () => 200, bytesF
       waitUntil() {},
     });
   }
-  return { message, get, request, counters, channels, state };
+  function getDeferred(url) {
+    let respP = null;
+    const pending = [];
+    listeners.fetch({
+      request: { method: "GET", mode: "cors", url, headers: new Headers() },
+      respondWith(p) { respP = p; },
+      waitUntil(p) { pending.push(p); },
+    });
+    return { response: () => respP, settled: () => Promise.all(pending) };
+  }
+  return { message, get, getDeferred, request, counters, channels, state, warnings };
 }
 
 function bucketKeys(caches, uid = OWNER) {
@@ -366,6 +384,140 @@ await step("Precise eviction removes only the deleted assets' thumbnails/views a
   const before = sw.counters.thumbs;
   await sw.get(thumbUrl(3));
   assert.equal(sw.counters.thumbs, before, "Unrelated thumbnails stay served from cache after a delete");
+});
+
+await step("[P1-01] Cold-started worker (empty memory, no AUTH_SYNC) still evicts the deleted asset from CacheStorage and acks real counts", async () => {
+  const caches = makeCaches();
+  const clock = { now: 8_000_000 };
+  const warm = bootSw({ caches, clock });
+  await warm.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  for (const n of [1, 2, 3]) await warm.get(thumbUrl(n));
+  await warm.get(viewUrl(2));
+  assert.equal(bucketKeys(caches).length, 4);
+  const cold = bootSw({ caches, clock });
+  const ack = await cold.message({ type: "FAMILY_HUB_THUMB_EVICT", assetIds: [uuid(2)] });
+  assert.deepEqual({ ok: ack.ok, removed: ack.removed, failed: ack.failed }, { ok: true, removed: 2, failed: 0 });
+  assert.deepEqual(bucketKeys(caches).sort(), [thumbUrl(1), thumbUrl(3)].sort(), "Deleted thumbnail must not survive a SW restart");
+});
+
+await step("[P1-02] A thumbnail read already in flight when its asset is evicted never writes the old bytes back (miss + stale revalidation)", async () => {
+  const caches = makeCaches();
+  const clock = { now: 9_000_000 };
+  const sw = bootSw({ caches, clock });
+  await sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  // Miss path: hold the network response, evict meanwhile, then release.
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let reached;
+  const arrived = new Promise((r) => { reached = r; });
+  sw.state.thumbGate = async (u) => {
+    if (u.includes(uuid(5))) {
+      reached();
+      await gate;
+    }
+  };
+  const pending = sw.getDeferred(thumbUrl(5));
+  await arrived;
+  await sw.message({ type: "FAMILY_HUB_THUMB_EVICT", assetIds: [uuid(5)] });
+  release();
+  assert.equal((await pending.response()).status, 200, "The page still gets the bytes it asked for");
+  await pending.settled();
+  assert.ok(!bucketKeys(caches).includes(thumbUrl(5)), "In-flight miss must not repopulate an evicted asset");
+  // Reads that start after the eviction may cache again.
+  sw.state.thumbGate = null;
+  await sw.get(thumbUrl(5));
+  assert.ok(bucketKeys(caches).includes(thumbUrl(5)), "A fresh read after eviction caches normally");
+
+  // Stale-hit background revalidation started before eviction must not rewrite the entry either.
+  await sw.get(thumbUrl(6));
+  clock.now += 25 * 3600 * 1000;
+  let release2;
+  const gate2 = new Promise((r) => { release2 = r; });
+  let reached2;
+  const arrived2 = new Promise((r) => { reached2 = r; });
+  sw.state.thumbGate = async (u) => {
+    if (u.includes(uuid(6))) {
+      reached2();
+      await gate2;
+    }
+  };
+  const stale = sw.getDeferred(thumbUrl(6));
+  assert.equal((await stale.response()).status, 200, "Stale entry is served immediately");
+  await arrived2;
+  await sw.message({ type: "FAMILY_HUB_THUMB_EVICT", assetIds: [uuid(6)] });
+  release2();
+  await stale.settled();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(!bucketKeys(caches).includes(thumbUrl(6)), "Background revalidation must not resurrect an evicted asset");
+});
+
+await step("[P2-03] Eviction and LRU bookkeeping follow cache.delete() results: failures are reported/warned, never counted as removed", async () => {
+  const caches = makeCaches();
+  const clock = { now: 10_000_000 };
+  const sw = bootSw({ caches, clock });
+  await sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  for (const n of [1, 2, 3]) await sw.get(thumbUrl(n));
+  caches.setFailDelete((key) => key.includes(uuid(2)));
+  const ack = await sw.message({ type: "FAMILY_HUB_THUMB_EVICT", assetIds: [uuid(1), uuid(2)] });
+  assert.deepEqual({ ok: ack.ok, removed: ack.removed, failed: ack.failed }, { ok: false, removed: 1, failed: 1 });
+  assert.ok(sw.warnings.some((w) => w.includes("缩略图清除失败")), "Failed deletions must be warned");
+  // LRU: the oldest entry (#2) cannot be deleted -> it stays accounted for and the next-oldest is evicted instead.
+  await sw.message({ type: "FAMILY_HUB_THUMB_CACHE_CONFIG", maxEntries: 2, maxBytes: 40 * 1024 * 1024 });
+  await sw.get(thumbUrl(4));
+  const keys = bucketKeys(caches);
+  assert.ok(keys.includes(thumbUrl(2)), "Undeletable entry remains in CacheStorage");
+  assert.ok(!keys.includes(thumbUrl(3)), "Next least-recently-used entry is evicted instead");
+  assert.ok(sw.warnings.some((w) => w.includes("缩略图淘汰失败")), "LRU delete failure must be warned");
+  caches.setFailDelete(null);
+  await sw.get(thumbUrl(5));
+  assert.equal(bucketKeys(caches).length, 2, "Once deletable again the cap is enforced exactly");
+});
+
+await step("[P1-01] Page-side delete eviction verifies the SW ack and falls back (page CacheStorage, then full clear) instead of silently ignoring it", async () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, "../family-hub/public/app.js"), "utf8");
+  const start = appSrc.indexOf("async function evictSwThumbsForAssets(");
+  const end = appSrc.indexOf("function invalidateSwrScopes(", start);
+  assert.ok(start > 0 && end > start, "app.js must define evictSwThumbsForAssets");
+  const snippet = appSrc.slice(start, end);
+  const id = (n) => uuid(n);
+  const run = async ({ ack, windowCaches }) => {
+    const calls = { sw: 0, clear: 0 };
+    const fn = vm.runInNewContext(`${snippet}; evictSwThumbsForAssets`, {
+      SW_THUMB_CACHE_PREFIX: "fh-thumbs-v1-u-",
+      postSwMessageWithAckData: async () => {
+        calls.sw += 1;
+        if (ack instanceof Error) throw ack;
+        return ack;
+      },
+      clearSwThumbCache: async () => {
+        calls.clear += 1;
+      },
+      window: windowCaches ? { caches: windowCaches } : {},
+      Set,
+      String,
+      Array,
+    });
+    const mode = await fn([id(1).toUpperCase(), "bogus", id(2)]);
+    return { mode, calls };
+  };
+  const pageCaches = makeCaches();
+  const seed = await pageCaches.api.open(`fh-thumbs-v1-u-${OWNER}`);
+  for (const n of [1, 2, 3]) await seed.put(thumbUrl(n), new Response("x"));
+
+  const ok = await run({ ack: { ok: true, removed: 2, failed: 0 }, windowCaches: pageCaches.api });
+  assert.deepEqual({ mode: ok.mode, sw: ok.calls.sw, clear: ok.calls.clear }, { mode: "sw", sw: 1, clear: 0 });
+  assert.equal(bucketKeys(pageCaches).length, 3, "Confirmed SW eviction needs no page-side fallback");
+
+  for (const ack of [null, { ok: false, removed: 0, failed: 1 }, new Error("no controller")]) {
+    const r = await run({ ack, windowCaches: pageCaches.api });
+    assert.equal(r.mode, "window", `Unconfirmed ack (${ack && ack.message ? "throw" : JSON.stringify(ack)}) must fall back to page CacheStorage`);
+    assert.equal(r.calls.clear, 0);
+  }
+  assert.deepEqual(bucketKeys(pageCaches), [thumbUrl(3)], "Fallback removes exactly the deleted assets");
+
+  const broken = { keys: async () => { throw new Error("storage unavailable"); } };
+  const last = await run({ ack: null, windowCaches: broken });
+  assert.deepEqual({ mode: last.mode, clear: last.calls.clear }, { mode: "cleared", clear: 1 }, "Both paths failing must clear the whole thumbnail cache");
 });
 
 console.log("SW thumbnail cache tests passed!\n");

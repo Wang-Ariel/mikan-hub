@@ -40,6 +40,40 @@ const pendingThumbTouches = new Map();
 const PENDING_THUMB_TOUCH_MAX = 2000;
 let thumbAccessSeq = 0;
 
+// 删除代际：精准清除时为资产记下序号；在此之前发起的读取/刷新完成后不得再把该资产写回缓存。
+const assetEvictGens = new Map();
+const ASSET_EVICT_GEN_MAX = 5000;
+let thumbEvictSeq = 0;
+let assetEvictFloor = 0;
+
+function thumbAssetIdFromKey(key) {
+  const m = /\/assets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//i.exec(String(key || ""));
+  return m ? m[1].toLowerCase() : "";
+}
+
+function markAssetsEvicted(assetIds) {
+  const seq = ++thumbEvictSeq;
+  for (const id of assetIds) {
+    assetEvictGens.delete(id);
+    assetEvictGens.set(id, seq);
+  }
+  while (assetEvictGens.size > ASSET_EVICT_GEN_MAX) {
+    const [oldestId, oldestSeq] = assetEvictGens.entries().next().value;
+    assetEvictGens.delete(oldestId);
+    assetEvictFloor = Math.max(assetEvictFloor, oldestSeq);
+  }
+  return seq;
+}
+
+// startSeq 为发起读取/刷新时的 thumbEvictSeq；缺失时一律拒写（fail closed）。
+function isAssetWriteAllowed(cacheKeyUrl, startSeq) {
+  const assetId = thumbAssetIdFromKey(cacheKeyUrl);
+  if (!assetId) return true;
+  if (typeof startSeq !== "number") return false;
+  const gen = assetEvictGens.has(assetId) ? assetEvictGens.get(assetId) : assetEvictFloor;
+  return startSeq >= gen;
+}
+
 function invalidateSessionVerifyTtl() {
   sessionVerifiedAt = 0;
   sessionVerifiedEpoch = -1;
@@ -610,7 +644,13 @@ async function evictThumbBucketLruLocked(bucketName, maxEntries, maxBytes, isFen
   const victims = Array.from(meta.entries).sort((a, b) => a[1].lastAccess - b[1].lastAccess);
   for (let i = 0; i < victims.length && (meta.entries.size > maxEntries || meta.totalBytes > maxBytes); i++) {
     if (isFenceValid && !isFenceValid()) return;
-    await cache.delete(victims[i][0]).catch(() => false);
+    try {
+      // true = 已删除，false = 条目已不在缓存（如被页面侧清理）；两者都说明它已不占容量。
+      await cache.delete(victims[i][0]);
+    } catch (err) {
+      console.warn("[family-sw] 缩略图淘汰失败，保留统计", err && err.message);
+      continue;
+    }
     removeThumbMetaEntry(bucketName, victims[i][0]);
   }
 }
@@ -620,18 +660,24 @@ function evictSingleThumbEntry(bucketName, cacheKeyUrl, expectedUid, expectedEpo
     if (expectedEpoch !== thumbAuthEpoch || verifiedThumbUserId !== expectedUid) return;
     const cache = await caches.open(bucketName);
     if (expectedEpoch !== thumbAuthEpoch || verifiedThumbUserId !== expectedUid) return;
-    await cache.delete(cacheKeyUrl).catch(() => false);
+    try {
+      await cache.delete(cacheKeyUrl);
+    } catch (err) {
+      console.warn("[family-sw] 缩略图清除失败", err && err.message);
+      return;
+    }
     removeThumbMetaEntry(bucketName, cacheKeyUrl);
   });
 }
 
-async function storeThumbBuffer(bucketName, cacheKeyUrl, buf, headersSource, statusText, expectedUid, expectedEpoch, expectedMediaRev) {
+async function storeThumbBuffer(bucketName, cacheKeyUrl, buf, headersSource, statusText, expectedUid, expectedEpoch, expectedMediaRev, startEvictSeq) {
   if (!expectedMediaRev) return;
   if (!buf || buf.byteLength === 0 || buf.byteLength > THUMB_MAX_SINGLE_BYTES) return;
   const isFenceValid = () =>
     expectedEpoch === thumbAuthEpoch &&
     verifiedThumbUserId === expectedUid &&
-    verifiedMediaRev === expectedMediaRev;
+    verifiedMediaRev === expectedMediaRev &&
+    isAssetWriteAllowed(cacheKeyUrl, startEvictSeq);
   if (!isFenceValid()) return;
 
   const headers = new Headers(headersSource);
@@ -661,7 +707,7 @@ async function storeThumbBuffer(bucketName, cacheKeyUrl, buf, headersSource, sta
   });
 }
 
-async function storeThumbResponse(bucketName, cacheKeyUrl, res, expectedUid, expectedEpoch, expectedMediaRev, controller) {
+async function storeThumbResponse(bucketName, cacheKeyUrl, res, expectedUid, expectedEpoch, expectedMediaRev, controller, startEvictSeq) {
   if (!expectedMediaRev) {
     cancelThumbResponseBody(res);
     return;
@@ -686,7 +732,8 @@ async function storeThumbResponse(bucketName, cacheKeyUrl, res, expectedUid, exp
     res.statusText,
     expectedUid,
     expectedEpoch,
-    expectedMediaRev
+    expectedMediaRev,
+    startEvictSeq
   );
 }
 
@@ -843,7 +890,8 @@ async function deliverVerifiedThumbNetworkResponse(event, res, opts) {
         cacheStatusText,
         uid,
         epoch,
-        mediaRev
+        mediaRev,
+        opts.evictSeq
       );
     };
     event.waitUntil(opts.preStorePromise ? opts.preStorePromise.then(writeTask) : writeTask());
@@ -863,12 +911,14 @@ function applyThumb304Update(
   freshEtag,
   expectedUid,
   expectedEpoch,
-  expectedMediaRev
+  expectedMediaRev,
+  startEvictSeq
 ) {
   const isFenceValid = () =>
     expectedEpoch === thumbAuthEpoch &&
     verifiedThumbUserId === expectedUid &&
-    verifiedMediaRev === expectedMediaRev;
+    verifiedMediaRev === expectedMediaRev &&
+    isAssetWriteAllowed(cacheKeyUrl, startEvictSeq);
   return enqueueThumbOp(async () => {
     if (!isFenceValid()) return false;
     const cache = await caches.open(bucketName);
@@ -897,6 +947,7 @@ function applyThumb304Update(
 }
 
 async function revalidateThumbInBackground(request, bucketName, cacheKeyUrl, cachedResp, expectedUid, expectedEpoch, expectedMediaRev) {
+  const evictSeqAtStart = thumbEvictSeq;
   let netRes = null;
   let handedToStore = false;
   const bgController = typeof AbortController === "function" ? new AbortController() : null;
@@ -963,7 +1014,8 @@ async function revalidateThumbInBackground(request, bucketName, cacheKeyUrl, cac
         netRes.headers.get("etag") || "",
         expectedUid,
         expectedEpoch,
-        expectedMediaRev
+        expectedMediaRev,
+        evictSeqAtStart
       );
       return;
     }
@@ -978,7 +1030,8 @@ async function revalidateThumbInBackground(request, bucketName, cacheKeyUrl, cac
         expectedUid,
         expectedEpoch,
         expectedMediaRev,
-        bgController
+        bgController,
+        evictSeqAtStart
       );
     } else {
       cancelThumbResponseBody(netRes);
@@ -991,6 +1044,7 @@ async function revalidateThumbInBackground(request, bucketName, cacheKeyUrl, cac
 }
 
 async function handleThumbFetch(event, request, url) {
+  const evictSeqAtStart = thumbEvictSeq;
   // R2-B02: Capture identity & epoch BEFORE session verification so superseded verification never falls back under a new account!
   const startUserId = verifiedThumbUserId;
   const verifyResult = await ensureVerifiedSession({ detailed: true });
@@ -1020,6 +1074,7 @@ async function handleThumbFetch(event, request, url) {
       return buildStaleAuthThumbResponse("owner_mismatch");
     }
     return deliverVerifiedThumbNetworkResponse(event, res, {
+      evictSeq: evictSeqAtStart,
       uid: "",
       epoch: fallbackEpoch,
       mediaRev: "",
@@ -1114,6 +1169,7 @@ async function handleThumbFetch(event, request, url) {
             return buildStaleAuthThumbResponse("owner_mismatch");
           }
           return deliverVerifiedThumbNetworkResponse(event, retryRes, {
+      evictSeq: evictSeqAtStart,
             bucketName,
             cacheKeyUrl,
             uid,
@@ -1123,6 +1179,7 @@ async function handleThumbFetch(event, request, url) {
           });
         }
         return deliverVerifiedThumbNetworkResponse(event, netRes, {
+      evictSeq: evictSeqAtStart,
           bucketName,
           cacheKeyUrl,
           uid,
@@ -1149,7 +1206,8 @@ async function handleThumbFetch(event, request, url) {
               netRes.headers.get("etag") || "",
               uid,
               epoch,
-              mediaRev
+              mediaRev,
+              evictSeqAtStart
             )
           );
           return cached;
@@ -1157,6 +1215,7 @@ async function handleThumbFetch(event, request, url) {
         return buildStaleAuthThumbResponse("stale_auth_epoch");
       }
       return deliverVerifiedThumbNetworkResponse(event, netRes, {
+      evictSeq: evictSeqAtStart,
         bucketName,
         cacheKeyUrl,
         uid,
@@ -1211,6 +1270,7 @@ async function handleThumbFetch(event, request, url) {
     // Pin the exact epoch transitioned by THIS response — NEVER borrow a newer thumbAuthEpoch after a same-account reset!
     const nextEpoch = adv.epoch;
     return deliverVerifiedThumbNetworkResponse(event, res, {
+      evictSeq: evictSeqAtStart,
       bucketName,
       cacheKeyUrl,
       uid,
@@ -1221,6 +1281,7 @@ async function handleThumbFetch(event, request, url) {
     });
   }
   return deliverVerifiedThumbNetworkResponse(event, res, {
+      evictSeq: evictSeqAtStart,
     bucketName,
     cacheKeyUrl,
     uid,
@@ -1884,32 +1945,40 @@ self.addEventListener("message", (event) => {
     const assetIds = Array.isArray(msg.assetIds)
       ? msg.assetIds.map((x) => String(x || "").trim().toLowerCase()).filter((x) => SW_UUID_RE.test(x))
       : [];
-    const uid = verifiedThumbUserId;
-    const epoch = thumbAuthEpoch;
+    // 先同步记下删除代际，再按资产清除；不依赖已校验身份（SW 冷启动时内存为空），遍历现存全部缩略图桶。
+    if (assetIds.length > 0) markAssetsEvicted(assetIds);
+    const wanted = new Set(assetIds);
     const work =
-      uid && assetIds.length > 0
+      assetIds.length > 0
         ? enqueueThumbOp(async () => {
-            if (epoch !== thumbAuthEpoch || verifiedThumbUserId !== uid) return 0;
-            const cache = await caches.open(thumbBucketName(uid));
-            const keys = await cache.keys();
+            const names = (await caches.keys()).filter((k) => k.startsWith(THUMB_CACHE_PREFIX));
             let removed = 0;
-            for (const reqKey of keys) {
-              const lowerUrl = String(reqKey.url || "").toLowerCase();
-              if (assetIds.some((id) => lowerUrl.includes(`/assets/${id}/`))) {
-                await cache.delete(reqKey).catch(() => false);
-                removeThumbMetaEntry(thumbBucketName(uid), reqKey.url);
-                removed += 1;
+            let failed = 0;
+            for (const name of names) {
+              const cache = await caches.open(name);
+              for (const reqKey of await cache.keys()) {
+                if (!wanted.has(thumbAssetIdFromKey(reqKey.url))) continue;
+                let deleted = false;
+                try {
+                  deleted = await cache.delete(reqKey);
+                } catch (err) {
+                  failed += 1;
+                  console.warn("[family-sw] 已删除照片的缩略图清除失败", err && err.message);
+                  continue;
+                }
+                removeThumbMetaEntry(name, reqKey.url);
+                if (deleted) removed += 1;
               }
             }
-            return removed;
+            return { removed, failed };
           })
-        : Promise.resolve(0);
+        : Promise.resolve({ removed: 0, failed: 0 });
     event.waitUntil(
       work.then(
-        (removed) => {
+        (res) => {
           if (replyPort) {
             try {
-              replyPort.postMessage({ ok: true, removed });
+              replyPort.postMessage({ ok: res.failed === 0, removed: res.removed, failed: res.failed });
             } catch {}
           }
         },

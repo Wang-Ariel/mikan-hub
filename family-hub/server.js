@@ -6496,43 +6496,56 @@ async function prepareDeleteTombstones(user, row, ids) {
     for (const m of lookup.missing) reasons[m.reason] = (reasons[m.reason] || 0) + 1;
     console.warn(`[delete-tombstone] user=${user.id} 未取得 ${lookup.missing.length}/${total} 项指纹 ${JSON.stringify(reasons)}`);
   }
+  const known = new Map(lookup.entries.map((x) => [x.assetId, x]));
   return {
-    missing: total - lookup.entries.length,
-    // 不传 confirmedIds 时按全部请求记录：删除结果未确认时保守记录，资产若仍在云端，记录不会导致丢图。
-    commit(confirmedIds) {
-      const allow = Array.isArray(confirmedIds) ? new Set(confirmedIds.map((x) => String(x).trim().toLowerCase())) : null;
-      const rows = allow ? lookup.entries.filter((x) => allow.has(x.assetId)) : lookup.entries;
+    // 三态：明确成功 → 只记确认删除的成员；明确失败 → 不调用；结果未知（单张/批量删除超时）→ 调用方传全部请求 ID 保守记录。
+    // 返回 { recorded, missing, failed }：missing 为应记录但未取得指纹的项，failed 为写库失败的项，均如实透出给前端。
+    commit(assetIds) {
+      const wanted = [...new Set((Array.isArray(assetIds) ? assetIds : []).map((x) => String(x).trim().toLowerCase()))];
+      const rows = wanted.map((id) => known.get(id)).filter(Boolean);
+      const status = { recorded: 0, missing: wanted.length - rows.length, failed: 0 };
+      if (rows.length === 0) return status;
       try {
-        return deleteTombstones.record(hubDb, user.id, rows);
+        status.recorded = deleteTombstones.record(hubDb, user.id, rows);
       } catch (err) {
+        status.failed = rows.length;
         console.error(`[delete-tombstone] user=${user.id} 写入 ${rows.length} 项失败: ${err && err.message}`);
-        return 0;
       }
+      return status;
     },
   };
 }
 
-// 回收站恢复自愈：按 ID 恢复直接撤销对应指纹；全部恢复时逐条核对本人记录。失败只记日志，不影响恢复结果。
+// 全部恢复后的自愈核对（可续跑）：遍历本人全部记录，未完成时返回 cursor/remaining/unresolved。
+async function reconcileUserTombstones(user, row, afterRowId) {
+  const out = await deleteTombstones.reconcileRestored({
+    db: hubDb,
+    userId: user.id,
+    owner: String(row.immich_user_id || "").trim(),
+    afterRowId,
+    lookup: (id) =>
+      fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/assets/${id}`, row.api_key, undefined, 5000).catch((err) => {
+        if (err && err.code === "IMMICH_NOT_FOUND") return null;
+        throw err;
+      }),
+  });
+  if (!out.complete) {
+    console.warn(`[delete-tombstone] user=${user.id} 恢复后核对未完成：${out.unresolved} 项查询失败、${out.remaining} 项待续跑 (cursor=${out.cursor})`);
+  }
+  return out;
+}
+
+// 回收站恢复自愈：按 ID 恢复直接撤销对应指纹；全部恢复时完整核对本人记录。异常如实返回 complete:false，不影响恢复结果。
 async function clearRestoredTombstones(user, row, restoredIds) {
   try {
-    if (restoredIds) return deleteTombstones.forgetAssets(hubDb, user.id, restoredIds);
-    const out = await deleteTombstones.reconcileRestored({
-      db: hubDb,
-      userId: user.id,
-      owner: String(row.immich_user_id || "").trim(),
-      lookup: (id) =>
-        fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/assets/${id}`, row.api_key, undefined, 5000).catch((err) => {
-          if (err && err.code === "IMMICH_NOT_FOUND") return null;
-          throw err;
-        }),
-    });
-    if (out.unresolved > 0 || out.skipped > 0) {
-      console.warn(`[delete-tombstone] user=${user.id} 全部恢复后 ${out.unresolved} 项未能核对、${out.skipped} 项超出单次上限，保留原记录`);
+    if (restoredIds) {
+      return { cleared: deleteTombstones.forgetAssets(hubDb, user.id, restoredIds), unresolved: 0, remaining: 0, complete: true };
     }
-    return out.removed;
+    const out = await reconcileUserTombstones(user, row, 0);
+    return { cleared: out.removed, unresolved: out.unresolved, remaining: out.remaining, complete: out.complete, cursor: out.cursor };
   } catch (err) {
     console.error(`[delete-tombstone] user=${user.id} 恢复后清理指纹失败: ${err && err.message}`);
-    return 0;
+    return { cleared: 0, unresolved: 0, remaining: 0, complete: false, error: "tombstone_reconcile_failed" };
   }
 }
 
@@ -6553,6 +6566,10 @@ deleteTombstones.install(app, {
       console.error(`[delete-tombstone] 备份密钥身份校验失败: ${err && err.message}`);
       return null;
     }
+  },
+  reconcile: (user, afterRowId) => {
+    const row = getUserImmichKey(user);
+    return row && row.api_key ? reconcileUserTombstones(user, row, afterRowId) : null;
   },
 });
 
@@ -6612,9 +6629,9 @@ app.post("/api/family/photos/assets/bulk-delete", asyncHandler(async (req, res) 
     if (!r.ok && r.status !== 204) {
       const b = await readImmichErrorBody(r);
       if (r.status === 408 || r.status === 504) {
-        tombstones.commit();
+        const tombstoneStatus = tombstones.commit(ids);
         if (typeof invalidateUserPhotosReadCache === "function") invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true, mediaChanged: true, immichUserId: row.immich_user_id, assetIds: ids });
-        return res.status(r.status).json({ statusCode: r.status, error: "immich_timeout", message: b.message || `删除超时 (${r.status})` });
+        return res.status(r.status).json({ statusCode: r.status, error: "immich_timeout", message: b.message || `删除超时 (${r.status})`, tombstones: tombstoneStatus });
       }
       if (r.status === 503) {
         return res.status(503).json({ statusCode: 503, error: "immich_unavailable", message: b.message || `云相册服务暂时不可用 (${r.status})` });
@@ -6624,15 +6641,15 @@ app.post("/api/family/photos/assets/bulk-delete", asyncHandler(async (req, res) 
       }
       return res.status(502).json({ statusCode: 502, error: "immich_delete_failed", message: b.message || `删除失败 (${r.status})` });
     }
-    const recorded = tombstones.commit();
+    const tombstoneStatus = tombstones.commit(ids);
     if (typeof invalidateUserPhotosReadCache === "function") invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true, assetsRemoved: true, immichUserId: row.immich_user_id, assetIds: ids });
     else invalidatePhotoRecCache(user.id);
-    return res.json({ ok: true, count: ids.length, deletedIds: ids, force, tombstones: { recorded, missing: tombstones.missing } });
+    return res.json({ ok: true, count: ids.length, deletedIds: ids, force, tombstones: tombstoneStatus });
   } catch (err) {
     if (isImmichTimeoutOrAbortError(err)) {
-      tombstones.commit();
+      const tombstoneStatus = tombstones.commit(ids);
       if (typeof invalidateUserPhotosReadCache === "function") invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true, mediaChanged: true, immichUserId: row.immich_user_id, assetIds: ids });
-      return res.status(504).json({ statusCode: 504, error: "immich_timeout", message: "删除请求超时，云相册可能仍在处理" });
+      return res.status(504).json({ statusCode: 504, error: "immich_timeout", message: "删除请求超时，云相册可能仍在处理", tombstones: tombstoneStatus });
     }
     return res.status(502).json({ statusCode: 502, error: "immich_unreachable", message: `删除失败：${err.message}` });
   }
@@ -6670,8 +6687,8 @@ app.post("/api/family/photos/trash/restore", asyncHandler(async (req, res) => {
       return res.status(502).json({ statusCode: 502, error: "immich_restore_failed", message: b.message || `恢复失败 (${r.status})` });
     }
     invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true });
-    const tombstonesCleared = await clearRestoredTombstones(user, row, restoredIds);
-    return res.json({ ok: true, tombstonesCleared });
+    const tombstones = await clearRestoredTombstones(user, row, restoredIds);
+    return res.json({ ok: true, tombstones });
   } catch (err) {
     return res.status(502).json({ statusCode: 502, error: "immich_unreachable", message: `恢复失败：${err.message}` });
   }
@@ -6723,6 +6740,17 @@ app.delete("/api/family/photos/assets/:id", asyncHandler(async (req, res) => {
   const owned = await assertOwnedPhotoAsset(req, res, ctx);
   if (!owned) return;
   const tombstones = await prepareDeleteTombstones(ctx.user, ctx.row, [ctx.id]);
+  // 结果未知（上游 408/504 或超时中止）：与批量删除一致，保守记录指纹并轮转 mediaRev，前端据此对账。
+  const respondUnknownSingleDelete = () => {
+    const tombstoneStatus = tombstones.commit([ctx.id]);
+    invalidateUserPhotosReadCache(ctx.user.id, {
+      allUsersAlbums: true,
+      mediaChanged: true,
+      immichUserId: ctx.row.immich_user_id,
+      assetIds: [ctx.id],
+    });
+    return res.status(504).json({ statusCode: 504, error: "immich_timeout", message: "删除请求超时，云相册可能仍在处理", tombstones: tombstoneStatus });
+  };
   try {
     const r = await fetchImmichNoRedirect(`${IMMICH_INTERNAL_URL}/api/assets`, ctx.row.api_key, {
       method: "DELETE",
@@ -6733,20 +6761,24 @@ app.delete("/api/family/photos/assets/:id", asyncHandler(async (req, res) => {
     if (r.status === 401 || r.status === 403) {
       return res.status(403).json({ statusCode: 403, error: "immich_delete_forbidden", message: "当前云相册密钥暂无删除权限，请点击「打开相册」在 Immich 中删除" });
     }
+    if (r.status === 408 || r.status === 504) {
+      await r.body?.cancel().catch(() => {});
+      return respondUnknownSingleDelete();
+    }
     if (!r.ok && r.status !== 204) {
       const body = await r.json().catch(() => ({}));
       return res.status(502).json({ statusCode: 502, error: "immich_delete_failed", message: body.message || `删除失败 (${r.status})` });
     }
-    const recorded = tombstones.commit();
+    const tombstoneStatus = tombstones.commit([ctx.id]);
     invalidateUserPhotosReadCache(ctx.user.id, {
       allUsersAlbums: true,
       assetsRemoved: true,
       immichUserId: ctx.row.immich_user_id,
       assetIds: [ctx.id],
     });
-    return res.json({ ok: true, id: ctx.id, trashed: true, tombstones: { recorded, missing: tombstones.missing } });
+    return res.json({ ok: true, id: ctx.id, trashed: true, tombstones: tombstoneStatus });
   } catch (err) {
-    if (isImmichTimeoutOrAbortError(err)) tombstones.commit();
+    if (isImmichTimeoutOrAbortError(err)) return respondUnknownSingleDelete();
     return res.status(502).json({ statusCode: 502, error: "immich_unreachable", message: `删除失败：${err.message}` });
   }
 }));
@@ -10842,6 +10874,7 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
 
   let trashedCount = 0;
   let trashedIds = [];
+  let tombstoneStatus;
   let releaseWrite;
   try {
     let alreadyTrashedCount = 0;
@@ -11067,11 +11100,13 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
           trashedCount = trashedIds.length;
           confirmed = true;
         } catch (err) {
-          if (bindingChanged()) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试" });
-          return res.status(502).json({ ...err.payload, error: "immich_dup_trash_failed" });
+          // 只有逐项回执明确成功的成员写入删除指纹；未确认成员绝不进入黑名单，并轮转 mediaRev 让各端重新核对。
+          const receipted = Array.isArray(err.payload?.trashedIds) ? err.payload.trashedIds : [];
+          tombstoneStatus = tombstones.commit(receipted);
+          if (bindingChanged()) return res.status(409).json({ error: "immich_binding_changed", message: "请刷新后重试", tombstones: tombstoneStatus });
+          return res.status(502).json({ ...err.payload, error: "immich_dup_trash_failed", tombstones: tombstoneStatus });
         } finally {
-          // 回执未确认时按全部请求保守记录，并轮转 mediaRev 让各端重新核对。
-          tombstones.commit(confirmed ? trashedIds : undefined);
+          if (confirmed) tombstoneStatus = tombstones.commit(trashedIds);
           invalidateUserPhotosReadCache(user.id, {
             allUsersAlbums: true, mediaChanged: !confirmed, assetsRemoved: true, immichUserId: row.immich_user_id, assetIds: toTrashIds,
           });
@@ -11118,11 +11153,12 @@ app.post("/api/family/photos/duplicates/:duplicateId/resolve", asyncHandler(asyn
       trashedIds,
       alreadyTrashedCount,
       mediaRev: getUserMediaRev(user),
+      ...(tombstoneStatus ? { tombstones: tombstoneStatus } : {}),
     });
   } catch (err) {
     if (!trashedCount && err.payload?.error === "review_changed") return res.status(409).json(err.payload);
     if (trashedCount) return res.status(502).json({ statusCode: 502, error: "immich_dup_clear_failed", partial: true,
-      trashedIds, trashedCount, message: "已移入回收站，但未能复核分组，请刷新核对" });
+      trashedIds, trashedCount, message: "已移入回收站，但未能复核分组，请刷新核对", ...(tombstoneStatus ? { tombstones: tombstoneStatus } : {}) });
     return res.status(502).json({ statusCode: 502, error: "immich_unreachable", message: "处理重复照片失败，请刷新核对" });
   } finally {
     releaseWrite?.();

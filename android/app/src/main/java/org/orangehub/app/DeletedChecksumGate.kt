@@ -12,10 +12,14 @@ object DeletedChecksumGate {
     const val CHECK_PATH = "/api/family/photos/deleted-checksums/check"
     const val MAX_BATCH = 500
 
+    /** 本地跳过标记的最长信任时长；超时或服务端修订号变化都会重新向 Hub 核对。 */
+    const val SKIP_MARKER_TTL_MS = 24L * 60 * 60 * 1000
+
     private val SHA1_HEX = Regex("^[0-9a-f]{40}$")
 
     sealed class BatchResult {
-        data class Ok(val deleted: Set<String>) : BatchResult()
+        /** tombstoneRev 为服务端本人黑名单修订号；旧版服务端未提供时为 null（不写本地跳过标记）。 */
+        data class Ok(val deleted: Set<String>, val tombstoneRev: Long?) : BatchResult()
         data class Degraded(val reason: String) : BatchResult()
     }
 
@@ -34,7 +38,10 @@ object DeletedChecksumGate {
     fun buildPayload(batch: List<String>): ByteArray =
         JSONObject().put("checksums", JSONArray(batch)).toString().toByteArray(Charsets.UTF_8)
 
-    /** 只接受本批请求过的指纹；结构异常返回 null。 */
+    /**
+     * 只接受本批请求过的合法指纹。结构异常或出现任何非法数组项都返回 null（按降级处理），
+     * 绝不跳过畸形项假装正常。
+     */
     fun parseDeletedResponse(body: String, requested: Collection<String>): Set<String>? {
         val obj = try {
             JSONObject(body)
@@ -46,10 +53,27 @@ object DeletedChecksumGate {
         val allowed = requested.toHashSet()
         val out = HashSet<String>()
         for (i in 0 until arr.length()) {
-            val c = normalizeSha1(arr.optString(i)) ?: continue
+            val raw = arr.opt(i) as? String ?: return null
+            val c = normalizeSha1(raw) ?: return null
             if (allowed.contains(c)) out.add(c)
         }
         return out
+    }
+
+    /** 修订号必须是非负整数；缺失返回 null，格式非法同样视为缺失（不写本地跳过标记）。 */
+    fun parseTombstoneRev(body: String): Long? {
+        val obj = try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            return null
+        }
+        val raw = obj.opt("tombstoneRev")
+        val rev = when (raw) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            else -> return null
+        }
+        return if (rev >= 0) rev else null
     }
 
     /**
@@ -66,10 +90,27 @@ object DeletedChecksumGate {
             return BatchResult.Degraded(reason)
         }
         val deleted = parseDeletedResponse(body, requested) ?: return BatchResult.Degraded("响应格式异常")
-        return BatchResult.Ok(deleted)
+        return BatchResult.Ok(deleted, parseTombstoneRev(body))
     }
 
     /** 按指纹拆分为（命中黑名单，其余）。 */
     fun <T> partition(items: List<T>, deleted: Set<String>, sha1Of: (T) -> String): Pair<List<T>, List<T>> =
         items.partition { item -> normalizeSha1(sha1Of(item))?.let { deleted.contains(it) } == true }
+
+    fun encodeSkipMarker(tombstoneRev: Long, nowMs: Long): String = "$tombstoneRev:$nowMs"
+
+    /**
+     * 本地跳过标记只在「服务端修订号未变」且「未超过 TTL」时生效；修订号变化（恢复、清除或新删除）立即失效，
+     * 回到 Hub 重新核对。本次运行无法取得修订号时，仅在 TTL 内沿用标记，过期后照常核对。
+     */
+    fun shouldSkip(marker: String?, currentRev: Long?, nowMs: Long, ttlMs: Long = SKIP_MARKER_TTL_MS): Boolean {
+        if (marker.isNullOrBlank()) return false
+        val parts = marker.split(':')
+        if (parts.size != 2) return false
+        val rev = parts[0].toLongOrNull() ?: return false
+        val markedAt = parts[1].toLongOrNull() ?: return false
+        val age = nowMs - markedAt
+        if (rev < 0 || age < 0 || age > ttlMs) return false
+        return currentRev == null || currentRev == rev
+    }
 }

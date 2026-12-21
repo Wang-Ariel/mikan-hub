@@ -530,13 +530,20 @@ async function resolve(ctx, id, body) {
   // 全部核对通过后才读取待删成员指纹；读取期间账号或绑定变化同样拒绝写入。
   const tombstones = await ctx.prepareTombstones(ids);
   ctx.checkSession();
-  let trashed = null;
-  try { return (trashed = await trash(ctx.request, ids)); }
-  finally {
-    // 回执未确认时按全部请求保守记录；资产若仍在云端，记录不会导致丢图。
-    tombstones.commit(trashed || undefined);
-    ctx.invalidate(ids, Boolean(trashed));
+  let trashed;
+  try {
+    trashed = await trash(ctx.request, ids);
+  } catch (err) {
+    // 只有逐项回执明确成功的成员写入删除指纹；未确认成员绝不进入黑名单。
+    const receipted = Array.isArray(err?.payload?.trashedIds) ? err.payload.trashedIds : [];
+    const status = tombstones.commit(receipted);
+    if (err?.payload) err.payload.tombstones = status;
+    ctx.invalidate(ids, false);
+    throw err;
   }
+  ctx.tombstones = tombstones.commit(trashed);
+  ctx.invalidate(ids, true);
+  return trashed;
 }
 
 function install(app, deps) {
@@ -596,7 +603,8 @@ function install(app, deps) {
         try {
           const trashedIds = await resolve(ctx, id, req.body);
           if (!deps.verify(user, snap).ok) throw stale();
-          return res.json({ ok: true, action: req.body.action, trashedCount: trashedIds.length, trashedIds, mediaRev: deps.mediaRev(user) });
+          return res.json({ ok: true, action: req.body.action, trashedCount: trashedIds.length, trashedIds, mediaRev: deps.mediaRev(user),
+            ...(ctx.tombstones ? { tombstones: ctx.tombstones } : {}) });
         } finally { release(); }
       }
       if (!reads.has(binding)) reads.set(binding, scan(ctx).finally(() => reads.delete(binding)));

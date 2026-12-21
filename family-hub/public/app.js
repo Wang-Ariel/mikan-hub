@@ -2017,16 +2017,57 @@
     const uid = String(expectedOwner || getCurrentAccountKey() || "").trim();
     if (!uid || signOutInProgress) return;
     if (expectedOwner && getCurrentAccountKey() !== uid) return;
-    if (payload && payload.kind === "photo_delete") evictSwThumbsForAssets(payload.assetIds);
+    if (payload && payload.kind === "photo_delete") evictSwThumbsForAssets(payload.assetIds).catch(() => {});
     broadcastAuthEvent("local_mutation", Object.assign({}, payload || {}, { userId: uid, owner: uid }));
   }
 
-  // 已确认删除的照片只从 SW 缩略图缓存中精准移除（SW 为同源各标签页共享，无需跨标签重复发送）。
-  function evictSwThumbsForAssets(assetIds) {
-    const ids = Array.isArray(assetIds) ? assetIds.map((x) => String(x || "").trim()).filter(Boolean) : [];
-    if (ids.length === 0) return;
+  // 删除防回传降级提示：服务端未能记录的删除指纹（未取得指纹或写入失败）如实告知，手机备份可能再次上传这些照片。
+  function countTombstoneGaps(statuses) {
+    let n = 0;
+    for (const t of Array.isArray(statuses) ? statuses : [statuses]) {
+      if (t && typeof t === "object") n += Math.max(0, Number(t.missing) || 0) + Math.max(0, Number(t.failed) || 0);
+    }
+    return n;
+  }
+
+  function tombstoneGapNote(statuses) {
+    const n = countTombstoneGaps(statuses);
+    return n > 0 ? `；${n} 张未记录删除，手机备份可能重新上传` : "";
+  }
+
+  // 已确认删除的照片只从缩略图缓存中精准移除（SW 为同源各标签页共享，无需跨标签重复发送）。
+  // SW 未确认（未注册、重启中、超时或删除失败）时页面直接按资产清除；仍失败才整桶清除，绝不留下已删照片的缩略图。
+  async function evictSwThumbsForAssets(assetIds) {
+    const ids = Array.isArray(assetIds)
+      ? assetIds.map((x) => String(x || "").trim().toLowerCase()).filter((x) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x))
+      : [];
+    if (ids.length === 0) return "none";
+    let confirmed = true;
     for (let i = 0; i < ids.length; i += 500) {
-      postSwMessageWithAckData({ type: "FAMILY_HUB_THUMB_EVICT", assetIds: ids.slice(i, i + 500) }, 3000).catch(() => null);
+      const ack = await postSwMessageWithAckData({ type: "FAMILY_HUB_THUMB_EVICT", assetIds: ids.slice(i, i + 500) }, 3000).catch(() => null);
+      if (!ack || ack.ok !== true) confirmed = false;
+    }
+    if (confirmed) return "sw";
+    if (await evictWindowThumbEntries(ids)) return "window";
+    await clearSwThumbCache().catch(() => {});
+    return "cleared";
+  }
+
+  async function evictWindowThumbEntries(ids) {
+    if (typeof window === "undefined" || !("caches" in window) || !window.caches) return true;
+    try {
+      const wanted = new Set(ids);
+      const names = (await window.caches.keys()).filter((k) => k.startsWith(SW_THUMB_CACHE_PREFIX));
+      for (const name of names) {
+        const cache = await window.caches.open(name);
+        for (const req of await cache.keys()) {
+          const m = /\/assets\/([0-9a-f-]{36})\//i.exec(String(req.url || ""));
+          if (m && wanted.has(m[1].toLowerCase())) await cache.delete(req);
+        }
+      }
+      return true;
+    } catch (_e) {
+      return false;
     }
   }
 
@@ -8549,6 +8590,7 @@
           return;
         }
       }
+      const gapNote = typeof tombstoneGapNote === "function" ? tombstoneGapNote(data && data.tombstones) : "";
       if (typeof broadcastLocalMutation === "function") {
         broadcastLocalMutation(
           {
@@ -8582,7 +8624,7 @@
           if (state.photoRecs && typeof state.photoRecs === "object") state.photoRecs.loaded = false;
           if (originRecPreviewKey) state.photoRecPreviewStale = true;
         }
-        showToast(isTrashed ? "已永久删除" : "已移入回收站");
+        showToast((isTrashed ? "已永久删除" : "已移入回收站") + gapNote);
         return;
       }
       const curList = getActivePhotoList();
@@ -8596,7 +8638,7 @@
       if (state.photoLightboxSource === "album" && state.photoActiveAlbum) {
         state.photoActiveAlbum.assetCount = curList.length;
       }
-      showToast(isTrashed ? "已永久删除" : "已移入回收站");
+      showToast((isTrashed ? "已永久删除" : "已移入回收站") + gapNote);
       reconcileLightboxAfterMutationRemoval(curList, originItemId, curIdx, lbOpenNow, currentLbAssetId);
     } catch (_e) {
       if (!isBindingCurrent()) return;
@@ -10973,6 +11015,7 @@
       !(typeof signOutInProgress === "boolean" && signOutInProgress);
     state.photoBatchBusy = true;
     const confirmedDeletedIds = [];
+    const tombstoneStatuses = [];
     let errorMessage = "";
     let uncertain = false;
     let result = null;
@@ -10995,6 +11038,7 @@
         if (!isBindingCurrent()) {
           return { ok: false, deletedIds: [], failedCount: 0, uncertain: false, stillOwnsView: false };
         }
+        if (data && data.tombstones) tombstoneStatuses.push(data.tombstones);
         if (!res.ok) {
           uncertain = isUncertainPhotoMutationResponse(res, data);
           errorMessage = data.message || "删除失败";
@@ -11017,29 +11061,31 @@
         return { ok: false, deletedIds: [], failedCount: 0, uncertain: false, stillOwnsView: false };
       }
       const failedCount = Math.max(0, uniqueIds.length - confirmedDeletedIds.length);
+      const gapNote = typeof tombstoneGapNote === "function" ? tombstoneGapNote(tombstoneStatuses) : "";
+      const showGapToast = (msg) => showToast(msg + gapNote);
       if (failedCount > 0) {
         if (uncertain) {
           if (confirmedDeletedIds.length > 0) {
-            showToast(
+            showGapToast(
               force
                 ? `已永久删除 ${confirmedDeletedIds.length} 项，其余 ${failedCount} 项超时或状态未确认，正在刷新同步`
                 : `已将 ${confirmedDeletedIds.length} 项移入回收站，其余 ${failedCount} 项超时或状态未确认，正在刷新同步`
             );
           } else {
-            showToast("删除请求超时或状态未确认，结果可能已生效，正在刷新列表");
+            showGapToast("删除请求超时或状态未确认，结果可能已生效，正在刷新列表");
           }
         } else if (confirmedDeletedIds.length > 0) {
-          showToast(
+          showGapToast(
             force
               ? `已永久删除 ${confirmedDeletedIds.length} 项，仍有 ${failedCount} 项删除失败`
               : `已将 ${confirmedDeletedIds.length} 项移入回收站，仍有 ${failedCount} 项删除失败`
           );
         } else {
-          showToast(errorMessage || "删除失败");
+          showGapToast(errorMessage || "删除失败");
         }
         result = { ok: false, deletedIds: confirmedDeletedIds, failedCount, uncertain };
       } else {
-        showToast(force ? `已永久删除 ${confirmedDeletedIds.length} 项` : `已将 ${confirmedDeletedIds.length} 项移入回收站`);
+        showGapToast(force ? `已永久删除 ${confirmedDeletedIds.length} 项` : `已将 ${confirmedDeletedIds.length} 项移入回收站`);
         result = { ok: true, deletedIds: confirmedDeletedIds, failedCount: 0, uncertain: false };
       }
     } catch (_e) {
@@ -12078,7 +12124,7 @@
     const complete = res.status === 200 && data?.ok === true && !data.partial && data.action === payload.action &&
       data.trashedCount === trashIds.length && (!grp.kind || (confirmed.size === trashIds.length && trashIds.every(id => confirmed.has(id))));
     const moved = complete ? trashIds : trashIds.filter(id => confirmed.has(id));
-    return { status: res.status, mediaRev: data?.mediaRev, complete, moved };
+    return { status: res.status, mediaRev: data?.mediaRev, complete, moved, tombstones: data?.tombstones || null };
   }
 
   function recordReviewReceipt(dup, originUid, { mediaRev, moved }) {
@@ -12132,7 +12178,7 @@
         await loadPhotoDuplicates(true);
         return;
       }
-      showToast(ignore ? `已忽略此${unit}` : `已保留 ${keepIds.length} 张，${moved.length} 张移入回收站`);
+      showToast(ignore ? `已忽略此${unit}` : `已保留 ${keepIds.length} 张，${moved.length} 张移入回收站${tombstoneGapNote(receipt.tombstones)}`);
       if (grp.kind && !ignore) {
         await loadPhotoDuplicates(true);
       } else {
@@ -12201,6 +12247,7 @@
     dup.notice = "";
     render();
     let cleaned = 0, moved = 0, uncertain = false;
+    const tombstoneStatuses = [];
     try {
       const size = plan.unknown === plan.count ? "未知" : `${plan.unknown ? "至少 " : ""}${formatBytes(plan.bytes)}`;
       const ok = await showConfirmDialog({
@@ -12230,6 +12277,7 @@
         if (!current()) return;
         if (receipt.status === 409) continue;
         recordReviewReceipt(dup, originUid, receipt);
+        if (receipt.tombstones) tombstoneStatuses.push(receipt.tombstones);
         moved += receipt.moved.length;
         if (!receipt.complete) { uncertain = true; break; }
         cleaned++;
@@ -12240,7 +12288,7 @@
     } finally {
       if (current() && batch.index) {
         const summary = `${kind === "exact" ? "相同照片" : "相似照片"}：已清理 ${cleaned} 组，移入回收站 ${moved} 张，跳过 ${total - cleaned} 组`;
-        dup.notice = summary + (uncertain ? "，请核对回收站" : batch.stopped ? "（已停止）" : "");
+        dup.notice = summary + (uncertain ? "，请核对回收站" : batch.stopped ? "（已停止）" : "") + tombstoneGapNote(tombstoneStatuses);
         batch.index = 0;
         showToast(dup.notice);
         await loadPhotoDuplicates(true);

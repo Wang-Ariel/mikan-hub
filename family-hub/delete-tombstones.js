@@ -9,9 +9,9 @@ const SHA1_HEX_RE = /^[0-9a-f]{40}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CHECK_MAX = 500;
 const SQL_CHUNK = 200;
-const LOOKUP_CONCURRENCY = 8;
-const LOOKUP_DEADLINE_MS = 6000;
-const RECONCILE_MAX = 2000;
+const LOOKUP_CONCURRENCY = 16;
+const LOOKUP_DEADLINE_MS = 8000;
+const RECONCILE_PAGE = 100;
 const RECONCILE_DEADLINE_MS = 20000;
 
 function init(db) {
@@ -24,7 +24,35 @@ function init(db) {
       UNIQUE (user_id, checksum_sha1)
     );
     CREATE INDEX IF NOT EXISTS idx_deleted_checksums_user_asset ON deleted_checksums(user_id, asset_id);
+    CREATE TABLE IF NOT EXISTS deleted_checksum_revs (
+      user_id TEXT PRIMARY KEY,
+      rev INTEGER NOT NULL
+    );
   `);
+}
+
+// 每个用户的黑名单修订号：任何写入、恢复撤销或显式清除都单调递增，备份端据此判断本地跳过标记是否仍可信。
+function bumpRev(db, uid) {
+  db.prepare(
+    'INSERT INTO deleted_checksum_revs (user_id, rev) VALUES (?, 1) ON CONFLICT(user_id) DO UPDATE SET rev = rev + 1'
+  ).run(uid);
+}
+
+function getRev(db, userId) {
+  const row = db.prepare('SELECT rev FROM deleted_checksum_revs WHERE user_id = ?').get(String(userId || '').trim());
+  return row ? Number(row.rev) : 0;
+}
+
+function inTransaction(db, fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const out = fn();
+    db.exec('COMMIT');
+    return out;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
 }
 
 // Immich 返回 base64（20 字节），备份端提交 40 位 hex；统一为小写 hex，无法确认时返回空串。
@@ -103,43 +131,45 @@ function record(db, userId, entries, now = Date.now()) {
     `INSERT INTO deleted_checksums (user_id, checksum_sha1, asset_id, deleted_at) VALUES (?, ?, ?, ?)
      ON CONFLICT(user_id, checksum_sha1) DO UPDATE SET asset_id = excluded.asset_id, deleted_at = excluded.deleted_at`
   );
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  return inTransaction(db, () => {
     for (const e of rows) stmt.run(uid, e.checksum, String(e.assetId || ''), now);
-    db.exec('COMMIT');
-  } catch (err) {
-    try { db.exec('ROLLBACK'); } catch {}
-    throw err;
-  }
-  return rows.length;
+    bumpRev(db, uid);
+    return rows.length;
+  });
 }
 
 function forgetAssets(db, userId, assetIds) {
   const uid = String(userId || '').trim();
   const ids = cleanAssetIds(assetIds);
   if (!uid || ids.length === 0) return 0;
-  let removed = 0;
-  for (const part of chunks(ids, SQL_CHUNK)) {
-    const r = db
-      .prepare(`DELETE FROM deleted_checksums WHERE user_id = ? AND asset_id IN (${part.map(() => '?').join(',')})`)
-      .run(uid, ...part);
-    removed += Number(r.changes || 0);
-  }
-  return removed;
+  return inTransaction(db, () => {
+    let removed = 0;
+    for (const part of chunks(ids, SQL_CHUNK)) {
+      const r = db
+        .prepare(`DELETE FROM deleted_checksums WHERE user_id = ? AND asset_id IN (${part.map(() => '?').join(',')})`)
+        .run(uid, ...part);
+      removed += Number(r.changes || 0);
+    }
+    if (removed > 0) bumpRev(db, uid);
+    return removed;
+  });
 }
 
 function forgetChecksums(db, userId, checksums) {
   const uid = String(userId || '').trim();
   const list = [...new Set((checksums || []).filter((c) => SHA1_HEX_RE.test(c)))];
   if (!uid || list.length === 0) return 0;
-  let removed = 0;
-  for (const part of chunks(list, SQL_CHUNK)) {
-    const r = db
-      .prepare(`DELETE FROM deleted_checksums WHERE user_id = ? AND checksum_sha1 IN (${part.map(() => '?').join(',')})`)
-      .run(uid, ...part);
-    removed += Number(r.changes || 0);
-  }
-  return removed;
+  return inTransaction(db, () => {
+    let removed = 0;
+    for (const part of chunks(list, SQL_CHUNK)) {
+      const r = db
+        .prepare(`DELETE FROM deleted_checksums WHERE user_id = ? AND checksum_sha1 IN (${part.map(() => '?').join(',')})`)
+        .run(uid, ...part);
+      removed += Number(r.changes || 0);
+    }
+    if (removed > 0) bumpRev(db, uid);
+    return removed;
+  });
 }
 
 function check(db, userId, checksums) {
@@ -156,46 +186,55 @@ function check(db, userId, checksums) {
   return hits;
 }
 
-// 全部恢复时 Immich 不回传资产清单：逐条核对本人指纹对应的资产，仍存在且未在回收站的即撤销。
-// 查询失败或超时的记录保持不变（资产已在云端，保留记录不会导致丢图），并返回计数供日志使用。
-async function reconcileRestored({ db, userId, owner, lookup, concurrency = LOOKUP_CONCURRENCY, deadlineMs = RECONCILE_DEADLINE_MS }) {
+// 全部恢复时 Immich 不回传资产清单：按 rowid 游标分页遍历本人全部记录（无条数上限），仍存在且未在回收站的即撤销。
+// 查询失败的记录保留并计入 unresolved；到达时限时返回 cursor 与 remaining，可用同一游标安全续跑或从头重跑。
+async function reconcileRestored({ db, userId, owner, lookup, afterRowId = 0, concurrency = LOOKUP_CONCURRENCY, deadlineMs = RECONCILE_DEADLINE_MS }) {
   const uid = String(userId || '').trim();
-  if (!uid) return { checked: 0, removed: 0, unresolved: 0, skipped: 0 };
-  const total = Number(db.prepare('SELECT COUNT(*) AS n FROM deleted_checksums WHERE user_id = ?').get(uid).n || 0);
-  const rows = db
-    .prepare("SELECT asset_id FROM deleted_checksums WHERE user_id = ? AND asset_id != '' ORDER BY deleted_at DESC LIMIT ?")
-    .all(uid, RECONCILE_MAX);
-  const ids = cleanAssetIds(rows.map((r) => r.asset_id));
-  const restored = [];
-  let unresolved = 0;
-  let checked = 0;
-  let next = 0;
+  const out = { checked: 0, removed: 0, unresolved: 0, remaining: 0, complete: true, cursor: Number(afterRowId) || 0 };
+  if (!uid) return out;
   const deadline = Date.now() + deadlineMs;
-  async function worker() {
-    while (next < ids.length) {
-      const id = ids[next++];
-      if (Date.now() > deadline) {
-        unresolved += 1;
-        continue;
-      }
-      checked += 1;
-      let meta = null;
-      try {
-        meta = await lookup(id);
-      } catch {
-        unresolved += 1;
-        continue;
-      }
-      if (!meta || typeof meta !== 'object') continue;
-      const sameAsset = String(meta.id || '').trim().toLowerCase() === id;
-      const sameOwner = !owner || String(meta.ownerId || '').trim() === owner;
-      const live = meta.isTrashed === false && meta.deletedAt == null;
-      if (sameAsset && sameOwner && live) restored.push(id);
+  const pageStmt = db.prepare(
+    "SELECT rowid AS rid, asset_id FROM deleted_checksums WHERE user_id = ? AND asset_id != '' AND rowid > ? ORDER BY rowid LIMIT ?"
+  );
+  for (;;) {
+    const page = pageStmt.all(uid, out.cursor, RECONCILE_PAGE);
+    if (page.length === 0) break;
+    if (Date.now() > deadline) {
+      out.complete = false;
+      break;
     }
+    const restored = [];
+    let next = 0;
+    async function worker() {
+      while (next < page.length) {
+        const id = String(page[next++].asset_id || '').trim().toLowerCase();
+        if (!UUID_RE.test(id)) continue;
+        out.checked += 1;
+        let meta = null;
+        try {
+          meta = await lookup(id);
+        } catch {
+          out.unresolved += 1;
+          continue;
+        }
+        if (!meta || typeof meta !== 'object') continue;
+        const sameAsset = String(meta.id || '').trim().toLowerCase() === id;
+        const sameOwner = !owner || String(meta.ownerId || '').trim() === owner;
+        const live = meta.isTrashed === false && meta.deletedAt == null;
+        if (sameAsset && sameOwner && live) restored.push(id);
+      }
+    }
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, page.length)) }, worker));
+    out.removed += forgetAssets(db, uid, restored);
+    out.cursor = Number(page[page.length - 1].rid);
   }
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, ids.length)) }, worker));
-  const removed = forgetAssets(db, uid, restored);
-  return { checked, removed, unresolved, skipped: Math.max(0, total - ids.length) };
+  if (!out.complete) {
+    out.remaining = Number(
+      db.prepare("SELECT COUNT(*) AS n FROM deleted_checksums WHERE user_id = ? AND asset_id != '' AND rowid > ?").get(uid, out.cursor).n || 0
+    );
+  }
+  out.complete = out.complete && out.unresolved === 0;
+  return out;
 }
 
 function parseChecksumList(body) {
@@ -252,7 +291,8 @@ function install(app, deps) {
     if (!user) return;
     const parsed = parseChecksumList(req.body);
     if (!parsed.ok) return reject(res, parsed);
-    return res.json({ ok: true, checked: parsed.list.length, deleted: check(deps.db(), user.id, parsed.list) });
+    const db = deps.db();
+    return res.json({ ok: true, checked: parsed.list.length, deleted: check(db, user.id, parsed.list), tombstoneRev: getRev(db, user.id) });
   });
 
   // 显式清除：用户主动重新上传或要求恢复自动备份时，仅撤销本人提交的指纹。
@@ -261,12 +301,33 @@ function install(app, deps) {
     if (!user) return;
     const parsed = parseChecksumList(req.body);
     if (!parsed.ok) return reject(res, parsed);
-    return res.json({ ok: true, cleared: forgetChecksums(deps.db(), user.id, parsed.list) });
+    const db = deps.db();
+    const cleared = forgetChecksums(db, user.id, parsed.list);
+    return res.json({ ok: true, cleared, tombstoneRev: getRev(db, user.id) });
+  });
+
+  // 续跑「全部恢复」后的自愈核对：afterRowId 为上次返回的 cursor；省略则从头重跑（幂等）。
+  app.post('/api/family/photos/deleted-checksums/reconcile', async (req, res, next) => {
+    try {
+      const user = guard(req, res);
+      if (!user) return;
+      const raw = req.body && req.body.afterRowId;
+      const afterRowId = raw === undefined ? 0 : Number(raw);
+      if (!Number.isSafeInteger(afterRowId) || afterRowId < 0) {
+        return res.status(400).json({ statusCode: 400, error: 'invalid_cursor', message: '无效的续跑位置' });
+      }
+      const out = await deps.reconcile(user, afterRowId);
+      if (!out) return res.status(412).json({ statusCode: 412, error: 'immich_not_linked', message: '当前账号尚未绑定云相册' });
+      return res.json({ ok: true, ...out, tombstoneRev: getRev(deps.db(), user.id) });
+    } catch (err) {
+      return next(err);
+    }
   });
 }
 
 module.exports = {
   init,
+  getRev,
   install,
   normalizeSha1,
   lookupChecksums,

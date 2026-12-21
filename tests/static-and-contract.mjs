@@ -1247,7 +1247,7 @@ step("Cache Phase 1 R4 contracts: SW strict EOF/pre-put fence & >10MiB zero-leak
   }
   assert.ok(/res\.status === 401 \|\| res\.status === 403\)\) invalidateSessionVerifyTtl\(\)/.test(swJs), "Cache-perf: 401/403 media responses must drop the session TTL");
   assert.ok(!/await fetch\(request\.url/.test(swJs), "Cache-perf: every protected media fetch must go through fetchProtectedMedia");
-  assert.ok(/if \(payload && payload\.kind === "photo_delete"\) evictSwThumbsForAssets\(payload\.assetIds\);/.test(appJs), "Cache-perf: confirmed deletes must evict exactly those SW thumbnails");
+  assert.ok(/if \(payload && payload\.kind === "photo_delete"\) evictSwThumbsForAssets\(payload\.assetIds\)/.test(appJs), "Cache-perf: confirmed deletes must evict exactly those SW thumbnails");
   const invalidatorStart = appJs.indexOf("function invalidateSwrForMutationUrl(");
   const mutationInvalidator = appJs.slice(invalidatorStart, appJs.indexOf("\n  function ", invalidatorStart + 10));
   const firstWipe = mutationInvalidator.indexOf("clearSwThumbCache()");
@@ -1258,6 +1258,11 @@ step("Cache Phase 1 R4 contracts: SW strict EOF/pre-put fence & >10MiB zero-leak
       !wipeBlock.includes("bulk-delete") && !wipeBlock.includes("/duplicates") && !wipeBlock.includes('m === "DELETE"'),
     "Cache-perf: only rebinding / emptying trash may wipe the SW thumbnail bucket; deletes evict per asset"
   );
+  // Review P1-01/P1-02: precise eviction works without a verified session and fences in-flight writes per asset.
+  const evictHandler = swJs.slice(swJs.indexOf('msg.type === "FAMILY_HUB_THUMB_EVICT"'), swJs.indexOf('msg.type === "FAMILY_HUB_THUMB_CACHE_CONFIG"'));
+  assert.ok(evictHandler.includes("markAssetsEvicted(assetIds)") && !evictHandler.includes("verifiedThumbUserId"), "Cache-perf: THUMB_EVICT must not depend on the in-memory verified user (cold start)");
+  assert.ok((swJs.match(/isAssetWriteAllowed\(cacheKeyUrl, startEvictSeq\)/g) || []).length >= 2, "Cache-perf: every thumbnail write fence must check the per-asset evict generation");
+  assert.ok(appJs.includes("if (await evictWindowThumbEntries(ids))") && appJs.includes('return "cleared";'), "Cache-perf: unconfirmed SW eviction must fall back explicitly");
   // Anti-orphan: the cache-perf & delete-tombstone suites must run in both remote CI and the local lane.
   const ciYml = read(".github/workflows/ci.yml");
   const ciLocal = read("scripts/ci-local.sh");
