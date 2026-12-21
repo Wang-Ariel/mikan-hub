@@ -22,6 +22,8 @@ public sealed class OrangeHubHttpClient : IDisposable
     public TimeSpan DefaultRequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public TimeSpan TransferTimeout { get; set; } = TimeSpan.FromMinutes(10);
 
+    public event Action<string>? NonFatalWarning;
+
     public OrangeHubHttpClient(ISessionStore sessionStore, string? initialServerUrl = null)
     {
         _sessionStore = sessionStore ?? throw new ArgumentNullException(nameof(sessionStore));
@@ -211,6 +213,83 @@ public sealed class OrangeHubHttpClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// Atomically replaces the active CookieContainer with freshly issued cookies from an approved
+    /// auth poll response, marks the session confirmed, and persists encrypted cookies via DPAPI.
+    /// </summary>
+    public void ReplaceAndPersistSessionCookies(IReadOnlyList<StoredCookie> freshCookies, string? userDisplayName = null)
+    {
+        ArgumentNullException.ThrowIfNull(freshCookies);
+        if (freshCookies.Count == 0)
+        {
+            throw new InvalidOperationException("未检测到可保存的新登录 Cookie");
+        }
+
+        lock (_sync)
+        {
+            if (_baseUri is null)
+            {
+                throw new InvalidOperationException("尚未配置 Orange Hub 服务器地址");
+            }
+
+            ResetCookieContainerLocked();
+            CookieSnapshotHelper.ApplyCookies(_cookieContainer, _baseUri, freshCookies);
+            var applied = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
+            if (applied.Count == 0)
+            {
+                throw new InvalidOperationException("服务器下发的登录 Cookie 无效或已过期");
+            }
+
+            _userDisplayName = string.IsNullOrWhiteSpace(userDisplayName) ? null : userDisplayName;
+
+            var snapshot = new StoredSession(
+                ServerUrl: _baseUri.ToString().TrimEnd('/'),
+                Cookies: applied,
+                UserDisplayName: _userDisplayName,
+                SavedAtUtc: DateTimeOffset.UtcNow);
+            _sessionStore.Save(snapshot);
+            _hasConfirmedSession = true;
+            _lastSessionLoadStatus = SessionLoadStatus.Loaded;
+            _lastSessionLoadError = null;
+        }
+    }
+
+    /// <summary>
+    /// Sends a request without touching or reading the active CookieContainer (used by PKCE auth
+    /// start/poll so re-login handshakes never rely on stale cookies or corrupt an active session).
+    /// </summary>
+    internal async Task<HttpResponseMessage> SendIsolatedAsync(
+        HttpRequestMessage request,
+        TimeSpan? timeout = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        using var handler = new SocketsHttpHandler
+        {
+            UseCookies = false,
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            ConnectTimeout = TimeSpan.FromSeconds(15)
+        };
+        using var client = new HttpClient(handler, disposeHandler: false)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+        client.DefaultRequestHeaders.UserAgent.Clear();
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("OrangeHubWindows", "0.1.0"));
+        client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+        var effectiveTimeout = timeout ?? DefaultRequestTimeout;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (effectiveTimeout != Timeout.InfiniteTimeSpan)
+        {
+            timeoutCts.CancelAfter(effectiveTimeout);
+        }
+
+        return await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeoutCts.Token).ConfigureAwait(false);
+    }
+
     public void PersistSession(string? userDisplayName = null) => ConfirmAndPersistSession(userDisplayName);
 
     /// <summary>
@@ -318,6 +397,7 @@ public sealed class OrangeHubHttpClient : IDisposable
             return;
         }
 
+        string? warning = null;
         lock (_sync)
         {
             if (!_hasConfirmedSession || _baseUri is null)
@@ -334,7 +414,20 @@ public sealed class OrangeHubHttpClient : IDisposable
                 Cookies: cookies,
                 UserDisplayName: _userDisplayName,
                 SavedAtUtc: DateTimeOffset.UtcNow);
-            _sessionStore.Save(snapshot);
+            try
+            {
+                _sessionStore.Save(snapshot);
+            }
+            catch (Exception ex)
+            {
+                // P1-08: Never fail an already-completed 2xx request due to rotated-cookie disk save failure
+                warning = $"会话 Cookie 续期保存失败（当前操作已完成）：{ex.Message}";
+            }
+        }
+
+        if (warning is not null)
+        {
+            NonFatalWarning?.Invoke(warning);
         }
     }
 

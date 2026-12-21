@@ -29,7 +29,7 @@ public sealed class DesktopAuthClient
             Platform: "windows",
             CodeChallenge: pkce.CodeChallenge));
 
-        using var resp = await _http.SendAsync(req, allowAutoPersistCookies: false, ct: ct).ConfigureAwait(false);
+        using var resp = await _http.SendIsolatedAsync(req, ct: ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
         {
             throw await ApiException.FromResponseAsync(resp, ct).ConfigureAwait(false);
@@ -66,8 +66,8 @@ public sealed class DesktopAuthClient
             PairId: start.PairId,
             CodeVerifier: start.CodeVerifier));
 
-        // Never auto-persist cookies before the strict 4-state business contract confirms "approved"
-        using var resp = await _http.SendAsync(req, allowAutoPersistCookies: false, ct: ct).ConfigureAwait(false);
+        // P1-03: Send poll isolated from existing CookieContainer so re-login NEVER relies on stale cookies
+        using var resp = await _http.SendIsolatedAsync(req, ct: ct).ConfigureAwait(false);
         var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
 
         string? status = null;
@@ -99,7 +99,6 @@ public sealed class DesktopAuthClient
         if (resp.StatusCode == HttpStatusCode.Accepted ||
             string.Equals(status, "pending", StringComparison.OrdinalIgnoreCase))
         {
-            _http.ClearUnconfirmedCookies();
             return new DesktopAuthPollResult(AuthPollStatus.Pending, Message: message ?? "等待浏览器确认授权…", RetryAfterMs: retryAfterMs);
         }
 
@@ -107,7 +106,6 @@ public sealed class DesktopAuthClient
             string.Equals(status, "denied", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(status, "rejected", StringComparison.OrdinalIgnoreCase))
         {
-            _http.ClearUnconfirmedCookies();
             return new DesktopAuthPollResult(AuthPollStatus.Denied, Message: message ?? "浏览器端已拒绝本次登录授权");
         }
 
@@ -115,7 +113,6 @@ public sealed class DesktopAuthClient
             resp.StatusCode == HttpStatusCode.NotFound ||
             string.Equals(status, "expired", StringComparison.OrdinalIgnoreCase))
         {
-            _http.ClearUnconfirmedCookies();
             return new DesktopAuthPollResult(AuthPollStatus.Expired, Message: message ?? "登录授权请求已过期，请重试");
         }
 
@@ -123,21 +120,21 @@ public sealed class DesktopAuthClient
         {
             if (!string.Equals(status, "approved", StringComparison.OrdinalIgnoreCase))
             {
-                _http.ClearUnconfirmedCookies();
                 throw new InvalidOperationException(
                     $"服务器返回了无法识别的授权状态（status={status ?? "空"}），已拒绝建立登录态，请重试。");
             }
 
-            if (!_http.HasAnyCookiesForBaseUri)
+            var baseUri = _http.BaseUri ?? throw new InvalidOperationException("尚未配置 Orange Hub 服务器地址");
+            var freshCookies = ParseResponseSetCookies(resp, baseUri);
+            if (freshCookies.Count == 0)
             {
-                throw new InvalidOperationException("授权已通过但服务器未下发有效登录 Cookie");
+                throw new InvalidOperationException("授权已通过但本次响应未下发新的登录 Set-Cookie，请重试。");
             }
 
-            _http.ConfirmAndPersistSession(userName);
+            _http.ReplaceAndPersistSessionCookies(freshCookies, userName);
             return new DesktopAuthPollResult(AuthPollStatus.Approved, UserDisplayName: userName, Message: "登录成功");
         }
 
-        _http.ClearUnconfirmedCookies();
         throw new ApiException(resp.StatusCode, status ?? ((int)resp.StatusCode).ToString(),
             message ?? $"轮询登录状态失败 ({(int)resp.StatusCode})", body);
     }
@@ -231,6 +228,30 @@ public sealed class DesktopAuthClient
         }
 
         return resolved;
+    }
+
+    private static IReadOnlyList<StoredCookie> ParseResponseSetCookies(HttpResponseMessage response, Uri baseUri)
+    {
+        if (!response.Headers.TryGetValues("Set-Cookie", out var setCookieValues))
+        {
+            return Array.Empty<StoredCookie>();
+        }
+
+        var isolated = new CookieContainer();
+        foreach (var header in setCookieValues)
+        {
+            if (string.IsNullOrWhiteSpace(header)) continue;
+            try
+            {
+                isolated.SetCookies(baseUri, header);
+            }
+            catch (CookieException)
+            {
+                // Ignore individual malformed Set-Cookie header
+            }
+        }
+
+        return CookieSnapshotHelper.ExtractCookies(isolated, baseUri);
     }
 
     private static DateTimeOffset? ParseExpiresAt(JsonElement root)

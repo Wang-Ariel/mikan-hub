@@ -283,6 +283,28 @@ public sealed class DropSendAndTargetTests : IDisposable
         var tDad = DropTarget.ForFamilyDevice(directory.FamilyDevices[0]);
         Assert.False(tOwn.Matches(tDad));
         Assert.True(tDad.Matches(DropTarget.ForFamilyDevice(directory.FamilyDevices[0])));
+
+        // P1-02 tail: Account switch or missing UserId on own device MUST fail closed!
+        var savedNullUser = new SavedDropTarget(DropTargetKind.Device, "shared-dev-id-001", null, "我的备用机", IsOwnDevice: true);
+        var resNullUser = TargetSelectionGuard.Resolve(savedNullUser, directory);
+        Assert.True(resNullUser.PreviousTargetMissing);
+        Assert.Null(resNullUser.SelectedTarget);
+
+        var savedOtherAccount = new SavedDropTarget(DropTargetKind.Device, "shared-dev-id-001", "user-previous-account", "我的备用机", IsOwnDevice: true);
+        var resSwitched = TargetSelectionGuard.Resolve(savedOtherAccount, directory);
+        Assert.True(resSwitched.PreviousTargetMissing);
+        Assert.Null(resSwitched.SelectedTarget);
+
+        var dirNoMeId = new DropDeviceList(
+            Me: null,
+            ThisDeviceId: "dev-self",
+            MyDevices: new[] { new DropDevice("shared-dev-id-001", "我的备用机", "iphone", true, false, 200, null) },
+            FamilyDevices: Array.Empty<DropDevice>(),
+            FamilyMembers: Array.Empty<FamilyMember>());
+        var savedWithUser = new SavedDropTarget(DropTargetKind.Device, "shared-dev-id-001", "user-me", "我的备用机", IsOwnDevice: true);
+        var resNoMe = TargetSelectionGuard.Resolve(savedWithUser, dirNoMeId);
+        Assert.True(resNoMe.PreviousTargetMissing);
+        Assert.Null(resNoMe.SelectedTarget);
     }
 
     [Fact]
@@ -354,6 +376,34 @@ public sealed class DropSendAndTargetTests : IDisposable
         Assert.Equal(1, attempts["a.txt"]);
         Assert.Equal(1, attempts["b.txt"]);
         Assert.Equal(2, attempts["c.txt"]);
+    }
+
+    [Fact]
+    public async Task MultiFileSendBatch_ProgressCallbackThrowingAcrossThreads_DoesNotAbortBatch()
+    {
+        var files = new[] { "f1.txt", "f2.txt", "f3.txt" };
+        var sent = new List<string>();
+
+        var result = await MultiFileSendBatch.SendFilesAsync(
+            files,
+            async (path, ct) =>
+            {
+                await Task.Run(() => sent.Add(path), ct).ConfigureAwait(false);
+            },
+            onProgress: (index, _, _) =>
+            {
+                if (index >= 2)
+                {
+                    // Simulate a UI cross-thread / disposed-control exception inside progress callback
+                    throw new InvalidOperationException("Cross-thread UI exception simulated");
+                }
+            });
+
+        Assert.True(result.AllSucceeded);
+        Assert.Equal(files, result.SucceededFiles);
+        Assert.Empty(result.FailedFiles);
+        Assert.Empty(result.RemainingUnsentFiles);
+        Assert.Equal(files, sent);
     }
 
     [Fact]

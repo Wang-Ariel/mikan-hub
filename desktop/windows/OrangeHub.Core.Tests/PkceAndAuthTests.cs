@@ -266,6 +266,62 @@ public sealed class PkceAndAuthTests : IDisposable
         Assert.False(File.Exists(store.FilePath));
     }
 
+    [Fact]
+    public async Task PollOnce_ReloginWithExistingSessionCookie_RejectsApprovedWithoutFreshSetCookie()
+    {
+        var includeFreshCookie = false;
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            if (req.Path == "/api/desktop/auth/start")
+            {
+                await ctx.WriteJsonAsync(200, "OK", JsonSerializer.Serialize(new
+                {
+                    pairId = "pair-relogin",
+                    authorizeUrl = "/desktop-auth?pairId=pair-relogin",
+                    expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds()
+                }));
+                return;
+            }
+
+            if (req.Path == "/api/desktop/auth/poll")
+            {
+                var headers = includeFreshCookie
+                    ? new[] { ("Set-Cookie", "oh_session=brand-new-cookie-v2; Path=/; HttpOnly") }
+                    : null;
+                await ctx.WriteJsonAsync(200, "OK", "{\"status\":\"approved\",\"user\":{\"displayName\":\"新账号\"}}", headers);
+                return;
+            }
+
+            await ctx.WriteJsonAsync(404, "Not Found", "{}");
+        });
+
+        var store = new DpapiSessionStore(_tempDir);
+        // Pre-seed an existing logged-in session with an old cookie
+        store.Save(new StoredSession(
+            ServerUrl: server.BaseUrl,
+            Cookies: new[] { new StoredCookie("oh_session", "stale-old-cookie-v1", "127.0.0.1", "/", null, false, true) },
+            UserDisplayName: "旧账号",
+            SavedAtUtc: DateTimeOffset.UtcNow));
+
+        using var http = new OrangeHubHttpClient(store, server.BaseUrl);
+        Assert.True(http.HasSessionCookies);
+        Assert.Equal("stale-old-cookie-v1", Assert.Single(http.GetCurrentCookiesSnapshot()).Value);
+
+        var auth = new DesktopAuthClient(http);
+        var start = await auth.StartAsync("Win-PC");
+
+        // P1-03: approved WITHOUT fresh Set-Cookie MUST throw instead of accepting stale old cookie!
+        await Assert.ThrowsAsync<InvalidOperationException>(() => auth.PollOnceAsync(start));
+        Assert.Equal("stale-old-cookie-v1", Assert.Single(http.GetCurrentCookiesSnapshot()).Value);
+
+        // Once server issues fresh Set-Cookie, re-login replaces old cookie cleanly
+        includeFreshCookie = true;
+        var ok = await auth.PollOnceAsync(start);
+        Assert.Equal(AuthPollStatus.Approved, ok.Status);
+        Assert.Equal("brand-new-cookie-v2", Assert.Single(http.GetCurrentCookiesSnapshot()).Value);
+        Assert.Equal("新账号", http.UserDisplayName);
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_tempDir, true); } catch { }

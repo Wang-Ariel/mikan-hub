@@ -583,14 +583,12 @@ public sealed class SendPickerForm : Form
 
                 case DropPayloadKind.Files:
                     var files = _payload.FilePaths ?? Array.Empty<string>();
-                    // P1-07 & P1-08: Cancellation + partial-success tracking (retry only failed/unsent files)
+                    // P1-07 & P1-08 & cross-thread UI safety: marshal progress back onto WinForms UI thread
                     var batchResult = await MultiFileSendBatch.SendFilesAsync(
                         files,
                         (path, token) => _coordinator.SendFileAsync(target, path, token),
                         onProgress: (index, total, name) =>
-                        {
-                            if (!IsDisposed) SetFooter($"正在发送 ({index}/{total})：{name} → {target.DisplayName}…", isError: false);
-                        },
+                            SetFooterSafe($"正在发送 ({index}/{total})：{name} → {target.DisplayName}…", isError: false),
                         ct);
 
                     if (IsDisposed) return;
@@ -707,6 +705,31 @@ public sealed class SendPickerForm : Form
             ApplyPayloadToUi();
             SetFooter($"已选择 {dlg.FileNames.Length} 个文件，点选目标即可发送。", isError: false);
         }
+    }
+
+    private void SetFooterSafe(string text, bool isError)
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (!IsDisposed) SetFooter(text, isError);
+                });
+            }
+            catch (ObjectDisposedException)
+            {
+                // Window closed while background thread reported progress
+            }
+            catch (InvalidOperationException)
+            {
+                // Handle already destroyed
+            }
+            return;
+        }
+        SetFooter(text, isError);
     }
 
     private void SetFooter(string text, bool isError)

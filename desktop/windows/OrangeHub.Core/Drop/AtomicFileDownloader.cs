@@ -158,10 +158,17 @@ public static class AtomicFileDownloader
         int maxFullPathLength = MaxSafeFullPathLength)
     {
         var fullDir = Path.GetFullPath(destinationDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        // Reserve 1 separator + up to 8 chars for duplicate numbering suffix like " (9999)"
+        var rawAvailable = maxFullPathLength - fullDir.Length - 1;
+        // Reserve space for duplicate numbering suffix like " (999)" when room permits; never exceed maxFullPathLength
         const int collisionReserve = 8;
-        var available = maxFullPathLength - fullDir.Length - 1 - collisionReserve;
-        var maxNameLen = Math.Clamp(available, 16, 160);
+        if (rawAvailable < 8)
+        {
+            throw new PathTooLongException(
+                $"目标下载目录路径过长（{fullDir.Length} 字符），无法在 {maxFullPathLength} 字符上限内安全保存文件，请更换较短的下载目录。");
+        }
+
+        var preferred = rawAvailable - collisionReserve;
+        var maxNameLen = Math.Min(160, preferred >= 8 ? preferred : rawAvailable);
         return SanitizeFilenameCore(rawName, maxNameLen, fallback);
     }
 

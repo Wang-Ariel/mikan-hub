@@ -117,6 +117,10 @@ public sealed class TrayApplicationController : ApplicationContext
         _coordinator.IncomingDropReady += notification => RunOnUi(() => new NativeNotificationToast(notification).Show());
         _coordinator.NonFatalWarning += msg => RunOnUi(() => ShowBalloon("小橘传书", msg, ToolTipIcon.Warning));
         _coordinator.AuthenticationExpired += cleanupWarning => RunOnUi(() => HandleAuthenticationExpired(cleanupWarning));
+        if (_configStore is JsonConfigStore jsonConfigStore)
+        {
+            jsonConfigStore.LoadWarning += msg => RunOnUi(() => ShowBalloon("Orange Hub", msg, ToolTipIcon.Warning));
+        }
         _coordinator.DeviceRemoved += _ => RunOnUi(() =>
         {
             ApplyConnectionState(DropConnectionState.DeviceRemoved);
@@ -367,6 +371,16 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private async Task LogoutAsync()
     {
+        // P1-07: Immediately close any open SendPickerForm (cancelling active multi-file sends) before stopping coordinator
+        RunOnUi(() =>
+        {
+            if (_activePicker is not null && !_activePicker.IsDisposed)
+            {
+                _activePicker.Close();
+                _activePicker = null;
+            }
+        });
+
         await _coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3));
         await StopBackgroundWorkersSafelyAsync();
 

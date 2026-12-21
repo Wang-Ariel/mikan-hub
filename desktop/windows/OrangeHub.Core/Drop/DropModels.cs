@@ -86,18 +86,9 @@ public sealed record DropTarget(
         if (IsOwnDevice != other.IsOwnDevice) return false;
         if (!string.Equals(DeviceId, other.DeviceId, StringComparison.Ordinal)) return false;
 
-        if (!IsOwnDevice)
-        {
-            return !string.IsNullOrWhiteSpace(UserId) &&
-                   string.Equals(UserId, other.UserId, StringComparison.Ordinal);
-        }
-
-        if (!string.IsNullOrWhiteSpace(UserId) && !string.IsNullOrWhiteSpace(other.UserId))
-        {
-            return string.Equals(UserId, other.UserId, StringComparison.Ordinal);
-        }
-
-        return true;
+        return !string.IsNullOrWhiteSpace(UserId) &&
+               !string.IsNullOrWhiteSpace(other.UserId) &&
+               string.Equals(UserId, other.UserId, StringComparison.Ordinal);
     }
 
     public SavedDropTarget ToSaved() => new(Kind, DeviceId, UserId, DisplayName, IsOwnDevice);

@@ -14,9 +14,9 @@ public sealed class MainShellHost : IMainShellHost
 {
     private readonly MainShellContext _context;
     private readonly List<IBackgroundSyncWorker> _workers = new();
+    private readonly HashSet<string> _runningWorkerIds = new(StringComparer.Ordinal);
     private readonly object _sync = new();
     private IWebShellSurface? _mainSurface;
-    private bool _workersRunning;
 
     public MainShellHost(IConfigStore configStore, OrangeHubHttpClient httpClient)
     {
@@ -34,7 +34,7 @@ public sealed class MainShellHost : IMainShellHost
 
     public bool AreBackgroundWorkersRunning
     {
-        get { lock (_sync) return _workersRunning; }
+        get { lock (_sync) return _runningWorkerIds.Count > 0; }
     }
 
     public string MainSurfaceTitle
@@ -87,33 +87,39 @@ public sealed class MainShellHost : IMainShellHost
 
     public async Task StartBackgroundWorkersAsync(CancellationToken ct = default)
     {
-        IBackgroundSyncWorker[] snapshot;
+        IBackgroundSyncWorker[] pending;
         lock (_sync)
         {
-            if (_workersRunning) return;
-            _workersRunning = true;
-            snapshot = _workers.ToArray();
+            pending = _workers.Where(w => !_runningWorkerIds.Contains(w.WorkerId)).ToArray();
         }
 
-        foreach (var worker in snapshot)
+        foreach (var worker in pending)
         {
+            // P2-07: Only mark worker running AFTER StartAsync succeeds so failures can be retried cleanly
             await worker.StartAsync(_context, ct).ConfigureAwait(false);
+            lock (_sync)
+            {
+                _runningWorkerIds.Add(worker.WorkerId);
+            }
         }
     }
 
     public async Task StopBackgroundWorkersAsync(CancellationToken ct = default)
     {
-        IBackgroundSyncWorker[] snapshot;
+        IBackgroundSyncWorker[] running;
         lock (_sync)
         {
-            if (!_workersRunning) return;
-            _workersRunning = false;
-            snapshot = _workers.ToArray();
+            running = _workers.Where(w => _runningWorkerIds.Contains(w.WorkerId)).ToArray();
         }
 
-        foreach (var worker in snapshot)
+        foreach (var worker in running)
         {
+            // P2-07: Only clear running state AFTER StopAsync completes
             await worker.StopAsync(ct).ConfigureAwait(false);
+            lock (_sync)
+            {
+                _runningWorkerIds.Remove(worker.WorkerId);
+            }
         }
     }
 

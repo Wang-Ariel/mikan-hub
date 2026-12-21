@@ -342,6 +342,15 @@ public sealed class DropSseAndDownloadTests : IDisposable
         Assert.True(fullCombined.Length <= AtomicFileDownloader.MaxSafeFullPathLength,
             $"Expected full path <= 240, got {fullCombined.Length}");
         Assert.EndsWith(".pdf", safeForDir);
+
+        // P2-03 tail: tight 225-char dir stays strictly <= 240; impossible 236-char dir throws PathTooLongException
+        var tightDir = Path.Combine(Path.GetPathRoot(_tempDir) ?? "C:\\", new string('a', 70), new string('b', 70), new string('c', 78));
+        var tightSafe = AtomicFileDownloader.SanitizeFilenameForDirectory("very-long-report-filename.pdf", tightDir);
+        Assert.True(Path.Combine(tightDir, tightSafe).Length <= AtomicFileDownloader.MaxSafeFullPathLength);
+
+        var impossibleDir = Path.Combine(Path.GetPathRoot(_tempDir) ?? "C:\\", new string('a', 75), new string('b', 75), new string('c', 82));
+        Assert.Throws<PathTooLongException>(() =>
+            AtomicFileDownloader.SanitizeFilenameForDirectory("report.pdf", impossibleDir));
     }
 
     [Fact]
@@ -628,6 +637,89 @@ public sealed class DropSseAndDownloadTests : IDisposable
         await Task.Delay(150);
 
         Assert.Equal(0, sseCalls);
+    }
+
+    [Fact]
+    public async Task Coordinator_StopCancelsInflightSend_AndRotatedCookieSaveFailureDoesNotFailDeliveredPost()
+    {
+        var slowSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mode = "rotated_cookie_post";
+
+        await using var server = new MockOrangeHubServer(async (req, ctx, ct) =>
+        {
+            if (req.Path == "/api/drop/devices/register")
+            {
+                await ctx.WriteJsonAsync(200, "OK", "{\"device\":{\"id\":\"dev-p107-0001\",\"name\":\"PC\",\"platform\":\"windows\",\"online\":true}}");
+                return;
+            }
+            if (req.Path == "/api/drop/events")
+            {
+                await ctx.BeginSseAsync();
+                await ctx.WriteSseRawAsync("event: ready\ndata: {}\n\n", ct);
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return;
+            }
+            if (req.Path == "/api/drop/items" && req.Method == "POST")
+            {
+                if (mode == "rotated_cookie_post")
+                {
+                    await ctx.WriteJsonAsync(201, "Created",
+                        "{\"item\":{\"id\":\"post-rotated-1\",\"kind\":\"text\",\"text\":\"ok\"}}",
+                        new[] { ("Set-Cookie", "oh_session=rotated-cookie-v2; Path=/; HttpOnly") });
+                    return;
+                }
+
+                slowSendStarted.TrySetResult();
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                return;
+            }
+
+            await ctx.WriteJsonAsync(404, "Not Found", "{}");
+        });
+
+        var cfgStore = new JsonConfigStore(_tempDir);
+        var cfg = cfgStore.Load();
+        cfg.ServerUrl = server.BaseUrl;
+        cfg.DeviceId = "dev-p107-0001";
+        cfgStore.Save(cfg);
+
+        // Session store that loads an existing session cleanly, but THROWS on Save (simulating disk full on cookie rotation)
+        var failingSessionStore = new FailingSaveSessionStore(new StoredSession(
+            ServerUrl: server.BaseUrl,
+            Cookies: new[] { new StoredCookie("oh_session", "initial-cookie-v1", "127.0.0.1", "/", null, false, true) },
+            UserDisplayName: "测试用户",
+            SavedAtUtc: DateTimeOffset.UtcNow));
+
+        using var http = new OrangeHubHttpClient(failingSessionStore, server.BaseUrl);
+        using var coordinator = new DropCoordinator(cfgStore, http);
+        var warnings = new List<string>();
+        coordinator.NonFatalWarning += w => { lock (warnings) warnings.Add(w); };
+
+        await coordinator.StartAsync();
+
+        // P1-08 tail: 201 Created with rotated Set-Cookie MUST succeed even if DPAPI Save throws!
+        var target = new DropTarget(DropTargetKind.Device, "dev-phone", "user-me", "iPhone", IsOwnDevice: true);
+        var item = await coordinator.SendTextAsync(target, "ok");
+        Assert.Equal("post-rotated-1", item.Id);
+        Assert.Contains(warnings, w => w.Contains("续期保存失败"));
+
+        // P1-07 tail: Stop() immediately cancels an in-flight SendTextAsync
+        mode = "slow_send";
+        var inflightSend = coordinator.SendTextAsync(target, "slow-payload");
+        await slowSendStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        coordinator.Stop();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => inflightSend.WaitAsync(TimeSpan.FromSeconds(3)));
+    }
+
+    private sealed class FailingSaveSessionStore : ISessionStore
+    {
+        private readonly StoredSession _initial;
+        public FailingSaveSessionStore(StoredSession initial) => _initial = initial;
+        public StoredSession? Load() => _initial;
+        public SessionLoadResult LoadDetailed() => new(SessionLoadStatus.Loaded, _initial);
+        public void Save(StoredSession session) => throw new IOException("模拟磁盘只读导致 Cookie 续期保存失败");
+        public void Clear() { }
     }
 
     private sealed class FailingSaveConfigStore : IConfigStore

@@ -56,7 +56,14 @@ public static class MultiFileSendBatch
                 return new MultiFileSendResult(succeeded, failed, remaining, Cancelled: true);
             }
 
-            onProgress?.Invoke(i + 1, filePaths.Count, Path.GetFileName(path));
+            try
+            {
+                onProgress?.Invoke(i + 1, filePaths.Count, Path.GetFileName(path));
+            }
+            catch
+            {
+                // UI progress callback failure must never interrupt batch delivery or corrupt remaining state
+            }
             try
             {
                 await sendSingleAsync(path, ct).ConfigureAwait(false);

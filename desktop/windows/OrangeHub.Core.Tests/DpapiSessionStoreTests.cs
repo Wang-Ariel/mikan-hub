@@ -92,15 +92,34 @@ public sealed class DpapiSessionStoreTests : IDisposable
     }
 
     [Fact]
-    public void JsonConfigStore_CorruptedConfig_ReportsCorruptedAndCreatesBackup()
+    public void JsonConfigStore_CorruptedConfig_ReportsCorruptedAndHandlesBackupFailureHonest()
     {
         var cfgStore = new JsonConfigStore(_tempDir);
         File.WriteAllText(cfgStore.ConfigPath, "{ not-valid-json");
 
+        var warnings = new List<string>();
+        cfgStore.LoadWarning += w => warnings.Add(w);
+
         var result = cfgStore.LoadDetailed();
         Assert.Equal(ConfigLoadStatus.Corrupted, result.Status);
-        Assert.False(string.IsNullOrWhiteSpace(result.WarningMessage));
+        Assert.True(result.BackupSucceeded);
         Assert.True(File.Exists(cfgStore.ConfigPath + ".corrupt"));
+        Assert.Single(warnings);
+
+        // Now force backup failure by replacing config.json.corrupt with a directory
+        File.Delete(cfgStore.ConfigPath + ".corrupt");
+        Directory.CreateDirectory(cfgStore.ConfigPath + ".corrupt");
+
+        var failedBackupRes = cfgStore.LoadDetailed();
+        Assert.Equal(ConfigLoadStatus.Corrupted, failedBackupRes.Status);
+        Assert.False(failedBackupRes.BackupSucceeded);
+        Assert.Contains("备份损坏文件失败", failedBackupRes.WarningMessage);
+        Assert.DoesNotContain("已将损坏文件备份至", failedBackupRes.WarningMessage);
+
+        // Runtime Load() also preserves LastLoadStatus & emits LoadWarning
+        _ = cfgStore.Load();
+        Assert.Equal(ConfigLoadStatus.Corrupted, cfgStore.LastLoadStatus);
+        Assert.Equal(3, warnings.Count);
     }
 
     public void Dispose()

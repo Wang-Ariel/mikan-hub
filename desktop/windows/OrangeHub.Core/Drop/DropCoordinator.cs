@@ -47,6 +47,7 @@ public sealed class DropCoordinator : IDisposable
         _streamClient.ItemDeleted += id => ItemDeleted?.Invoke(id);
         _streamClient.DeviceRemoved += id => DeviceRemoved?.Invoke(id);
         _streamClient.DevicesChanged += () => DevicesChanged?.Invoke();
+        _http.NonFatalWarning += msg => NonFatalWarning?.Invoke(msg);
     }
 
     public DropClient DropClient => _dropClient;
@@ -160,10 +161,11 @@ public sealed class DropCoordinator : IDisposable
     public async Task<DropItem> SendTextAsync(DropTarget target, string text, CancellationToken ct = default)
     {
         var config = _configStore.Load();
+        using var linked = CreateLinkedOperationCts(ct);
         DropItem item;
         try
         {
-            item = await _dropClient.SendTextAsync(config.DeviceId, target, text, ct).ConfigureAwait(false);
+            item = await _dropClient.SendTextAsync(config.DeviceId, target, text, linked.Token).ConfigureAwait(false);
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
@@ -178,10 +180,11 @@ public sealed class DropCoordinator : IDisposable
     public async Task<DropItem> SendFileAsync(DropTarget target, string filePath, CancellationToken ct = default)
     {
         var config = _configStore.Load();
+        using var linked = CreateLinkedOperationCts(ct);
         DropItem item;
         try
         {
-            item = await _dropClient.SendFileAsync(config.DeviceId, target, filePath, ct).ConfigureAwait(false);
+            item = await _dropClient.SendFileAsync(config.DeviceId, target, filePath, linked.Token).ConfigureAwait(false);
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
@@ -196,10 +199,11 @@ public sealed class DropCoordinator : IDisposable
     public async Task<DropItem> SendBytesAsync(DropTarget target, byte[] data, string filename, string? mimeType = null, CancellationToken ct = default)
     {
         var config = _configStore.Load();
+        using var linked = CreateLinkedOperationCts(ct);
         DropItem item;
         try
         {
-            item = await _dropClient.SendBytesAsync(config.DeviceId, target, data, filename, mimeType, ct).ConfigureAwait(false);
+            item = await _dropClient.SendBytesAsync(config.DeviceId, target, data, filename, mimeType, linked.Token).ConfigureAwait(false);
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
@@ -209,6 +213,16 @@ public sealed class DropCoordinator : IDisposable
 
         RecordDeliveredAndPersistPreference(item, config, target);
         return item;
+    }
+
+    private CancellationTokenSource CreateLinkedOperationCts(CancellationToken callerToken)
+    {
+        lock (_sync)
+        {
+            return _runCts is not null
+                ? CancellationTokenSource.CreateLinkedTokenSource(callerToken, _runCts.Token)
+                : CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+        }
     }
 
     private async Task RunSupervisorLoopAsync(AppConfig config, long generation, CancellationToken ct)

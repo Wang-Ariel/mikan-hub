@@ -127,9 +127,10 @@ public static class TargetSelectionGuard
 
     private static bool OwnUserMatches(string? rememberedUserId, string? actualOwnUserId)
     {
+        // Fail closed if either userId is missing or mismatched (prevents cross-account collision on same deviceId)
         if (string.IsNullOrWhiteSpace(rememberedUserId) || string.IsNullOrWhiteSpace(actualOwnUserId))
         {
-            return true;
+            return false;
         }
         return string.Equals(rememberedUserId, actualOwnUserId, StringComparison.Ordinal);
     }

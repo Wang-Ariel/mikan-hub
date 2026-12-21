@@ -12,7 +12,8 @@ public enum ConfigLoadStatus
 public sealed record ConfigLoadResult(
     ConfigLoadStatus Status,
     AppConfig Config,
-    string? WarningMessage = null
+    string? WarningMessage = null,
+    bool BackupSucceeded = false
 );
 
 public interface IConfigStore
@@ -32,6 +33,8 @@ public sealed class JsonConfigStore : IConfigStore
 
     private readonly string _configPath;
     private readonly object _sync = new();
+    private ConfigLoadStatus _lastLoadStatus = ConfigLoadStatus.NotFound;
+    private string? _lastLoadWarning;
 
     public JsonConfigStore(string? baseDirectory = null)
     {
@@ -43,22 +46,37 @@ public sealed class JsonConfigStore : IConfigStore
 
     public string ConfigPath => _configPath;
 
+    public ConfigLoadStatus LastLoadStatus
+    {
+        get { lock (_sync) return _lastLoadStatus; }
+    }
+
+    public string? LastLoadWarning
+    {
+        get { lock (_sync) return _lastLoadWarning; }
+    }
+
+    public event Action<string>? LoadWarning;
+
+    public AppConfig Load() => LoadDetailed().Config;
+
     public static string GetDefaultDataDirectory()
     {
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         return Path.Combine(localAppData, "OrangeHub");
     }
 
-    public AppConfig Load() => LoadDetailed().Config;
-
     public ConfigLoadResult LoadDetailed()
     {
+        ConfigLoadResult result;
         lock (_sync)
         {
             if (!File.Exists(_configPath))
             {
                 var fresh = new AppConfig();
                 fresh.EnsureDefaults();
+                _lastLoadStatus = ConfigLoadStatus.NotFound;
+                _lastLoadWarning = null;
                 return new ConfigLoadResult(ConfigLoadStatus.NotFound, fresh);
             }
 
@@ -68,17 +86,28 @@ public sealed class JsonConfigStore : IConfigStore
                 var config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
                 if (config is null)
                 {
-                    return HandleCorruptedLocked("配置文件为空或格式无效，已恢复默认配置");
+                    result = HandleCorruptedLocked("配置文件为空或格式无效");
                 }
-
-                config.EnsureDefaults();
-                return new ConfigLoadResult(ConfigLoadStatus.Loaded, config);
+                else
+                {
+                    config.EnsureDefaults();
+                    _lastLoadStatus = ConfigLoadStatus.Loaded;
+                    _lastLoadWarning = null;
+                    return new ConfigLoadResult(ConfigLoadStatus.Loaded, config);
+                }
             }
             catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
             {
-                return HandleCorruptedLocked($"读取配置文件失败（{ex.Message}），已备份损坏文件并恢复默认配置");
+                result = HandleCorruptedLocked($"读取配置文件失败（{ex.Message}）");
             }
         }
+
+        if (!string.IsNullOrWhiteSpace(result.WarningMessage))
+        {
+            LoadWarning?.Invoke(result.WarningMessage);
+        }
+
+        return result;
     }
 
     public void Save(AppConfig config)
@@ -97,23 +126,35 @@ public sealed class JsonConfigStore : IConfigStore
         }
     }
 
-    private ConfigLoadResult HandleCorruptedLocked(string warning)
+    private ConfigLoadResult HandleCorruptedLocked(string reason)
     {
+        var backupPath = _configPath + ".corrupt";
+        bool backupSucceeded = false;
+        string warning;
+
         try
         {
-            var backupPath = _configPath + ".corrupt";
             if (File.Exists(_configPath))
             {
                 File.Copy(_configPath, backupPath, overwrite: true);
+                backupSucceeded = true;
+                warning = $"{reason}，已将损坏文件备份至 config.json.corrupt 并恢复默认配置";
+            }
+            else
+            {
+                warning = $"{reason}，源文件已不存在，已恢复默认配置";
             }
         }
-        catch
+        catch (Exception backupEx)
         {
-            // Best-effort backup of corrupted config before returning defaults
+            backupSucceeded = false;
+            warning = $"{reason}，且备份损坏文件失败（{backupEx.Message}），已暂用默认配置";
         }
 
         var fallback = new AppConfig();
         fallback.EnsureDefaults();
-        return new ConfigLoadResult(ConfigLoadStatus.Corrupted, fallback, warning);
+        _lastLoadStatus = ConfigLoadStatus.Corrupted;
+        _lastLoadWarning = warning;
+        return new ConfigLoadResult(ConfigLoadStatus.Corrupted, fallback, warning, backupSucceeded);
     }
 }
