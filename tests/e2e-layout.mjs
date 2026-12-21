@@ -12768,6 +12768,8 @@ try {
       const delErrors = [];
       pageDel.on("pageerror", (e) => delErrors.push(e.message));
       const bucket = `fh-thumbs-v1-u-${ctx.owner.id}`;
+      // Like real Immich, a confirmed delete moves the asset to trash, so the post-delete timeline refresh no longer returns it.
+      ctx.mockImmich.setTrashOnDelete(true);
       try {
         await pageDel.goto(`${ctx.baseUrl}/#tab=photos`, { waitUntil: "networkidle" });
         await pageDel.waitForSelector(".photo-tile img");
@@ -12791,8 +12793,25 @@ try {
         await pageDel.click(`.photo-tile[data-id="${victim.id}"]`);
         await pageDel.click('.photo-select-bar-actions [data-action="photo-batch-delete"]');
         await pageDel.waitForSelector("#fh-dialog-ok");
+        const deleteResponse = pageDel.waitForResponse(
+          (r) => r.url().endsWith("/api/family/photos/assets/bulk-delete") && r.request().method() === "POST",
+          { timeout: 15000 }
+        );
+        const refreshResponse = pageDel.waitForResponse(
+          (r) => r.request().method() === "GET" && /\/api\/family\/photos\/timeline\?(?:.*&)?refresh=1(?:&|$)/.test(r.url()),
+          { timeout: 15000 }
+        );
         await pageDel.click("#fh-dialog-ok");
+        assert.equal((await deleteResponse).status(), 200, "Bulk delete must be confirmed by the server");
         await pageDel.waitForFunction((id) => !document.querySelector(`.photo-tile[data-id="${id}"]`), victim.id, { timeout: 10000 });
+        // The post-delete refresh must not bring the deleted photo back (checked after it lands, not in the gap before it).
+        assert.equal((await refreshResponse).status(), 200);
+        await pageDel.waitForTimeout(500);
+        assert.equal(
+          await pageDel.evaluate((id) => Boolean(document.querySelector(`.photo-tile[data-id="${id}"]`)), victim.id),
+          false,
+          "Deleted photo must stay gone after the post-delete timeline refresh"
+        );
         await pageDel.waitForFunction(
           async ({ b, id }) => !(await (await caches.open(b)).keys()).some((r) => r.url.includes(`/assets/${id}/`)),
           { b: bucket, id: victim.id },
@@ -12817,6 +12836,7 @@ try {
         assert.deepEqual(delErrors, [], `Unexpected pageerror in Scenario 11I delete: ${delErrors.join("; ")}`);
         console.log(`  [PASS] [Scenario 11I] 390px delete evicts only the deleted thumbnail from SW cache (${cachedBefore.length} -> ${cachedAfter.length}), mediaRev unchanged, checksum tombstoned; screenshot: ${delShot}`);
       } finally {
+        ctx.mockImmich.setTrashOnDelete(false);
         await bctxDel.close();
       }
     }

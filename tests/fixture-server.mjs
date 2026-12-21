@@ -368,6 +368,9 @@ async function startMockImmichServer() {
   const deleteRequests = [];
   let deleteFailurePredicate = null;
   let deleteResponseOverride = null;
+  // 可选：像真实 Immich 一样把成功删除的资产移入回收站（时间线不再返回，详情 isTrashed=true）。默认关闭以保持既有场景不变。
+  let trashOnDelete = false;
+  const trashedAssetIds = new Set();
   let emptyTrashResponseOverride = null;
   let timelineMode = null;
   let uploadRedirectTarget = null;
@@ -935,6 +938,9 @@ async function startMockImmichServer() {
           res.end(JSON.stringify({ message: "Simulated Immich batch failure" }));
           return;
         }
+        if (trashOnDelete && parsed && Array.isArray(parsed.ids)) {
+          for (const id of parsed.ids) trashedAssetIds.add(String(id));
+        }
         res.writeHead(204);
         res.end();
       });
@@ -1107,7 +1113,10 @@ async function startMockImmichServer() {
         return;
       }
       const counts = new Map();
-      for (const a of assets) counts.set(a.bucket, (counts.get(a.bucket) || 0) + 1);
+      for (const a of assets) {
+        if (trashedAssetIds.has(a.id)) continue;
+        counts.set(a.bucket, (counts.get(a.bucket) || 0) + 1);
+      }
       const buckets = Array.from(counts.entries())
         .sort((a, b) => (a[0] < b[0] ? 1 : -1))
         .map(([timeBucket, count]) => ({ timeBucket, count }));
@@ -1388,7 +1397,7 @@ async function startMockImmichServer() {
           return;
         }
       }
-      const list = assets.filter((a) => a.bucket === tb);
+      const list = assets.filter((a) => a.bucket === tb && !trashedAssetIds.has(a.id));
       // Immich v3.4.2 columnar response format
       const columnar = {
         id: list.map((a) => a.id),
@@ -1461,7 +1470,7 @@ async function startMockImmichServer() {
         JSON.stringify({
           id: visible.id,
           ownerId: visible.ownerId,
-          isTrashed: false,
+          isTrashed: trashedAssetIds.has(visible.id),
           type: visible.isImage ? "IMAGE" : "VIDEO",
           originalFileName: visible.filename,
           checksum: mockAssetChecksum(visible.id),
@@ -1751,6 +1760,10 @@ async function startMockImmichServer() {
     },
     setDeleteResponseOverride(val) {
       deleteResponseOverride = val || null;
+    },
+    setTrashOnDelete(enabled) {
+      trashOnDelete = Boolean(enabled);
+      trashedAssetIds.clear();
     },
     setEmptyTrashResponseOverride(val) {
       emptyTrashResponseOverride = val || null;
