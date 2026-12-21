@@ -1,7 +1,8 @@
 /**
- * Gate 3: 跨设备瞬传（Orange Drop）后端契约与安全测试（真实 Express 服务、隔离 SQLite 夹具）。
- * 零令牌「选设备」方案：只复用登录态；设备自动登记 / 改名 / 移除 / 在线态；
- * 定向发给自己或家人的某台设备，只有发件人与目标接收人可见、可下载、可删除；
+ * Gate 3: 跨设备瞬传（Orange Drop）原生契约与安全测试（真实 Express 服务、隔离 SQLite 夹具）。
+ * 零令牌：只复用登录态；设备静默登记 / 改名 / 移除 / 在线态；网页 /drop 入口已移除；
+ * 「我的设备 / 家人设备 / 家人」三组目标，familyMembers 列出尚无设备的家人；
+ * 定向发给某台设备（toDeviceId）或某位家人名下任意设备（只传 toUserId），只有发件人与目标接收人可见、可下载、可删除；
  * 以及 24 小时清理、50 MB 上限、并发配额、旧版令牌表清理、Service Worker 不缓存与 Caddy 路由。
  */
 import assert from "node:assert/strict";
@@ -82,6 +83,24 @@ async function sendText(u, fromDevice, toUser, toDevice, text) {
     headers: hdr(u, { "Content-Type": "application/json" }),
     body: JSON.stringify({ text, fromDevice, toUser, toDevice }),
   });
+  return { res, body: await json(res) };
+}
+
+// 原生客户端字段名：fromDeviceId / toUserId / toDeviceId（任选其一的目标）
+async function sendNative(u, payload) {
+  const res = await fetch(`${base}/api/drop/items`, {
+    method: "POST",
+    headers: hdr(u, { "Content-Type": "application/json" }),
+    body: JSON.stringify(payload),
+  });
+  return { res, body: await json(res) };
+}
+
+async function sendFileTo(u, fields, buf, name, type = "application/octet-stream") {
+  const fd = new FormData();
+  for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+  fd.append("file", new Blob([buf], { type }), name);
+  const res = await fetch(`${base}/api/drop/items`, { method: "POST", headers: hdr(u), body: fd });
   return { res, body: await json(res) };
 }
 
@@ -235,7 +254,7 @@ const D = {
 };
 
 try {
-  await test("未登录全部 401（携带 Bearer 也一样）；令牌与客户端脚本路由已移除；落地页不挂主导航且不缓存", async () => {
+  await test("未登录全部 401（携带 Bearer 也一样）；令牌与客户端脚本路由已移除；网页 /drop 入口与静态资源已移除", async () => {
     for (const [method, ep] of [
       ["GET", "/api/drop/items"],
       ["GET", "/api/drop/devices"],
@@ -260,15 +279,78 @@ try {
       assert.ok(r.status === 404, `${ep} should be gone, got ${r.status}`);
       await r.arrayBuffer();
     }
-    const page = await fetch(`${base}/drop`);
-    assert.equal(page.status, 200);
-    assert.match(page.headers.get("cache-control") || "", /no-store/);
-    const html = await page.text();
-    assert.match(html, /<meta name="robots" content="noindex, nofollow"/);
-    assert.match(html, /\/assets\/family\/drop\.js\?v=[a-f0-9]{10}/);
-    assert.ok(!html.includes("app.js"), "/drop 不加载主应用（不挂主导航）");
-    const manifest = await (await fetch(`${base}/drop/manifest.webmanifest`)).json();
-    assert.equal(manifest.start_url, "/drop");
+    // 网页 /drop 入口与其静态资源已全部移除，只保留原生 API
+    for (const ep of ["/drop", "/drop/", "/drop/manifest.webmanifest", "/assets/family/drop.js", "/assets/family/drop.css"]) {
+      const r = await fetch(`${base}${ep}`, { headers: hdr("owner") });
+      assert.equal(r.status, 404, `${ep} should be gone, got ${r.status}`);
+      await r.arrayBuffer();
+    }
+  });
+
+  const toUserItems = {};
+  await test("按人直发：familyMembers 列出尚无设备的家人；只传 toUserId 即可发给对方名下任意设备，仅收发双方可见", async () => {
+    const empty = await devices("owner");
+    assert.deepEqual(Object.keys(empty).sort(), ["currentDeviceId", "familyDevices", "familyMembers", "me", "myDevices"]);
+    assert.equal(empty.currentDeviceId, null);
+    assert.deepEqual(empty.myDevices, []);
+    assert.deepEqual(empty.familyDevices, []);
+    const fam0 = empty.familyMembers.find((m) => m.userId === who.family.id);
+    assert.ok(fam0 && fam0.name && fam0.devicesCount === 0, "尚无设备的家人也要列出");
+    assert.ok(empty.familyMembers.some((m) => m.userId === who.other.id && m.devicesCount === 0));
+    assert.ok(!empty.familyMembers.some((m) => m.userId === who.owner.id), "familyMembers 不含自己");
+    for (const m of empty.familyMembers) assert.deepEqual(Object.keys(m).sort(), ["devicesCount", "name", "userId"]);
+
+    const reg = await register("owner", D.ownerPc, { ua: UA.windows });
+    assert.equal(reg.res.status, 201);
+    assert.equal(reg.body.me.id, who.owner.id, "登记响应带当前账号，原生端据此识别换号");
+    const t = await sendNative("owner", { fromDeviceId: D.ownerPc, toUserId: who.family.id, text: "给家人的话（对方还没有设备）" });
+    assert.equal(t.res.status, 201, JSON.stringify(t.body));
+    assert.equal(t.body.item.to.userId, who.family.id);
+    assert.equal(t.body.item.to.deviceId, null);
+    assert.equal(t.body.item.to.deviceName, "");
+    assert.equal(t.body.item.toAnyDevice, true);
+    toUserItems.text = t.body.item.id;
+    const f = await sendFileTo("owner", { fromDeviceId: D.ownerPc, toUserId: who.family.id }, Buffer.from("给家人的文件"), "家人.txt", "text/plain");
+    assert.equal(f.res.status, 201, JSON.stringify(f.body));
+    assert.equal(f.body.item.toAnyDevice, true);
+    // 收件人尚无设备也能在列表看到并下载；其他家人一律看不到
+    const famList = await list("family");
+    for (const id of [t.body.item.id, f.body.item.id]) {
+      const it = famList.items.find((x) => x.id === id);
+      assert.ok(it && it.incoming && !it.outgoing, "收件人可见");
+      assert.equal(it.toThisDevice, false, "未登记设备时不算发给本机");
+      assert.ok(!(await list("other")).items.some((x) => x.id === id), "其他家人不可见");
+      assert.equal((await fetch(`${base}/api/drop/items/${id}/content`, { headers: hdr("other") })).status, 404);
+      assert.equal((await fetch(`${base}/api/drop/items/${id}`, { method: "DELETE", headers: hdr("other") })).status, 404);
+    }
+    const dl = await fetch(`${base}${f.body.item.contentUrl}`, { headers: hdr("family") });
+    assert.equal(dl.status, 200);
+    assert.equal(await dl.text(), "给家人的文件");
+    assert.equal((await fetch(`${base}/api/drop/items/${f.body.item.id}`, { method: "DELETE", headers: hdr("family") })).status, 200, "收件人可删除");
+
+    // 只传 toDeviceId：唯一匹配即可；同一标识出现在两个账号下则拒绝猜测
+    const own2 = devId("own-tmp2");
+    await register("owner", own2, { platform: "android" });
+    const byDev = await sendNative("owner", { fromDeviceId: D.ownerPc, toDeviceId: own2, text: "只带设备标识" });
+    assert.equal(byDev.res.status, 201);
+    assert.equal(byDev.body.item.to.userId, who.owner.id);
+    assert.equal(byDev.body.item.to.deviceId, own2);
+    assert.equal(byDev.body.item.toAnyDevice, false);
+    await register("other", own2, { platform: "linux" });
+    const amb = await sendNative("owner", { fromDeviceId: D.ownerPc, toDeviceId: own2, text: "x" });
+    assert.equal(amb.res.status, 409);
+    assert.equal(amb.body.error, "ambiguous_target");
+    assert.equal((await sendNative("owner", { fromDeviceId: D.ownerPc, toUserId: who.owner.id, toDeviceId: own2, text: "带上接收人即可消歧" })).res.status, 201);
+    assert.equal((await sendNative("owner", { fromDeviceId: D.ownerPc, toUserId: "no-such-user", text: "x" })).res.status, 404);
+    assert.equal((await sendNative("owner", { fromDeviceId: D.ownerPc, text: "x" })).res.status, 400, "必须指定设备或家人");
+    assert.equal((await sendNative("owner", { fromDeviceId: D.ownerPc, toDeviceId: "../../etc", text: "x" })).res.status, 400);
+    assert.equal((await sendNative("owner", { fromDeviceId: devId("ghost"), toUserId: who.family.id, text: "x" })).res.status, 400, "发件设备必须已登记");
+    assert.equal((await sendNative("family", { fromDeviceId: D.ownerPc, toUserId: who.family.id, text: "冒用" })).res.status, 400, "不能冒用他人设备发件");
+    await fetch(`${base}/api/drop/devices/${own2}`, { method: "DELETE", headers: hdr("owner") });
+    await fetch(`${base}/api/drop/devices/${own2}`, { method: "DELETE", headers: hdr("other") });
+    for (const it of (await list("owner")).items) {
+      if (it.id !== toUserItems.text) await fetch(`${base}/api/drop/items/${it.id}`, { method: "DELETE", headers: hdr("owner") });
+    }
   });
 
   await test("设备自动登记：按系统识别默认名、重复登记保留名称、跨站拒绝、同一 deviceId 不能跨账号接管", async () => {
@@ -298,22 +380,27 @@ try {
     const takeover = await register("family", D.ownerPhone, { platform: "windows", name: "冒名" });
     assert.equal(takeover.res.status, 201);
     const ownerView = await devices("owner", D.ownerPhone);
-    assert.equal(ownerView.mine.find((d) => d.id === D.ownerPhone).name, "iPhone");
+    assert.equal(ownerView.myDevices.find((d) => d.id === D.ownerPhone).name, "iPhone");
     const del = await fetch(`${base}/api/drop/devices/${D.ownerPhone}`, { method: "DELETE", headers: hdr("family") });
     assert.equal(del.status, 200, "家人删除的是自己名下的同名设备");
-    assert.ok((await devices("owner")).mine.some((d) => d.id === D.ownerPhone), "主账号设备不受影响");
+    assert.ok((await devices("owner")).myDevices.some((d) => d.id === D.ownerPhone), "主账号设备不受影响");
   });
 
-  await test("设备列表：「我的设备」与「家人设备」分组（成员名 + 设备名），本机标记；改名与移除只对自己的设备生效", async () => {
+  await test("设备列表：myDevices / familyDevices（平铺带成员名）/ familyMembers（带设备数），本机标记；改名与移除只对自己的设备生效", async () => {
     const v = await devices("owner", D.ownerPhone);
-    assert.equal(v.thisDeviceId, D.ownerPhone);
-    assert.equal(v.mine[0].id, D.ownerPhone, "本机排在最前");
-    assert.equal(v.mine[0].isThis, true);
-    assert.deepEqual(v.mine.map((d) => d.id).sort(), [D.ownerPhone, D.ownerPc, D.ownerOld].sort());
-    const fam = v.family.find((f) => f.userId === who.family.id);
-    assert.ok(fam && fam.userName && fam.devices.some((d) => d.id === D.familyPhone && d.name === "鸿蒙手机"));
-    assert.ok(v.family.some((f) => f.userId === who.other.id));
-    assert.ok(!v.family.some((f) => f.userId === who.owner.id), "家人分组不含自己");
+    assert.equal(v.currentDeviceId, D.ownerPhone);
+    assert.equal(v.myDevices[0].id, D.ownerPhone, "本机排在最前");
+    assert.equal(v.myDevices[0].isThis, true);
+    assert.deepEqual(v.myDevices.map((d) => d.id).sort(), [D.ownerPhone, D.ownerPc, D.ownerOld].sort());
+    const famDev = v.familyDevices.find((d) => d.id === D.familyPhone);
+    assert.ok(famDev && famDev.userId === who.family.id && famDev.userName && famDev.name === "鸿蒙手机");
+    assert.ok(v.familyDevices.some((d) => d.userId === who.other.id));
+    assert.ok(!v.familyDevices.some((d) => d.userId === who.owner.id), "家人设备不含自己");
+    assert.equal(v.familyMembers.find((m) => m.userId === who.family.id).devicesCount, 1);
+    assert.equal(v.familyMembers.find((m) => m.userId === who.other.id).devicesCount, 1);
+    assert.equal((await devices("owner", "not-a-registered-device")).currentDeviceId, null);
+    const famSide = await devices("family");
+    assert.equal(famSide.familyMembers.find((m) => m.userId === who.owner.id).devicesCount, 3);
 
     const ren = await fetch(`${base}/api/drop/devices/${D.ownerPhone}`, {
       method: "PATCH",
@@ -338,11 +425,11 @@ try {
     assert.equal((await fetch(`${base}/api/drop/devices/${D.ownerPc}`, { method: "DELETE", headers: hdr("family") })).status, 404);
     // 移除自己的旧设备
     assert.equal((await fetch(`${base}/api/drop/devices/${D.ownerOld}`, { method: "DELETE", headers: hdr("owner") })).status, 200);
-    assert.ok(!(await devices("owner")).mine.some((d) => d.id === D.ownerOld));
+    assert.ok(!(await devices("owner")).myDevices.some((d) => d.id === D.ownerOld));
     assert.equal((await fetch(`${base}/api/drop/devices/${D.ownerOld}`, { method: "DELETE", headers: hdr("owner") })).status, 404);
     // 家人视角看到改名后的名字
     const famView = await devices("family");
-    assert.ok(famView.family.find((f) => f.userId === who.owner.id).devices.some((d) => d.name === "我的 iPhone"));
+    assert.ok(famView.familyDevices.some((d) => d.userId === who.owner.id && d.name === "我的 iPhone"));
   });
 
   await test("设备上限：每个账号最多 20 台，超出 429，移除后可再登记", async () => {
@@ -355,7 +442,7 @@ try {
     const over = await register("other", devId("cap-over"), { platform: "linux" });
     assert.equal(over.res.status, 429);
     for (const id of ids) await fetch(`${base}/api/drop/devices/${id}`, { method: "DELETE", headers: hdr("other") });
-    assert.equal((await devices("other")).mine.length, 1);
+    assert.equal((await devices("other")).myDevices.length, 1);
   });
 
   let phoneSse;
@@ -371,13 +458,13 @@ try {
     await famSse.waitFor((e) => e.event === "ready");
     await otherSse.waitFor((e) => e.event === "ready");
     const famView = await devices("family", D.familyPhone);
-    const ownerDevs = famView.family.find((f) => f.userId === who.owner.id).devices;
+    const ownerDevs = famView.familyDevices.filter((d) => d.userId === who.owner.id);
     assert.equal(ownerDevs.find((d) => d.id === D.ownerPhone).online, true);
     assert.equal(ownerDevs.find((d) => d.id === D.ownerPc).online, false);
     // 主账号电脑上线 → 其他在线页面收到 devices 变化通知
     pcSse = await openSse({ Cookie: who.owner.cookie }, D.ownerPc);
     await famSse.waitFor((e) => e.event === "devices", 3000);
-    assert.equal((await devices("family")).family.find((f) => f.userId === who.owner.id).devices.find((d) => d.id === D.ownerPc).online, true);
+    assert.equal((await devices("family")).familyDevices.find((d) => d.userId === who.owner.id && d.id === D.ownerPc).online, true);
     // 用别人的设备 id 建连被拒
     assert.equal((await openSse({ Cookie: who.family.cookie }, D.ownerPc)).status, 404);
     await sleep(1000);
@@ -387,10 +474,10 @@ try {
     await register("owner", flicker, { platform: "ipad" });
     const fl = await openSse({ Cookie: who.owner.cookie }, flicker);
     await fl.waitFor((e) => e.event === "ready");
-    assert.equal((await devices("owner")).mine.find((d) => d.id === flicker).online, true);
+    assert.equal((await devices("owner")).myDevices.find((d) => d.id === flicker).online, true);
     fl.close();
     await sleep(400);
-    assert.equal((await devices("owner")).mine.find((d) => d.id === flicker).online, false);
+    assert.equal((await devices("owner")).myDevices.find((d) => d.id === flicker).online, false);
     await fetch(`${base}/api/drop/devices/${flicker}`, { method: "DELETE", headers: hdr("owner") });
     const tmp = await openSse({ Cookie: who.owner.cookie }, D.ownerOld);
     assert.equal(tmp.status, 404, "已移除的设备不能建连");
@@ -463,12 +550,32 @@ try {
     assert.equal((await fetch(`${base}/api/drop/items/${back.body.item.id}`, { method: "DELETE", headers: hdr("family") })).status, 200);
   });
 
+  await test("按人直发的实时投递：对方名下每台在线设备都收到并标记「发给本机」，登记设备后历史条目也算发给本机，其他家人收不到", async () => {
+    const famList = await list("family", D.familyPhone);
+    assert.equal(famList.items.find((x) => x.id === toUserItems.text).toThisDevice, true, "登记设备后，按人发送的条目对每台设备都算发给本机");
+    const r = await sendNative("owner", { fromDeviceId: D.ownerPhone, toUserId: who.family.id, text: "https://example.com/to-family 按人发送" });
+    assert.equal(r.res.status, 201);
+    const ev = await famSse.waitFor((e) => e.event === "drop" && e.data.id === r.body.item.id);
+    assert.equal(ev.data.toThisDevice, true);
+    assert.equal(ev.data.toAnyDevice, true);
+    assert.equal(ev.data.from.deviceId, D.ownerPhone);
+    await sleep(300);
+    assert.ok(!otherSse.events.some((e) => e.data && e.data.id === r.body.item.id), "其他家人不得收到");
+    const self = await sendNative("owner", { fromDeviceId: D.ownerPhone, toUserId: who.owner.id, text: "发给我所有设备" });
+    assert.equal(self.res.status, 201);
+    const pcEv = await pcSse.waitFor((e) => e.event === "drop" && e.data.id === self.body.item.id);
+    assert.equal(pcEv.data.toThisDevice, true);
+    for (const id of [r.body.item.id, self.body.item.id, toUserItems.text]) {
+      await fetch(`${base}/api/drop/items/${id}`, { method: "DELETE", headers: hdr("owner") });
+    }
+  });
+
   await test("越权发送：冒用他人设备作为发件设备、发往不存在或张冠李戴的设备、跨站请求一律拒绝", async () => {
     assert.equal((await sendText("family", D.ownerPc, who.owner.id, D.ownerPhone, "冒用")).res.status, 400, "发件设备必须是本人的");
     assert.equal((await sendText("owner", devId("nope"), who.owner.id, D.ownerPhone, "x")).res.status, 400);
     assert.equal((await sendText("owner", D.ownerPc, who.owner.id, devId("ghost"), "x")).res.status, 404);
     assert.equal((await sendText("owner", D.ownerPc, who.family.id, D.ownerPhone, "x")).res.status, 404, "设备与用户不匹配");
-    assert.equal((await sendText("owner", D.ownerPc, "", D.ownerPhone, "x")).res.status, 400);
+    assert.equal((await sendText("owner", D.ownerPc, "", "", "x")).res.status, 400, "必须指定设备或家人");
     assert.equal((await sendText("owner", D.ownerPc, who.owner.id, D.ownerOld, "x")).res.status, 404, "已移除的设备不能再接收");
     const csrf = await fetch(`${base}/api/drop/items`, {
       method: "POST",
@@ -616,11 +723,11 @@ try {
     assert.ok(!fs.existsSync(orphan) && !fs.existsSync(staleTmp));
     assert.ok(fs.existsSync(freshTmp));
     fs.unlinkSync(freshTmp);
-    assert.ok(!(await devices("owner")).mine.some((d) => d.id === stale), "90 天未用的设备应被清理");
+    assert.ok(!(await devices("owner")).myDevices.some((d) => d.id === stale), "90 天未用的设备应被清理");
     assert.equal(await (await fetch(`${base}${keep.body.item.contentUrl}`, { headers: hdr("owner") })).text(), "keep me");
   });
 
-  await test("Service Worker：/drop 与 /api/drop/* 一律直连网络，不进入任何缓存", async () => {
+  await test("Service Worker：/api/drop/* 与桌面登录配对一律直连网络，不进入任何缓存", async () => {
     const sw = fs.readFileSync(path.join(REPO_ROOT, "family-hub", "public", "family-sw.js"), "utf8");
     const start = sw.indexOf("function isStrictlyNetworkOnlyRequest(");
     let depth = 0;
@@ -634,18 +741,19 @@ try {
     }
     const fn = vm.runInNewContext(`(${sw.slice(start, end)})`);
     const req = { headers: new Headers() };
-    for (const p of ["/drop", "/drop/manifest.webmanifest", "/api/drop/items", "/api/drop/devices", `/api/drop/items/${"a".repeat(32)}/content`, "/api/drop/stream"]) {
+    for (const p of ["/api/drop/items", "/api/drop/devices", `/api/drop/items/${"a".repeat(32)}/content`, "/api/drop/stream", "/api/desktop/auth/poll", "/desktop-auth"]) {
       assert.equal(fn(req, new URL(`https://hub.example.com${p}`)), true, p);
     }
   });
 
-  await test("Caddy：/drop、/api/drop/* 转发到 family-hub，/api/drop/stream 走 SSE 无缓冲通道", async () => {
+  await test("Caddy：/api/drop/*、/desktop-auth 与 /api/desktop/* 转发到 family-hub（不再转发 /drop），/api/drop/stream 走 SSE 无缓冲通道", async () => {
     const caddy = fs.readFileSync(path.join(REPO_ROOT, "Caddyfile"), "utf8");
     const sse = caddy.match(/@family_hub_sse\s*\{\s*path\s+([^\n]+)\n/);
     assert.ok(sse && sse[1].split(/\s+/).includes("/api/drop/stream"));
     const hub = caddy.match(/@family_hub\s*\{\s*path\s+([^\n]+)\n/);
     const globs = hub[1].trim().split(/\s+/);
-    for (const g of ["/drop", "/drop/*", "/api/drop", "/api/drop/*"]) assert.ok(globs.includes(g), g);
+    for (const g of ["/api/drop", "/api/drop/*", "/desktop-auth", "/api/desktop", "/api/desktop/*"]) assert.ok(globs.includes(g), g);
+    for (const g of ["/drop", "/drop/*"]) assert.ok(!globs.includes(g), `${g} must no longer be routed`);
     const sseHandle = caddy.slice(caddy.indexOf("handle @family_hub_sse"), caddy.indexOf("@family_hub {"));
     assert.match(sseHandle, /flush_interval -1/);
   });

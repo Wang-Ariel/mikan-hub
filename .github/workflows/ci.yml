@@ -218,6 +218,7 @@ jobs:
             node album-review.mjs
             node shared-family.mjs
             node drop-relay.mjs
+            node desktop-auth.mjs
             node album-meta.mjs
             node duplicate-review.mjs
             node vision-picker.mjs
@@ -274,7 +275,7 @@ jobs:
             node duplicate-review-ui.mjs
             node album-organize-ui.mjs
             node album-review-ui.mjs
-            node drop-ui.mjs
+            node desktop-auth-ui.mjs
           ) > "$FEATURE_UI_LOG" 2>&1 &
           FEATURE_PID=$!
 

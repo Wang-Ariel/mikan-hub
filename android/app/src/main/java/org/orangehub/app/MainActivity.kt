@@ -795,6 +795,8 @@ class MainActivity : AppCompatActivity() {
                 currentLoadingUrl = null
                 progressBar.visibility = View.GONE
                 CookieManager.getInstance().flush()
+                // 登录完成 / 换号后静默登记瞬传设备（有节流，会话指纹变化时立即登记）
+                if (isTrustedFamilyHubUiUrl(liveUrl)) DropDeviceRegistrar.registerAsync(this@MainActivity)
                 val docToken = notificationDeepLinkController.currentCommittedDocToken()
                 if (docToken != null &&
                     !notificationDeepLinkController.isCurrentNavigationFailed() &&
@@ -1077,6 +1079,8 @@ class MainActivity : AppCompatActivity() {
         if (NotificationPrefs.isEnabled(this) && NotificationPrefs.isRegistered(this)) {
             NotificationHelper.pollNow(this)
         }
+        // 瞬传：已登录时后台静默登记本机并拉取发给本机的新条目（无需打开任何网页）
+        DropDeviceRegistrar.registerAsync(this)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

@@ -1481,62 +1481,78 @@ step("Unified header surface contract (topbar + sticky pill bar share one froste
   assert.ok(/new ResizeObserver\(syncTopbarHeight\)\.observe\(document\.documentElement\)/.test(sync), "--page-w must follow scrollbar changes via ResizeObserver");
 });
 
-step("Orange Drop: hidden /drop page, settings-only entry, zero new deps, token-free session auth, sender/recipient isolation, SW/Caddy/Docker wiring", () => {
-  for (const rel of ["family-hub/drop-relay.js", "family-hub/public/drop.js"]) {
+step("Orange Drop native-only: no web /drop entry, zero new deps, token-free session auth, toUserId/familyMembers contract, desktop PKCE sign-in, SW/Caddy/Docker wiring", () => {
+  for (const rel of ["family-hub/drop-relay.js", "family-hub/desktop-auth.js"]) {
     execFileSync(process.execPath, ["--check", path.join(ROOT, rel)], { stdio: "pipe" });
   }
   const relay = read("family-hub/drop-relay.js");
-  const dropJs = read("family-hub/public/drop.js");
-  const dropCss = read("family-hub/public/drop.css");
+  const desk = read("family-hub/desktop-auth.js");
   const appJs = read("family-hub/public/app.js");
   const server = read("family-hub/server.js");
-  // 零新增外部依赖：模块只引用 node: 内置模块，package.json 不因瞬传变化
-  const requires = [...relay.matchAll(/require\(\s*["']([^"']+)["']\s*\)/g)].map((m) => m[1]);
-  assert.ok(requires.length > 0 && requires.every((r) => r.startsWith("node:")), `drop-relay.js may only require node: builtins, got ${requires.join(", ")}`);
-  assert.ok(!/\bimport\s|require\(/.test(dropJs), "drop.js must stay a dependency-free classic script");
-  // 主界面 0 新增 Tab / 顶栏 / 底栏按钮：/drop 只出现在设置卡片里
-  const settingsCard = appJs.slice(appJs.indexOf("function renderDropSettingsCard()"), appJs.indexOf("function renderSettingsModal()"));
-  assert.ok(settingsCard.includes('href="/drop"'), "settings card must link to /drop");
-  assert.equal((appJs.match(/href="\/drop"/g) || []).length, 1, "/drop must only be linked from the settings card");
-  const settingsModal = appJs.slice(appJs.indexOf("function renderSettingsModal()"), appJs.indexOf("function renderPhotoPickerListInnerHtml()"));
-  assert.ok(settingsModal.includes("${renderDropSettingsCard()}"), "drop card must live inside the secondary 设置 sheet");
-  for (const fn of ["function renderTopbar()", "function renderBottomNav()"]) {
+  // 零新增外部依赖：两个模块都只引用 node: 内置模块
+  for (const [name, src] of [["drop-relay.js", relay], ["desktop-auth.js", desk]]) {
+    const requires = [...src.matchAll(/require\(\s*["']([^"']+)["']\s*\)/g)].map((m) => m[1]);
+    assert.ok(requires.length > 0 && requires.every((r) => r.startsWith("node:")), `${name} may only require node: builtins, got ${requires.join(", ")}`);
+  }
+  // 网页 /drop 入口彻底移除：无页面、无清单、无静态资源、无设置卡片、无任何链接
+  for (const rel of ["family-hub/public/drop.js", "family-hub/public/drop.css", "family-hub/public/drop.html", "family-hub/public/drop-manifest.webmanifest", "tests/drop-ui.mjs"]) {
+    assert.ok(!fs.existsSync(path.join(ROOT, rel)), `${rel} must be removed (native-only Orange Drop)`);
+  }
+  assert.ok(!/["'`]\/drop(?:\/|["'`?])/.test(relay), "drop-relay.js must not serve any /drop page route");
+  assert.ok(!/renderDropPage|manifest\.webmanifest/.test(relay), "drop-relay.js must not render a web page or PWA manifest");
+  assert.ok(!/href="\/drop"|renderDropSettingsCard|跨设备瞬传/.test(appJs), "main UI must not link to /drop or render a 瞬传 card");
+  assert.ok(!server.includes('"drop.js",') && !server.includes('"drop.css",'), "drop assets must be gone from ASSET_VER");
+  for (const fn of ["function renderTopbar()", "function renderBottomNav()", "function renderSettingsModal()"]) {
     const start = appJs.indexOf(fn);
     const block = appJs.slice(start, appJs.indexOf("\n  function ", start + fn.length));
-    assert.ok(!/drop/i.test(block), `${fn} must not gain any 瞬传 entry`);
+    assert.ok(start >= 0 && !/(?<![a-z])drop|瞬传/i.test(block), `${fn} must not gain any 瞬传 entry`);
   }
-  assert.ok(!/data-tab="drop"|tab === "drop"/.test(appJs), "no new 瞬传 tab");
-  // /drop 页面：独立资源、不渲染 data-action、不用原生弹窗与 OS emoji
-  assert.ok(!/data-action=/.test(dropJs), "drop.js must not render data-action (owned by app.js dispatcher)");
-  assert.ok(!/\b(?:window\.)?(?:prompt|confirm|alert)\s*\(/.test(dropJs), "drop.js must not use native dialogs");
-  assert.ok(!/[\u{1F300}-\u{1FAFF}]/u.test(dropJs), "drop.js must use SVG icons, not emoji");
-  assert.ok(!/transition\s*:\s*all\b/i.test(dropCss) && dropCss.includes("prefers-reduced-motion"), "drop.css motion hygiene");
-  assert.ok(server.includes('"drop.js",') && server.includes('"drop.css",'), "drop assets must be part of ASSET_VER cache busting");
+  assert.ok(!/data-tab="drop"|tab === "drop"/.test(appJs), "no 瞬传 tab");
   assert.ok(/dropService\.start\(\)/.test(server) && /dropService\.stop\(\)/.test(server), "drop sweeps start after initHubDb and stop on shutdown");
+  assert.ok(/desktopAuthService\.start\(\)/.test(server), "desktop auth schema initialises after initHubDb");
+  // 原生契约：设备分组 + 家人列表；按设备或按人发送
+  assert.ok(/currentDeviceId[\s\S]*myDevices[\s\S]*familyDevices[\s\S]*familyMembers/.test(relay.slice(relay.indexOf('app.get("/api/drop/devices"'))), "GET /api/drop/devices must return currentDeviceId/myDevices/familyDevices/familyMembers");
+  assert.ok(/userId: u\.id, name: u\.displayName, devicesCount:/.test(relay), "familyMembers entries are { userId, name, devicesCount }");
+  assert.ok(/firstScalar\(fields\.toUserId, fields\.toUser\)/.test(relay) && /firstScalar\(fields\.toDeviceId, fields\.toDevice\)/.test(relay), "POST /api/drop/items accepts toUserId / toDeviceId");
+  assert.ok(/ambiguous_target/.test(relay), "toDeviceId without toUserId must never guess between accounts");
+  assert.ok(/listUsers: \(\) =>/.test(server), "server must provide the family member list to the drop module");
   // 绝不缓存：SW 网络直连、API no-store
   const sw = read("family-hub/public/family-sw.js");
   assert.ok(sw.includes('p === "/api/drop" || p.startsWith("/api/drop/")'), "family-sw.js must bypass /api/drop*");
+  assert.ok(sw.includes('p === "/api/desktop" || p.startsWith("/api/desktop/") || p === "/desktop-auth"'), "family-sw.js must bypass desktop sign-in");
+  assert.ok(!/p === "\/drop"/.test(sw), "family-sw.js must not keep the removed /drop page special case");
   assert.ok(/app\.use\("\/api\/drop", noStore\)/.test(relay), "all /api/drop responses must be private, no-store");
+  assert.ok(/app\.use\(\["\/api\/desktop", "\/desktop-auth"\][\s\S]{0,120}no-store/.test(desk), "desktop sign-in responses must be no-store");
   // 部署接线
   const caddy = read("Caddyfile");
   assert.ok(/path \/api\/family\/notifications\/stream \/api\/drop\/stream\r?\n/.test(caddy), "Caddy SSE matcher must include /api/drop/stream");
-  assert.ok(caddy.includes("/drop /drop/* /api/drop /api/drop/*"), "Caddy family_hub matcher must route /drop and /api/drop/*");
+  assert.ok(caddy.includes("/api/drop /api/drop/* /desktop-auth /api/desktop /api/desktop/*"), "Caddy family_hub matcher must route /api/drop/*, /desktop-auth and /api/desktop/*");
+  assert.ok(!/ \/drop \/drop\/\* /.test(caddy), "Caddy must no longer route the removed /drop page");
   const dockerfile = read("family-hub/Dockerfile");
-  assert.ok(dockerfile.includes("COPY drop-relay.js ./") && !dockerfile.includes("drop-client"), "family-hub image must ship the drop module (no client scripts)");
+  assert.ok(dockerfile.includes("COPY drop-relay.js desktop-auth.js ./"), "family-hub image must ship the drop and desktop-auth modules");
   const petDocker = read("contrib/pet-review/Dockerfile");
   const petIgnore = read("contrib/pet-review/Dockerfile.dockerignore");
-  assert.ok(petDocker.includes("COPY family-hub/drop-relay.js ./") && petIgnore.includes("!family-hub/drop-relay.js") && !petIgnore.includes("drop-client"), "pet image must ship the drop module too");
+  assert.ok(petDocker.includes("COPY family-hub/drop-relay.js family-hub/desktop-auth.js ./"), "pet image must ship both modules");
+  assert.ok(petIgnore.includes("!family-hub/drop-relay.js") && petIgnore.includes("!family-hub/desktop-auth.js"), "pet dockerignore must allow both modules");
   // 零令牌：只复用登录态，不存在令牌表 / Bearer 鉴权 / 脚本客户端
   assert.ok(!/CREATE TABLE[^;]*drop_tokens/.test(relay) && !/token_hash|Bearer|req\.headers\.authorization|getHeader\(req, "authorization"\)/i.test(relay), "drop must not issue or accept device tokens");
   assert.ok(/function requireUser\(req, res\)[\s\S]*?getAuthUser\(req\)/.test(relay), "drop auth must reuse the Orange Hub login session");
+  assert.ok(!/Bearer|req\.headers\.authorization/i.test(desk), "desktop sign-in must not invent a bearer-token channel");
   assert.ok(!fs.existsSync(path.join(ROOT, "contrib/drop-client")) && !fs.existsSync(path.join(ROOT, "family-hub/drop-client")), "drop client scripts must be removed");
-  assert.ok(!/\/api\/drop\/(?:tokens|client)/.test(relay + dropJs + appJs), "no token or client-download routes may remain");
+  assert.ok(!/\/api\/drop\/(?:tokens|client)/.test(relay + appJs), "no token or client-download routes may remain");
   // 定向隔离：可见性只看发件人与目标接收人
   assert.ok(/function canSee\(row, userId\) \{\s*return Boolean\(row\) && \(row\.from_user_id === userId \|\| row\.to_user_id === userId\);/.test(relay), "items must be visible only to sender and target recipient");
-  // 设置页只有说明与「打开」入口，没有表单
-  assert.ok(!/<input|<textarea|data-action=/.test(settingsCard), "drop settings card must stay form-free (title + note + open link)");
-  for (const line of relay.split("\n").filter((l) => /console\./.test(l))) {
-    assert.ok(!/cookie|access_token/i.test(line), `drop-relay.js must not log credentials: ${line.trim()}`);
+  // 桌面登录：只认 S256、常量时间比较、一次性消费、表单严格同源 + 一次性令牌、确认页无脚本防嵌套
+  assert.ok(/method !== "S256"/.test(desk) && !/"plain"/.test(desk), "PKCE must be S256-only");
+  assert.ok(/crypto\.timingSafeEqual/.test(desk), "verifier / csrf checks must be constant-time");
+  assert.ok(/SET status = 'consumed' WHERE pair_id = \? AND status = 'approved' AND expires_at > \?/.test(desk), "approved pairs must be consumed exactly once");
+  assert.ok(/function strictSameOrigin\(req\)[\s\S]*?if \(!origin \|\| !originAllowed\(req\)\) return false;/.test(desk), "approve/deny must require a same-origin Origin header");
+  assert.ok(/frame-ancestors 'none'/.test(desk) && /X-Frame-Options", "DENY"/.test(desk) && !/<script/i.test(desk), "confirmation page must be script-free and unframeable");
+  assert.ok(/const PAIR_TTL_MS = 5 \* 60 \* 1000;/.test(desk), "pairing requests expire after 5 minutes");
+  const issue = server.slice(server.indexOf("function issueDesktopSession("), server.indexOf("const desktopAuthService"));
+  assert.ok(/res\.cookie\("access_token", accessToken, \{[\s\S]*?httpOnly: true,/.test(issue) && /desktopApp: true/.test(issue), "desktop session must be the standard access_token cookie, HttpOnly");
+  for (const line of (relay + "\n" + desk).split("\n").filter((l) => /console\./.test(l))) {
+    assert.ok(!/cookie|access_token|verifier|csrf/i.test(line), `drop/desktop modules must not log credentials: ${line.trim()}`);
   }
 });
 

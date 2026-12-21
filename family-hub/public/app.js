@@ -214,7 +214,6 @@
     tag: '<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/>',
     moreHorizontal: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
     arrowUpDown: '<path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/>',
-    zap: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
   };
 
   function icon(name, size) {
@@ -20063,20 +20062,6 @@
     `;
   }
 
-  // 跨设备瞬传：设置页只保留一句说明与「打开」入口，选设备、收发都在独立页面 /drop 完成
-  function renderDropSettingsCard() {
-    return `
-      <section class="notif-settings-card drop-settings-card" id="drop-settings-card">
-        <div class="notif-card-head">
-          <span style="display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:700;min-width:0">${icon("zap", 16)}<span>跨设备瞬传</span></span>
-          <a class="btn btn-secondary btn-sm" href="/drop" target="_blank" rel="noopener">${icon("external", 14)}<span>打开</span></a>
-        </div>
-        <div style="font-size:12px;color:var(--text-secondary);margin-top:6px;line-height:1.5">手机、电脑之间选设备秒传文字与文件，24 小时后自动清除</div>
-        <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;line-height:1.5">手机浏览器打开后可「添加到桌面」</div>
-      </section>
-    `;
-  }
-
   function renderSettingsModal() {
     if (!state.settingsOpen || !state.me || !state.me.authenticated) return "";
     const user = state.me.user;
@@ -20100,7 +20085,6 @@
                 <button type="button" class="btn btn-danger btn-sm" data-action="signout">${icon("logout", 14)}<span>退出登录</span></button>
               </div>
             </section>
-            ${renderDropSettingsCard()}
           </div>
         </div>
       </div>

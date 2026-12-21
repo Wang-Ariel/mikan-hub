@@ -37,8 +37,10 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
-// 跨设备瞬传（Orange Drop）独立模块：/drop 落地页与 /api/drop/*
+// 跨设备瞬传（Orange Drop）独立模块：原生客户端用的 /api/drop/*
 const dropRelay = require("./drop-relay");
+// 桌面客户端浏览器一键登录（PKCE 配对）：/desktop-auth 与 /api/desktop/auth/*
+const desktopAuth = require("./desktop-auth");
 const albumReview = require("./album-review");
 const duplicateReview = require("./duplicate-review");
 const { atomicWrite: writeDuplicateHistory } = require("./duplicate-worker");
@@ -67,8 +69,6 @@ const ASSET_VER = (() => {
     "styles.css",
     "family-sw.js",
     "manifest.webmanifest",
-    "drop.js",
-    "drop.css",
     "icons/icon-192.png",
     "icons/icon-512.png",
     "icons/icon-maskable-512.png",
@@ -14373,13 +14373,50 @@ const dropService = dropRelay.install(app, {
       return null;
     }
   },
+  listUsers: () =>
+    withPingvinDb((db) => db.prepare("SELECT id, username, email FROM User").all()).map((row) => ({
+      id: row.id,
+      displayName: formatDisplayName(row),
+    })),
   wrap: asyncHandler,
   env: process.env,
   hubDbPath: HUB_DB_PATH,
+});
+
+// 桌面端配对成功后下发的会话与网页 / App 登录同构（同一 JWT 与 access_token Cookie），HttpOnly 防脚本读取
+function issueDesktopSession(req, res, userId) {
+  const cfg = getPingvinRuntimeConfig();
+  const user = withPingvinDb((db) =>
+    db.prepare("SELECT id, username, email, isAdmin, typeof(isAdmin) AS isAdminType FROM User WHERE id = ?").get(String(userId || ""))
+  );
+  if (!user || !cfg.jwtSecret) return null;
+  const accessToken = jwt.sign(
+    {
+      sub: user.id,
+      email: user.email,
+      isAdmin: isCanonicalSqliteAdmin(user.isAdmin, user.isAdminType),
+      desktopApp: true,
+    },
+    cfg.jwtSecret,
+    { expiresIn: "30d" }
+  );
+  res.cookie("access_token", accessToken, {
+    path: "/",
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isHttpsRequest(req),
+    maxAge: 1000 * 60 * 60 * 24 * 30,
+  });
+  return { id: user.id, name: formatDisplayName(user), email: user.email || "" };
+}
+
+const desktopAuthService = desktopAuth.install(app, {
+  db: () => hubDb,
+  auth: getAuthUser,
+  issueSession: issueDesktopSession,
+  wrap: asyncHandler,
   appName: CANONICAL_APP_NAME,
-  locale: DEFAULT_LOCALE,
-  assetVer: ASSET_VER,
-  iconHref: BRAND_ICON_CONFIG.url,
+  isHttps: isHttpsRequest,
 });
 
 app.get(["/", "/family", "/family/*", "/store", "/store/*"], (req, res) => {
@@ -14395,6 +14432,12 @@ app.get(["/", "/family", "/family/*", "/store", "/store/*"], (req, res) => {
       .prepare("INSERT INTO mobile_auth_codes (code, user_id, expires_at) VALUES (?, ?, ?)")
       .run(code, user.id, Date.now() + 60 * 1000);
     return res.type("html").send(renderMobileHandoffPage(code));
+  }
+
+  // 桌面端登录确认页「先登录再回来」：只认仍待确认的一次性配对，回到固定的 /desktop-auth 确认页
+  if (user && req.path === "/") {
+    const desktopReturn = desktopAuthService.pendingReturnPath(req, res);
+    if (desktopReturn) return res.redirect(302, desktopReturn);
   }
 
   // Never redirect based on origin-wide cookies (prevents cross-tab/cross-account target disclosure).
@@ -14507,6 +14550,7 @@ if (process.argv.includes("--check-immich-bindings")) {
 } else {
   initHubDb();
   dropService.start();
+  desktopAuthService.start();
   seedInitialShares();
   backfillShareVisibilityGenerations();
   if (IMMICH_ENABLED) {

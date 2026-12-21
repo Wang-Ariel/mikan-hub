@@ -16,6 +16,11 @@ class NotificationPollWorker(
 
     override fun doWork(): Result {
         val ctx = applicationContext
+        // 复用后台轮询顺带拉取瞬传收件（独立于家庭通知凭据，失败不影响本次轮询）
+        try {
+            DropInbox.sync(ctx)
+        } catch (_: Exception) {
+        }
         if (!NotificationPrefs.isEnabled(ctx) || !NotificationPrefs.isRegistered(ctx)) {
             return Result.success()
         }

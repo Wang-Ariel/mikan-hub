@@ -23,6 +23,11 @@ class NotificationPushService : Service() {
 
     private var workerThread: Thread? = null
 
+    @Volatile
+    private var dropConn: HttpURLConnection? = null
+
+    private var dropThread: Thread? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -70,6 +75,13 @@ class NotificationPushService : Service() {
                 isDaemon = true
                 start()
             }
+            // 瞬传实时收件：用登录会话连接 /api/drop/stream，发给本机的新条目 1-2 秒内弹通知
+            dropThread = Thread({
+                DropInbox.runStreamLoop(this, isRunning = { running }, onConn = { dropConn = it })
+            }, "OrangeDrop-SSE").apply {
+                isDaemon = true
+                start()
+            }
         }
         return START_STICKY
     }
@@ -83,6 +95,13 @@ class NotificationPushService : Service() {
         activeConn = null
         workerThread?.interrupt()
         workerThread = null
+        try {
+            dropConn?.disconnect()
+        } catch (_: Exception) {
+        }
+        dropConn = null
+        dropThread?.interrupt()
+        dropThread = null
         NotificationPrefs.setServiceState(this, false)
         NotificationHelper.broadcastStatus(this)
         super.onDestroy()

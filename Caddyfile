@@ -36,7 +36,7 @@
     }
 
     @family_hub {
-        path / /family /family/* /store /store/* /s/* /share/* /manifest.webmanifest /family-sw.js /api/family /api/family/* /assets/family/* /drop /drop/* /api/drop /api/drop/*
+        path / /family /family/* /store /store/* /s/* /share/* /manifest.webmanifest /family-sw.js /api/family /api/family/* /assets/family/* /api/drop /api/drop/* /desktop-auth /api/desktop /api/desktop/*
     }
     handle @family_hub {
         reverse_proxy family-hub:3100 {

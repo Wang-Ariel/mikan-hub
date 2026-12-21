@@ -51,7 +51,7 @@ val resolvedKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim()?.takeIf { it.i
 val resolvedKeyPass = System.getenv("ANDROID_KEY_PASS")?.takeIf { it.isNotEmpty() }
     ?: System.getenv("FAMILYHUB_KEY_PASS").orEmpty()
 
-val baseVersionCode = 2
+val baseVersionCode = 3
 val versionCodeOffsetRaw = cfg("ANDROID_VERSION_CODE_OFFSET", "orangehub.versionCodeOffset", "0")
 val versionCodeOffset = versionCodeOffsetRaw.takeIf { Regex("^[0-9]+$").matches(it) }?.toIntOrNull()
     ?: throw GradleException(
@@ -84,11 +84,13 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = effectiveVersionCode
-        versionName = "0.1.1"
+        versionName = "0.1.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // Single source of truth for app_name (duplicate removed from res/values/strings.xml)
         resValue("string", "app_name", appName)
+        // 系统分享菜单里的瞬传入口名随品牌名变化
+        resValue("string", "drop_share_label", "$appName 瞬传")
         manifestPlaceholders["hubBaseHost"] = hubBaseHost
         manifestPlaceholders["mobileUrlScheme"] = mobileUrlScheme
         manifestPlaceholders["launcherActivityAlias"] = launcherActivityAlias
