@@ -369,7 +369,11 @@ data class DropSavePlan(
     val mimeType: String,
     val isImage: Boolean,
     val usePublicDownloads: Boolean
-)
+) {
+    /** 如实描述实际落盘位置：Android 8/9 无公共写权限时是应用专属目录，绝不预告成公共 Download。 */
+    val locationLabel: String
+        get() = if (usePublicDownloads) "Download/$subDir" else "本应用的下载目录（Android/data/…/files/Download/$subDir）"
+}
 
 object DropSavePlanner {
     const val SUB_DIR = "OrangeHub"
@@ -437,15 +441,66 @@ object DropMultipart {
 data class DropNotificationText(val title: String, val body: String) {
     companion object {
         /** 收件通知：标题固定为「小橘传书」，正文写明谁从哪台设备发来什么。 */
-        fun of(item: DropIncoming): DropNotificationText {
+        fun of(item: DropIncoming, saveLocation: String = "Download/${DropSavePlanner.SUB_DIR}"): DropNotificationText {
             val from = if (item.fromDeviceName.isNotBlank()) "${item.fromUserName}（${item.fromDeviceName}）" else item.fromUserName
             val body = if (item.isText) {
                 "${from}发来文字：${item.text.trim().take(1000)}"
             } else {
                 val what = if (item.isImage) "图片" else "文件"
-                "${from}发来$what：${item.filename.ifBlank { what }} · ${DropFormat.bytes(item.size)} · 点按保存到 Download/OrangeHub"
+                val sep = if (saveLocation.firstOrNull()?.let { it.code < 0x80 } == true) " " else ""
+                "${from}发来$what：${item.filename.ifBlank { what }} · ${DropFormat.bytes(item.size)} · 点按保存到$sep$saveLocation"
             }
             return DropNotificationText(DropBrand.NAME, body)
+        }
+    }
+}
+
+/** P1-1：只有通知真实发出（有权限且 notify 成功）才记为已通知；否则留待授权后的下一次同步补发。 */
+object DropDelivery {
+    fun deliver(
+        item: DropIncoming,
+        alreadyNotified: Set<String>,
+        show: (DropIncoming) -> Boolean,
+        markNotified: (String) -> Unit
+    ): Boolean {
+        if (item.id in alreadyNotified) return false
+        val shown = try {
+            show(item)
+        } catch (_: Exception) {
+            false
+        }
+        if (shown) markNotified(item.id)
+        return shown
+    }
+}
+
+/** P1-2：POST /api/drop/items 的 2xx 响应必须带回有效的服务端条目 id，空体 / 非 JSON / 缺 id 一律判发送失败。 */
+object DropCreated {
+    private val ID_RE = Regex("^[a-f0-9]{32}$")
+
+    fun requireItemId(body: String): String {
+        val id = try {
+            JSONObject(body.trim()).optJSONObject("item")?.optString("id", "").orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        if (!ID_RE.matches(id)) throw DropHttpException(502, "invalid_response", "服务器没有确认收到，请重试")
+        return id
+    }
+}
+
+/** P2-2：批量发送结果汇总；中途登录失效时如实写明其余未发的条数。 */
+object DropSendSummary {
+    fun message(title: String, sent: Int, failures: List<String>, notSentAfterAuthLoss: Int, appName: String = "Orange Hub"): String {
+        if (notSentAfterAuthLoss > 0) {
+            val rest = failures.size + notSentAfterAuthLoss
+            return if (sent > 0) "已发送 $sent 项，其余 $rest 项因登录失效未发，请打开 $appName 重新登录"
+            else "登录已失效，$rest 项均未发出，请打开 $appName 重新登录"
+        }
+        return when {
+            failures.isEmpty() -> "已发送 $sent 项到「$title」"
+            sent == 0 -> "发送失败：" + failures.joinToString("；")
+            else -> "已发送 $sent 项，${failures.size} 项失败：" + failures.joinToString("；")
         }
     }
 }

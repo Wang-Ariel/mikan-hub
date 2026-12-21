@@ -20070,7 +20070,10 @@
     if (/Android|FamilyHubAndroid|Windows/i.test(ua)) return false;
     const touchMac = /Macintosh/.test(ua) && typeof navigator !== "undefined" && Number(navigator.maxTouchPoints) > 1;
     const ios = /iPhone|iPad|iPod/.test(ua) || touchMac;
-    return ios && /AppleWebKit/.test(ua) && !/CriOS|FxiOS|EdgiOS|OPiOS|GSA\//.test(ua);
+    // Safari 本体（UA 含 Safari/）或其主屏幕 Web App（navigator.standalone）；第三方 App 内嵌的 WKWebView（如微信）一律不算
+    const standalone = typeof navigator !== "undefined" && navigator.standalone === true;
+    const safari = / Safari\//.test(ua) || standalone;
+    return ios && /AppleWebKit/.test(ua) && safari && !/CriOS|FxiOS|EdgiOS|OPiOS|GSA\/|MicroMessenger|QQ\/|Weibo|DingTalk|FBAN|FBAV|Instagram|Line\//.test(ua);
   }
 
   // 设置页仅一张说明 + 打开卡片（仅 iOS Safari 显示）；选设备、收发都在 /drop 完成

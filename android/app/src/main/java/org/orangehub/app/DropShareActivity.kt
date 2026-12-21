@@ -160,6 +160,7 @@ class DropShareActivity : Activity() {
         Toast.makeText(this, "开始发送 $total 项到「${row.title}」", Toast.LENGTH_SHORT).show()
         io.execute {
             var ok = 0
+            var notSentAfterAuthLoss = 0
             val failures = ArrayList<String>()
             for ((idx, item) in batch.items.withIndex()) {
                 val label = when (item) {
@@ -189,7 +190,11 @@ class DropShareActivity : Activity() {
                     ok++
                 } catch (e: DropHttpException) {
                     failures.add("$label（${e.message}）")
-                    if (e.status == 401) break
+                    if (e.status == 401) {
+                        // 登录失效：其余条目不再尝试，如实计入未发
+                        notSentAfterAuthLoss = total - idx - 1
+                        break
+                    }
                 } catch (e: Exception) {
                     failures.add("$label（${e.message ?: "发送失败"}）")
                 }
@@ -197,11 +202,7 @@ class DropShareActivity : Activity() {
             runOnUiThread {
                 sending = false
                 sheet.busy = false
-                val msg = when {
-                    failures.isEmpty() -> "已发送 $ok 项到「${row.title}」"
-                    ok == 0 -> "发送失败：" + failures.joinToString("；")
-                    else -> "已发送 $ok 项，${failures.size} 项失败：" + failures.joinToString("；")
-                }
+                val msg = DropSendSummary.message(row.title, ok, failures, notSentAfterAuthLoss, getString(R.string.app_name))
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 finish()
             }

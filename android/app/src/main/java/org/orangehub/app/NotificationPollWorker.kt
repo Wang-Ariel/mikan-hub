@@ -14,13 +14,26 @@ class NotificationPollWorker(
     params: WorkerParameters
 ) : Worker(appContext, params) {
 
+    private companion object {
+        const val DROP_SYNC_TIMEOUT_MS = 8000
+        const val DROP_SYNC_JOIN_MS = 10_000L
+    }
+
     override fun doWork(): Result {
-        val ctx = applicationContext
-        // 复用后台轮询顺带拉取瞬传收件（独立于家庭通知凭据，失败不影响本次轮询）
+        // 小橘传书收件与家庭通知轮询并发：独立线程 + 短超时，慢响应绝不拖慢家庭通知；家庭轮询结束后最多再等一小会收尾
+        val dropSync = DropInbox.startBackgroundSync(applicationContext, DROP_SYNC_TIMEOUT_MS)
         try {
-            DropInbox.sync(ctx)
-        } catch (_: Exception) {
+            return pollFamilyNotifications()
+        } finally {
+            try {
+                dropSync.join(DROP_SYNC_JOIN_MS)
+            } catch (_: InterruptedException) {
+            }
         }
+    }
+
+    private fun pollFamilyNotifications(): Result {
+        val ctx = applicationContext
         if (!NotificationPrefs.isEnabled(ctx) || !NotificationPrefs.isRegistered(ctx)) {
             return Result.success()
         }

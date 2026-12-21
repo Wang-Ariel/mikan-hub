@@ -130,6 +130,7 @@
     target: null, // { userId, deviceId }
     targetInitialized: false, // 首次自动选默认目标后置为 true，之后只由用户点选改变
     targetLost: false, // 当前目标设备已从列表消失，需重新选择
+    targetLostOnLoad: false, // 上次会话里目标已被移除（localStorage 哨兵），刷新后仍需用户显式重新选择
     items: [],
     sending: false,
     progress: "",
@@ -245,6 +246,13 @@
       try {
         saved = JSON.parse(localStorage.getItem(TARGET_KEY) || "null");
       } catch (_e) {}
+      // 上次的目标已被移除：哨兵一直保留到用户显式重新点选，刷新页面也绝不当成首次访问去自动改选
+      if (saved && saved.lost === true) {
+        state.target = null;
+        state.targetLost = true;
+        state.targetLostOnLoad = true;
+        return;
+      }
       if (saved && saved.userId) {
         if (findDevice(saved.userId, saved.deviceId || "")) {
           state.target = { userId: saved.userId, deviceId: saved.deviceId || "" };
@@ -272,7 +280,7 @@
     state.target = null;
     state.targetLost = true;
     try {
-      localStorage.removeItem(TARGET_KEY);
+      localStorage.setItem(TARGET_KEY, JSON.stringify({ lost: true, at: Date.now() }));
     } catch (_e) {}
     toast("目标设备已移除，请重新选择设备");
   }
@@ -280,6 +288,7 @@
   function setTarget(userId, deviceId) {
     state.target = { userId: userId, deviceId: deviceId };
     state.targetLost = false;
+    state.targetLostOnLoad = false;
     try {
       localStorage.setItem(TARGET_KEY, JSON.stringify(state.target));
     } catch (_e) {}
@@ -333,9 +342,16 @@
     return api("/api/drop/devices?device=" + encodeURIComponent(state.deviceId)).then(function (res) {
       if (seq !== devicesReqSeq) return;
       if (res.status === 401) return toLogin();
-      if (!res.ok) throw new Error("HTTP " + res.status);
+      if (!res.ok) {
+        toast("家人列表加载失败，已保留当前选择");
+        throw new Error("HTTP " + res.status);
+      }
       return res.json().then(function (data) {
         if (seq !== devicesReqSeq) return;
+        if (!data || !Array.isArray(data.myDevices) || !Array.isArray(data.familyDevices) || !Array.isArray(data.familyMembers)) {
+          toast("家人列表加载失败，已保留当前选择");
+          throw new Error("incomplete devices payload");
+        }
         state.me = data.me || state.me;
         state.mine = Array.isArray(data.myDevices) ? data.myDevices : [];
         state.family = groupFamily(data.familyMembers, data.familyDevices);
@@ -823,7 +839,9 @@
       '<div class="drop-group-label">家人设备</div>' +
       (family.length ? '<div class="drop-device-grid" id="drop-family">' + family.join("") + "</div>" : '<div class="drop-hint">家人登录 Orange Hub 后，TA 的设备会出现在这里</div>') +
       (people.length ? '<div class="drop-group-label">家人</div><div class="drop-device-grid" id="drop-people">' + people.join("") + "</div>" : "") +
-      (state.targetLost ? '<div class="drop-tip drop-tip-warn" role="alert">目标设备已移除，请重新选择设备</div>' : "") +
+      (state.targetLost
+        ? '<div class="drop-tip drop-tip-warn" role="alert">' + (state.targetLostOnLoad ? "上次目标已移除，请重新选择" : "目标设备已移除，请重新选择设备") + "</div>"
+        : "") +
       (alone ? '<div class="drop-tip">在另一台设备登录打开即可直接互传，现在发送会暂存到本机</div>' : "")
     );
   }
@@ -1121,6 +1139,7 @@
       state.targetInitialized = false;
       state.target = null;
       state.targetLost = false;
+      state.targetLostOnLoad = false;
       render();
       boot();
     } else if (op === "reload") {

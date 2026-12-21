@@ -1517,7 +1517,8 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   const settingsCard = appJs.slice(appJs.indexOf("function isIosSafariEnv()"), appJs.indexOf("function renderSettingsModal()"));
   assert.ok(/function renderDropSettingsCard\(\) \{\s*if \(!isIosSafariEnv\(\)\) return "";/.test(settingsCard), "drop settings card must render only in iOS Safari");
   assert.ok(/if \(\/Android\|FamilyHubAndroid\|Windows\/i\.test\(ua\)\) return false;/.test(settingsCard), "Android App and Windows must never show the web entry");
-  assert.ok(/CriOS\|FxiOS\|EdgiOS/.test(settingsCard), "third-party iOS browsers are excluded");
+  assert.ok(/CriOS\|FxiOS\|EdgiOS/.test(settingsCard) && /MicroMessenger/.test(settingsCard), "third-party iOS browsers and in-app WKWebViews are excluded");
+  assert.ok(/const safari = \/ Safari\\\/\/\.test\(ua\) \|\| standalone;/.test(settingsCard) && /navigator\.standalone === true/.test(settingsCard), "requires Safari/ in the UA or a Safari home-screen web app");
   assert.equal((appJs.match(/href="\/drop"/g) || []).length, 1, "/drop must only be linked from the iOS settings card");
   assert.ok(settingsCard.includes("小橘传书") && !settingsCard.includes("瞬传"), "settings card must be named 小橘传书");
   assert.ok(!/<input|<textarea|data-action=/.test(settingsCard), "drop settings card must stay form-free (title + note + open link)");
@@ -1538,20 +1539,24 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   assert.ok(/desktopAuthService\.start\(\)/.test(server), "desktop auth schema initialises after initHubDb");
   // 原生契约：设备分组 + 家人列表；按设备或按人发送
   assert.ok(/currentDeviceId[\s\S]*myDevices[\s\S]*familyDevices[\s\S]*familyMembers/.test(relay.slice(relay.indexOf('app.get("/api/drop/devices"'))), "GET /api/drop/devices must return currentDeviceId/myDevices/familyDevices/familyMembers");
-  assert.ok(/userId: u\.id, name: u\.displayName, devicesCount:/.test(relay), "familyMembers entries are { userId, name, devicesCount }");
+  assert.ok(/familyMembers\.push\(\{ userId: id, name, devicesCount:/.test(relay), "familyMembers entries are { userId, name, devicesCount }");
+  // 复审 P1-4 / P2-1 / P2-3：家人目录失败显式 503（不静默返回空列表）；旧字段别名；只拉收件
+  assert.ok(/if \(!users\) return jsonError\(res, 503, "family_unavailable"/.test(relay) && !/deps\.listUsers\(\) \|\| \[\]/.test(relay), "family directory failure must be an explicit 503, never []");
+  assert.ok(/thisDeviceId: currentDeviceId,\s*mine: myDevices,\s*family: legacyFamily,/.test(relay), "legacy { thisDeviceId, mine, family } aliases kept for cached /drop pages");
+  assert.ok(/req\.query\.direction === "incoming" \|\| req\.query\.inbox === "1"/.test(relay), "GET /api/drop/items supports incoming-only filtering");
   assert.ok(/firstScalar\(fields\.toUserId, fields\.toUser\)/.test(relay) && /firstScalar\(fields\.toDeviceId, fields\.toDevice\)/.test(relay), "POST /api/drop/items accepts toUserId / toDeviceId");
   assert.ok(/ambiguous_target/.test(relay), "toDeviceId without toUserId must never guess between accounts");
   assert.ok(/listUsers: \(\) =>/.test(server), "server must provide the family member list to the drop module");
   // 绝不缓存：SW 网络直连、API no-store
   const sw = read("family-hub/public/family-sw.js");
   assert.ok(sw.includes('p === "/drop" || p.startsWith("/drop/") || p === "/api/drop" || p.startsWith("/api/drop/")'), "family-sw.js must bypass /drop and /api/drop*");
-  assert.ok(sw.includes('p === "/api/desktop" || p.startsWith("/api/desktop/") || p === "/desktop-auth"'), "family-sw.js must bypass desktop sign-in");
+  assert.ok(sw.includes('p === "/api/desktop" || p.startsWith("/api/desktop/") || p === "/desktop-auth" || p.startsWith("/desktop-auth/")'), "family-sw.js must bypass desktop sign-in");
   assert.ok(/app\.use\("\/api\/drop", noStore\)/.test(relay), "all /api/drop responses must be private, no-store");
   assert.ok(/app\.use\(\["\/api\/desktop", "\/desktop-auth"\][\s\S]{0,120}no-store/.test(desk), "desktop sign-in responses must be no-store");
   // 部署接线
   const caddy = read("Caddyfile");
   assert.ok(/path \/api\/family\/notifications\/stream \/api\/drop\/stream \/api\/drop\/events\r?\n/.test(caddy), "Caddy SSE matcher must include /api/drop/stream and /api/drop/events");
-  assert.ok(caddy.includes("/drop /drop/* /api/drop /api/drop/* /desktop-auth /api/desktop /api/desktop/*"), "Caddy family_hub matcher must route /drop, /api/drop/*, /desktop-auth and /api/desktop/*");
+  assert.ok(caddy.includes("/drop /drop/* /api/drop /api/drop/* /desktop-auth /desktop-auth/* /api/desktop /api/desktop/*"), "Caddy family_hub matcher must route /drop, /api/drop/*, /desktop-auth(/*) and /api/desktop/*");
   const dockerfile = read("family-hub/Dockerfile");
   assert.ok(dockerfile.includes("COPY drop-relay.js desktop-auth.js ./"), "family-hub image must ship the drop and desktop-auth modules");
   const petDocker = read("contrib/pet-review/Dockerfile");
@@ -1575,6 +1580,20 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   assert.ok(/const PAIR_TTL_MS = 5 \* 60 \* 1000;/.test(desk), "pairing requests expire after 5 minutes");
   const issue = server.slice(server.indexOf("function issueDesktopSession("), server.indexOf("const desktopAuthService"));
   assert.ok(/res\.cookie\("access_token", accessToken, \{[\s\S]*?httpOnly: true,/.test(issue) && /desktopApp: true/.test(issue), "desktop session must be the standard access_token cookie, HttpOnly");
+  // 复审 P1-5：浏览确认页不写回跳记号；只有经 /desktop-auth/login 发起、flow nonce 与配对记号一致的登录才回到确认页
+  const viewPage = desk.slice(desk.indexOf('app.get("/desktop-auth", (req, res)'), desk.indexOf('app.get("/desktop-auth/login"'));
+  assert.ok(viewPage.length > 0 && !/res\.cookie\(/.test(viewPage), "viewing /desktop-auth must not set any return cookie");
+  assert.ok(/res\.redirect\(302, `\/api\/family\/auth\/start\?\$\{q\}&flow=\$\{encodeURIComponent\(nonce\)\}`\)/.test(desk), "/desktop-auth/login starts the standard login with its own flow nonce");
+  assert.ok(/if \(!CSRF_RE\.test\(nonce\) \|\| !safeEqual\(nonce, flow\)\) return null;/.test(desk), "return to /desktop-auth only when the completed login flow matches the pairing nonce");
+  // 复审 Android P1-1 / P1-2 / P2-6
+  const inboxKt = read("android/app/src/main/java/org/orangehub/app/DropInbox.kt");
+  const clientKt = read("android/app/src/main/java/org/orangehub/app/DropClient.kt");
+  const pollKt = read("android/app/src/main/java/org/orangehub/app/NotificationPollWorker.kt");
+  assert.ok(/DropDelivery\.deliver\(item, notified, show = \{ DropNotifier\.show\(ctx, it\) \}/.test(inboxKt) && /fun show\(ctx: Context, item: DropIncoming\): Boolean/.test(inboxKt), "mark notified only when the notification was really shown");
+  assert.ok(/postJson\("\/api\/drop\/items", body, created = true\)/.test(clientKt) && /return readCreated\(conn\)/.test(clientKt) && /DropCreated\.requireItemId\(text\)/.test(clientKt), "sends must require a valid server item id");
+  assert.ok(/direction=incoming/.test(clientKt), "Android inbox sync pulls incoming-only");
+  const doWork = pollKt.slice(pollKt.indexOf("override fun doWork()"), pollKt.indexOf("private fun pollFamilyNotifications()"));
+  assert.ok(/DropInbox\.startBackgroundSync\(/.test(doWork) && /return pollFamilyNotifications\(\)/.test(doWork) && !/DropInbox\.sync\(/.test(doWork), "drop inbox sync must run concurrently with a short timeout, never before the family poll");
   // Android 对外名称：分享菜单、底部面板标题与收件通知统一为「小橘传书」，主 App 名称仍由 APP_NAME 决定
   const gradle = read("android/app/build.gradle.kts");
   const dropKt = read("android/app/src/main/java/org/orangehub/app/DropContract.kt");

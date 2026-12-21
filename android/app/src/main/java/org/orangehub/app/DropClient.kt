@@ -173,7 +173,7 @@ object DropApi {
         (URL(BASE_URL + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             instanceFollowRedirects = false
-            connectTimeout = 15000
+            connectTimeout = minOf(15000, timeoutMs)
             readTimeout = timeoutMs
             useCaches = false
             setRequestProperty("Cookie", cookie)
@@ -181,10 +181,14 @@ object DropApi {
             setRequestProperty("User-Agent", UA_PREFIX + BuildConfig.VERSION_NAME)
         }
 
-    private fun readJson(conn: HttpURLConnection): JSONObject {
+    private fun readText(conn: HttpURLConnection): Pair<Int, String> {
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        return code to stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+    }
+
+    private fun readJson(conn: HttpURLConnection): JSONObject {
+        val (code, text) = readText(conn)
         val json = try {
             JSONObject(text.ifBlank { "{}" })
         } catch (_: Exception) {
@@ -198,7 +202,7 @@ object DropApi {
 
     private fun requireCookie(): String = sessionCookie() ?: throw DropHttpException(401, "auth_required", "请先登录 Orange Hub")
 
-    private fun postJson(path: String, body: JSONObject): JSONObject {
+    private fun postJson(path: String, body: JSONObject, created: Boolean = false): JSONObject {
         val conn = open(path, "POST", requireCookie())
         try {
             conn.doOutput = true
@@ -206,10 +210,25 @@ object DropApi {
             val bytes = body.toString().toByteArray(Charsets.UTF_8)
             conn.setFixedLengthStreamingMode(bytes.size)
             conn.outputStream.use { it.write(bytes) }
-            return readJson(conn)
+            return if (created) readCreated(conn) else readJson(conn)
         } finally {
             conn.disconnect()
         }
+    }
+
+    /** 发件响应：非 2xx 按错误抛出；2xx 也必须带回有效条目 id，否则判发送失败（杜绝静默假成功）。 */
+    private fun readCreated(conn: HttpURLConnection): JSONObject {
+        val (code, text) = readText(conn)
+        if (code !in 200..299) {
+            val json = try {
+                JSONObject(text.ifBlank { "{}" })
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            throw DropHttpException(code, json.optString("error", "http_$code"), json.optString("message", "").ifBlank { "服务器返回 $code" })
+        }
+        DropCreated.requireItemId(text)
+        return JSONObject(text)
     }
 
     fun register(deviceId: String, name: String): JSONObject =
@@ -224,8 +243,14 @@ object DropApi {
         }
     }
 
-    fun items(deviceId: String): List<DropIncoming> {
-        val conn = open("/api/drop/items?limit=100&device=" + java.net.URLEncoder.encode(deviceId, "UTF-8"), "GET", requireCookie())
+    /** 只拉发给本人的收件（direction=incoming），自己的大量发件不会把离线收件挤出 limit。 */
+    fun items(deviceId: String, timeoutMs: Int = 20000): List<DropIncoming> {
+        val conn = open(
+            "/api/drop/items?direction=incoming&limit=100&device=" + java.net.URLEncoder.encode(deviceId, "UTF-8"),
+            "GET",
+            requireCookie(),
+            timeoutMs
+        )
         try {
             return DropIncoming.parseList(readJson(conn))
         } finally {
@@ -241,7 +266,7 @@ object DropApi {
     fun sendText(fromDeviceId: String, target: DropTarget, text: String): JSONObject {
         val body = JSONObject().put("fromDeviceId", fromDeviceId).put("text", text)
         for ((k, v) in targetFields(target)) body.put(k, v)
-        return postJson("/api/drop/items", body)
+        return postJson("/api/drop/items", body, created = true)
     }
 
     /** 流式 multipart 上传：已知大小时定长，未知大小时分块；超过 50 MB 立即中止。 */
@@ -268,7 +293,7 @@ object DropApi {
             if (size != null && size >= 0) conn.setFixedLengthStreamingMode(headBytes.size + size + tailBytes.size)
             else conn.setChunkedStreamingMode(64 * 1024)
             conn.outputStream.use { out -> copyBounded(input, out, headBytes, tailBytes, onProgress) }
-            return readJson(conn)
+            return readCreated(conn)
         } finally {
             conn.disconnect()
         }

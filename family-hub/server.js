@@ -14420,6 +14420,7 @@ const desktopAuthService = desktopAuth.install(app, {
   db: () => hubDb,
   auth: getAuthUser,
   issueSession: issueDesktopSession,
+  loginProviders: () => getPingvinRuntimeConfig().oauthProviders,
   wrap: asyncHandler,
   appName: CANONICAL_APP_NAME,
   isHttps: isHttpsRequest,
@@ -14440,7 +14441,8 @@ app.get(["/", "/family", "/family/*", "/store", "/store/*"], (req, res) => {
     return res.type("html").send(renderMobileHandoffPage(code));
   }
 
-  // 桌面端登录确认页「先登录再回来」：只认仍待确认的一次性配对，回到固定的 /desktop-auth 确认页
+  // 桌面端登录确认页「先登录再回来」：只有经 /desktop-auth/login 发起、flow nonce 与配对记号一致的那次登录才回到确认页；
+  // 其余（普通登录、其他标签页的 authFlowId）原样走下面的正常流程
   if (user && req.path === "/") {
     const desktopReturn = desktopAuthService.pendingReturnPath(req, res);
     if (desktopReturn) return res.redirect(302, desktopReturn);

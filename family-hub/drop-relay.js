@@ -367,11 +367,14 @@ function install(app, deps) {
   const getDb = deps.db;
   const getAuthUser = deps.auth;
   const lookupUser = deps.lookupUser;
+  // 家人目录：查询失败返回 null（调用方必须显式报错），绝不静默当成「没有家人」
   const listUsers = () => {
     try {
-      return typeof deps.listUsers === "function" ? deps.listUsers() || [] : [];
-    } catch (_e) {
-      return [];
+      const users = typeof deps.listUsers === "function" ? deps.listUsers() : null;
+      return Array.isArray(users) ? users : null;
+    } catch (err) {
+      console.warn("[drop] family directory unavailable:", err && err.message ? err.message : err);
+      return null;
     }
   };
   const wrap = deps.wrap;
@@ -861,6 +864,11 @@ function install(app, deps) {
     const thisDevice = typeof req.query.device === "string" ? req.query.device : "";
     const minSeen = Date.now() - DEVICE_STALE_MS;
     const rows = db().prepare("SELECT * FROM drop_devices WHERE last_seen_at >= ? OR user_id = ? ORDER BY last_seen_at DESC").all(minSeen, user.id);
+    // 先取家人目录：失败时显式 503，客户端保留原目标并提示加载失败，不会把家人误判为「已移除」
+    const users = listUsers();
+    if (!users) return jsonError(res, 503, "family_unavailable", "家人列表暂时无法加载，请稍后重试");
+    const nameById = new Map();
+    for (const u of users) if (u && u.id && u.displayName) nameById.set(String(u.id), String(u.displayName));
     const myDevices = [];
     const familyDevices = [];
     const counts = new Map();
@@ -869,30 +877,40 @@ function install(app, deps) {
         myDevices.push(deviceToApi(r, thisDevice));
         continue;
       }
-      const name = userName(r.user_id);
+      const name = nameById.get(r.user_id);
       if (!name) continue; // 账号已不存在
       familyDevices.push(Object.assign(deviceToApi(r, ""), { userId: r.user_id, userName: name }));
       counts.set(r.user_id, (counts.get(r.user_id) || 0) + 1);
     }
-    const members = new Map();
-    for (const u of listUsers()) {
-      if (!u || !u.id || u.id === user.id || !u.displayName) continue;
-      members.set(u.id, { userId: u.id, name: u.displayName, devicesCount: counts.get(u.id) || 0 });
-    }
-    // 列表查询失败时，至少保留有设备的家人
-    for (const d of familyDevices) {
-      if (!members.has(d.userId)) members.set(d.userId, { userId: d.userId, name: d.userName, devicesCount: counts.get(d.userId) || 0 });
+    const familyMembers = [];
+    for (const [id, name] of nameById) {
+      if (id !== user.id) familyMembers.push({ userId: id, name, devicesCount: counts.get(id) || 0 });
     }
     const byName = (x, y) => x.localeCompare(y, "zh-CN");
     myDevices.sort(sortDevices);
     familyDevices.sort((x, y) => byName(x.userName, y.userName) || sortDevices(x, y));
-    const familyMembers = [...members.values()].sort((x, y) => byName(x.name, y.name));
+    familyMembers.sort((x, y) => byName(x.name, y.name));
+    // 旧字段别名（thisDeviceId / mine / family）：部署切换瞬间仍在运行的旧版 /drop 页面不会白屏
+    const legacyFamily = [];
+    const legacyById = new Map();
+    for (const d of familyDevices) {
+      if (!legacyById.has(d.userId)) {
+        const g = { userId: d.userId, userName: d.userName, devices: [] };
+        legacyById.set(d.userId, g);
+        legacyFamily.push(g);
+      }
+      legacyById.get(d.userId).devices.push(d);
+    }
+    const currentDeviceId = getDevice(user.id, thisDevice) ? thisDevice : null;
     res.json({
       me: user,
-      currentDeviceId: getDevice(user.id, thisDevice) ? thisDevice : null,
+      currentDeviceId,
       myDevices,
       familyDevices,
       familyMembers,
+      thisDeviceId: currentDeviceId,
+      mine: myDevices,
+      family: legacyFamily,
     });
   });
 
@@ -931,12 +949,18 @@ function install(app, deps) {
     lazySweep();
     const thisDevice = typeof req.query.device === "string" ? req.query.device : "";
     const limit = clampInt(req.query.limit, 100, 1, 200);
-    const rows = db()
-      .prepare(
-        `SELECT * FROM drop_items WHERE expires_at > ? AND (from_user_id = ? OR to_user_id = ?)
-         ORDER BY created_at DESC, rowid DESC LIMIT ?`
-      )
-      .all(Date.now(), user.id, user.id, limit);
+    // ?direction=incoming（或 inbox=1）只拉发给本人的条目：原生端离线收件不会被自己的大量发件挤出 limit
+    const incomingOnly = req.query.direction === "incoming" || req.query.inbox === "1";
+    const rows = incomingOnly
+      ? db()
+          .prepare("SELECT * FROM drop_items WHERE expires_at > ? AND to_user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+          .all(Date.now(), user.id, limit)
+      : db()
+          .prepare(
+            `SELECT * FROM drop_items WHERE expires_at > ? AND (from_user_id = ? OR to_user_id = ?)
+             ORDER BY created_at DESC, rowid DESC LIMIT ?`
+          )
+          .all(Date.now(), user.id, user.id, limit);
     res.json({
       items: rows.map((r) => toApi(r, user.id, thisDevice)),
       me: user,

@@ -36,18 +36,34 @@ object DropInbox {
 
     /** 拉取收件列表并为新条目弹通知（阻塞，调用方负责线程）。 */
     @Synchronized
-    fun sync(ctx: Context) {
+    fun sync(ctx: Context, timeoutMs: Int = 20000) {
         val app = ctx.applicationContext
         if (!DropApi.hasSession()) return
         val deviceId = DropPrefs.deviceId(app)
         val items = try {
-            DropApi.items(deviceId)
+            DropApi.items(deviceId, timeoutMs)
         } catch (e: DropHttpException) {
             return
         }
         lastSyncAt = System.currentTimeMillis()
         val fresh = DropInboxFilter.pick(items, deviceId, DropPrefs.notifiedIds(app), System.currentTimeMillis())
         for (item in fresh) deliver(app, item)
+    }
+
+    /**
+     * 后台轮询用：独立线程 + 短超时并发拉取小橘传书收件，与家庭通知轮询互不阻塞；调用方最多等 joinMs 收尾。
+     */
+    fun startBackgroundSync(ctx: Context, timeoutMs: Int): Thread {
+        val app = ctx.applicationContext
+        return Thread({
+            try {
+                sync(app, timeoutMs)
+            } catch (_: Exception) {
+            }
+        }, "OrangeDrop-PollSync").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     fun syncAsync(ctx: Context) {
@@ -71,10 +87,11 @@ object DropInbox {
 
     @Synchronized
     private fun deliver(ctx: Context, item: DropIncoming) {
-        if (item.id in DropPrefs.notifiedIds(ctx)) return
+        val notified = DropPrefs.notifiedIds(ctx)
+        if (item.id in notified) return
         if (item.isText) DropPrefs.cacheText(ctx, item.id, item.text, item.expiresAt)
-        DropNotifier.show(ctx, item)
-        DropPrefs.markNotified(ctx, item.id)
+        // 只有通知真实发出才标记；无权限 / 通知被关 / notify 抛异常时留待下次同步补发
+        DropDelivery.deliver(item, notified, show = { DropNotifier.show(ctx, it) }, markNotified = { DropPrefs.markNotified(ctx, it) })
     }
 
     // ---------- 实时流（随即时通知服务一起运行，用登录会话 Cookie 连接 /api/drop/events） ----------
@@ -197,10 +214,16 @@ object DropNotifier {
         return PendingIntent.getBroadcast(ctx, notificationId(item.id) xor action.hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
-    fun show(ctx: Context, item: DropIncoming) {
-        if (!NotificationHelper.hasNotificationPermission(ctx)) return
+    /** 仅当有通知权限、通知未被关闭且 notify 成功时返回 true。 */
+    fun show(ctx: Context, item: DropIncoming): Boolean {
+        if (!NotificationHelper.hasNotificationPermission(ctx)) return false
+        if (!NotificationManagerCompat.from(ctx).areNotificationsEnabled()) return false
         ensureChannel(ctx)
-        val text = DropNotificationText.of(item)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_DROP)?.importance == NotificationManager.IMPORTANCE_NONE) return false
+        }
+        val text = DropNotificationText.of(item, DropSaveLocation.planFor(ctx, item).locationLabel)
         val b = NotificationCompat.Builder(ctx, CHANNEL_DROP)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -227,9 +250,11 @@ object DropNotifier {
                 .setContentIntent(save)
                 .addAction(0, "保存", save)
         }
-        try {
+        return try {
             NotificationManagerCompat.from(ctx).notify(NOTIFICATION_TAG, notificationId(item.id), b.build())
-        } catch (_: SecurityException) {
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -327,9 +352,7 @@ class DropActionReceiver : BroadcastReceiver() {
         val item = DropIncoming.parse(json.put("incoming", true)) ?: return "条目无效"
         if (item.expiresAt in 1..System.currentTimeMillis()) return "该条目已过期"
         val cookie = DropApi.sessionCookie() ?: return "请先打开 Orange Hub 登录"
-        val legacyWrite = Build.VERSION.SDK_INT < 29 &&
-            ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-        val plan = DropSavePlanner.plan(item, Build.VERSION.SDK_INT, legacyWrite)
+        val plan = DropSaveLocation.planFor(ctx, item)
         return try {
             val req = DownloadManager.Request(Uri.parse("${OriginGuard.BASE_URL}/api/drop/items/${item.id}/file?download=1")).apply {
                 addRequestHeader("Cookie", cookie)
@@ -345,9 +368,18 @@ class DropActionReceiver : BroadcastReceiver() {
                 if (plan.isImage) allowScanningByMediaScanner()
             }
             (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
-            if (plan.usePublicDownloads) "正在保存到 Download/${plan.subDir}，完成后点通知即可打开" else "正在保存到应用下载目录，完成后点通知即可打开"
+            "正在保存到${if (plan.usePublicDownloads) " " else ""}${plan.locationLabel}，完成后点通知即可打开"
         } catch (e: Exception) {
             "保存失败：${e.message ?: "未知错误"}"
         }
+    }
+}
+
+/** 按当前系统版本与写权限决定实际保存位置（通知文案与保存动作共用，保证说的就是做的）。 */
+object DropSaveLocation {
+    fun planFor(ctx: Context, item: DropIncoming): DropSavePlan {
+        val legacyWrite = Build.VERSION.SDK_INT < 29 &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        return DropSavePlanner.plan(item, Build.VERSION.SDK_INT, legacyWrite)
     }
 }

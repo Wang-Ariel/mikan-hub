@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import path from "node:path";
 import vm from "node:vm";
 import { DatabaseSync } from "node:sqlite";
@@ -304,7 +305,7 @@ try {
   const toUserItems = {};
   await test("按人直发：familyMembers 列出尚无设备的家人；只传 toUserId 即可发给对方名下任意设备，仅收发双方可见", async () => {
     const empty = await devices("owner");
-    assert.deepEqual(Object.keys(empty).sort(), ["currentDeviceId", "familyDevices", "familyMembers", "me", "myDevices"]);
+    assert.deepEqual(Object.keys(empty).sort(), ["currentDeviceId", "family", "familyDevices", "familyMembers", "me", "mine", "myDevices", "thisDeviceId"]);
     assert.equal(empty.currentDeviceId, null);
     assert.deepEqual(empty.myDevices, []);
     assert.deepEqual(empty.familyDevices, []);
@@ -729,6 +730,82 @@ try {
     const gone = await poll({ pairId: b64url(crypto.randomBytes(32)), verifier: a.verifier });
     assert.deepEqual(gone.body, { status: "expired" });
     assert.equal(gone.cookies.length, 0);
+  });
+
+  await test("P1-4 家人目录查询失败：GET /api/drop/devices 显式 503 family_unavailable，绝不静默返回空家人列表（进程内注入故障）", async () => {
+    const require = createRequire(path.join(REPO_ROOT, "family-hub", "package.json"));
+    const express = require("express");
+    const dropRelay = require(path.join(REPO_ROOT, "family-hub", "drop-relay.js"));
+    const tmp = fs.mkdtempSync(path.join(path.dirname(ctx.hubDbPath), "drop-fault-"));
+    const db = new DatabaseSync(path.join(tmp, "hub.db"));
+    const users = { u1: { id: "u1", displayName: "我" }, u2: { id: "u2", displayName: "没有设备的家人" } };
+    let failDirectory = false;
+    const app = express();
+    app.use(express.json());
+    const svc = dropRelay.install(app, {
+      db: () => db,
+      auth: (req) => (req.headers["x-test-user"] ? users[req.headers["x-test-user"]] : null),
+      lookupUser: (id) => users[id] || null,
+      listUsers: () => {
+        if (failDirectory) throw new Error("SQLITE_BUSY: database is locked");
+        return Object.values(users);
+      },
+      wrap: (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next),
+      env: {},
+      hubDbPath: path.join(tmp, "hub.db"),
+    });
+    svc.start();
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const url = `http://127.0.0.1:${server.address().port}/api/drop/devices`;
+    try {
+      const ok = await (await fetch(url, { headers: { "x-test-user": "u1" } })).json();
+      assert.deepEqual(ok.familyMembers, [{ userId: "u2", name: "没有设备的家人", devicesCount: 0 }]);
+      failDirectory = true;
+      const bad = await fetch(url, { headers: { "x-test-user": "u1" } });
+      assert.equal(bad.status, 503, "家人目录查询失败必须显式报错");
+      const body = await bad.json();
+      assert.equal(body.error, "family_unavailable");
+      assert.ok(!("familyMembers" in body) && !("familyDevices" in body), "失败时不得返回会被误当真的空列表");
+      assert.match(bad.headers.get("cache-control") || "", /no-store/);
+      failDirectory = false;
+      assert.equal((await fetch(url, { headers: { "x-test-user": "u1" } })).status, 200, "故障恢复后正常返回");
+    } finally {
+      svc.stop();
+      await new Promise((r) => server.close(r));
+      db.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await test("P2-1 平滑升级：GET /api/drop/devices 同时保留旧字段别名 { thisDeviceId, mine, family }（旧缓存 /drop 页面不白屏）", async () => {
+    const v = await devices("owner", D.ownerPhone);
+    assert.equal(v.thisDeviceId, v.currentDeviceId);
+    assert.deepEqual(v.mine, v.myDevices);
+    assert.ok(Array.isArray(v.family));
+    for (const g of v.family) {
+      assert.ok(g.userId && g.userName && Array.isArray(g.devices) && g.devices.length > 0, "旧 family 分组结构：{ userId, userName, devices }");
+      assert.deepEqual(
+        g.devices.map((d) => d.id).sort(),
+        v.familyDevices.filter((d) => d.userId === g.userId).map((d) => d.id).sort()
+      );
+    }
+    assert.ok(v.family.some((g) => g.userId === who.family.id && g.devices.some((d) => d.id === D.familyPhone)));
+  });
+
+  await test("P2-3 只拉收件：GET /api/drop/items?direction=incoming（或 inbox=1）只返回发给本人的条目，自己的大量发件不会挤掉离线收件", async () => {
+    const sent = [];
+    for (let i = 0; i < 5; i++) sent.push((await sendNative("owner", { fromDeviceId: D.ownerPc, toUserId: who.family.id, text: `发件 ${i}` })).body.item.id);
+    const got = (await sendNative("family", { fromDeviceId: D.familyPhone, toUserId: who.owner.id, text: "收件" })).body.item.id;
+    for (const q of ["direction=incoming", "inbox=1"]) {
+      const r = await json(await fetch(`${base}/api/drop/items?${q}&limit=3&device=${D.ownerPhone}`, { headers: hdr("owner") }));
+      assert.ok(r.items.length >= 1 && r.items.every((x) => x.incoming), `${q}: 只含收件`);
+      assert.ok(r.items.some((x) => x.id === got), `${q}: 收件不被发件挤掉`);
+    }
+    const all = await list("owner");
+    assert.ok(sent.every((id) => all.items.some((x) => x.id === id)), "默认仍返回收发全部");
+    for (const id of [...sent, got]) await fetch(`${base}/api/drop/items/${id}`, { method: "DELETE", headers: hdr("owner") });
   });
 
   await test("Android 版本号：0.1.2 / baseVersionCode 相对 4031e6b（0.1.1 / 2）精确 +1，加 CI 的 ANDROID_VERSION_CODE_OFFSET=13 后为 16", async () => {

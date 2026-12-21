@@ -279,6 +279,69 @@ class DropContractTest {
         assertTrue(img.body.startsWith("家人发来图片：图片 · "))
     }
 
+    // ---------- P1-1：只有通知真实发出才标记已通知 ----------
+
+    @Test
+    fun deliveryMarksNotifiedOnlyWhenNotificationWasReallyShown() {
+        val item = incoming('a')
+        val marked = mutableListOf<String>()
+        // 无通知权限（show 返回 false）：不标记，授权后下次同步可补发
+        assertFalse(DropDelivery.deliver(item, emptySet(), show = { false }, markNotified = { marked.add(it) }))
+        assertTrue(marked.isEmpty())
+        // notify 抛异常：同样不标记
+        assertFalse(DropDelivery.deliver(item, emptySet(), show = { throw SecurityException("no permission") }, markNotified = { marked.add(it) }))
+        assertTrue(marked.isEmpty())
+        // 授权后真实发出：标记一次
+        assertTrue(DropDelivery.deliver(item, emptySet(), show = { true }, markNotified = { marked.add(it) }))
+        assertEquals(listOf(item.id), marked)
+        // 已通知过的不再重复弹
+        var shown = 0
+        assertFalse(DropDelivery.deliver(item, setOf(item.id), show = { shown++; true }, markNotified = { marked.add(it) }))
+        assertEquals(0, shown)
+        assertEquals(1, marked.size)
+    }
+
+    // ---------- P1-2：2xx 也必须带回有效条目 id 才算发送成功 ----------
+
+    @Test
+    fun createdItemRequiresValidServerItemId() {
+        val id = "0123456789abcdef0123456789abcdef"
+        assertEquals(id, DropCreated.requireItemId("{\"item\":{\"id\":\"$id\",\"kind\":\"text\"}}"))
+        for (bad in listOf("", "   ", "not json", "<html>ok</html>", "{}", "{\"item\":null}", "{\"item\":{}}", "{\"item\":{\"id\":\"../x\"}}", "[]", "{\"ok\":true}")) {
+            try {
+                DropCreated.requireItemId(bad)
+                throw AssertionError("应判为发送失败: $bad")
+            } catch (e: DropHttpException) {
+                assertEquals("invalid_response", e.error)
+            }
+        }
+    }
+
+    // ---------- P2-2：中途登录失效时如实统计未发项 ----------
+
+    @Test
+    fun sendSummaryCountsItemsSkippedAfterAuthLoss() {
+        assertEquals("已发送 3 项到「书房电脑」", DropSendSummary.message("书房电脑", sent = 3, failures = emptyList(), notSentAfterAuthLoss = 0))
+        assertEquals("已发送 1 项，其余 4 项因登录失效未发，请打开 Orange Hub 重新登录", DropSendSummary.message("书房电脑", sent = 1, failures = listOf("b.jpg（请先登录）"), notSentAfterAuthLoss = 3))
+        assertEquals("登录已失效，5 项均未发出，请打开 Orange Hub 重新登录", DropSendSummary.message("书房电脑", sent = 0, failures = listOf("a（请先登录）"), notSentAfterAuthLoss = 4))
+        assertEquals("已发送 2 项，1 项失败：c.bin（超过 50 MB）", DropSendSummary.message("书房电脑", sent = 2, failures = listOf("c.bin（超过 50 MB）"), notSentAfterAuthLoss = 0))
+        assertEquals("发送失败：c.bin（网络异常）", DropSendSummary.message("书房电脑", sent = 0, failures = listOf("c.bin（网络异常）"), notSentAfterAuthLoss = 0))
+    }
+
+    // ---------- P2-5：保存位置提示与实际落盘位置一致 ----------
+
+    @Test
+    fun saveLocationTextMatchesActualDestination() {
+        val pub = DropSavePlanner.plan(fileItem("a.pdf"), sdkInt = 34, hasLegacyWritePermission = false)
+        val legacy = DropSavePlanner.plan(fileItem("a.pdf"), sdkInt = 28, hasLegacyWritePermission = false)
+        assertEquals("Download/OrangeHub", pub.locationLabel)
+        assertEquals("本应用的下载目录（Android/data/…/files/Download/OrangeHub）", legacy.locationLabel)
+        assertTrue(DropNotificationText.of(fileItem("a.pdf"), pub.locationLabel).body.endsWith("点按保存到 Download/OrangeHub"))
+        val legacyBody = DropNotificationText.of(fileItem("a.pdf"), legacy.locationLabel).body
+        assertTrue(legacyBody.endsWith("点按保存到本应用的下载目录（Android/data/…/files/Download/OrangeHub）"))
+        assertFalse(legacyBody.contains("点按保存到 Download/OrangeHub"))
+    }
+
     @Test
     fun friendlyDeviceNamesAndSizes() {
         assertEquals("Redmi K70", DropFormat.friendlyDeviceName("  Redmi   K70 ", "Xiaomi", "23113RKC6C"))
