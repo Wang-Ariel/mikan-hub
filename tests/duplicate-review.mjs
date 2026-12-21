@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
@@ -254,6 +255,9 @@ const mock = http.createServer(async (req, res) => {
   }
   const detail = /^\/api\/assets\/([^/]+)$/.exec(req.url);
   if (detail && statusChecks.has(detail[1]) && req.method === 'GET') return send(statusChecks.get(detail[1])());
+  // 删除前读取指纹（删除防回传）：只回答当前列表中的本人资产，其余仍计入 unexpected。
+  const known = detail && req.method === 'GET' && raw.flatMap(g => g.assets).find(a => a.id === detail[1]);
+  if (known) return send({ id: known.id, ownerId: known.ownerId, isTrashed: Boolean(known.isTrashed), checksum: sha1(known.id, 'base64') });
   if (req.url === '/api/assets' && req.method === 'DELETE') {
     const data = [];
     for await (const chunk of req) data.push(chunk);
@@ -272,6 +276,19 @@ const mock = http.createServer(async (req, res) => {
   unexpected.push(req.method);
   return send({}, 404);
 });
+function sha1(value, encoding) {
+  return createHash('sha1').update(value).digest(encoding);
+}
+function clearTombstones() {
+  const db = new DatabaseSync(ctx.hubDbPath);
+  try { db.prepare('DELETE FROM deleted_checksums').run(); } finally { db.close(); }
+}
+function tombstonesFor(userId) {
+  const db = new DatabaseSync(ctx.hubDbPath);
+  try {
+    return db.prepare('SELECT checksum_sha1, asset_id FROM deleted_checksums WHERE user_id = ?').all(userId);
+  } finally { db.close(); }
+}
 function groupForOther() {
   return { duplicateId: source.duplicateId, assets: exact.map(a => ({ ...a, ownerId: other })) };
 }
@@ -417,6 +434,12 @@ try {
     }
   }
   assert.equal(writes.length, 6);
+  // 每次确认回收的成员都按本人隔离写入删除指纹（Immich base64 统一为小写 hex）。
+  const stones = new Map(tombstonesFor(ctx.owner.id).map(r => [r.asset_id, r.checksum_sha1]));
+  for (const write of writes.slice(-6)) {
+    for (const id of write.body.ids) assert.equal(stones.get(id.toLowerCase()), sha1(id, 'hex'));
+  }
+  assert.equal(tombstonesFor(ctx.familyUser.id).length, 0);
   const target = find(await api(), exact[0]);
   hold = true;
   const inFlight = cleanup(target, []);
@@ -426,12 +449,22 @@ try {
   release();
   assert.equal((await inFlight).status, 200);
   assert.equal(writes.length, 7);
+  clearTombstones();
   failure = 'partial';
   const partial = await cleanup(find(await api(), exact[0]), []);
   assert.equal(partial.status, 502);
   assert(partial.partial && partial.trashedCount === 1 && partial.message);
+  // P1-05: only the member the per-item receipt confirmed is blacklisted; unconfirmed members never are.
+  const partialIds = writes.at(-1).body.ids;
+  assert.ok(partialIds.length > 1);
+  assert.deepEqual(tombstonesFor(ctx.owner.id).map(r => r.asset_id), [partialIds[0].toLowerCase()]);
+  assert.deepEqual(partial.tombstones, { recorded: 1, missing: 0, failed: 0 });
   failure = 'error';
-  assert.equal((await cleanup(find(await api(), similar[0]), [])).status, 502);
+  clearTombstones();
+  const errored = await cleanup(find(await api(), similar[0]), []);
+  assert.equal(errored.status, 502);
+  assert.equal(tombstonesFor(ctx.owner.id).length, 0, 'An unconfirmed (failed) cleanup must not blacklist any member');
+  assert.deepEqual(errored.tombstones, { recorded: 0, missing: 0, failed: 0 });
   failure = null;
   console.log('[PASS] 两类保留 0/1/多张/全部，伪造、缺参、过期、跨组跨批、重入和部分失败');
 
@@ -507,6 +540,14 @@ try {
     assert.deepEqual(writes.at(-1).body, { ids: all.slice(keepIds.length), force: false });
   }
   assert.equal((await legacy({ action: 'keep_selected', keepIds: [], trashIds: all })).trashedCount, 3);
+  // P1-05 (legacy): a partial per-item receipt blacklists only the confirmed member.
+  clearTombstones();
+  failure = 'partial';
+  const legacyPartial = await legacy({ action: 'keep_selected', keepIds: [], trashIds: all });
+  failure = null;
+  assert.equal(legacyPartial.status, 502);
+  assert.deepEqual(tombstonesFor(ctx.owner.id).map(r => r.asset_id), [writes.at(-1).body.ids[0].toLowerCase()]);
+  assert.deepEqual(legacyPartial.tombstones, { recorded: 1, missing: 0, failed: 0 });
   failure = 'error';
   assert.equal((await legacy({ action: 'keep_all' })).status, 502);
   failure = null;

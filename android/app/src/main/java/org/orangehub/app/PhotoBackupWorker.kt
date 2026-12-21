@@ -9,6 +9,7 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Log
 import android.content.SharedPreferences
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -116,6 +117,7 @@ class PhotoBackupWorker(
     )
 
     companion object {
+        private const val TAG = "PhotoBackupWorker"
         const val ACTION_STATUS_CHANGED = "${BuildConfig.APPLICATION_ID}.PHOTO_BACKUP_STATUS"
         private const val PERIODIC_WORK_NAME = "family_hub_photo_backup_periodic"
         private const val ONETIME_WORK_NAME = "family_hub_photo_backup_now"
@@ -716,6 +718,29 @@ class PhotoBackupWorker(
             }
         }
 
+        /** 删除记录查询只允许发往本应用固定的 Hub 源站与固定路径（HTTPS、默认端口、无凭据）。 */
+        fun validateTrustedHubUrl(rawUrl: String): String {
+            val parsed = try {
+                URL(rawUrl.trim())
+            } catch (_: Exception) {
+                throw SecurityException("Invalid hub URL")
+            }
+            val scheme = parsed.protocol?.lowercase(Locale.ROOT) ?: ""
+            val host = parsed.host?.lowercase(Locale.ROOT) ?: ""
+            val port = parsed.port
+            if (scheme != "https" ||
+                BuildConfig.HUB_BASE_HOST.isBlank() ||
+                !host.equals(BuildConfig.HUB_BASE_HOST, ignoreCase = true) ||
+                (port != -1 && port != 443) ||
+                !parsed.userInfo.isNullOrEmpty() ||
+                parsed.path != DeletedChecksumGate.CHECK_PATH ||
+                parsed.query != null
+            ) {
+                throw SecurityException("Untrusted hub origin: $host")
+            }
+            return "${OriginGuard.BASE_URL}${DeletedChecksumGate.CHECK_PATH}"
+        }
+
         fun validateTrustedPhotosServerUrl(rawUrl: String): String {
             if (!BuildConfig.IMMICH_ENABLED || PhotoBackupPrefs.DEFAULT_PHOTOS_HOST.isBlank()) {
                 throw SecurityException("Photos backup module is disabled")
@@ -1148,6 +1173,8 @@ class PhotoBackupWorker(
         var totalCandidates = 0
         var uploaded = 0
         var skippedDup = 0
+        var skippedDeleted = 0
+        var deletedGateDegraded = false
         var failed = 0
         var lastErr = ""
 
@@ -1323,6 +1350,19 @@ class PhotoBackupWorker(
             }
             notifyStatus()
 
+            // 删除防回传：本次运行先取一次本人黑名单修订号，据此判断本地跳过标记是否仍可信（恢复/清除后会变化）。
+            val revProbe = queryDeletedChecksums(
+                ctx = ctx,
+                apiKey = apiKey,
+                checksums = emptyList(),
+                expectedGen = expectedGen,
+                expectedBinding = expectedBinding,
+                requireEnabled = requireEnabled,
+                handle = handle
+            )
+            if (revProbe == null) deletedGateDegraded = true
+            var currentTombstoneRev: Long? = revProbe?.tombstoneRev
+
             // Streaming pipeline (newest first): small first batch (20) for instant upload feedback, then 40 per batch
             var batchStart = 0
             while (batchStart < totalCandidates) {
@@ -1339,6 +1379,17 @@ class PhotoBackupWorker(
                     ensureSessionActive(ctx, expectedGen, expectedBinding, apiKey, requireEnabled, handle)
                     if (PhotoBackupPrefs.isUploadedAsset(ctx, expectedBinding, cand.cacheKey)) {
                         skippedDup++
+                        processed++
+                        skippedInBatch++
+                        continue
+                    }
+                    if (DeletedChecksumGate.shouldSkip(
+                            PhotoBackupPrefs.getDeletedSkipMarker(ctx, expectedBinding, cand.cacheKey),
+                            currentTombstoneRev,
+                            System.currentTimeMillis()
+                        )
+                    ) {
+                        skippedDeleted++
                         processed++
                         skippedInBatch++
                         continue
@@ -1417,11 +1468,46 @@ class PhotoBackupWorker(
                 )
                 notifyStatus()
 
+                // 删除防回传：先查本人在 Orange Hub 删除过的指纹，命中直接跳过并本地标记；
+                // 查询失败时本批不跳过任何照片（新图照常备份），原因记录日志并在结果中提示。
+                val deletedLookup = queryDeletedChecksums(
+                    ctx = ctx,
+                    apiKey = apiKey,
+                    checksums = toCheck.map { it.sha1Hex },
+                    expectedGen = expectedGen,
+                    expectedBinding = expectedBinding,
+                    requireEnabled = requireEnabled,
+                    handle = handle
+                )
+                ensureSessionActive(ctx, expectedGen, expectedBinding, apiKey, requireEnabled, handle)
+                var toDedup: List<MediaItem> = toCheck
+                if (deletedLookup == null) {
+                    deletedGateDegraded = true
+                } else {
+                    deletedLookup.tombstoneRev?.let { currentTombstoneRev = it }
+                    if (deletedLookup.hits.isNotEmpty()) {
+                        val (blocked, rest) = DeletedChecksumGate.partition(toCheck, deletedLookup.hits) { it.sha1Hex }
+                        val rev = deletedLookup.tombstoneRev
+                        if (rev != null) {
+                            PhotoBackupPrefs.putDeletedSkipMarkers(
+                                ctx,
+                                expectedBinding,
+                                blocked.map { it.cacheKey },
+                                DeletedChecksumGate.encodeSkipMarker(rev, System.currentTimeMillis())
+                            )
+                        }
+                        skippedDeleted += blocked.size
+                        processed += blocked.size
+                        toDedup = rest
+                    }
+                }
+                if (toDedup.isEmpty()) continue
+
                 val toUpload = filterMissingAssets(
                     ctx = ctx,
                     serverUrl = serverUrl,
                     apiKey = apiKey,
-                    items = toCheck,
+                    items = toDedup,
                     expectedGen = expectedGen,
                     expectedBinding = expectedBinding,
                     requireEnabled = requireEnabled,
@@ -1445,7 +1531,7 @@ class PhotoBackupWorker(
 
                 val toUploadIds = toUpload.map { it.id }.toHashSet()
                 val alreadyOnServerKeys = mutableListOf<String>()
-                for (item in toCheck) {
+                for (item in toDedup) {
                     if (!toUploadIds.contains(item.id)) {
                         alreadyOnServerKeys.add(item.cacheKey)
                         skippedDup++
@@ -1576,13 +1662,15 @@ class PhotoBackupWorker(
             ensureSessionActive(ctx, expectedGen, expectedBinding, apiKey, requireEnabled, handle)
 
             val summary = buildString {
-                if (uploaded == 0 && failed == 0) {
+                if (uploaded == 0 && failed == 0 && skippedDeleted == 0) {
                     append("全部已同步（共 $totalCandidates 项均在云端）")
                 } else {
                     append("本次完成：新上传 $uploaded 项")
                     if (skippedDup > 0) append("，跳过重复 $skippedDup 项")
+                    if (skippedDeleted > 0) append("，跳过已在云端删除 $skippedDeleted 项")
                     if (failed > 0) append("，失败 $failed 项")
                 }
+                if (deletedGateDegraded) append("（删除记录暂不可查，已按常规备份）")
             }
 
             if (PhotoBackupPrefs.updateProgress(
@@ -1811,6 +1899,64 @@ class PhotoBackupWorker(
         } catch (_: Exception) {
             null
         }
+    }
+
+    private data class DeletedLookup(val hits: Set<String>, val tombstoneRev: Long?)
+
+    /**
+     * 返回命中本人删除黑名单的指纹（小写 hex）及服务端修订号；checksums 为空时只取修订号。
+     * 服务端不可达、鉴权失败或响应异常时返回 null 并告警，调用方本批不跳过任何照片；取消与账号切换照常中止。
+     */
+    private fun queryDeletedChecksums(
+        ctx: Context,
+        apiKey: String,
+        checksums: List<String>,
+        expectedGen: Long,
+        expectedBinding: String,
+        requireEnabled: Boolean,
+        handle: BackupCancellationHandle
+    ): DeletedLookup? {
+        val target = try {
+            validateTrustedHubUrl("${OriginGuard.BASE_URL}${DeletedChecksumGate.CHECK_PATH}")
+        } catch (e: SecurityException) {
+            Log.w(TAG, "删除记录查询地址校验失败，本次按常规备份：${e.message}")
+            return null
+        }
+        val hits = HashSet<String>()
+        var rev: Long? = null
+        val batches = DeletedChecksumGate.batches(checksums).ifEmpty { listOf(emptyList<String>()) }
+        for (batch in batches) {
+            ensureSessionActive(ctx, expectedGen, expectedBinding, apiKey, requireEnabled, handle)
+            val result = try {
+                val r = BackupHttpExecutor.executeJsonPost(
+                    targetUrl = URL(target),
+                    apiKey = apiKey,
+                    payloadBytes = DeletedChecksumGate.buildPayload(batch),
+                    handle = handle,
+                    isStillActive = {
+                        isSessionStillActive(ctx, expectedGen, expectedBinding, apiKey, requireEnabled, handle)
+                    },
+                    connectTimeoutMs = 10000,
+                    readTimeoutMs = 15000
+                )
+                DeletedChecksumGate.interpret(r.statusCode, r.bodyText, batch)
+            } catch (e: BackupGenerationAbortedException) {
+                throw e
+            } catch (e: Exception) {
+                DeletedChecksumGate.BatchResult.Degraded("网络异常 ${e.javaClass.simpleName}")
+            }
+            when (result) {
+                is DeletedChecksumGate.BatchResult.Ok -> {
+                    hits.addAll(result.deleted)
+                    if (result.tombstoneRev != null) rev = result.tombstoneRev
+                }
+                is DeletedChecksumGate.BatchResult.Degraded -> {
+                    Log.w(TAG, "删除记录查询失败（${result.reason}），本批不跳过任何照片，按常规去重备份")
+                    return null
+                }
+            }
+        }
+        return DeletedLookup(hits, rev)
     }
 
     private fun filterMissingAssets(

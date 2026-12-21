@@ -368,13 +368,19 @@ async function startMockImmichServer() {
   const deleteRequests = [];
   let deleteFailurePredicate = null;
   let deleteResponseOverride = null;
+  // 可选：像真实 Immich 一样把成功删除的资产移入回收站（时间线不再返回，详情 isTrashed=true）。默认关闭以保持既有场景不变。
+  let trashOnDelete = false;
+  const trashedAssetIds = new Set();
   let emptyTrashResponseOverride = null;
   let timelineMode = null;
   let uploadRedirectTarget = null;
   let albumsGetHook = null;
   let memoriesGetHook = null;
   let assetThumbHook = null;
+  let assetMetaHook = null;
   let omitThumbEtag = false;
+  // Immich 资产详情的 checksum 为内容 SHA-1 的 base64；夹具按资产 ID 派生，便于断言删除防回传指纹。
+  const mockAssetChecksum = (id) => crypto.createHash("sha1").update(String(id)).digest("base64");
 
   const server = http.createServer(async (req, res) => {
     const urlObj = new URL(req.url, "http://127.0.0.1");
@@ -932,6 +938,9 @@ async function startMockImmichServer() {
           res.end(JSON.stringify({ message: "Simulated Immich batch failure" }));
           return;
         }
+        if (trashOnDelete && parsed && Array.isArray(parsed.ids)) {
+          for (const id of parsed.ids) trashedAssetIds.add(String(id));
+        }
         res.writeHead(204);
         res.end();
       });
@@ -1104,7 +1113,10 @@ async function startMockImmichServer() {
         return;
       }
       const counts = new Map();
-      for (const a of assets) counts.set(a.bucket, (counts.get(a.bucket) || 0) + 1);
+      for (const a of assets) {
+        if (trashedAssetIds.has(a.id)) continue;
+        counts.set(a.bucket, (counts.get(a.bucket) || 0) + 1);
+      }
       const buckets = Array.from(counts.entries())
         .sort((a, b) => (a[0] < b[0] ? 1 : -1))
         .map(([timeBucket, count]) => ({ timeBucket, count }));
@@ -1385,7 +1397,7 @@ async function startMockImmichServer() {
           return;
         }
       }
-      const list = assets.filter((a) => a.bucket === tb);
+      const list = assets.filter((a) => a.bucket === tb && !trashedAssetIds.has(a.id));
       // Immich v3.4.2 columnar response format
       const columnar = {
         id: list.map((a) => a.id),
@@ -1412,6 +1424,10 @@ async function startMockImmichServer() {
     }
 
     const assetMetaMatch = urlObj.pathname.match(/^\/api\/assets\/([^/]+)$/);
+    if (assetMetaMatch && typeof assetMetaHook === "function") {
+      const handled = await assetMetaHook({ id: assetMetaMatch[1], apiKey, req, res });
+      if (handled || res.writableEnded) return;
+    }
     if (assetMetaMatch) {
       const id = assetMetaMatch[1];
       const ownerSpecials = new Set([
@@ -1438,6 +1454,7 @@ async function startMockImmichServer() {
             isTrashed: false,
             type: id.includes("94") || id.includes("95") || id.includes("96") || id.includes("99") ? "VIDEO" : "IMAGE",
             originalFileName: `special-${id}.bin`,
+            checksum: mockAssetChecksum(id),
           })
         );
         return;
@@ -1453,9 +1470,10 @@ async function startMockImmichServer() {
         JSON.stringify({
           id: visible.id,
           ownerId: visible.ownerId,
-          isTrashed: false,
+          isTrashed: trashedAssetIds.has(visible.id),
           type: visible.isImage ? "IMAGE" : "VIDEO",
           originalFileName: visible.filename,
+          checksum: mockAssetChecksum(visible.id),
         })
       );
       return;
@@ -1743,6 +1761,10 @@ async function startMockImmichServer() {
     setDeleteResponseOverride(val) {
       deleteResponseOverride = val || null;
     },
+    setTrashOnDelete(enabled) {
+      trashOnDelete = Boolean(enabled);
+      trashedAssetIds.clear();
+    },
     setEmptyTrashResponseOverride(val) {
       emptyTrashResponseOverride = val || null;
     },
@@ -1772,6 +1794,10 @@ async function startMockImmichServer() {
     setAssetThumbHook(fn) {
       assetThumbHook = fn || null;
     },
+    setAssetMetaHook(fn) {
+      assetMetaHook = fn || null;
+    },
+    assetChecksum: mockAssetChecksum,
     setOmitThumbEtag(val) {
       omitThumbEtag = Boolean(val);
     },

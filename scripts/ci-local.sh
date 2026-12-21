@@ -122,6 +122,8 @@ node shared-family.mjs
 node duplicate-review.mjs
 node vision-picker.mjs
 node album-meta.mjs
+node sw-thumb-cache.mjs
+node delete-tombstones.mjs
 node api-integration.mjs
 
 RUN_GATE4="0"

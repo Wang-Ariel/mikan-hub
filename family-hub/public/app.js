@@ -2017,7 +2017,58 @@
     const uid = String(expectedOwner || getCurrentAccountKey() || "").trim();
     if (!uid || signOutInProgress) return;
     if (expectedOwner && getCurrentAccountKey() !== uid) return;
+    if (payload && payload.kind === "photo_delete") evictSwThumbsForAssets(payload.assetIds).catch(() => {});
     broadcastAuthEvent("local_mutation", Object.assign({}, payload || {}, { userId: uid, owner: uid }));
+  }
+
+  // 删除防回传降级提示：服务端未能记录的删除指纹（未取得指纹或写入失败）如实告知，手机备份可能再次上传这些照片。
+  function countTombstoneGaps(statuses) {
+    let n = 0;
+    for (const t of Array.isArray(statuses) ? statuses : [statuses]) {
+      if (t && typeof t === "object") n += Math.max(0, Number(t.missing) || 0) + Math.max(0, Number(t.failed) || 0);
+    }
+    return n;
+  }
+
+  function tombstoneGapNote(statuses) {
+    const n = countTombstoneGaps(statuses);
+    return n > 0 ? `；${n} 张未记录删除，手机备份可能重新上传` : "";
+  }
+
+  // 已确认删除的照片只从缩略图缓存中精准移除（SW 为同源各标签页共享，无需跨标签重复发送）。
+  // SW 未确认（未注册、重启中、超时或删除失败）时页面直接按资产清除；仍失败才整桶清除，绝不留下已删照片的缩略图。
+  async function evictSwThumbsForAssets(assetIds) {
+    const ids = Array.isArray(assetIds)
+      ? assetIds.map((x) => String(x || "").trim().toLowerCase()).filter((x) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x))
+      : [];
+    if (ids.length === 0) return "none";
+    let confirmed = true;
+    for (let i = 0; i < ids.length; i += 500) {
+      const ack = await postSwMessageWithAckData({ type: "FAMILY_HUB_THUMB_EVICT", assetIds: ids.slice(i, i + 500) }, 3000).catch(() => null);
+      if (!ack || ack.ok !== true) confirmed = false;
+    }
+    if (confirmed) return "sw";
+    if (await evictWindowThumbEntries(ids)) return "window";
+    await clearSwThumbCache().catch(() => {});
+    return "cleared";
+  }
+
+  async function evictWindowThumbEntries(ids) {
+    if (typeof window === "undefined" || !("caches" in window) || !window.caches) return true;
+    try {
+      const wanted = new Set(ids);
+      const names = (await window.caches.keys()).filter((k) => k.startsWith(SW_THUMB_CACHE_PREFIX));
+      for (const name of names) {
+        const cache = await window.caches.open(name);
+        for (const req of await cache.keys()) {
+          const m = /\/assets\/([0-9a-f-]{36})\//i.exec(String(req.url || ""));
+          if (m && wanted.has(m[1].toLowerCase())) await cache.delete(req);
+        }
+      }
+      return true;
+    } catch (_e) {
+      return false;
+    }
   }
 
   function invalidateSwrScopes(scopes, opts) {
@@ -2423,15 +2474,18 @@
             }
           : undefined
       );
-      if (
-        pathname === "/api/family/photos/binding" ||
-        pathname.startsWith("/api/family/photos/trash/empty") ||
-        pathname.startsWith("/api/family/photos/assets/bulk-delete") ||
-        pathname.startsWith("/api/family/photos/duplicates") ||
-        (m === "DELETE" && pathname.startsWith("/api/family/photos/assets/"))
-      ) {
+      // 换绑与清空回收站仍整桶清除缩略图；单张/批量删除与整理只在确认后按资产精准清除（evictSwThumbsForAssets）。
+      if (pathname === "/api/family/photos/binding" || pathname.startsWith("/api/family/photos/trash/empty")) {
         clearSwThumbCache().catch(() => {});
         if (isAfter) fetchServerCacheRev().catch(() => {});
+      } else if (
+        isAfter &&
+        (pathname.startsWith("/api/family/photos/assets/bulk-delete") ||
+          pathname.startsWith("/api/family/photos/duplicates") ||
+          (m === "DELETE" && pathname.startsWith("/api/family/photos/assets/")))
+      ) {
+        // 结果未确认时服务端会轮转 mediaRev：对齐一次 cache-rev，缩略图 URL 与 SW 随之整体失效。
+        fetchServerCacheRev().catch(() => {});
       }
       return;
     }
@@ -8536,6 +8590,7 @@
           return;
         }
       }
+      const gapNote = typeof tombstoneGapNote === "function" ? tombstoneGapNote(data && data.tombstones) : "";
       if (typeof broadcastLocalMutation === "function") {
         broadcastLocalMutation(
           {
@@ -8569,7 +8624,7 @@
           if (state.photoRecs && typeof state.photoRecs === "object") state.photoRecs.loaded = false;
           if (originRecPreviewKey) state.photoRecPreviewStale = true;
         }
-        showToast(isTrashed ? "已永久删除" : "已移入回收站");
+        showToast((isTrashed ? "已永久删除" : "已移入回收站") + gapNote);
         return;
       }
       const curList = getActivePhotoList();
@@ -8583,7 +8638,7 @@
       if (state.photoLightboxSource === "album" && state.photoActiveAlbum) {
         state.photoActiveAlbum.assetCount = curList.length;
       }
-      showToast(isTrashed ? "已永久删除" : "已移入回收站");
+      showToast((isTrashed ? "已永久删除" : "已移入回收站") + gapNote);
       reconcileLightboxAfterMutationRemoval(curList, originItemId, curIdx, lbOpenNow, currentLbAssetId);
     } catch (_e) {
       if (!isBindingCurrent()) return;
@@ -10960,6 +11015,7 @@
       !(typeof signOutInProgress === "boolean" && signOutInProgress);
     state.photoBatchBusy = true;
     const confirmedDeletedIds = [];
+    const tombstoneStatuses = [];
     let errorMessage = "";
     let uncertain = false;
     let result = null;
@@ -10982,6 +11038,7 @@
         if (!isBindingCurrent()) {
           return { ok: false, deletedIds: [], failedCount: 0, uncertain: false, stillOwnsView: false };
         }
+        if (data && data.tombstones) tombstoneStatuses.push(data.tombstones);
         if (!res.ok) {
           uncertain = isUncertainPhotoMutationResponse(res, data);
           errorMessage = data.message || "删除失败";
@@ -11004,29 +11061,31 @@
         return { ok: false, deletedIds: [], failedCount: 0, uncertain: false, stillOwnsView: false };
       }
       const failedCount = Math.max(0, uniqueIds.length - confirmedDeletedIds.length);
+      const gapNote = typeof tombstoneGapNote === "function" ? tombstoneGapNote(tombstoneStatuses) : "";
+      const showGapToast = (msg) => showToast(msg + gapNote);
       if (failedCount > 0) {
         if (uncertain) {
           if (confirmedDeletedIds.length > 0) {
-            showToast(
+            showGapToast(
               force
                 ? `已永久删除 ${confirmedDeletedIds.length} 项，其余 ${failedCount} 项超时或状态未确认，正在刷新同步`
                 : `已将 ${confirmedDeletedIds.length} 项移入回收站，其余 ${failedCount} 项超时或状态未确认，正在刷新同步`
             );
           } else {
-            showToast("删除请求超时或状态未确认，结果可能已生效，正在刷新列表");
+            showGapToast("删除请求超时或状态未确认，结果可能已生效，正在刷新列表");
           }
         } else if (confirmedDeletedIds.length > 0) {
-          showToast(
+          showGapToast(
             force
               ? `已永久删除 ${confirmedDeletedIds.length} 项，仍有 ${failedCount} 项删除失败`
               : `已将 ${confirmedDeletedIds.length} 项移入回收站，仍有 ${failedCount} 项删除失败`
           );
         } else {
-          showToast(errorMessage || "删除失败");
+          showGapToast(errorMessage || "删除失败");
         }
         result = { ok: false, deletedIds: confirmedDeletedIds, failedCount, uncertain };
       } else {
-        showToast(force ? `已永久删除 ${confirmedDeletedIds.length} 项` : `已将 ${confirmedDeletedIds.length} 项移入回收站`);
+        showGapToast(force ? `已永久删除 ${confirmedDeletedIds.length} 项` : `已将 ${confirmedDeletedIds.length} 项移入回收站`);
         result = { ok: true, deletedIds: confirmedDeletedIds, failedCount: 0, uncertain: false };
       }
     } catch (_e) {
@@ -11035,14 +11094,15 @@
       }
       uncertain = true;
       const failedCount = Math.max(0, uniqueIds.length - confirmedDeletedIds.length);
+      const gapNote = typeof tombstoneGapNote === "function" ? tombstoneGapNote(tombstoneStatuses) : "";
       if (confirmedDeletedIds.length > 0) {
         showToast(
-          force
+          (force
             ? `已永久删除 ${confirmedDeletedIds.length} 项，其余 ${failedCount} 项超时或网络异常，正在刷新同步`
-            : `已将 ${confirmedDeletedIds.length} 项移入回收站，其余 ${failedCount} 项超时或网络异常，正在刷新同步`
+            : `已将 ${confirmedDeletedIds.length} 项移入回收站，其余 ${failedCount} 项超时或网络异常，正在刷新同步`) + gapNote
         );
       } else {
-        showToast("删除请求超时或网络异常，结果可能已生效，正在刷新列表");
+        showToast("删除请求超时或网络异常，结果可能已生效，正在刷新列表" + gapNote);
       }
       result = { ok: false, deletedIds: confirmedDeletedIds, failedCount, uncertain: true };
     } finally {
@@ -11092,6 +11152,33 @@
     return result;
   }
 
+  // 服务端单次核对预算 10s（+单次查询 5s）；全部恢复另含云相册恢复 25s。客户端超时显式留足余量，不被默认 15s 中途掐断。
+  const PHOTO_TOMBSTONE_RECONCILE_TIMEOUT_MS = 30000;
+  const PHOTO_TRASH_RESTORE_TIMEOUT_MS = 45000;
+
+  // 全部恢复后删除记录核对未完成时，按服务端游标有界续跑；仍未完成则返回剩余未核对条数供如实提示。
+  async function finishTombstoneReconcile(status, isCurrent) {
+    let st = status;
+    for (let i = 0; i < 3 && st && st.complete === false; i++) {
+      if (!isCurrent()) return 0;
+      try {
+        const res = await apiFetch("/api/family/photos/deleted-checksums/reconcile", {
+          method: "POST",
+          timeoutMs: PHOTO_TOMBSTONE_RECONCILE_TIMEOUT_MS,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Number.isSafeInteger(st.cursor) && st.cursor >= 0 ? { afterRowId: st.cursor } : {}),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || data.ok !== true) break;
+        st = data;
+      } catch (_e) {
+        break;
+      }
+    }
+    if (!st || st.complete !== false) return 0;
+    return Math.max(1, Number(st.remaining) || 0, Number(st.unresolved) || 0);
+  }
+
   async function restoreTrashPhotos(ids) {
     const bindEpoch = typeof photoBindingEpoch === "number" ? photoBindingEpoch : 0;
     const originUid = typeof getCurrentAccountKey === "function" ? getCurrentAccountKey() : "";
@@ -11109,6 +11196,7 @@
     try {
       const res = await apiFetch("/api/family/photos/trash/restore", {
         method: "POST",
+        timeoutMs: PHOTO_TRASH_RESTORE_TIMEOUT_MS,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(ids && ids.length ? { ids } : {}),
       });
@@ -11118,7 +11206,14 @@
         showToast(data.message || "恢复失败");
         return false;
       }
-      showToast(ids && ids.length ? `已恢复 ${ids.length} 项` : "已恢复全部照片");
+      const tombstoneStatus = data && data.tombstones;
+      const pending =
+        tombstoneStatus && tombstoneStatus.complete === false && typeof finishTombstoneReconcile === "function"
+          ? await finishTombstoneReconcile(tombstoneStatus, isBindingCurrent)
+          : 0;
+      if (!isBindingCurrent()) return false;
+      const restoredMsg = ids && ids.length ? `已恢复 ${ids.length} 项` : "已恢复全部照片";
+      showToast(pending > 0 ? `${restoredMsg}；另有 ${pending} 项删除记录暂未核对完成，可稍后重试` : restoredMsg);
       return true;
     } catch (_e) {
       if (!isBindingCurrent()) return false;
@@ -12065,7 +12160,7 @@
     const complete = res.status === 200 && data?.ok === true && !data.partial && data.action === payload.action &&
       data.trashedCount === trashIds.length && (!grp.kind || (confirmed.size === trashIds.length && trashIds.every(id => confirmed.has(id))));
     const moved = complete ? trashIds : trashIds.filter(id => confirmed.has(id));
-    return { status: res.status, mediaRev: data?.mediaRev, complete, moved };
+    return { status: res.status, mediaRev: data?.mediaRev, complete, moved, tombstones: data?.tombstones || null };
   }
 
   function recordReviewReceipt(dup, originUid, { mediaRev, moved }) {
@@ -12115,11 +12210,12 @@
       if (!complete) {
         dup.notice = status === 409 ? "分组已变化，请重新核对" : ignore ? "忽略失败，请核对列表" :
           moved.length ? `部分处理完成，已回收 ${moved.length} 张，请核对` : "清理未能确认，请核对回收站";
+        dup.notice += tombstoneGapNote(receipt.tombstones);
         showToast(dup.notice);
         await loadPhotoDuplicates(true);
         return;
       }
-      showToast(ignore ? `已忽略此${unit}` : `已保留 ${keepIds.length} 张，${moved.length} 张移入回收站`);
+      showToast(ignore ? `已忽略此${unit}` : `已保留 ${keepIds.length} 张，${moved.length} 张移入回收站${tombstoneGapNote(receipt.tombstones)}`);
       if (grp.kind && !ignore) {
         await loadPhotoDuplicates(true);
       } else {
@@ -12188,6 +12284,7 @@
     dup.notice = "";
     render();
     let cleaned = 0, moved = 0, uncertain = false;
+    const tombstoneStatuses = [];
     try {
       const size = plan.unknown === plan.count ? "未知" : `${plan.unknown ? "至少 " : ""}${formatBytes(plan.bytes)}`;
       const ok = await showConfirmDialog({
@@ -12204,7 +12301,7 @@
         const progress = document.getElementById("photo-review-progress");
         if (progress) progress.textContent = `正在清理 ${batch.index} / ${total} 组…`;
         else render();
-        // 每次成功都会轮转账号媒体版本。只读重取完整版本，绝不重放 409 或接纳变更后的分组。
+        // 每次成功都会轮转同源分组版本。只读重取完整版本；账号媒体版本变化即停止，绝不重放 409 或接纳变更后的分组。
         if (expectedRev) {
           const data = await fetchReviewGroups();
           if (!canWrite() || data.mediaRev !== expectedRev) break;
@@ -12217,6 +12314,7 @@
         if (!current()) return;
         if (receipt.status === 409) continue;
         recordReviewReceipt(dup, originUid, receipt);
+        if (receipt.tombstones) tombstoneStatuses.push(receipt.tombstones);
         moved += receipt.moved.length;
         if (!receipt.complete) { uncertain = true; break; }
         cleaned++;
@@ -12227,7 +12325,7 @@
     } finally {
       if (current() && batch.index) {
         const summary = `${kind === "exact" ? "相同照片" : "相似照片"}：已清理 ${cleaned} 组，移入回收站 ${moved} 张，跳过 ${total - cleaned} 组`;
-        dup.notice = summary + (uncertain ? "，请核对回收站" : batch.stopped ? "（已停止）" : "");
+        dup.notice = summary + (uncertain ? "，请核对回收站" : batch.stopped ? "（已停止）" : "") + tombstoneGapNote(tombstoneStatuses);
         batch.index = 0;
         showToast(dup.notice);
         await loadPhotoDuplicates(true);
@@ -13427,9 +13525,15 @@
     }
   }
 
-  function renderPhotoTileHtml(item, index, source) {
+  // 渲染期临时 Set：网格内逐张判断选中状态为 O(1)，避免 includes 的 O(N×M)。
+  function photoSelectedIdSet() {
+    return state.photoSelectMode ? new Set(state.photoSelectedIds || []) : null;
+  }
+
+  function renderPhotoTileHtml(item, index, source, selectedSet) {
     if (!item || typeof item !== "object" || typeof item.id !== "string" || !item.id) return "";
-    const selected = state.photoSelectMode && state.photoSelectedIds.includes(item.id);
+    const selected =
+      state.photoSelectMode && (selectedSet ? selectedSet.has(item.id) : state.photoSelectedIds.includes(item.id));
     const srcAttr = source && source !== "timeline" ? ` data-source="${esc(source)}"` : "";
     return `<button type="button" class="photo-tile ${selected ? "is-selected" : ""}" data-action="open-photo-lightbox" data-idx="${index}" data-id="${esc(item.id)}"${srcAttr} aria-label="${esc(formatPhotoDateLabel(item) || item.filename || "照片")}">
       <img src="${esc(withMediaRevUrl(item.thumbUrl || ""))}" alt="" loading="lazy" decoding="async" />
@@ -13479,6 +13583,7 @@
         groupByLabel.set(g.getAttribute("data-month-label"), g);
       }
       const tpl = document.createElement("template");
+      const selectedSet = photoSelectedIdSet();
       for (let i = 0; i < addedItems.length; i++) {
         const item = addedItems[i];
         const idx = startIndex + i;
@@ -13500,7 +13605,7 @@
         }
         const gridNode = groupNode.querySelector(".photo-month-grid");
         if (gridNode) {
-          tpl.innerHTML = renderPhotoTileHtml(item, idx).trim();
+          tpl.innerHTML = renderPhotoTileHtml(item, idx, undefined, selectedSet).trim();
           const tileNode = tpl.content.firstElementChild;
           if (tileNode) gridNode.appendChild(tileNode);
         }
@@ -13814,9 +13919,10 @@
         }
         grp.entries.push({ item, index: i });
       }
+      const selectedSet = photoSelectedIdSet();
       const groupsHtml = groups
         .map((g) => {
-          const allSelected = state.photoSelectMode && g.entries.every(({ item }) => state.photoSelectedIds.includes(item.id));
+          const allSelected = Boolean(selectedSet) && g.entries.every(({ item }) => selectedSet.has(item.id));
           return `
             <div class="photo-month-group" data-month-label="${esc(g.label)}">
               <div class="photo-month-title-row">
@@ -13828,7 +13934,7 @@
                 }
               </div>
               <div class="photo-month-grid">
-                ${g.entries.map(({ item, index }) => renderPhotoTileHtml(item, index)).join("")}
+                ${g.entries.map(({ item, index }) => renderPhotoTileHtml(item, index, undefined, selectedSet)).join("")}
               </div>
             </div>`;
         })
@@ -15511,7 +15617,7 @@
               ? renderPhotoGridSkeleton(9)
               : state.photoSearchItems.length === 0
               ? `<div class="photo-state-box"><div class="photo-state-msg">未找到匹配的照片，换个关键词试试</div></div>`
-              : `<div class="photo-month-grid">${state.photoSearchItems.map((item, idx) => renderPhotoTileHtml(item, idx, "explore")).join("")}</div>`
+              : `<div class="photo-month-grid">${((set) => state.photoSearchItems.map((item, idx) => renderPhotoTileHtml(item, idx, "explore", set)).join(""))(photoSelectedIdSet())}</div>`
           }
         </section>
       `;
@@ -15697,7 +15803,7 @@
           ${
             items.length === 0
               ? `<div class="photo-state-box"><div class="photo-state-msg">这个相册还没有照片${canEdit ? "，可在「照片」页选择并加入相册" : ""}</div></div>`
-              : `<div class="photo-month-grid">${items.map((item, idx) => renderPhotoTileHtml(item, idx, "album")).join("")}</div>`
+              : `<div class="photo-month-grid">${((set) => items.map((item, idx) => renderPhotoTileHtml(item, idx, "album", set)).join(""))(photoSelectedIdSet())}</div>`
           }
         </section>
       `;

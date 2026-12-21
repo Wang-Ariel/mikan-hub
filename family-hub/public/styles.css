@@ -3587,6 +3587,11 @@ body.lightbox-open {
 
 .photo-month-group {
   margin-bottom: 16px;
+  /* 长时间线只渲染视口附近的月份分组；auto 记住已渲染高度，避免回滚跳动。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 400px;
+  /* 绘制隔离不裁掉图块的焦点环（2px + 2px 偏移）。 */
+  overflow-clip-margin: 6px;
 }
 
 .photo-month-title {
