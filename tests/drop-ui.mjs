@@ -138,7 +138,26 @@ async function assertLayoutHealthy(page, label) {
 // 无头 Chromium 连不上真实推送服务：用测试生成的真实 P-256 订阅密钥替身（只替换浏览器 → 推送服务这一跳）
 async function stubPushService(page, subJson) {
   await page.addInitScript((sj) => {
+    const make = (keyBytes) => ({
+      endpoint: sj.endpoint,
+      options: { userVisibleOnly: true, applicationServerKey: new Uint8Array(keyBytes).buffer },
+      toJSON() {
+        return { endpoint: sj.endpoint, expirationTime: null, keys: sj.keys };
+      },
+      async unsubscribe() {
+        // localStorage.__failUnsub = "1" 模拟浏览器退订失败（返回 false）
+        if (localStorage.getItem("__failUnsub") === "1") return false;
+        localStorage.removeItem("__stubSubKey");
+        current = null;
+        return true;
+      },
+    });
+    // 浏览器订阅跨刷新保留（真实浏览器的 PushSubscription 也是持久的）
     let current = null;
+    try {
+      const saved = JSON.parse(localStorage.getItem("__stubSubKey") || "null");
+      if (Array.isArray(saved)) current = make(saved);
+    } catch {}
     PushManager.prototype.getSubscription = async function () {
       return current;
     };
@@ -146,17 +165,8 @@ async function stubPushService(page, subJson) {
       const key = opts && opts.applicationServerKey;
       const bytes = key instanceof Uint8Array ? key : new Uint8Array(key);
       window.__dropSubscribeKey = Array.from(bytes);
-      current = {
-        endpoint: sj.endpoint,
-        options: { userVisibleOnly: true, applicationServerKey: bytes.slice().buffer },
-        toJSON() {
-          return { endpoint: sj.endpoint, expirationTime: null, keys: sj.keys };
-        },
-        async unsubscribe() {
-          current = null;
-          return true;
-        },
-      };
+      localStorage.setItem("__stubSubKey", JSON.stringify(Array.from(bytes)));
+      current = make(Array.from(bytes));
       return current;
     };
   }, subJson);
@@ -986,8 +996,17 @@ try {
     const text0 = await modal.textContent();
     assert.ok(text0.includes("在任意 App 点「分享」→「小橘传书」"));
     assert.equal(await modal.locator(`a[href="${ICLOUD_SHORTCUT}"]`).count(), 1, "一键添加快捷指令");
-    assert.ok(text0.includes("4 步") || text0.includes("手动设置"));
-    assert.equal(await modal.locator(".drop-sc-steps li").count(), 4);
+    assert.ok(text0.includes("5 步") || text0.includes("手动设置"));
+    assert.equal(await modal.locator(".drop-sc-steps li").count(), 5);
+    // 复审 P1-01：指引改为从 byLabel 取固定编号作为 target；中文「服务地址」与英文路径分开，路径整块不在中文处折断
+    const steps = await modal.locator(".drop-sc-steps").textContent();
+    assert.ok(steps.includes("获取词典值") && steps.includes("byLabel") && steps.includes("固定编号"), steps);
+    assert.ok(steps.includes("「服务地址」后接 /api/drop/shortcut/targets") && steps.includes("「服务地址」后接 /api/drop/shortcut/send"), steps);
+    const codes = await modal.locator(".drop-sc-steps code").evaluateAll((els) =>
+      els.map((el) => ({ text: el.textContent, lines: Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)) }))
+    );
+    assert.ok(!codes.some((c) => c.text.includes("服务地址")), "code 里不再混入中文「服务地址」");
+    for (const c of codes) assert.equal(c.lines, 1, `「${c.text}」不应在内部折行`);
     await modalHealthy(phone, "shortcut modal empty");
     // 生成
     await modal.locator('[data-op="sc-create"]').click();
@@ -1083,6 +1102,109 @@ try {
     await dark.context().close();
   });
 
+
+
+  // ---------------- 复审 P1-02：通知开关状态必须真实 ----------------
+  async function openNotifyPage(path) {
+    const sub = makeBrowserSubscription(mockPush.endpoint(path));
+    const pg = await newPage({ width: 390, height: 844 }, ctx.ownerCookie, { userAgent: UA.windows, serviceWorkers: "allow", browser: await getNotifyBrowser() });
+    await pg.context().grantPermissions(["notifications"], { origin: base });
+    await stubPushService(pg, sub.json);
+    await pg.goto(`${base}/drop`);
+    await waitLive(pg);
+    pg.deviceId = await pg.evaluate(() => localStorage.getItem("orangeDrop.deviceId"));
+    await pg.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    await pg.locator('[data-op="push-on"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="on"]').waitFor();
+    await pg.locator("#drop-toast").waitFor({ state: "hidden", timeout: 5000 });
+    return pg;
+  }
+  const serverSubscribed = async (deviceId) =>
+    (await (await fetch(`${base}/api/drop/push/vapid-public-key?deviceId=${deviceId}`, { headers: { Cookie: ctx.ownerCookie } })).json()).subscribed;
+  const foreground = (pg) => pg.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+
+  await test("复审 P1-02 补登记失败：服务端丢了订阅、浏览器还在时，补登记被拒（500）绝不显示「已开启」，如实提示可重试；恢复后点「重试」才真正开启", async () => {
+    const pg = await openNotifyPage("/ui/p102-resync");
+    // 服务端清理了订阅（如 410 清理），浏览器订阅仍在
+    await fetch(`${base}/api/drop/push/subscribe`, {
+      method: "DELETE",
+      headers: { Cookie: ctx.ownerCookie, Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceId: pg.deviceId }),
+    });
+    assert.equal(await serverSubscribed(pg.deviceId), false);
+    await pg.route("**/api/drop/push/subscribe", (route) =>
+      route.request().method() === "POST" ? route.fulfill({ status: 500, json: { statusCode: 500, error: "boom", message: "服务器开小差" } }) : route.continue()
+    );
+    await foreground(pg);
+    await pg.locator('.drop-tool-notify[data-notify-mode="sync-failed"]').waitFor();
+    const row = pg.locator(".drop-tool-notify");
+    assert.ok((await row.textContent()).includes("没能同步到服务器"));
+    assert.equal(await row.locator('[data-op="push-off"]').count(), 0, "未确认前不显示「已开启」的关闭按钮");
+    assert.equal(await serverSubscribed(pg.deviceId), false);
+    await shot(pg, "drop-notify-sync-failed-390.png");
+    await pg.unroute("**/api/drop/push/subscribe");
+    await row.locator('[data-op="push-on"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="on"]').waitFor();
+    assert.equal(await serverSubscribed(pg.deviceId), true);
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
+  await test("复审 P1-02 关闭后绝不自动重开：浏览器退订失败时如实提示「关闭未完成」；切回前台、刷新页面都不会重新登记；点「重试」后真正关闭", async () => {
+    const pg = await openNotifyPage("/ui/p102-optout");
+    await pg.evaluate(() => localStorage.setItem("__failUnsub", "1"));
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator("#drop-toast", { hasText: "关闭未完成：浏览器没有退订成功" }).waitFor();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off-pending"]').waitFor();
+    assert.equal(await serverSubscribed(pg.deviceId), false, "服务端已解绑");
+    assert.equal(await pg.evaluate(() => localStorage.getItem("orangeDrop.pushOptOut")), "1", "关闭意图已记下");
+    await shot(pg, "drop-notify-off-pending-390.png");
+    // 切回前台：浏览器订阅仍在，但绝不自动重新登记开启
+    await foreground(pg);
+    await pg.waitForTimeout(800);
+    assert.notEqual(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "on");
+    assert.equal(await serverSubscribed(pg.deviceId), false, "切回前台不重新登记");
+    await pg.reload();
+    await waitLive(pg);
+    await pg.waitForTimeout(800);
+    assert.notEqual(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "on");
+    assert.equal(await serverSubscribed(pg.deviceId), false, "刷新页面也不重新登记");
+    // 浏览器恢复正常后重试 → 真正关闭
+    await pg.evaluate(() => localStorage.removeItem("__failUnsub"));
+    const mode = await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode");
+    if (mode === "off-pending") {
+      await pg.locator('[data-op="push-off"]').click();
+      await pg.locator("#drop-toast", { hasText: "已关闭" }).waitFor();
+    }
+    await pg.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    // 用户主动再点「开启」才清除关闭意图
+    await pg.locator('[data-op="push-on"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="on"]').waitFor();
+    assert.equal(await pg.evaluate(() => localStorage.getItem("orangeDrop.pushOptOut")), null);
+    assert.equal(await serverSubscribed(pg.deviceId), true);
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
+  await test("复审 P1-02 服务端解绑失败：提示「服务器没有确认关闭」并保留「重试」，切回前台仍不重开；恢复后重试真正关闭", async () => {
+    const pg = await openNotifyPage("/ui/p102-server");
+    await pg.route("**/api/drop/push/subscribe", (route) =>
+      route.request().method() === "DELETE" ? route.fulfill({ status: 500, json: { statusCode: 500, error: "boom", message: "服务器开小差" } }) : route.continue()
+    );
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator("#drop-toast", { hasText: "关闭未完成：服务器没有确认关闭" }).waitFor();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off-pending"]').waitFor();
+    assert.equal(await serverSubscribed(pg.deviceId), true, "服务端确实还留着订阅，界面没有谎称已关闭");
+    await foreground(pg);
+    await pg.waitForTimeout(600);
+    assert.equal(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "off-pending");
+    await pg.unroute("**/api/drop/push/subscribe");
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    assert.equal(await serverSubscribed(pg.deviceId), false);
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
 
   // ---------------- Mac ----------------
   await test("Mac Safari 网页：桌面通知提示「文件 → 添加到程序坞」（无按钮）；快捷指令入口与弹窗按 Mac 自适应，步骤下方高亮两行 Mac 提示", async () => {

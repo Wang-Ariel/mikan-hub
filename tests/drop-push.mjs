@@ -241,6 +241,8 @@ const ctx = await startFixtureServer({
   env: {
     NODE_EXTRA_CA_CERTS: mock.certPath,
     DROP_PUSH_TEST_ENDPOINT_ORIGINS: mock.origin,
+    // 推送请求总超时（覆盖连接 + 响应全程）调短，便于验证挂起与慢速滴流被硬性中止
+    DROP_PUSH_TIMEOUT_MS: "1500",
     // 线上已有的公开地址：VAPID sub 由它推导（未显式配置 DROP_VAPID_SUBJECT / VAPID_SUBJECT 时）
     DROP_VAPID_SUBJECT: "",
     VAPID_SUBJECT: "",
@@ -507,8 +509,8 @@ try {
     assert.ok(note.body.endsWith("…"));
   });
 
-  await test("不阻塞发送：推送服务卡 3 秒，发送接口仍立即返回 201；推送随后送达", async () => {
-    mock.setDelay("/sub/fam-phone", 3000);
+  await test("不阻塞发送：推送服务卡 1 秒，发送接口仍立即返回 201；推送随后送达", async () => {
+    mock.setDelay("/sub/fam-phone", 1000);
     const before = mock.received.length;
     try {
       const r = await sendText("owner", { text: "慢推送也不卡", fromDeviceId: D.ownerPc, toUserId: who.family.id, toDeviceId: D.famPhone });
@@ -521,7 +523,7 @@ try {
     } finally {
       mock.setDelay("/sub/fam-phone", 0);
     }
-    await sleep(3200);
+    await sleep(1300);
   });
 
   await test("推送服务返回 410 / 404：自动删除失效订阅；500：保留订阅并记录 last_status / failure_count，状态接口如实返回", async () => {
@@ -533,7 +535,7 @@ try {
     assert.ok(await waitUntil(() => (subRows("device_id = ?", D.famPhone)[0] || {}).last_status === 500), "500 recorded");
     const row = subRows("device_id = ?", D.famPhone)[0];
     assert.equal(row.failure_count, 1);
-    assert.equal(row.last_error, "http_500");
+    assert.equal(row.last_error, "http_5xx");
     const st = await (await fetch(`${base}/api/drop/push/vapid-public-key?deviceId=${D.famPhone}`, { headers: hdr("family") })).json();
     assert.equal(st.subscribed, true);
     assert.equal(st.subscription.lastStatus, 500);
@@ -547,6 +549,72 @@ try {
     assert.equal((await sendText("owner", { text: "没人订阅", fromDeviceId: D.ownerPc, toUserId: who.family.id })).status, 201);
     await sleep(300);
     assert.equal(mock.received.length, before);
+  });
+
+
+  await test("复审 P2-02 推送请求硬性收尾：挂起 / 慢速滴流按总超时中止（timeout）、超大响应体超过上限即断开（response_too_large）、发完 201 后中途断开不再算成功（response_error）；逐订阅记录脱敏分类、订阅保留、发送不阻塞", async () => {
+    const devs = { hang: devId("p2-hang"), trickle: devId("p2-trickle"), huge: devId("p2-huge"), broken: devId("p2-broken") };
+    const timers = new Set();
+    mock.setHandler("/sub/p2-hang", (req) => {
+      req.socket.on("close", () => {});
+    });
+    mock.setHandler("/sub/p2-trickle", (req, res) => {
+      res.writeHead(201, { "Content-Type": "text/plain" });
+      const t = setInterval(() => res.write("."), 100);
+      timers.add(t);
+      res.on("close", () => clearInterval(t));
+    });
+    mock.setHandler("/sub/p2-huge", (_req, res) => {
+      res.writeHead(201, { "Content-Type": "text/plain" });
+      res.end(Buffer.alloc(256 * 1024, 120));
+    });
+    mock.setHandler("/sub/p2-broken", (_req, res) => {
+      res.writeHead(201, { "Content-Type": "text/plain", "Content-Length": "4096" });
+      res.write("partial");
+      setTimeout(() => res.socket.destroy(), 50);
+    });
+    try {
+      for (const [k, d] of Object.entries(devs)) {
+        await register("family", d, `p2-${k}`);
+        assert.equal((await subscribe("family", d, makeBrowserSubscription(mock.endpoint(`/sub/p2-${k}`)).json)).status, 201);
+      }
+      const r = await sendText("owner", { text: "推送收尾测试", fromDeviceId: D.ownerPc, toUserId: who.family.id });
+      assert.equal(r.status, 201);
+      assert.ok(r.ms < 1500, `send took ${r.ms}ms`);
+      const expectErr = { hang: "timeout", trickle: "timeout", huge: "response_too_large", broken: "response_error" };
+      for (const [k, d] of Object.entries(devs)) {
+        const ok = await waitUntil(() => {
+          const row = subRows("device_id = ?", d)[0];
+          return row && row.last_error;
+        }, 8000);
+        assert.ok(ok, `${k}: failure recorded`);
+        const row = subRows("device_id = ?", d)[0];
+        assert.equal(row.last_error, expectErr[k], `${k}: classified as ${row.last_error}`);
+        assert.equal(row.failure_count, 1, k);
+        assert.equal(row.last_success_at, null, `${k}: never counted as success`);
+        assert.match(row.last_error, /^[a-z0-9_]+$/, "fixed redacted category, never endpoint details");
+      }
+    } finally {
+      for (const t of timers) clearInterval(t);
+      for (const k of ["hang", "trickle", "huge", "broken"]) mock.setHandler(`/sub/p2-${k}`, null);
+      for (const d of Object.values(devs)) await fetch(`${base}/api/drop/devices/${d}`, { method: "DELETE", headers: hdr("family") });
+    }
+  });
+
+  await test("复审 P2-02 失败分类纯函数：HTTP 状态 / 网络 / 超时 / 响应异常映射为不含 endpoint 的固定分类", async () => {
+    const c = push.classifyPushOutcome;
+    assert.equal(c({ status: 201 }), null);
+    assert.equal(c({ status: 202 }), null);
+    assert.equal(c({ status: 201, error: "response_error" }), "response_error");
+    assert.equal(c({ status: 201, error: "response_too_large" }), "response_too_large");
+    assert.equal(c({ status: 0, error: "timeout" }), "timeout");
+    assert.equal(c({ status: 0, error: "ECONNREFUSED" }), "network_error");
+    assert.equal(c({ status: 0, error: "EPUSHPRIVATE" }), "blocked_address");
+    assert.equal(c({ status: 500 }), "http_5xx");
+    assert.equal(c({ status: 503 }), "http_5xx");
+    assert.equal(c({ status: 429 }), "http_429");
+    assert.equal(c({ status: 403 }), "http_4xx");
+    assert.equal(c({ status: 413 }), "http_4xx");
   });
 
   await test("解绑：DELETE 按设备解绑后不再推送；只能解绑自己的订阅；移除设备时它的订阅一并删除", async () => {

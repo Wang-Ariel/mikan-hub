@@ -21,6 +21,7 @@ const MAX_PAYLOAD_BYTES = 3072;
 const MAX_ENDPOINT_LENGTH = 2048;
 const MAX_SUBS_PER_DEVICE = 3;
 const PUSH_TIMEOUT_MS = 10000;
+const MAX_RESPONSE_BYTES = 64 * 1024;
 const JWT_TTL_SECONDS = 12 * 3600;
 const DEFAULT_SUBJECT = "mailto:drop-push@example.com";
 const KEY_FILE = "drop-vapid-keys.json";
@@ -326,6 +327,23 @@ function guardedLookup(hostname, options, callback) {
   });
 }
 
+// 推送结果 → 固定的脱敏失败分类（null 表示成功）：绝不包含 endpoint、令牌或响应内容
+function classifyPushOutcome(result) {
+  const r = result || {};
+  const err = r.error ? String(r.error) : "";
+  if (err === "timeout" || err === "ETIMEDOUT") return "timeout";
+  if (err === "response_error" || err === "response_too_large") return err;
+  if (err === "EPUSHPRIVATE") return "blocked_address";
+  if (err === "encrypt_failed" || err === "vapid_sign_failed" || err === "invalid_endpoint") return err;
+  if (err) return "network_error";
+  const status = Number(r.status) || 0;
+  if (status >= 200 && status < 300) return null;
+  if (status === 429) return "http_429";
+  if (status >= 500) return "http_5xx";
+  if (status >= 400) return "http_4xx";
+  return "network_error";
+}
+
 // ---------- 通知内容（脱敏、限长） ----------
 function truncateChars(s, max) {
   const chars = Array.from(String(s || ""));
@@ -361,6 +379,11 @@ function install(app, core) {
   const subjectInfo = resolveVapidSubject(env);
   const subject = subjectInfo.subject;
   const ttlSeconds = Math.max(60, Math.min(Number(core.ttlSeconds) || 86400, 86400));
+  // 单次推送的总超时（毫秒），可用 DROP_PUSH_TIMEOUT_MS 调整（200–60000）
+  const pushTimeoutMs = (() => {
+    const n = Number(env.DROP_PUSH_TIMEOUT_MS);
+    return Number.isFinite(n) && n > 0 ? Math.min(60000, Math.max(200, Math.floor(n))) : PUSH_TIMEOUT_MS;
+  })();
   let vapid = null;
   let vapidError = "";
   const inflight = new Set();
@@ -501,6 +524,8 @@ function install(app, core) {
   });
 
   // ---------- 发送 ----------
+  // 一次推送请求的完整生命周期：总超时（覆盖 DNS / 连接 / TLS / 等响应 / 读响应体全程，不只是 socket 空闲）、
+  // 响应体字节硬上限、响应流中途 error / aborted 均判失败，绝不被已拿到的 HTTP 状态码掩盖；只会 resolve 一次。
   function postPush(sub, bodyBuf, test) {
     return new Promise((resolve) => {
       let url;
@@ -515,9 +540,24 @@ function install(app, core) {
       } catch (_e) {
         return resolve({ status: 0, error: "vapid_sign_failed" });
       }
-      const req = https.request(
-        url,
-        {
+      let settled = false;
+      let status = 0;
+      let req = null;
+      let deadline = null;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (deadline) clearTimeout(deadline);
+        resolve(result);
+      };
+      const abort = (error) => {
+        finish({ status, error });
+        if (req) req.destroy();
+      };
+      deadline = setTimeout(() => abort("timeout"), pushTimeoutMs);
+      if (typeof deadline.unref === "function") deadline.unref();
+      try {
+        req = https.request(url, {
           method: "POST",
           headers: {
             TTL: String(ttlSeconds),
@@ -527,17 +567,30 @@ function install(app, core) {
             "Content-Length": String(bodyBuf.length),
             Authorization: authorization,
           },
-          timeout: PUSH_TIMEOUT_MS,
           lookup: test ? undefined : guardedLookup,
-        },
-        (res) => {
-          res.resume();
-          res.on("end", () => resolve({ status: res.statusCode || 0 }));
-          res.on("error", () => resolve({ status: res.statusCode || 0 }));
-        }
-      );
-      req.on("timeout", () => req.destroy(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" })));
-      req.on("error", (err) => resolve({ status: 0, error: (err && err.code) || "network_error" }));
+        });
+      } catch (_e) {
+        return finish({ status: 0, error: "network_error" });
+      }
+      req.on("response", (res) => {
+        status = res.statusCode || 0;
+        let received = 0;
+        res.on("data", (chunk) => {
+          received += chunk.length;
+          if (received > MAX_RESPONSE_BYTES) abort("response_too_large");
+        });
+        res.on("aborted", () => abort("response_error"));
+        res.on("error", () => abort("response_error"));
+        res.on("end", () => finish({ status }));
+        res.on("close", () => {
+          // close 先于 end：响应体没读完连接就断了
+          if (!res.complete) abort("response_error");
+        });
+      });
+      req.on("error", (err) => {
+        if (status) return abort("response_error");
+        finish({ status: 0, error: (err && err.code) || "network_error" });
+      });
       req.end(bodyBuf);
     });
   }
@@ -566,13 +619,13 @@ function install(app, core) {
     }
     const now = Date.now();
     const d = core.db();
-    const ok = result.status >= 200 && result.status < 300;
+    const category = check.ok ? classifyPushOutcome(result) : check.reason;
     if (result.status === 404 || result.status === 410 || !check.ok) {
       d.prepare("DELETE FROM drop_push_subscriptions WHERE id = ?").run(sub.id);
-      log("warn", { evt: "drop_push_subscription_removed", host, status: result.status, error: result.error || null, sub: sub.id.slice(0, 8) });
+      log("warn", { evt: "drop_push_subscription_removed", host, status: result.status, error: category, sub: sub.id.slice(0, 8) });
       return { outcome: "removed", status: result.status };
     }
-    if (ok) {
+    if (!category) {
       d.prepare(
         "UPDATE drop_push_subscriptions SET last_attempt_at = ?, last_success_at = ?, last_status = ?, last_error = NULL, failure_count = 0 WHERE id = ?"
       ).run(now, now, result.status, sub.id);
@@ -580,9 +633,10 @@ function install(app, core) {
     }
     d.prepare(
       "UPDATE drop_push_subscriptions SET last_attempt_at = ?, last_status = ?, last_error = ?, failure_count = failure_count + 1 WHERE id = ?"
-    ).run(now, result.status || null, result.error || `http_${result.status}`, sub.id);
-    log("warn", { evt: "drop_push_failed", host, status: result.status, error: result.error || null, sub: sub.id.slice(0, 8) });
-    return { outcome: "failed", status: result.status, error: result.error || `http_${result.status}` };
+    ).run(now, result.status || null, category, sub.id);
+    // 逐订阅脱敏日志：只有主机名、状态码、固定失败分类与订阅 id 前缀
+    log("warn", { evt: "drop_push_failed", host, status: result.status || null, error: category, sub: sub.id.slice(0, 8) });
+    return { outcome: "failed", status: result.status, error: category };
   }
 
   function recipientsFor(row) {
@@ -680,6 +734,8 @@ module.exports = {
   keysFromPrivate,
   loadOrCreateVapidKeys,
   validateEndpoint,
+  classifyPushOutcome,
+  MAX_RESPONSE_BYTES,
   parseTestOrigins,
   isPrivateAddress,
   buildNotificationPayload,

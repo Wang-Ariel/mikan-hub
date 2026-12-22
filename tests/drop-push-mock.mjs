@@ -38,6 +38,7 @@ export async function startMockPushService() {
   const received = [];
   const statusByPath = new Map();
   const delayByPath = new Map();
+  const handlerByPath = new Map();
   const waiters = [];
   const server = https.createServer({ key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) }, (req, res) => {
     const chunks = [];
@@ -51,6 +52,8 @@ export async function startMockPushService() {
           w.ok(entry);
         }
       }
+      const handler = handlerByPath.get(req.url);
+      if (handler) return handler(req, res);
       const delay = delayByPath.get(req.url) || 0;
       if (delay) await new Promise((r) => setTimeout(r, delay));
       const code = statusByPath.get(req.url) || 201;
@@ -68,6 +71,11 @@ export async function startMockPushService() {
     setStatus(p, code) {
       if (code == null) statusByPath.delete(p);
       else statusByPath.set(p, code);
+    },
+    // 自定义响应行为（挂起、慢速滴流、超大响应体、发完响应头后断开等）
+    setHandler(p, fn) {
+      if (!fn) handlerByPath.delete(p);
+      else handlerByPath.set(p, fn);
     },
     setDelay(p, ms) {
       if (!ms) delayByPath.delete(p);

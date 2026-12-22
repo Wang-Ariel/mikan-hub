@@ -50,6 +50,38 @@ function composeText(text, url) {
   return t.includes(u) ? t : `${t}\n${u}`;
 }
 
+// 标签只由目标自身决定、与在线状态和列表顺序无关：重名时追加由目标编号派生的固定短后缀（如「客厅电脑 · 3f2a」），
+// 重名的设备不再出现会歧义的裸名；设备移除后它的标签与编号一起失效（明确 404），绝不顺延落到同名的另一台。
+function stableSuffix(key, len) {
+  return crypto.createHash("sha256").update(String(key), "utf8").digest("hex").slice(0, len);
+}
+
+function labelTargets(entries) {
+  const counts = new Map();
+  for (const e of entries) counts.set(e.base, (counts.get(e.base) || 0) + 1);
+  const used = new Set();
+  // 先放不重名的裸标签，再给重名的按编号派生后缀，冲突时加长后缀（全由编号决定，结果稳定）
+  const out = entries.map((e) => Object.assign({}, e, { label: "" }));
+  for (const e of out) {
+    if (counts.get(e.base) === 1 && !used.has(e.base)) {
+      e.label = e.base;
+      used.add(e.base);
+    }
+  }
+  for (const e of out) {
+    if (e.label) continue;
+    let len = 4;
+    let label = `${e.base} · ${stableSuffix(e.key, len)}`;
+    while (used.has(label) && len < 64) {
+      len += 2;
+      label = `${e.base} · ${stableSuffix(e.key, len)}`;
+    }
+    e.label = label;
+    used.add(label);
+  }
+  return out;
+}
+
 function install(app, core) {
   const shortcutUrl = icloudShortcutUrl(core.env);
   const lastTouch = new Map();
@@ -138,8 +170,16 @@ function install(app, core) {
       unauthorized(res);
       return null;
     }
-    const account = core.lookupUser(row.user_id);
-    const device = core.getDevice(row.user_id, row.device_id);
+    // 账号库 / 设备表暂时异常：503，密钥原样保留；只有确认账号或绑定设备已不存在才作废
+    let account;
+    let device;
+    try {
+      account = core.lookupUser(row.user_id);
+      device = core.getDevice(row.user_id, row.device_id);
+    } catch (_e) {
+      core.jsonError(res, 503, "family_unavailable", "家人列表暂时无法加载，请稍后重试", { ok: false });
+      return null;
+    }
     if (!account || !device) {
       core.db().prepare("DELETE FROM drop_shortcut_tokens WHERE user_id = ?").run(row.user_id);
       unauthorized(res);
@@ -178,31 +218,17 @@ function install(app, core) {
     for (const [id, name] of nameById) if (id !== auth.user.id) people.push({ userId: id, name });
     people.sort((x, y) => byName(x.name, y.name));
 
-    const targets = [];
-    const used = new Set();
-    function uniq(label) {
-      let out = label || "未命名设备";
-      for (let n = 2; used.has(out); n++) out = `${label} (${n})`;
-      used.add(out);
-      return out;
-    }
+    const entries = [];
     for (const d of mine) {
-      targets.push({ key: `dev:${auth.user.id}:${d.id}`, label: uniq(d.name), group: "my-device", online: d.online, userId: auth.user.id, deviceId: d.id });
+      entries.push({ key: `dev:${auth.user.id}:${d.id}`, base: d.name || "未命名设备", group: "my-device", online: d.online, userId: auth.user.id, deviceId: d.id });
     }
     for (const d of familyDevices) {
-      targets.push({
-        key: `dev:${d.userId}:${d.id}`,
-        label: uniq(`${d.userName} 的 ${d.name}`),
-        group: "family-device",
-        online: d.online,
-        userId: d.userId,
-        deviceId: d.id,
-      });
+      entries.push({ key: `dev:${d.userId}:${d.id}`, base: `${d.userName} 的 ${d.name || "未命名设备"}`, group: "family-device", online: d.online, userId: d.userId, deviceId: d.id });
     }
     for (const p of people) {
-      targets.push({ key: `user:${p.userId}`, label: uniq(p.name), group: "family", online: null, userId: p.userId, deviceId: "" });
+      entries.push({ key: `user:${p.userId}`, base: p.name, group: "family", online: null, userId: p.userId, deviceId: "" });
     }
-    return targets;
+    return labelTargets(entries);
   }
 
   function resolveTarget(targets, raw) {
@@ -312,6 +338,7 @@ function install(app, core) {
         } catch (err) {
           core.unlinkQuiet(tmpPath);
           if (err && err.code === "bad_multipart") return core.jsonError(res, 400, "bad_multipart", "multipart 格式错误", { ok: false });
+          if (err && err.code === "write_failed") return core.jsonError(res, 500, "write_failed", "保存文件失败，请稍后重试", { ok: false });
           throw err;
         } finally {
           core.releaseQuota(reserve);
@@ -326,6 +353,11 @@ function install(app, core) {
           core.unlinkQuiet(tmpPath);
           return core.tooLarge(res, { ok: false });
         }
+        // 完整性前置：没有结束分隔符（中途断开 / 被截断）的表单一律拒绝，绝不按残缺字段发送文字或文件
+        if (!result.complete) {
+          core.unlinkQuiet(tmpPath);
+          return core.jsonError(res, 400, "bad_multipart", "上传不完整", { ok: false });
+        }
         const picked = pickTarget(auth, f.target || headerTarget || queryTarget);
         if (picked.fail) {
           core.unlinkQuiet(tmpPath);
@@ -338,10 +370,6 @@ function install(app, core) {
           if (msg) return core.jsonError(res, 400, "invalid_text", msg, { ok: false });
           const row = core.insertItem(auth.user, picked.route, { kind: "text", text });
           return sent(res, row, picked.target);
-        }
-        if (!result.complete) {
-          core.unlinkQuiet(tmpPath);
-          return core.jsonError(res, 400, "bad_multipart", "上传不完整", { ok: false });
         }
         if (!core.fitsQuota(result.file.size)) {
           core.unlinkQuiet(tmpPath);
@@ -407,6 +435,14 @@ function install(app, core) {
       } finally {
         core.releaseQuota(reserve);
       }
+      if (raw.error) {
+        // 落盘失败或客户端中途断开：临时文件已删除，绝不登记残缺条目
+        core.unlinkQuiet(tmpPath);
+        res.set("Connection", "close");
+        return raw.error === "write_failed"
+          ? core.jsonError(res, 500, "write_failed", "保存文件失败，请稍后重试", { ok: false })
+          : core.jsonError(res, 400, "upload_incomplete", "上传不完整", { ok: false });
+      }
       if (raw.overflow) {
         core.unlinkQuiet(tmpPath);
         res.set("Connection", "close");
@@ -440,4 +476,4 @@ function install(app, core) {
   return { initSchema, forgetDevice, shortcutUrl };
 }
 
-module.exports = { install, hashToken, decodeHeaderText, icloudShortcutUrl, TOKEN_RE };
+module.exports = { install, hashToken, decodeHeaderText, icloudShortcutUrl, labelTargets, TOKEN_RE };

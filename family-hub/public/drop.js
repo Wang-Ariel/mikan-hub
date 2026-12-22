@@ -149,7 +149,8 @@
     managing: false,
     expanded: {},
     mutationSeq: 0, // 本地增删或收到 SSE 增删事件时递增，用来识别「请求期间已过时」的列表快照
-    // 锁屏通知：mode = hidden | guide（iOS Safari 先添加到主屏幕） | mac-guide（Mac Safari 先添加到程序坞） | old-ios | denied | off | on
+    // 锁屏通知：mode = hidden | guide（iOS Safari 先添加到主屏幕） | mac-guide（Mac Safari 先添加到程序坞） | old-ios | denied |
+    //   off | on | sync-failed（浏览器已订阅、服务端未确认） | off-pending（关闭未完成，可重试）
     notify: { mode: "hidden", busy: false, publicKey: "" },
     // iPhone 分享菜单设置弹窗；token 为刚生成的明文，只在弹窗打开期间保留
     shortcut: { open: false, phase: "idle", meta: null, token: "", busy: false, confirmRevoke: false }
@@ -863,6 +864,39 @@
     });
   }
 
+  // 用户主动关闭通知的意图持久化在本机：后台刷新 / 切回前台绝不自动重新开启，只有用户再点「开启」才清除
+  var PUSH_OPTOUT_KEY = "orangeDrop.pushOptOut";
+  function pushOptedOut() {
+    try {
+      return localStorage.getItem(PUSH_OPTOUT_KEY) === "1";
+    } catch (_e) {
+      return false;
+    }
+  }
+  function setPushOptOut(on) {
+    try {
+      if (on) localStorage.setItem(PUSH_OPTOUT_KEY, "1");
+      else localStorage.removeItem(PUSH_OPTOUT_KEY);
+    } catch (_e) {}
+  }
+
+  // 浏览器退订：返回 true 表示确认已退订（或本来就没有订阅）
+  function unsubscribeBrowser() {
+    return findDropRegistration()
+      .then(function (reg) {
+        return reg ? reg.pushManager.getSubscription() : null;
+      })
+      .then(function (sub) {
+        if (!sub) return true;
+        return Promise.resolve(sub.unsubscribe()).then(function (ok) {
+          return ok !== false;
+        });
+      })
+      .catch(function () {
+        return false;
+      });
+  }
+
   function loadPushState() {
     var n = state.notify;
     if (!PUSH_SUPPORTED) {
@@ -897,6 +931,12 @@
           n.mode = "denied";
           return;
         }
+        if (pushOptedOut()) {
+          // 用户关过：保持关闭；服务端若还留着订阅（上次关闭没完成），如实提示可重试，绝不自动重新登记
+          n.mode = info.subscribed ? "off-pending" : "off";
+          if (!info.subscribed) return unsubscribeBrowser();
+          return;
+        }
         return findDropRegistration().then(function (reg) {
           if (!reg || Notification.permission !== "granted") {
             n.mode = "off";
@@ -910,11 +950,21 @@
             if (!sameKey(sub, info.publicKey)) {
               // 服务端换了密钥：旧订阅已无法使用，静默退订，等用户重新开启
               n.mode = "off";
-              return sub.unsubscribe().catch(function () {});
+              return Promise.resolve(sub.unsubscribe()).catch(function () {});
             }
-            n.mode = "on";
-            // 服务端清理过失效订阅但浏览器仍有：自动补登记，保证真的能收到
-            if (!info.subscribed) return postSubscription(sub).catch(function () {});
+            if (info.subscribed) {
+              n.mode = "on";
+              return;
+            }
+            // 服务端清理过失效订阅但浏览器仍有：补登记，必须等服务端确认成功才显示已开启
+            return postSubscription(sub).then(
+              function () {
+                n.mode = "on";
+              },
+              function () {
+                n.mode = "sync-failed";
+              }
+            );
           });
         });
       })
@@ -930,6 +980,8 @@
     var n = state.notify;
     if (n.busy || !PUSH_SUPPORTED || !n.publicKey) return;
     n.busy = true;
+    // 用户主动开启：清除「已关闭」意图
+    setPushOptOut(false);
     renderTools();
     // 权限请求必须紧跟用户点击（iOS 要求），之后再注册 Service Worker 与订阅
     var asked;
@@ -938,6 +990,7 @@
     } catch (_e) {
       asked = Promise.resolve(Notification.permission);
     }
+    var subscribed = false;
     asked
       .then(function (perm) {
         if (perm !== "granted") {
@@ -956,13 +1009,18 @@
               return existing || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(n.publicKey) });
             });
           })
-          .then(postSubscription)
+          .then(function (sub) {
+            subscribed = true;
+            return postSubscription(sub);
+          })
           .then(function () {
             n.mode = "on";
             toast(notifyLabel() + "已开启");
           });
       })
       .catch(function (err) {
+        // 浏览器已订阅但服务端没确认：如实显示未开好，可重试
+        if (subscribed) n.mode = "sync-failed";
         toast("开启失败：" + ((err && err.message) || "请稍后重试"));
       })
       .then(function () {
@@ -971,34 +1029,40 @@
       });
   }
 
+  // 关闭：先记下用户意图，再分别退订浏览器与服务端；任一失败都如实提示并保留「重试」
   function disablePush() {
     var n = state.notify;
     if (n.busy) return;
     n.busy = true;
+    setPushOptOut(true);
     renderTools();
-    findDropRegistration()
-      .then(function (reg) {
-        return reg ? reg.pushManager.getSubscription() : null;
-      })
-      .then(function (sub) {
-        return sub ? sub.unsubscribe().catch(function () {}) : null;
-      })
-      .then(function () {
+    var browserOk = false;
+    var serverOk = false;
+    unsubscribeBrowser()
+      .then(function (ok) {
+        browserOk = ok;
         return api("/api/drop/push/subscribe", {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ deviceId: state.deviceId })
-        });
+        }).then(
+          function (res) {
+            serverOk = res.ok;
+          },
+          function () {
+            serverOk = false;
+          }
+        );
       })
-      .then(function (res) {
-        if (!res.ok) return readError(res).then(function (msg) {
-          throw new Error(msg);
-        });
-        n.mode = "off";
-        toast("已关闭" + notifyLabel());
-      })
-      .catch(function (err) {
-        toast("关闭失败：" + ((err && err.message) || "请稍后重试"));
+      .then(function () {
+        if (browserOk && serverOk) {
+          n.mode = "off";
+          toast("已关闭" + notifyLabel());
+          return;
+        }
+        n.mode = "off-pending";
+        var why = !serverOk && !browserOk ? "浏览器和服务器都没有确认" : !serverOk ? "服务器没有确认关闭" : "浏览器没有退订成功";
+        toast("关闭未完成：" + why + "，请点「重试」");
       })
       .then(function () {
         n.busy = false;
@@ -1235,6 +1299,13 @@
       else if (n.mode === "mac-guide") text = "Mac Safari 可点「文件 → 添加到程序坞」打开，即可开启桌面通知";
       else if (n.mode === "old-ios") text = "升级到 iOS 16.4 或更新版本后即可开启锁屏通知";
       else if (n.mode === "denied") text = "通知已被系统关闭，可在系统设置里重新允许";
+      else if (n.mode === "sync-failed") {
+        text = "还没开好：没能同步到服务器，请点「重试」";
+        action = '<button type="button" class="btn btn-primary btn-sm" data-op="push-on"' + (n.busy ? " disabled" : "") + "><span>重试</span></button>";
+      } else if (n.mode === "off-pending") {
+        text = "关闭还没完成，通知可能仍会送达，请点「重试」";
+        action = '<button type="button" class="btn btn-secondary btn-sm" data-op="push-off"' + (n.busy ? " disabled" : "") + "><span>重试</span></button>";
+      }
       else if (n.mode === "on") {
         text = "已开启，新内容到达时在锁屏提醒";
         action = '<button type="button" class="btn btn-secondary btn-sm" data-op="push-off"' + (n.busy ? " disabled" : "") + "><span>关闭</span></button>";
@@ -1340,11 +1411,12 @@
       '<section class="drop-sc-block" aria-labelledby="drop-sc-url-title"><h3 class="drop-sc-label" id="drop-sc-url-title">服务地址</h3>' +
       '<div class="drop-sc-field"><label class="drop-sr" for="drop-sc-origin">服务地址</label><input id="drop-sc-origin" class="form-input drop-sc-code" readonly value="' + esc(origin) + '" /></div>' +
       '<button type="button" class="btn btn-secondary btn-sm drop-sc-wide" data-op="sc-copy-url">' + icon("copy", 14) + "<span>复制地址</span></button></section>" +
-      '<section class="drop-sc-block" aria-labelledby="drop-sc-steps-title"><h3 class="drop-sc-label" id="drop-sc-steps-title">' + (safeAdd ? "也可以手动设置" : "4 步设置") + "</h3>" +
+      '<section class="drop-sc-block" aria-labelledby="drop-sc-steps-title"><h3 class="drop-sc-label" id="drop-sc-steps-title">' + (safeAdd ? "也可以手动设置" : "5 步设置") + "</h3>" +
       '<ol class="drop-sc-steps">' +
       "<li>打开「快捷指令」App 新建一个，命名「小橘传书」，在详细信息里打开「在共享表单中显示」，接收「文本、URL、图像、文件」。</li>" +
-      "<li>添加「获取 URL 内容」：网址填 <code>服务地址/api/drop/shortcut/targets</code>，头部加 <code>Authorization</code>，值填 <code>Bearer 专属密钥</code>；再添加「从列表中选取」，选结果里的 <code>labels</code>。</li>" +
-      "<li>再添加「获取 URL 内容」：网址填 <code>服务地址/api/drop/shortcut/send</code>，方法 POST，头部同上，请求体选「表单」：<code>file</code> 选快捷指令输入，<code>target</code> 选上一步选中的项目。</li>" +
+      "<li>添加「获取 URL 内容」：网址填「服务地址」后接 <code>/api/drop/shortcut/targets</code>，头部加 <code>Authorization</code>，值填 <code>Bearer 专属密钥</code>。</li>" +
+      "<li>添加「从列表中选取」选结果里的 <code>labels</code>；再添加「获取词典值」，从结果的 <code>byLabel</code> 里取「选中的项目」的值——这是对方设备的固定编号，重名也不会发错。</li>" +
+      "<li>再添加「获取 URL 内容」：网址填「服务地址」后接 <code>/api/drop/shortcut/send</code>，方法 POST，头部同上，请求体选「表单」：<code>file</code> 选快捷指令输入，<code>target</code> 选上一步的词典值。</li>" +
       "<li>最后添加「显示通知」，内容选结果里的 <code>message</code>。以后在任意 App 点「分享」→「小橘传书」即可。</li>" +
       "</ol>" +
       '<div class="drop-sc-mac' + (devicePlatform() === "mac" ? " is-current" : "") + '" aria-label="在 Mac 上">' +

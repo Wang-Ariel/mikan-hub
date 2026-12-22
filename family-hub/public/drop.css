@@ -619,6 +619,11 @@
   color: var(--primary-hover);
 }
 
+.drop-tool-notify[data-notify-mode="sync-failed"] .drop-tool-desc,
+.drop-tool-notify[data-notify-mode="off-pending"] .drop-tool-desc {
+  color: var(--danger);
+}
+
 /* iPhone 分享菜单设置弹窗 */
 .drop-modal-open {
   overflow: hidden;
@@ -687,7 +692,22 @@
   border-radius: 6px;
   background: var(--surface-soft);
   border: 1px solid var(--border);
+}
+
+/* 路径与参数名整块换行：放不下就整体换到下一行，只有比整行还长时才在内部折断 */
+.drop-sc-steps code {
+  display: inline-block;
+  max-width: 100%;
+  white-space: nowrap;
   overflow-wrap: anywhere;
+  vertical-align: baseline;
+  line-height: 1.45;
+}
+
+@media (max-width: 340px) {
+  .drop-sc-steps code {
+    white-space: normal;
+  }
 }
 
 .drop-sc-status {

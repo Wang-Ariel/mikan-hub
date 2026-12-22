@@ -525,6 +525,228 @@ try {
     assert.equal((await tokenApi("owner", "GET")).body.hasToken, false);
   });
 
+
+  // ---------------- 复审 R1 回归 ----------------
+  await test("复审 P1-01 同名设备：标签带稳定后缀、在线状态翻转后标签→目标不变；按标签 / byLabel 稳定编号都投递到原设备；裸名与已移除目标明确 404，绝不错投", async () => {
+    token = (await tokenApi("owner", "POST", { deviceId: D.iphone })).body.token;
+    const twinA = devId("twin-a");
+    const twinB = devId("twin-b");
+    await register("owner", twinA, "客厅电脑");
+    await register("owner", twinB, "客厅电脑");
+    const twinsOf = (t) => t.targets.filter((x) => x.key.endsWith(`:${twinA}`) || x.key.endsWith(`:${twinB}`));
+    // A 在线、B 离线
+    const sseA = await openSse(who.owner.cookie, twinA);
+    await sleep(150);
+    const t1 = (await targets(token)).body;
+    const pair1 = twinsOf(t1);
+    assert.equal(pair1.length, 2);
+    const labelA = pair1.find((x) => x.key.endsWith(`:${twinA}`)).label;
+    const labelB = pair1.find((x) => x.key.endsWith(`:${twinB}`)).label;
+    assert.notEqual(labelA, labelB);
+    for (const l of [labelA, labelB]) assert.match(l, /^客厅电脑 · [0-9a-f]{4,}$/, "同名设备带稳定后缀");
+    assert.ok(!t1.labels.includes("客厅电脑"), "同名时不再出现会歧义的裸名");
+    const keyA = t1.byLabel[labelA];
+    // 在线状态翻转：B 在线、A 离线 → 排序变化，但同一标签仍指向同一设备
+    sseA.close();
+    const sseB = await openSse(who.owner.cookie, twinB);
+    await sleep(300);
+    const t2 = (await targets(token)).body;
+    const order1 = pair1.map((x) => x.key);
+    const order2 = twinsOf(t2).map((x) => x.key);
+    assert.notDeepEqual(order2, order1, "前置：在线状态翻转后列表顺序确实变化");
+    assert.equal(t2.byLabel[labelA], keyA, "标签→目标映射稳定");
+    assert.equal(t2.byLabel[labelB], t1.byLabel[labelB]);
+    sseB.close();
+    const viaLabel = await sendJson(token, { target: labelA, text: "按标签发给 A" });
+    assert.equal(viaLabel.status, 201);
+    assert.equal(viaLabel.body.targetLabel, labelA);
+    const viaKey = await sendJson(token, { target: keyA, text: "按 byLabel 编号发给 A" });
+    assert.equal(viaKey.status, 201);
+    const items = (await (await fetch(`${base}/api/drop/items`, { headers: hdr("owner") })).json()).items;
+    for (const id of [viaLabel.body.id, viaKey.body.id]) assert.equal(items.find((i) => i.id === id).to.deviceId, twinA, "投递到原目标 A");
+    const bare = await sendJson(token, { target: "客厅电脑", text: "裸名有歧义" });
+    assert.equal(bare.status, 404);
+    assert.equal(bare.body.ok, false);
+    // 目标消失：按编号与按标签都明确报错，不会落到同名的另一台
+    const rm = await fetch(`${base}/api/drop/devices/${twinA}`, { method: "DELETE", headers: hdr("owner") });
+    assert.equal(rm.status, 200);
+    for (const target of [keyA, labelA]) {
+      const gone = await sendJson(token, { target, text: "A 已移除" });
+      assert.equal(gone.status, 404, target);
+      assert.equal(gone.body.error, "target_not_found");
+    }
+    const after = (await (await fetch(`${base}/api/drop/items`, { headers: hdr("owner") })).json()).items;
+    assert.ok(!after.some((i) => i.to.deviceId === twinB && /A 已移除|裸名/.test(i.text || "")), "绝不错投到同名的 B");
+    await fetch(`${base}/api/drop/devices/${twinB}`, { method: "DELETE", headers: hdr("owner") });
+  });
+
+  await test("复审 P2-04 multipart 完整性前置：缺少结束分隔符的纯文字表单、上传中途断开一律拒绝且不落库、不残留临时文件", async () => {
+    const before = (await (await fetch(`${base}/api/drop/items`, { headers: hdr("owner") })).json()).items.length;
+    const boundary = "----xjtrunc" + crypto.randomBytes(4).toString("hex");
+    const body =
+      `--${boundary}\r\nContent-Disposition: form-data; name="target"\r\n\r\n家用电脑\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="text"\r\n\r\n被截断的表单\r\n`;
+    const trunc = await new Promise((resolve, reject) => {
+      const req = http.request(`${base}/api/drop/shortcut/send`, {
+        method: "POST",
+        headers: { ...bearer(token), "Content-Type": `multipart/form-data; boundary=${boundary}`, "Content-Length": String(Buffer.byteLength(body)) },
+      }, (res) => {
+        let b = "";
+        res.on("data", (c) => (b += c));
+        res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(b || "{}") }));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+    assert.equal(trunc.status, 400);
+    assert.equal(trunc.body.error, "bad_multipart");
+    assert.equal(trunc.body.ok, false);
+    // 文件上传到一半客户端断开
+    const head = `--${boundary}\r\nContent-Disposition: form-data; name="target"\r\n\r\n家用电脑\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="half.bin"\r\nContent-Type: application/octet-stream\r\n\r\n`;
+    await new Promise((resolve) => {
+      const req = http.request(`${base}/api/drop/shortcut/send`, {
+        method: "POST",
+        headers: { ...bearer(token), "Content-Type": `multipart/form-data; boundary=${boundary}`, "Content-Length": String(head.length + 4 * MB) },
+      });
+      req.on("error", () => resolve());
+      req.on("response", (res) => {
+        res.resume();
+        resolve();
+      });
+      req.write(head);
+      req.write(Buffer.alloc(256 * 1024, 7));
+      setTimeout(() => {
+        req.destroy();
+        resolve();
+      }, 200);
+    });
+    await sleep(400);
+    const dataDir = path.join(path.dirname(ctx.hubDbPath), "drop");
+    assert.ok(!fs.readdirSync(dataDir).some((f) => f.startsWith(".tmp-")), "no temp upload files left");
+    const after = (await (await fetch(`${base}/api/drop/items`, { headers: hdr("owner") })).json()).items.length;
+    assert.equal(after, before, "不完整的上传不落库");
+    // 服务仍然健康
+    assert.equal((await sendJson(token, { target: "家用电脑", text: "完整请求照常" })).status, 201);
+  });
+
+  await test("复审 P1-03 原始文件直传：客户端中途断开不落库、不残留临时文件；写盘失败（不可写路径 / 读流出错）被明确感知并清理，进程不崩", async () => {
+    const before = (await (await fetch(`${base}/api/drop/items`, { headers: hdr("owner") })).json()).items.length;
+    await new Promise((resolve) => {
+      const req = http.request(`${base}/api/drop/shortcut/send`, {
+        method: "POST",
+        headers: { ...bearer(token), "Content-Type": "application/octet-stream", "X-Drop-Target": encodeURIComponent("家用电脑"), "Content-Length": String(8 * MB) },
+      });
+      req.on("error", () => resolve());
+      req.on("response", (res) => {
+        res.resume();
+        resolve();
+      });
+      req.write(Buffer.alloc(512 * 1024, 9));
+      setTimeout(() => {
+        req.destroy();
+        resolve();
+      }, 200);
+    });
+    await sleep(400);
+    const dataDir = path.join(path.dirname(ctx.hubDbPath), "drop");
+    assert.ok(!fs.readdirSync(dataDir).some((f) => f.startsWith(".tmp-")), "no temp upload files left after abort");
+    assert.equal((await (await fetch(`${base}/api/drop/items`, { headers: hdr("owner") })).json()).items.length, before);
+    // 直接驱动落盘函数：不可写路径与读流中途出错都返回明确错误，临时文件被删除，绝不抛未处理异常
+    const relay = require(path.join(REPO_ROOT, "family-hub", "drop-relay.js"));
+    assert.equal(typeof relay.streamRawToFile, "function");
+    const { Readable } = await import("node:stream");
+    const uncaught = [];
+    const onUncaught = (e) => uncaught.push(e);
+    process.on("uncaughtException", onUncaught);
+    try {
+      const missing = path.join(dataDir, "no-such-dir", ".tmp-" + "a".repeat(32));
+      const r1 = await relay.streamRawToFile(Readable.from([Buffer.alloc(1024, 1), Buffer.alloc(1024, 2)]), missing, 4096);
+      assert.equal(r1.error, "write_failed");
+      const tmp = path.join(dataDir, ".tmp-" + "b".repeat(32));
+      const broken = new Readable({ read() {} });
+      setTimeout(() => broken.push(Buffer.alloc(2048, 3)), 10);
+      setTimeout(() => broken.destroy(Object.assign(new Error("aborted"), { code: "ECONNRESET" })), 40);
+      const r2 = await relay.streamRawToFile(broken, tmp, 1024 * 1024);
+      assert.equal(r2.error, "client_aborted");
+      assert.ok(!fs.existsSync(tmp), "temp file removed on failure");
+      const ok = path.join(dataDir, ".tmp-" + "c".repeat(32));
+      const r3 = await relay.streamRawToFile(Readable.from([Buffer.from("hello "), Buffer.from("world")]), ok, 1024);
+      assert.equal(r3.error, null);
+      assert.equal(r3.size, 11);
+      assert.equal(fs.readFileSync(ok, "utf8"), "hello world", "fully flushed before returning");
+      fs.unlinkSync(ok);
+      await sleep(50);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+    assert.deepEqual(uncaught.map((e) => e.message), [], "no unhandled stream errors");
+  });
+
+  await test("复审 P2-01 账号库暂时异常：/targets 与 /send 返回 503 且绝不删除快捷指令密钥；恢复后照常；只有确认账号不存在才作废（进程内注入故障）", async () => {
+    const express = require(path.join(REPO_ROOT, "family-hub", "node_modules", "express"));
+    const relay = require(path.join(REPO_ROOT, "family-hub", "drop-relay.js"));
+    const tmp = fs.mkdtempSync(path.join(path.dirname(ctx.hubDbPath), "shortcut-fault-"));
+    const db = new DatabaseSync(path.join(tmp, "hub.db"));
+    const users = { u1: { id: "u1", displayName: "我" }, u2: { id: "u2", displayName: "家人" } };
+    let failLookup = false;
+    const directoryDown = () => Object.assign(new Error("SQLITE_BUSY: database is locked"), { code: "directory_unavailable", status: 503 });
+    const app = express();
+    app.use(express.json());
+    const svc = relay.install(app, {
+      db: () => db,
+      auth: (req) => (req.headers["x-test-user"] ? users[req.headers["x-test-user"]] : null),
+      lookupUser: (id) => {
+        if (failLookup) throw directoryDown();
+        return users[id] || null;
+      },
+      listUsers: () => {
+        if (failLookup) throw directoryDown();
+        return Object.values(users);
+      },
+      wrap: (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next),
+      env: { DROP_PUSH_ENABLED: "false" },
+      hubDbPath: path.join(tmp, "hub.db"),
+    });
+    svc.start();
+    const server = await new Promise((resolve) => {
+      const srv = app.listen(0, "127.0.0.1", () => resolve(srv));
+    });
+    const u = `http://127.0.0.1:${server.address().port}`;
+    const j = (r) => r.json();
+    try {
+      const phoneId = "phone-" + "1".repeat(16);
+      const pcId = "pc-" + "2".repeat(16);
+      for (const [user, id] of [["u1", phoneId], ["u1", pcId]]) {
+        await fetch(`${u}/api/drop/devices/register`, { method: "POST", headers: { "x-test-user": user, "Content-Type": "application/json" }, body: JSON.stringify({ deviceId: id, name: id.startsWith("pc") ? "家用电脑" : "手机" }) });
+      }
+      const tk = (await j(await fetch(`${u}/api/drop/shortcut/token`, { method: "POST", headers: { "x-test-user": "u1", "Content-Type": "application/json" }, body: JSON.stringify({ deviceId: phoneId }) }))).token;
+      assert.equal((await fetch(`${u}/api/drop/shortcut/targets`, { headers: bearer(tk) })).status, 200);
+      failLookup = true;
+      const t503 = await fetch(`${u}/api/drop/shortcut/targets`, { headers: bearer(tk) });
+      assert.equal(t503.status, 503);
+      assert.equal((await t503.json()).ok, false);
+      const s503 = await fetch(`${u}/api/drop/shortcut/send`, { method: "POST", headers: { ...bearer(tk), "Content-Type": "application/json" }, body: JSON.stringify({ target: "家用电脑", text: "x" }) });
+      assert.equal(s503.status, 503);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM drop_shortcut_tokens").get().n, 1, "暂时异常绝不删除密钥");
+      failLookup = false;
+      assert.equal((await fetch(`${u}/api/drop/shortcut/targets`, { headers: bearer(tk) })).status, 200, "恢复后同一把密钥照常可用");
+      // 账号确实不存在：才作废
+      delete users.u1;
+      assert.equal((await fetch(`${u}/api/drop/shortcut/targets`, { headers: bearer(tk) })).status, 401);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM drop_shortcut_tokens").get().n, 0);
+    } finally {
+      svc.stop();
+      await new Promise((r) => server.close(r));
+      db.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+    // 生产 lookupUser：数据库异常必须抛出 directory_unavailable，而不是返回 null 冒充「账号不存在」
+    const serverSrc = fs.readFileSync(path.join(REPO_ROOT, "family-hub", "server.js"), "utf8");
+    const install = serverSrc.slice(serverSrc.indexOf("const dropService = dropRelay.install(app, {"), serverSrc.indexOf("listUsers:", serverSrc.indexOf("const dropService = dropRelay.install(app, {")));
+    assert.ok(!/catch\s*\{\s*return null;\s*\}/.test(install), "lookupUser must not swallow directory errors as 'not found'");
+    assert.ok(/code: "directory_unavailable"/.test(install), "lookupUser must rethrow as directory_unavailable");
+  });
+
   await test("移除密钥绑定的设备：该密钥随之作废（401），状态回到未生成", async () => {
     const fresh = (await tokenApi("family", "POST", { deviceId: D.famPhone })).body.token;
     assert.equal((await targets(fresh)).status, 200);

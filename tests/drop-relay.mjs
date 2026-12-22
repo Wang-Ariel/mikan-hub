@@ -897,6 +897,35 @@ try {
     await fetch(`${base}/api/drop/items/${created.image}`, { method: "DELETE", headers: hdr("owner") });
   });
 
+  await test("复审 P2-04 同类修复：缺少结束分隔符的纯文字 multipart 一律 400 bad_multipart，不落库", async () => {
+    const before = (await list("owner")).items.length;
+    const boundary = "----relaytrunc" + crypto.randomBytes(4).toString("hex");
+    const body =
+      `--${boundary}
+Content-Disposition: form-data; name="fromDeviceId"
+
+${D.ownerPc}
+` +
+      `--${boundary}
+Content-Disposition: form-data; name="toUserId"
+
+${who.owner.id}
+` +
+      `--${boundary}
+Content-Disposition: form-data; name="text"
+
+被截断
+`;
+    const r = await fetch(`${base}/api/drop/items`, {
+      method: "POST",
+      headers: hdr("owner", { "Content-Type": `multipart/form-data; boundary=${boundary}` }),
+      body,
+    });
+    assert.equal(r.status, 400);
+    assert.equal((await r.json()).error, "bad_multipart");
+    assert.equal((await list("owner")).items.length, before);
+  });
+
   await test("单文件 50 MB 硬上限：声明长度与分块 multipart 超限均 413，不残留临时文件", async () => {
     const big = Buffer.alloc(50 * MB + 1, 1);
     const fd = await sendFile("owner", D.ownerPc, who.owner.id, D.ownerPhone, big, "big.bin");

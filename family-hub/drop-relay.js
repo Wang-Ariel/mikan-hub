@@ -238,6 +238,8 @@ async function streamMultipart(req, boundary, { tmpPath, limit }) {
   let total = 0;
   const hardStop = limit + Math.max(8 * 1024 * 1024, limit);
   let aborted = false;
+  let writeError = null;
+  const failWrite = () => Object.assign(new Error("write failed"), { code: "write_failed", cause: writeError });
 
   async function emit(data) {
     if (!part || data.length === 0) return;
@@ -247,9 +249,16 @@ async function streamMultipart(req, boundary, { tmpPath, limit }) {
         part.overflow = true;
         return;
       }
+      if (writeError) throw failWrite();
       if (part.head.length < 16) part.head = Buffer.concat([part.head, data.subarray(0, 16 - part.head.length)]);
       part.size += data.length;
-      if (!ws.write(data)) await once(ws, "drain");
+      if (!ws.write(data)) {
+        try {
+          await once(ws, "drain");
+        } catch (_e) {
+          throw failWrite();
+        }
+      }
     } else if (part.isField) {
       if (part.size + data.length > MAX_FIELD_BYTES) {
         part.overflow = true;
@@ -263,9 +272,17 @@ async function streamMultipart(req, boundary, { tmpPath, limit }) {
   async function endPart() {
     if (!part) return;
     if (part.isFile) {
-      ws.end();
-      await once(ws, "close").catch(() => {});
+      if (!writeError) {
+        await new Promise((resolve) => {
+          ws.once("finish", resolve);
+          ws.once("error", resolve);
+          ws.end();
+        });
+      }
+      ws.destroy();
+      await waitClosed(ws);
       ws = null;
+      if (writeError) throw failWrite();
       file = { filename: part.filename, contentType: part.contentType, size: part.size, overflow: part.overflow, head: part.head };
     } else if (part.isField && !part.overflow) {
       fields[part.name] = Buffer.concat(part.chunks).toString("utf8");
@@ -305,6 +322,9 @@ async function streamMultipart(req, boundary, { tmpPath, limit }) {
         buf = buf.subarray(idx + 4);
         if (h.filename !== null && h.name === "file" && !file && !ws) {
           ws = fs.createWriteStream(tmpPath, { flags: "wx" });
+          ws.on("error", (err) => {
+            if (!writeError) writeError = err;
+          });
           part = { isFile: true, filename: h.filename, contentType: h.contentType, size: 0, overflow: false, head: Buffer.alloc(0) };
         } else if (h.filename === null && h.name) {
           part = { isField: true, name: h.name, size: 0, chunks: [], overflow: false };
@@ -347,24 +367,34 @@ async function streamMultipart(req, boundary, { tmpPath, limit }) {
   } finally {
     if (ws) {
       ws.end();
-      await once(ws, "close").catch(() => {});
+      ws.destroy();
+      await waitClosed(ws);
     }
   }
+  if (writeError) throw failWrite();
   const fileOverflow = Boolean((file && file.overflow) || (part && part.isFile && part.overflow));
   return { fields, file, complete: state === "done", aborted, fileOverflow };
 }
 
-// 原始二进制请求体落盘（快捷指令「文件」直传）：超过 limit 即停止落盘，只记录前 16 字节用于识别图片
+// 原始二进制请求体落盘（快捷指令「文件」直传）：完整托管写流生命周期——
+// 写流任何时刻的 error（打不开 / 写失败 / 关闭失败）与读流中途出错（客户端断开）都会被感知，立即中止、删除临时文件，
+// 并返回明确的 error（write_failed / client_aborted）；只有 finish 确认全部落盘后才返回成功，调用方再 rename 登记。
+// 超过 limit 即停止落盘但继续丢弃剩余数据（上限同 multipart），让客户端能读到 413；再超就直接断开。
 async function streamRawToFile(req, tmpPath, limit) {
   const ws = fs.createWriteStream(tmpPath, { flags: "wx" });
+  let writeError = null;
+  ws.on("error", (err) => {
+    if (!writeError) writeError = err;
+  });
   let size = 0;
   let head = Buffer.alloc(0);
   let overflow = false;
   let total = 0;
-  // 超限后停止写盘但继续丢弃剩余数据（上限同 multipart），让客户端能读到 413；再超就直接断开
+  let readError = null;
   const hardStop = limit + Math.max(8 * 1024 * 1024, limit);
   try {
     for await (const chunk of req) {
+      if (writeError) break;
       total += chunk.length;
       if (overflow || size + chunk.length > limit) {
         overflow = true;
@@ -376,13 +406,60 @@ async function streamRawToFile(req, tmpPath, limit) {
       }
       if (head.length < 16) head = Buffer.concat([head, chunk.subarray(0, 16 - head.length)]);
       size += chunk.length;
-      if (!ws.write(chunk)) await once(ws, "drain");
+      if (!ws.write(chunk)) {
+        try {
+          await once(ws, "drain");
+        } catch (err) {
+          if (!writeError) writeError = err;
+          break;
+        }
+      }
     }
-  } finally {
-    ws.end();
-    await once(ws, "close").catch(() => {});
+  } catch (err) {
+    readError = err;
   }
-  return { size, head, overflow };
+  if (!readError && !writeError && req.complete === false && typeof req.complete === "boolean" && !overflow) {
+    readError = Object.assign(new Error("request not complete"), { code: "ECONNRESET" });
+  }
+  if (readError || writeError) {
+    ws.destroy();
+    await waitClosed(ws);
+    unlinkQuietPath(tmpPath);
+    if (readError && !writeError && typeof req.destroy === "function") req.destroy();
+    return { size, head, overflow, error: writeError ? "write_failed" : "client_aborted" };
+  }
+  try {
+    await new Promise((resolve, reject) => {
+      ws.once("finish", resolve);
+      ws.once("error", reject);
+      ws.end();
+    });
+  } catch (err) {
+    if (!writeError) writeError = err;
+  }
+  if (writeError) {
+    ws.destroy();
+    await waitClosed(ws);
+    unlinkQuietPath(tmpPath);
+    return { size, head, overflow, error: "write_failed" };
+  }
+  await waitClosed(ws);
+  return { size, head, overflow, error: null };
+}
+
+// 等写流彻底关闭；已关闭时立即返回（避免在 close 已触发后永远等不到）
+function waitClosed(ws) {
+  if (!ws || ws.closed) return Promise.resolve();
+  return once(ws, "close").then(
+    () => undefined,
+    () => undefined
+  );
+}
+
+function unlinkQuietPath(p) {
+  try {
+    fs.unlinkSync(p);
+  } catch (_e) {}
 }
 
 function platformFromUa(ua) {
@@ -518,7 +595,13 @@ function install(app, deps) {
   function userName(userId) {
     const hit = nameCache.get(userId);
     if (hit && Date.now() - hit.at < 60000) return hit.name;
-    const u = lookupUser(userId);
+    let u;
+    try {
+      u = lookupUser(userId);
+    } catch (_e) {
+      // 只用于展示：账号库暂时异常时沿用旧名或留空，不缓存
+      return hit ? hit.name : "";
+    }
     const name = u ? u.displayName : "";
     nameCache.set(userId, { name, at: Date.now() });
     if (nameCache.size > 500) nameCache.clear();
@@ -1187,6 +1270,7 @@ function install(app, deps) {
       } catch (err) {
         unlinkQuiet(tmpPath);
         if (err && err.code === "bad_multipart") return jsonError(res, 400, "bad_multipart", "multipart 格式错误");
+        if (err && err.code === "write_failed") return jsonError(res, 500, "write_failed", "保存文件失败，请稍后重试");
         throw err;
       } finally {
         inflightBytes -= reserve;
@@ -1195,6 +1279,11 @@ function install(app, deps) {
         unlinkQuiet(tmpPath);
         res.set("Connection", "close");
         return tooLarge(res);
+      }
+      // 完整性前置：未收到结束分隔符的表单（中途断开 / 截断）一律拒绝，绝不按残缺字段落库
+      if (!result.complete && !result.fileOverflow) {
+        unlinkQuiet(tmpPath);
+        return jsonError(res, 400, "bad_multipart", "上传不完整");
       }
       const f = result.fields;
       const route = resolveRoute(user, f);
@@ -1208,10 +1297,6 @@ function install(app, deps) {
         if (msg) return jsonError(res, 400, "invalid_text", msg);
         const row = insertItem(user, route, { kind: "text", text: f.text });
         return res.status(201).json({ item: toApi(row, user.id, route.fromDev.device_id) });
-      }
-      if (!result.complete && !result.fileOverflow) {
-        unlinkQuiet(tmpPath);
-        return jsonError(res, 400, "bad_multipart", "上传不完整");
       }
       const file = result.file || { size: 0, overflow: true, head: Buffer.alloc(0) };
       if (!result.fileOverflow && !fitsQuota(file.size)) {
@@ -1350,6 +1435,7 @@ function install(app, deps) {
     if (res.headersSent) return next(err);
     if (err && (err.type === "entity.too.large" || err.status === 413)) return jsonError(res, 413, "payload_too_large", "内容过大");
     if (err && err.type === "entity.parse.failed") return jsonError(res, 400, "invalid_json", "请求格式错误");
+    if (err && err.code === "directory_unavailable") return jsonError(res, 503, "family_unavailable", "家人列表暂时无法加载，请稍后重试", { ok: false });
     if (err && err.status === 503) return jsonError(res, 503, "not_ready", "小橘传书服务正在启动");
     return next(err);
   });
@@ -1401,6 +1487,7 @@ module.exports = {
   sanitizeFilename,
   classifyFile,
   contentDisposition,
+  streamRawToFile,
   platformFromUa,
   HARD_MAX_FILE_BYTES,
 };

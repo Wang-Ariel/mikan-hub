@@ -1513,6 +1513,14 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
     const requires = [...src.matchAll(/require\(\s*["']([^"']+)["']\s*\)/g)].map((m) => m[1]);
     assert.ok(requires.length > 0 && requires.every((r) => r.startsWith("node:") || local.includes(r)), `${name} may only require node: builtins, got ${requires.join(", ")}`);
   }
+  // 复审 P2-03：文档里给运维的小橘传书开关与覆盖项，必须在 docker-compose 里显式透传（否则写了也不生效）
+  const compose = read("docker-compose.yml");
+  const readmeEn = read("README.md");
+  const readmeZh = read("README.zh-CN.md");
+  for (const key of ["DROP_PUSH_ENABLED", "DROP_VAPID_SUBJECT", "DROP_VAPID_PUBLIC_KEY", "DROP_VAPID_PRIVATE_KEY", "DROP_PUBLIC_ORIGIN", "ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL"]) {
+    assert.ok(readmeZh.includes(`\`${key}`) && readmeEn.includes(`\`${key}`), `${key} must be documented in both READMEs`);
+    assert.ok(compose.includes(`- ${key}=\${${key}:-}`), `docker-compose.yml must pass ${key} through to family-hub`);
+  }
   // Web Push 不借用 web-push 包：RFC 8291 / 8292 全部基于 node:crypto
   assert.ok(!/web-push/.test(dropPushSrc.replace(/\/\/.*$/gm, "")), "drop-push.js must not use the web-push package");
   assert.ok(/aes-128-gcm/.test(dropPushSrc) && /hkdfSync/.test(dropPushSrc) && /dsaEncoding: "ieee-p1363"/.test(dropPushSrc), "drop-push.js implements aes128gcm + ES256 VAPID with node:crypto");

@@ -14367,13 +14367,16 @@ app.get("/api/family/notifications/stream", (req, res) => {
 const dropService = dropRelay.install(app, {
   db: () => hubDb,
   auth: getAuthUser,
+  // 查不到才返回 null（账号确实不存在）；账号库暂时异常必须抛出 directory_unavailable（503），
+  // 绝不冒充「账号不存在」——否则快捷指令密钥等会被误删
   lookupUser: (userId) => {
+    let row;
     try {
-      const row = withPingvinDb((db) => db.prepare("SELECT id, username, email FROM User WHERE id = ?").get(String(userId)));
-      return row ? { id: row.id, displayName: formatDisplayName(row) } : null;
-    } catch {
-      return null;
+      row = withPingvinDb((db) => db.prepare("SELECT id, username, email FROM User WHERE id = ?").get(String(userId)));
+    } catch (err) {
+      throw Object.assign(new Error("user directory unavailable"), { code: "directory_unavailable", status: 503, cause: err });
     }
+    return row ? { id: row.id, displayName: formatDisplayName(row) } : null;
   },
   listUsers: () =>
     withPingvinDb((db) => db.prepare("SELECT id, username, email FROM User").all()).map((row) => ({
