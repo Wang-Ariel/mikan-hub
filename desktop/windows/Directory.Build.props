@@ -1,0 +1,13 @@
+<Project>
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>12.0</LangVersion>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <Version>0.1.0</Version>
+    <Authors>Orange Hub Contributors</Authors>
+    <Product>Orange Hub Desktop</Product>
+    <Company>Orange Hub</Company>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+</Project>

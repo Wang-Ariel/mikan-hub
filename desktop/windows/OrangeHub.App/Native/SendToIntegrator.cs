@@ -1,0 +1,94 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+
+namespace OrangeHub.App.Native;
+
+/// <summary>
+/// Manages zero-admin user-level File Explorer integration for "小橘传书":
+/// 1) shell:sendto shortcut ("小橘传书.lnk")
+/// 2) optional HKCU right-click context menu ("通过小橘传书发送")
+/// </summary>
+public static class SendToIntegrator
+{
+    public const string ShortcutDisplayName = "小橘传书";
+    private const string ContextMenuKeyPath = @"Software\Classes\*\shell\OrangeHubDrop";
+
+    public static string GetSendToShortcutPath()
+    {
+        var sendToDir = Environment.GetFolderPath(Environment.SpecialFolder.SendTo);
+        return Path.Combine(sendToDir, ShortcutDisplayName + ".lnk");
+    }
+
+    public static bool IsSendToRegistered() => File.Exists(GetSendToShortcutPath());
+
+    public static bool IsContextMenuRegistered()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(ContextMenuKeyPath, writable: false);
+        return key is not null;
+    }
+
+    public static void RegisterSendTo(string? executablePath = null)
+    {
+        var exePath = ResolveExecutablePath(executablePath);
+        var shortcutPath = GetSendToShortcutPath();
+        Directory.CreateDirectory(Path.GetDirectoryName(shortcutPath)!);
+
+        var shellType = Type.GetTypeFromProgID("WScript.Shell")
+            ?? throw new InvalidOperationException("无法初始化 Windows Script Host 组件以创建快捷方式");
+
+        dynamic? shell = null;
+        dynamic? shortcut = null;
+        try
+        {
+            shell = Activator.CreateInstance(shellType);
+            shortcut = shell!.CreateShortcut(shortcutPath);
+            shortcut.TargetPath = exePath;
+            shortcut.Arguments = "--send";
+            shortcut.WorkingDirectory = Path.GetDirectoryName(exePath) ?? string.Empty;
+            shortcut.Description = "使用 Orange Hub 小橘传书发送选中文件";
+            shortcut.IconLocation = $"{exePath},0";
+            shortcut.Save();
+        }
+        finally
+        {
+            if (shortcut is not null) Marshal.FinalReleaseComObject(shortcut);
+            if (shell is not null) Marshal.FinalReleaseComObject(shell);
+        }
+    }
+
+    public static void UnregisterSendTo()
+    {
+        var shortcutPath = GetSendToShortcutPath();
+        if (File.Exists(shortcutPath))
+        {
+            File.Delete(shortcutPath);
+        }
+    }
+
+    public static void RegisterContextMenu(string? executablePath = null)
+    {
+        var exePath = ResolveExecutablePath(executablePath);
+        using var root = Registry.CurrentUser.CreateSubKey(ContextMenuKeyPath);
+        root.SetValue(string.Empty, "通过小橘传书发送");
+        root.SetValue("Icon", exePath);
+
+        using var command = root.CreateSubKey("command");
+        command.SetValue(string.Empty, $"\"{exePath}\" --send \"%1\"");
+    }
+
+    public static void UnregisterContextMenu()
+    {
+        Registry.CurrentUser.DeleteSubKeyTree(ContextMenuKeyPath, throwOnMissingSubKey: false);
+    }
+
+    private static string ResolveExecutablePath(string? overridePath)
+    {
+        var path = string.IsNullOrWhiteSpace(overridePath) ? Environment.ProcessPath : overridePath;
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            throw new InvalidOperationException("无法定位 OrangeHub 可执行文件路径");
+        }
+        return path;
+    }
+}
