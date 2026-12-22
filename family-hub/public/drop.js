@@ -864,9 +864,14 @@
     });
   }
 
-  // 用户主动关闭通知的意图持久化在本机：后台刷新 / 切回前台绝不自动重新开启，只有用户再点「开启」才清除
+  // 用户主动关闭通知的意图：内存里一份（本次会话必定生效，哪怕本机存储写失败）+ 本机存储一份（跨刷新）。
+  // 后台刷新 / 切回前台绝不自动重新开启，只有用户再点「开启」才清除。
   var PUSH_OPTOUT_KEY = "orangeDrop.pushOptOut";
-  function pushOptedOut() {
+  var notifyOptOutMem = false;
+  // 每次用户点开启 / 关闭或重新读取状态都递增；异步结果回来时版本不一致就说明已过期，绝不覆盖界面
+  var notifySeq = 0;
+  function isOptedOut() {
+    if (notifyOptOutMem) return true;
     try {
       return localStorage.getItem(PUSH_OPTOUT_KEY) === "1";
     } catch (_e) {
@@ -874,10 +879,26 @@
     }
   }
   function setPushOptOut(on) {
+    notifyOptOutMem = Boolean(on);
     try {
       if (on) localStorage.setItem(PUSH_OPTOUT_KEY, "1");
       else localStorage.removeItem(PUSH_OPTOUT_KEY);
     } catch (_e) {}
+  }
+
+  function deleteServerSubscription() {
+    return api("/api/drop/push/subscribe", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceId: state.deviceId })
+    }).then(
+      function (res) {
+        return res.ok;
+      },
+      function () {
+        return false;
+      }
+    );
   }
 
   // 浏览器退订：返回 true 表示确认已退订（或本来就没有订阅）
@@ -916,63 +937,60 @@
       renderTools();
       return Promise.resolve();
     }
+    var seq = ++notifySeq;
+    // 只有版本仍是最新时才落地结果
+    function settle(mode) {
+      if (seq !== notifySeq) return;
+      n.mode = mode;
+    }
     return api("/api/drop/push/vapid-public-key?deviceId=" + encodeURIComponent(state.deviceId))
       .then(function (res) {
         if (!res.ok) throw new Error("HTTP " + res.status);
         return res.json();
       })
       .then(function (info) {
-        if (!info || !info.enabled || !info.publicKey) {
-          n.mode = "hidden";
-          return;
-        }
+        if (!info || !info.enabled || !info.publicKey) return settle("hidden");
         n.publicKey = info.publicKey;
-        if (Notification.permission === "denied") {
-          n.mode = "denied";
-          return;
-        }
-        if (pushOptedOut()) {
-          // 用户关过：保持关闭；服务端若还留着订阅（上次关闭没完成），如实提示可重试，绝不自动重新登记
-          n.mode = info.subscribed ? "off-pending" : "off";
-          if (!info.subscribed) return unsubscribeBrowser();
-          return;
+        if (Notification.permission === "denied") return settle("denied");
+        if (isOptedOut()) {
+          // 用户关过：保持关闭。服务端还留着订阅（上次没关完）或浏览器退订仍失败，都如实显示「关闭未完成」
+          if (info.subscribed) return settle("off-pending");
+          return unsubscribeBrowser().then(function (ok) {
+            settle(ok ? "off" : "off-pending");
+          });
         }
         return findDropRegistration().then(function (reg) {
-          if (!reg || Notification.permission !== "granted") {
-            n.mode = "off";
-            return;
-          }
+          if (!reg || Notification.permission !== "granted") return settle("off");
           return reg.pushManager.getSubscription().then(function (sub) {
-            if (!sub) {
-              n.mode = "off";
-              return;
-            }
+            if (!sub) return settle("off");
             if (!sameKey(sub, info.publicKey)) {
               // 服务端换了密钥：旧订阅已无法使用，静默退订，等用户重新开启
-              n.mode = "off";
+              settle("off");
               return Promise.resolve(sub.unsubscribe()).catch(function () {});
             }
-            if (info.subscribed) {
-              n.mode = "on";
-              return;
-            }
+            if (info.subscribed) return settle("on");
             // 服务端清理过失效订阅但浏览器仍有：补登记，必须等服务端确认成功才显示已开启
             return postSubscription(sub).then(
               function () {
-                n.mode = "on";
+                if (seq === notifySeq && !isOptedOut()) {
+                  n.mode = "on";
+                  return;
+                }
+                // 期间用户点了关闭（或状态已更新）：迟到的登记作废，并向服务端补一次解绑
+                if (isOptedOut()) return deleteServerSubscription();
               },
               function () {
-                n.mode = "sync-failed";
+                settle("sync-failed");
               }
             );
           });
         });
       })
       .catch(function () {
-        n.mode = "hidden";
+        settle("hidden");
       })
       .then(function () {
-        renderTools();
+        if (seq === notifySeq) renderTools();
       });
   }
 
@@ -980,6 +998,7 @@
     var n = state.notify;
     if (n.busy || !PUSH_SUPPORTED || !n.publicKey) return;
     n.busy = true;
+    var seq = ++notifySeq;
     // 用户主动开启：清除「已关闭」意图
     setPushOptOut(false);
     renderTools();
@@ -994,7 +1013,7 @@
     asked
       .then(function (perm) {
         if (perm !== "granted") {
-          n.mode = perm === "denied" ? "denied" : "off";
+          if (seq === notifySeq) n.mode = perm === "denied" ? "denied" : "off";
           toast("需要允许通知才能开启");
           return;
         }
@@ -1014,13 +1033,14 @@
             return postSubscription(sub);
           })
           .then(function () {
+            if (seq !== notifySeq) return;
             n.mode = "on";
             toast(notifyLabel() + "已开启");
           });
       })
       .catch(function (err) {
         // 浏览器已订阅但服务端没确认：如实显示未开好，可重试
-        if (subscribed) n.mode = "sync-failed";
+        if (subscribed && seq === notifySeq) n.mode = "sync-failed";
         toast("开启失败：" + ((err && err.message) || "请稍后重试"));
       })
       .then(function () {
@@ -1034,6 +1054,7 @@
     var n = state.notify;
     if (n.busy) return;
     n.busy = true;
+    var seq = ++notifySeq;
     setPushOptOut(true);
     renderTools();
     var browserOk = false;
@@ -1041,20 +1062,12 @@
     unsubscribeBrowser()
       .then(function (ok) {
         browserOk = ok;
-        return api("/api/drop/push/subscribe", {
-          method: "DELETE",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ deviceId: state.deviceId })
-        }).then(
-          function (res) {
-            serverOk = res.ok;
-          },
-          function () {
-            serverOk = false;
-          }
-        );
+        return deleteServerSubscription().then(function (ok2) {
+          serverOk = ok2;
+        });
       })
       .then(function () {
+        if (seq !== notifySeq) return;
         if (browserOk && serverOk) {
           n.mode = "off";
           toast("已关闭" + notifyLabel());

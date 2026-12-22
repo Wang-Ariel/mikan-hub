@@ -665,7 +665,20 @@ function install(app, core) {
       buf = Buffer.from(JSON.stringify(payload), "utf8");
     }
     summary.attempted = subs.length;
-    const results = await Promise.all(subs.map((s) => deliver(s, buf).catch(() => ({ outcome: "failed", error: "exception" }))));
+    const results = await Promise.all(
+      subs.map((s) =>
+        deliver(s, buf).catch((err) => {
+          // 意外异常（如数据库写失败）也逐订阅留下脱敏分类日志：只有订阅 id 前缀与内部分类 / 错误码
+          log("error", {
+            evt: "drop_push_failed",
+            sub: s.id.slice(0, 8),
+            error: "internal_error",
+            code: err && err.code ? String(err.code).slice(0, 40) : "exception",
+          });
+          return { outcome: "failed", error: "internal_error" };
+        })
+      )
+    );
     for (const r of results) summary[r.outcome] = (summary[r.outcome] || 0) + 1;
     log(summary.failed ? "warn" : "info", Object.assign({ evt: "drop_push_summary" }, summary));
     return summary;

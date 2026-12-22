@@ -747,6 +747,131 @@ try {
     assert.ok(/code: "directory_unavailable"/.test(install), "lookupUser must rethrow as directory_unavailable");
   });
 
+
+  // ---------------- 复审 R2 回归 ----------------
+  await test("复审 R2 P1-01 加固：同名设备短后缀撞车时按目标编号排序后再加长，结果与列表遍历顺序（在线顺序）完全无关", async () => {
+    const sc = require(path.join(REPO_ROOT, "family-hub", "drop-shortcut.js"));
+    const h4 = (k) => crypto.createHash("sha256").update(k, "utf8").digest("hex").slice(0, 4);
+    // 找两台 4 位后缀相同的同名设备（制造撞车）
+    const seen = new Map();
+    let pair = null;
+    for (let i = 0; i < 200000 && !pair; i++) {
+      const key = `dev:u1:device-${i}`;
+      const h = h4(key);
+      if (seen.has(h)) pair = [seen.get(h), key];
+      else seen.set(h, key);
+    }
+    assert.ok(pair, "found a 4-hex suffix collision");
+    const mk = (key) => ({ key, base: "客厅电脑", group: "my-device", online: false, userId: "u1", deviceId: key.split(":")[2] });
+    const forward = sc.labelTargets([mk(pair[0]), mk(pair[1])]);
+    const backward = sc.labelTargets([mk(pair[1]), mk(pair[0])]);
+    const map = (list) => Object.fromEntries(list.map((t) => [t.key, t.label]));
+    assert.deepEqual(map(forward), map(backward), "same labels regardless of traversal order");
+    const labels = Object.values(map(forward));
+    assert.equal(new Set(labels).size, 2);
+    for (const l of labels) assert.match(l, /^客厅电脑 · [0-9a-f]{4,}$/);
+  });
+
+  await test("复审 R2 P1-03 收口：写流 finish 之后在关闭阶段报错，也判 write_failed 并删除临时文件，绝不返回成功", async () => {
+    const relay = require(path.join(REPO_ROOT, "family-hub", "drop-relay.js"));
+    const { Readable, Writable } = await import("node:stream");
+    const dataDir = path.join(path.dirname(ctx.hubDbPath), "drop");
+    const tmp = path.join(dataDir, ".tmp-" + "d".repeat(32));
+    const uncaught = [];
+    const onUncaught = (e) => uncaught.push(e);
+    process.on("uncaughtException", onUncaught);
+    try {
+      // 内存写流：写入与 finish 都成功，关闭（destroy）阶段报错
+      const makeStream = () =>
+        new Writable({
+          write(_chunk, _enc, cb) {
+            cb();
+          },
+          final(cb) {
+            cb();
+          },
+          destroy(_err, cb) {
+            setTimeout(() => cb(Object.assign(new Error("EIO: close failed"), { code: "EIO" })), 5);
+          },
+        });
+      const r = await relay.streamRawToFile(Readable.from([Buffer.from("hello")]), tmp, 1024, { createWriteStream: makeStream });
+      assert.equal(r.error, "write_failed");
+      assert.ok(!fs.existsSync(tmp), "temp file removed when close fails");
+      await sleep(30);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      try {
+        fs.unlinkSync(tmp);
+      } catch {}
+    }
+    assert.deepEqual(uncaught.map((e) => e.message), []);
+  });
+
+  await test("复审 R2 P2-05：multipart 落盘后解析目标时账号库 503（directory_unavailable），快捷指令与网页发送都返回 503 且临时文件 0 残留（进程内注入故障）", async () => {
+    const express = require(path.join(REPO_ROOT, "family-hub", "node_modules", "express"));
+    const relay = require(path.join(REPO_ROOT, "family-hub", "drop-relay.js"));
+    const tmpRoot = fs.mkdtempSync(path.join(path.dirname(ctx.hubDbPath), "multipart-own-"));
+    const db = new DatabaseSync(path.join(tmpRoot, "hub.db"));
+    const users = { u1: { id: "u1", displayName: "我" }, u2: { id: "u2", displayName: "家人" } };
+    let failTarget = false;
+    const app = express();
+    app.use(express.json());
+    const svc = relay.install(app, {
+      db: () => db,
+      auth: (req) => (req.headers["x-test-user"] ? users[req.headers["x-test-user"]] : null),
+      // 只在解析家人目标时失败：鉴权（查自己）照常通过，确保已经把文件落盘
+      lookupUser: (id) => {
+        if (failTarget && id === "u2") throw Object.assign(new Error("SQLITE_BUSY"), { code: "directory_unavailable", status: 503 });
+        return users[id] || null;
+      },
+      listUsers: () => Object.values(users),
+      wrap: (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next),
+      env: { DROP_PUSH_ENABLED: "false" },
+      hubDbPath: path.join(tmpRoot, "hub.db"),
+    });
+    svc.start();
+    const server = await new Promise((resolve) => {
+      const srv = app.listen(0, "127.0.0.1", () => resolve(srv));
+    });
+    const u = `http://127.0.0.1:${server.address().port}`;
+    const dropDir = path.join(tmpRoot, "drop");
+    try {
+      const phoneId = "phone-" + "3".repeat(16);
+      const famId = "fam-" + "4".repeat(16);
+      for (const [user, id] of [["u1", phoneId], ["u2", famId]]) {
+        await fetch(`${u}/api/drop/devices/register`, { method: "POST", headers: { "x-test-user": user, "Content-Type": "application/json" }, body: JSON.stringify({ deviceId: id, name: user === "u2" ? "三星手机" : "手机" }) });
+      }
+      const tk = (await (await fetch(`${u}/api/drop/shortcut/token`, { method: "POST", headers: { "x-test-user": "u1", "Content-Type": "application/json" }, body: JSON.stringify({ deviceId: phoneId }) })).json()).token;
+      const targetKey = `dev:u2:${famId}`;
+      failTarget = true;
+      const fd = new FormData();
+      fd.append("target", targetKey);
+      fd.append("file", new Blob([Buffer.alloc(64 * 1024, 5)], { type: "application/octet-stream" }), "a.bin");
+      const r1 = await fetch(`${u}/api/drop/shortcut/send`, { method: "POST", headers: bearer(tk), body: fd });
+      assert.equal(r1.status, 503);
+      const fd2 = new FormData();
+      fd2.append("fromDeviceId", phoneId);
+      fd2.append("toUserId", "u2");
+      fd2.append("toDeviceId", famId);
+      fd2.append("file", new Blob([Buffer.alloc(64 * 1024, 6)], { type: "application/octet-stream" }), "b.bin");
+      const r2 = await fetch(`${u}/api/drop/items`, { method: "POST", headers: { "x-test-user": "u1" }, body: fd2 });
+      assert.equal(r2.status, 503);
+      await sleep(100);
+      assert.deepEqual(fs.readdirSync(dropDir).filter((f) => f.startsWith(".tmp-")), [], "no temp upload files left");
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM drop_items").get().n, 0);
+      failTarget = false;
+      const fd3 = new FormData();
+      fd3.append("target", targetKey);
+      fd3.append("file", new Blob([Buffer.alloc(1024, 7)], { type: "application/octet-stream" }), "c.bin");
+      assert.equal((await fetch(`${u}/api/drop/shortcut/send`, { method: "POST", headers: bearer(tk), body: fd3 })).status, 201, "恢复后照常");
+    } finally {
+      svc.stop();
+      await new Promise((r) => server.close(r));
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   await test("移除密钥绑定的设备：该密钥随之作废（401），状态回到未生成", async () => {
     const fresh = (await tokenApi("family", "POST", { deviceId: D.famPhone })).body.token;
     assert.equal((await targets(fresh)).status, 200);

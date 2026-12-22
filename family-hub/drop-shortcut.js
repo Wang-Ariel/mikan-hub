@@ -68,8 +68,9 @@ function labelTargets(entries) {
       used.add(e.base);
     }
   }
-  for (const e of out) {
-    if (e.label) continue;
+  // 重名的按目标编号（含 deviceId）排序后再分配后缀：撞车时谁加长完全确定，与在线遍历顺序无关
+  const dups = out.filter((e) => !e.label).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  for (const e of dups) {
     let len = 4;
     let label = `${e.base} · ${stableSuffix(e.key, len)}`;
     while (used.has(label) && len < 64) {
@@ -348,41 +349,35 @@ function install(app, core) {
           res.set("Connection", "close");
           return core.tooLarge(res, { ok: false });
         }
-        const f = result.fields;
-        if (result.fileOverflow) {
-          core.unlinkQuiet(tmpPath);
-          return core.tooLarge(res, { ok: false });
-        }
-        // 完整性前置：没有结束分隔符（中途断开 / 被截断）的表单一律拒绝，绝不按残缺字段发送文字或文件
-        if (!result.complete) {
-          core.unlinkQuiet(tmpPath);
-          return core.jsonError(res, 400, "bad_multipart", "上传不完整", { ok: false });
-        }
-        const picked = pickTarget(auth, f.target || headerTarget || queryTarget);
-        if (picked.fail) {
-          core.unlinkQuiet(tmpPath);
-          return fail(res, picked.fail);
-        }
-        if (!result.file || result.file.size <= 0) {
-          core.unlinkQuiet(tmpPath);
-          const text = composeText(f.text, f.url);
-          const msg = core.validateText(text);
-          if (msg) return core.jsonError(res, 400, "invalid_text", msg, { ok: false });
-          const row = core.insertItem(auth.user, picked.route, { kind: "text", text });
+        // 临时文件所有权：正式条目接管（改名登记）之前，任何异常（含账号库 503）都在 finally 里删除临时文件
+        let owned = false;
+        try {
+          const f = result.fields;
+          if (result.fileOverflow) return core.tooLarge(res, { ok: false });
+          // 完整性前置：没有结束分隔符（中途断开 / 被截断）的表单一律拒绝，绝不按残缺字段发送文字或文件
+          if (!result.complete) return core.jsonError(res, 400, "bad_multipart", "上传不完整", { ok: false });
+          const picked = pickTarget(auth, f.target || headerTarget || queryTarget);
+          if (picked.fail) return fail(res, picked.fail);
+          if (!result.file || result.file.size <= 0) {
+            const text = composeText(f.text, f.url);
+            const msg = core.validateText(text);
+            if (msg) return core.jsonError(res, 400, "invalid_text", msg, { ok: false });
+            const row = core.insertItem(auth.user, picked.route, { kind: "text", text });
+            return sent(res, row, picked.target);
+          }
+          if (!core.fitsQuota(result.file.size)) return core.quotaExceeded(res, { ok: false });
+          const row = core.storeFile(auth.user, picked.route, {
+            tmpPath,
+            size: result.file.size,
+            declaredMime: result.file.contentType,
+            rawName: f.filename || result.file.filename,
+            head: result.file.head,
+          });
+          owned = true;
           return sent(res, row, picked.target);
+        } finally {
+          if (!owned) core.unlinkQuiet(tmpPath);
         }
-        if (!core.fitsQuota(result.file.size)) {
-          core.unlinkQuiet(tmpPath);
-          return core.quotaExceeded(res, { ok: false });
-        }
-        const row = core.storeFile(auth.user, picked.route, {
-          tmpPath,
-          size: result.file.size,
-          declaredMime: result.file.contentType,
-          rawName: f.filename || result.file.filename,
-          head: result.file.head,
-        });
-        return sent(res, row, picked.target);
       }
 
       // 3) 原始二进制：快捷指令「文件」请求体直传（X-Drop-Target + X-Drop-Filename + Content-Type）
@@ -448,22 +443,22 @@ function install(app, core) {
         res.set("Connection", "close");
         return core.tooLarge(res, { ok: false });
       }
-      if (raw.size <= 0) {
-        core.unlinkQuiet(tmpPath);
-        return core.jsonError(res, 400, "empty_file", "文件内容为空", { ok: false });
+      let owned = false;
+      try {
+        if (raw.size <= 0) return core.jsonError(res, 400, "empty_file", "文件内容为空", { ok: false });
+        if (!core.fitsQuota(raw.size)) return core.quotaExceeded(res, { ok: false });
+        const row = core.storeFile(auth.user, picked.route, {
+          tmpPath,
+          size: raw.size,
+          declaredMime: core.getHeader(req, "content-type"),
+          rawName: rawName || (typeof req.query.filename === "string" ? req.query.filename : ""),
+          head: raw.head,
+        });
+        owned = true;
+        return sent(res, row, picked.target);
+      } finally {
+        if (!owned) core.unlinkQuiet(tmpPath);
       }
-      if (!core.fitsQuota(raw.size)) {
-        core.unlinkQuiet(tmpPath);
-        return core.quotaExceeded(res, { ok: false });
-      }
-      const row = core.storeFile(auth.user, picked.route, {
-        tmpPath,
-        size: raw.size,
-        declaredMime: core.getHeader(req, "content-type"),
-        rawName: rawName || (typeof req.query.filename === "string" ? req.query.filename : ""),
-        head: raw.head,
-      });
-      return sent(res, row, picked.target);
     })
   );
 

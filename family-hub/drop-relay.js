@@ -380,8 +380,9 @@ async function streamMultipart(req, boundary, { tmpPath, limit }) {
 // 写流任何时刻的 error（打不开 / 写失败 / 关闭失败）与读流中途出错（客户端断开）都会被感知，立即中止、删除临时文件，
 // 并返回明确的 error（write_failed / client_aborted）；只有 finish 确认全部落盘后才返回成功，调用方再 rename 登记。
 // 超过 limit 即停止落盘但继续丢弃剩余数据（上限同 multipart），让客户端能读到 413；再超就直接断开。
-async function streamRawToFile(req, tmpPath, limit) {
-  const ws = fs.createWriteStream(tmpPath, { flags: "wx" });
+async function streamRawToFile(req, tmpPath, limit, opts = {}) {
+  // opts.createWriteStream 只供测试注入（模拟关闭阶段失败等）；生产一律用独占创建的文件流
+  const ws = typeof opts.createWriteStream === "function" ? opts.createWriteStream(tmpPath) : fs.createWriteStream(tmpPath, { flags: "wx" });
   let writeError = null;
   ws.on("error", (err) => {
     if (!writeError) writeError = err;
@@ -444,6 +445,11 @@ async function streamRawToFile(req, tmpPath, limit) {
     return { size, head, overflow, error: "write_failed" };
   }
   await waitClosed(ws);
+  // finish 之后的关闭阶段（如 close 时 EIO）同样可能失败：再检查一次，绝不把没确认落盘的文件当成功
+  if (writeError) {
+    unlinkQuietPath(tmpPath);
+    return { size, head, overflow, error: "write_failed" };
+  }
   return { size, head, overflow, error: null };
 }
 
@@ -944,7 +950,13 @@ function install(app, deps) {
     const filename = filenameGuess || defaultFilename(mime, Date.now());
     const storageKey = randomHex(16);
     fs.renameSync(tmpPath, filePathFor(storageKey));
-    return insertItem(user, route, { kind, filename, mime, size, storageKey });
+    try {
+      return insertItem(user, route, { kind, filename, mime, size, storageKey });
+    } catch (err) {
+      // 文件已改名但条目没登记成功：立即删掉，不留孤儿
+      unlinkQuiet(filePathFor(storageKey));
+      throw err;
+    }
   }
 
   function finalizeFile(res, user, route, { tmpPath, size, overflow, declaredMime, rawName, head, viewerDevice }) {
@@ -1285,33 +1297,34 @@ function install(app, deps) {
         unlinkQuiet(tmpPath);
         return jsonError(res, 400, "bad_multipart", "上传不完整");
       }
-      const f = result.fields;
-      const route = resolveRoute(user, f);
-      if (!route.ok) {
-        unlinkQuiet(tmpPath);
-        return jsonError(res, route.status, route.error, route.message);
+      // 临时文件所有权：正式条目接管（改名登记）之前，任何异常（含账号库 503）都在 finally 里删除临时文件
+      let owned = false;
+      try {
+        const f = result.fields;
+        const route = resolveRoute(user, f);
+        if (!route.ok) return jsonError(res, route.status, route.error, route.message);
+        if (!result.file && !result.fileOverflow) {
+          const msg = validateText(f.text);
+          if (msg) return jsonError(res, 400, "invalid_text", msg);
+          const row = insertItem(user, route, { kind: "text", text: f.text });
+          return res.status(201).json({ item: toApi(row, user.id, route.fromDev.device_id) });
+        }
+        const file = result.file || { size: 0, overflow: true, head: Buffer.alloc(0) };
+        if (!result.fileOverflow && !fitsQuota(file.size)) return quotaExceeded(res);
+        const out = finalizeFile(res, user, route, {
+          tmpPath,
+          size: file.size,
+          overflow: result.fileOverflow,
+          declaredMime: file.contentType,
+          rawName: firstScalar(f.filename, file.filename),
+          head: file.head,
+          viewerDevice: route.fromDev.device_id,
+        });
+        owned = true;
+        return out;
+      } finally {
+        if (!owned) unlinkQuiet(tmpPath);
       }
-      if (!result.file && !result.fileOverflow) {
-        unlinkQuiet(tmpPath);
-        const msg = validateText(f.text);
-        if (msg) return jsonError(res, 400, "invalid_text", msg);
-        const row = insertItem(user, route, { kind: "text", text: f.text });
-        return res.status(201).json({ item: toApi(row, user.id, route.fromDev.device_id) });
-      }
-      const file = result.file || { size: 0, overflow: true, head: Buffer.alloc(0) };
-      if (!result.fileOverflow && !fitsQuota(file.size)) {
-        unlinkQuiet(tmpPath);
-        return quotaExceeded(res);
-      }
-      return finalizeFile(res, user, route, {
-        tmpPath,
-        size: file.size,
-        overflow: result.fileOverflow,
-        declaredMime: file.contentType,
-        rawName: firstScalar(f.filename, file.filename),
-        head: file.head,
-        viewerDevice: route.fromDev.device_id,
-      });
     })
   );
 

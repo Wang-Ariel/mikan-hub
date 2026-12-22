@@ -1206,6 +1206,77 @@ try {
     await pg.context().close();
   });
 
+
+  await test("复审 R2 P1-02：本机存储写失败时关闭意图仍在本次会话生效——浏览器退订失败 + 切回前台，绝不自动重新登记、保持「关闭未完成」", async () => {
+    const pg = await openNotifyPage("/ui/r2-mem-optout");
+    await pg.evaluate(() => {
+      localStorage.setItem("__failUnsub", "1");
+      const orig = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) {
+        if (k === "orangeDrop.pushOptOut") throw new Error("QuotaExceededError");
+        return orig.call(this, k, v);
+      };
+    });
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off-pending"]').waitFor();
+    assert.equal(await pg.evaluate(() => localStorage.getItem("orangeDrop.pushOptOut")), null, "前置：本机存储确实没写进去");
+    await foreground(pg);
+    await pg.waitForTimeout(900);
+    assert.equal(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "off-pending");
+    assert.equal(await serverSubscribed(pg.deviceId), false, "不因存储失败而自动重新登记");
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
+  await test("复审 R2 P1-02：已关闭但浏览器订阅仍在时，切回前台重试退订若仍失败，必须保持「关闭未完成」（不误报已关闭）；刷新后同样；退订恢复后才变「已关闭」", async () => {
+    const pg = await openNotifyPage("/ui/r2-retry-unsub");
+    await pg.evaluate(() => localStorage.setItem("__failUnsub", "1"));
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off-pending"]').waitFor();
+    assert.equal(await serverSubscribed(pg.deviceId), false);
+    await foreground(pg);
+    await pg.waitForTimeout(900);
+    assert.equal(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "off-pending", "前台重试退订仍失败");
+    await pg.reload();
+    await waitLive(pg);
+    await pg.waitForTimeout(900);
+    assert.equal(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "off-pending", "刷新后仍如实显示");
+    await pg.evaluate(() => localStorage.removeItem("__failUnsub"));
+    await foreground(pg);
+    await pg.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    assert.equal(await pg.evaluate(async () => !!(await (await navigator.serviceWorker.getRegistrations())[0]?.pushManager.getSubscription())), false, "浏览器订阅已真正退掉");
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
+  await test("复审 R2 P1-02 竞态：补登记请求在途时用户点了关闭——迟到的补登记结果绝不把界面改回「已开启」，并自动向服务端补解绑", async () => {
+    const pg = await openNotifyPage("/ui/r2-race");
+    await fetch(`${base}/api/drop/push/subscribe`, {
+      method: "DELETE",
+      headers: { Cookie: ctx.ownerCookie, Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceId: pg.deviceId }),
+    });
+    let postSeen = false;
+    await pg.route("**/api/drop/push/subscribe", async (route) => {
+      if (route.request().method() === "POST") {
+        postSeen = true;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      return route.continue();
+    });
+    await foreground(pg);
+    for (let i = 0; i < 40 && !postSeen; i++) await pg.waitForTimeout(50);
+    assert.ok(postSeen, "前置：补登记请求已发出");
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    await pg.waitForTimeout(2500);
+    assert.equal(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "off", "迟到的补登记不覆盖用户的关闭");
+    assert.equal(await serverSubscribed(pg.deviceId), false, "迟到登记成功后已自动补解绑");
+    await pg.unroute("**/api/drop/push/subscribe");
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
   // ---------------- Mac ----------------
   await test("Mac Safari 网页：桌面通知提示「文件 → 添加到程序坞」（无按钮）；快捷指令入口与弹窗按 Mac 自适应，步骤下方高亮两行 Mac 提示", async () => {
     const mac = await openDrop({ width: 1280, height: 800 }, ctx.ownerCookie, MAC_SAFARI_UA);

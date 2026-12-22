@@ -1521,6 +1521,10 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
     assert.ok(readmeZh.includes(`\`${key}`) && readmeEn.includes(`\`${key}`), `${key} must be documented in both READMEs`);
     assert.ok(compose.includes(`- ${key}=\${${key}:-}`), `docker-compose.yml must pass ${key} through to family-hub`);
   }
+  // 复审 R2 P2-02：逐订阅投递里的意外异常也要留下脱敏分类日志（订阅 id 前缀 + 内部分类），不能被空 catch 吞掉
+  const deliverCatch = dropPushSrc.slice(dropPushSrc.indexOf("deliver(s, buf).catch("), dropPushSrc.indexOf("for (const r of results)"));
+  assert.ok(/evt: "drop_push_failed"/.test(deliverCatch) && /sub: s\.id\.slice\(0, 8\)/.test(deliverCatch) && /error: "internal_error"/.test(deliverCatch), "deliver() exceptions must be logged per subscription with a redacted category");
+  assert.ok(!/endpoint/.test(deliverCatch), "the per-subscription exception log must never include the endpoint");
   // Web Push 不借用 web-push 包：RFC 8291 / 8292 全部基于 node:crypto
   assert.ok(!/web-push/.test(dropPushSrc.replace(/\/\/.*$/gm, "")), "drop-push.js must not use the web-push package");
   assert.ok(/aes-128-gcm/.test(dropPushSrc) && /hkdfSync/.test(dropPushSrc) && /dsaEncoding: "ieee-p1363"/.test(dropPushSrc), "drop-push.js implements aes128gcm + ES256 VAPID with node:crypto");
