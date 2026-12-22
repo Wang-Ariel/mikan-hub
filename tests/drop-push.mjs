@@ -109,6 +109,38 @@ await test("VAPID：P-256 密钥 65 字节未压缩公钥；ES256 JWT 可用公�
   assert.equal(push.keysFromPrivate(keys.privateKey).publicKey, keys.publicKey);
 });
 
+await test("VAPID sub（Apple 会校验）：先读 DROP_VAPID_SUBJECT / VAPID_SUBJECT，再从公开站点地址推导 https origin，最后才用占位；拒绝 http / IP / 内网域名 / userinfo", async () => {
+  const r = (env) => push.resolveVapidSubject(env);
+  assert.deepEqual(r({}), { subject: "mailto:drop-push@example.com", source: "placeholder" });
+  assert.deepEqual(r({ DROP_VAPID_SUBJECT: "mailto:ops@example.com", APP_URL: "https://hub.example.com" }), { subject: "mailto:ops@example.com", source: "DROP_VAPID_SUBJECT" });
+  assert.deepEqual(r({ DROP_VAPID_SUBJECT: "https://contact.example.org" }), { subject: "https://contact.example.org", source: "DROP_VAPID_SUBJECT" });
+  assert.deepEqual(r({ VAPID_SUBJECT: "mailto:admin@example.net", APP_URL: "https://hub.example.com" }), { subject: "mailto:admin@example.net", source: "VAPID_SUBJECT" });
+  // 无效的显式配置不生效，继续往下推导
+  assert.deepEqual(r({ DROP_VAPID_SUBJECT: "not-a-contact", APP_URL: "https://hub.example.com/" }), { subject: "https://hub.example.com", source: "APP_URL" });
+  // 推导顺序：DROP_PUBLIC_ORIGIN > PUBLIC_BASE_URL > APP_ORIGIN > APP_URL > APP_DOMAIN；只取 origin
+  assert.deepEqual(r({ PUBLIC_BASE_URL: "https://pub.example.com/base/", APP_URL: "https://app.example.com" }), { subject: "https://pub.example.com", source: "PUBLIC_BASE_URL" });
+  assert.deepEqual(r({ APP_ORIGIN: "https://origin.example.com:8443", APP_URL: "https://app.example.com" }), { subject: "https://origin.example.com:8443", source: "APP_ORIGIN" });
+  assert.deepEqual(r({ DROP_PUBLIC_ORIGIN: "https://drop.example.com", PUBLIC_BASE_URL: "https://pub.example.com" }), { subject: "https://drop.example.com", source: "DROP_PUBLIC_ORIGIN" });
+  assert.deepEqual(r({ APP_DOMAIN: "hub.example.org" }), { subject: "https://hub.example.org", source: "APP_DOMAIN" });
+  const loopback = [127, 0, 0, 1].join(".");
+  for (const bad of [
+    "http://hub.example.com",
+    `https://${loopback}:8443`,
+    "https://[::1]/",
+    "https://localhost:3100",
+    "https://nas.local",
+    "https://hub.internal",
+    "https://router.lan",
+    `https://user:pw${String.fromCharCode(64)}hub.example.com`,
+    "ftp://hub.example.com",
+    "not a url",
+    "single-label",
+  ]) {
+    assert.equal(push.publicHttpsOrigin(bad), "", bad);
+    assert.equal(r({ APP_URL: bad }).source, "placeholder", bad);
+  }
+});
+
 await test("VAPID 密钥持久化：首次生成写入数据目录（0600），再次加载不变；环境变量覆盖生效，非法覆盖显式停用不静默降级", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "drop-vapid-"));
   const logs = [];
@@ -209,6 +241,10 @@ const ctx = await startFixtureServer({
   env: {
     NODE_EXTRA_CA_CERTS: mock.certPath,
     DROP_PUSH_TEST_ENDPOINT_ORIGINS: mock.origin,
+    // 线上已有的公开地址：VAPID sub 由它推导（未显式配置 DROP_VAPID_SUBJECT / VAPID_SUBJECT 时）
+    DROP_VAPID_SUBJECT: "",
+    VAPID_SUBJECT: "",
+    PUBLIC_BASE_URL: "https://hub.example.com/",
   },
 });
 const base = ctx.baseUrl;
@@ -406,7 +442,8 @@ try {
     assert.equal(entry.headers["content-type"], "application/octet-stream");
     assert.equal(entry.headers.urgency, "high");
     assert.ok(Number(entry.headers.ttl) > 0 && Number(entry.headers.ttl) <= 86400);
-    verifyVapidHeader(entry.headers.authorization, { publicKey, audience: mock.origin });
+    const claims = verifyVapidHeader(entry.headers.authorization, { publicKey, audience: mock.origin });
+    assert.equal(claims.sub, "https://hub.example.com", "VAPID sub derived from the public base URL, not the placeholder");
     assert.equal(entry.body.readUInt32BE(16), 4096);
     const note = decryptEntry(entry, subs.famPhone);
     assert.equal(note.title, "小橘传书");

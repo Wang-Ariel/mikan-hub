@@ -3,8 +3,10 @@
  * - 「发送到」分两组：我的设备、家人设备（成员名 + 设备名 + 在线绿点）；点选哪台就发给哪台，自动记住上次选择。
  * - 文字 / 链接、页面任意处 Ctrl+V 截图、批量选择 / 拖拽文件；SSE 实时同步，mutationSeq 防旧快照覆盖。
  * - 所有用户内容都以转义后插入，链接只识别 http(s)。
- * - 锁屏通知：主屏幕打开（iOS 16.4+）或支持 Web Push 的浏览器一键开启 / 关闭；iOS Safari 里先引导「添加到主屏幕」。
- * - iPhone 分享菜单：一把只能发送的专属密钥 + 快捷指令，在任意 App 点「分享」直接发到家里的设备。 */
+ * - 锁屏 / 桌面通知：主屏幕打开（iOS 16.4+）、Mac 程序坞打开或支持 Web Push 的浏览器一键开启 / 关闭；
+ *   iOS Safari 里先引导「添加到主屏幕」，Mac Safari 网页里先引导「添加到程序坞」。
+ * - 快捷指令与系统分享：一把只能发送的专属密钥 + 快捷指令，iPhone / iPad / Mac 在任意 App 点「分享」、
+ *   Mac 还可在访达右键或用全局快捷键，直接发到家里的设备。 */
 (function () {
   "use strict";
 
@@ -147,7 +149,7 @@
     managing: false,
     expanded: {},
     mutationSeq: 0, // 本地增删或收到 SSE 增删事件时递增，用来识别「请求期间已过时」的列表快照
-    // 锁屏通知：mode = hidden | guide（iOS Safari 先添加到主屏幕） | old-ios | denied | off | on
+    // 锁屏通知：mode = hidden | guide（iOS Safari 先添加到主屏幕） | mac-guide（Mac Safari 先添加到程序坞） | old-ios | denied | off | on
     notify: { mode: "hidden", busy: false, publicKey: "" },
     // iPhone 分享菜单设置弹窗；token 为刚生成的明文，只在弹窗打开期间保留
     shortcut: { open: false, phase: "idle", meta: null, token: "", busy: false, confirmRevoke: false }
@@ -754,6 +756,27 @@
     return /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
   }
 
+  // Mac 桌面（带触控的「Macintosh」是 iPad，按 iOS 处理）
+  function isMac() {
+    var ua = navigator.userAgent || "";
+    return /Macintosh|Mac OS X/.test(ua) && !/iPhone|iPad|iPod/.test(ua) && !(navigator.maxTouchPoints > 1);
+  }
+
+  // Mac 上的 Safari 本体（Chrome / Edge / Firefox 等都会带上自己的标识）
+  function isMacSafari() {
+    var ua = navigator.userAgent || "";
+    return isMac() && /Version\/[\d.]+.*Safari\//.test(ua) && !/Chrome|Chromium|CriOS|Edg\/|EdgA|Firefox|FxiOS|OPR\//.test(ua);
+  }
+
+  function devicePlatform() {
+    if (isIos()) return /iPad/i.test(navigator.userAgent || "") || /Macintosh/i.test(navigator.userAgent || "") ? "ipad" : "iphone";
+    return isMac() ? "mac" : "other";
+  }
+
+  function notifyLabel() {
+    return isMac() ? "桌面通知" : "锁屏通知";
+  }
+
   function isStandalone() {
     if (window.navigator.standalone === true) return true;
     try {
@@ -853,6 +876,12 @@
       renderTools();
       return Promise.resolve();
     }
+    // Mac Safari 网页里先引导「添加到程序坞」；从程序坞打开或用 Chrome / Edge 时直接一键开启
+    if (isMacSafari() && !isStandalone()) {
+      n.mode = "mac-guide";
+      renderTools();
+      return Promise.resolve();
+    }
     return api("/api/drop/push/vapid-public-key?deviceId=" + encodeURIComponent(state.deviceId))
       .then(function (res) {
         if (!res.ok) throw new Error("HTTP " + res.status);
@@ -930,7 +959,7 @@
           .then(postSubscription)
           .then(function () {
             n.mode = "on";
-            toast("锁屏通知已开启");
+            toast(notifyLabel() + "已开启");
           });
       })
       .catch(function (err) {
@@ -966,7 +995,7 @@
           throw new Error(msg);
         });
         n.mode = "off";
-        toast("已关闭锁屏通知");
+        toast("已关闭" + notifyLabel());
       })
       .catch(function (err) {
         toast("关闭失败：" + ((err && err.message) || "请稍后重试"));
@@ -1203,6 +1232,7 @@
       var text = "";
       var action = "";
       if (n.mode === "guide") text = "先点底部分享 → 添加到主屏幕，从桌面图标打开即可开启锁屏通知";
+      else if (n.mode === "mac-guide") text = "Mac Safari 可点「文件 → 添加到程序坞」打开，即可开启桌面通知";
       else if (n.mode === "old-ios") text = "升级到 iOS 16.4 或更新版本后即可开启锁屏通知";
       else if (n.mode === "denied") text = "通知已被系统关闭，可在系统设置里重新允许";
       else if (n.mode === "on") {
@@ -1215,19 +1245,39 @@
       rows.push(
         '<div class="drop-tool drop-tool-notify" data-notify-mode="' + esc(n.mode) + '">' +
         '<span class="drop-tool-ico">' + icon("bell", 18) + "</span>" +
-        '<div class="drop-tool-text"><span class="drop-tool-title">锁屏通知</span><span class="drop-tool-desc">' + esc(text) + "</span></div>" +
+        '<div class="drop-tool-text"><span class="drop-tool-title">' + esc(notifyLabel()) + '</span><span class="drop-tool-desc">' + esc(text) + "</span></div>" +
         action +
         "</div>"
       );
     }
+    var sc = shortcutCopy();
     rows.push(
-      '<div class="drop-tool drop-tool-shortcut">' +
+      '<div class="drop-tool drop-tool-shortcut" data-shortcut-platform="' + esc(devicePlatform()) + '">' +
       '<span class="drop-tool-ico">' + icon("share", 18) + "</span>" +
-      '<div class="drop-tool-text"><span class="drop-tool-title">iPhone 分享菜单</span><span class="drop-tool-desc">在任意 App 点「分享」直接发到家里的设备</span></div>' +
+      '<div class="drop-tool-text"><span class="drop-tool-title">' + esc(sc.title) + '</span><span class="drop-tool-desc">' + esc(sc.desc) + "</span></div>" +
       '<button type="button" class="btn btn-secondary btn-sm" data-op="sc-open" aria-haspopup="dialog"><span>设置</span></button>' +
       "</div>"
     );
     return rows.join("");
+  }
+
+  // 快捷指令入口与弹窗按平台自适应：iPhone / iPad 讲「分享」，Mac 另讲访达右键与快捷键
+  function shortcutCopy() {
+    var p = devicePlatform();
+    if (p === "iphone") return { title: "iPhone 分享菜单", desc: "在任意 App 点「分享」直接发到家里的设备", lead: "设置一次后，在任意 App 点「分享」→「小橘传书」，就能直接发到家里的设备。" };
+    if (p === "ipad") return { title: "iPad 分享菜单", desc: "在任意 App 点「分享」直接发到家里的设备", lead: "设置一次后，在任意 App 点「分享」→「小橘传书」，就能直接发到家里的设备。" };
+    if (p === "mac") {
+      return {
+        title: "快捷指令与系统分享",
+        desc: "在 Mac 上点「分享」或在访达右键，直接发到家里的设备",
+        lead: "设置一次后，在 Mac 的任意 App 点「分享」→「小橘传书」，或在访达右键文件，就能直接发到家里的设备。"
+      };
+    }
+    return {
+      title: "快捷指令与系统分享",
+      desc: "iPhone、iPad、Mac 点「分享」直接发到家里的设备",
+      lead: "设置一次后，在 iPhone、iPad 或 Mac 的任意 App 点「分享」→「小橘传书」，就能直接发到家里的设备。"
+    };
   }
 
   function renderTools() {
@@ -1275,12 +1325,14 @@
     var origin = location.origin;
     var addUrl = (sc.meta && sc.meta.shortcutUrl) || BOOT.shortcutUrl || "";
     var safeAdd = /^https:\/\/www\.icloud\.com\/shortcuts\//.test(addUrl) ? addUrl : "";
+    var copy = shortcutCopy();
+    var modalTitle = /分享菜单$/.test(copy.title) ? copy.title + "设置" : copy.title;
     return (
-      '<div class="modal-card narrow drop-sc-card">' +
-      '<div class="modal-header"><h2 class="modal-title" id="drop-sc-title">iPhone 分享菜单设置</h2>' +
+      '<div class="modal-card narrow drop-sc-card" data-shortcut-platform="' + esc(devicePlatform()) + '">' +
+      '<div class="modal-header"><h2 class="modal-title" id="drop-sc-title">' + esc(modalTitle) + "</h2>" +
       '<button type="button" class="btn btn-secondary btn-icon" data-op="sc-close" aria-label="关闭" title="关闭">' + icon("close", 16) + "</button></div>" +
       '<div class="modal-body drop-sc">' +
-      '<p class="drop-sc-lead">设置一次后，在任意 App 点「分享」→「小橘传书」，就能直接发到家里的设备。</p>' +
+      '<p class="drop-sc-lead">' + esc(copy.lead) + "</p>" +
       (safeAdd
         ? '<a class="btn btn-primary drop-sc-wide" href="' + esc(safeAdd) + '" target="_blank" rel="noopener noreferrer">' + icon("plus", 16) + "<span>一键添加</span></a>"
         : "") +
@@ -1294,7 +1346,12 @@
       "<li>添加「获取 URL 内容」：网址填 <code>服务地址/api/drop/shortcut/targets</code>，头部加 <code>Authorization</code>，值填 <code>Bearer 专属密钥</code>；再添加「从列表中选取」，选结果里的 <code>labels</code>。</li>" +
       "<li>再添加「获取 URL 内容」：网址填 <code>服务地址/api/drop/shortcut/send</code>，方法 POST，头部同上，请求体选「表单」：<code>file</code> 选快捷指令输入，<code>target</code> 选上一步选中的项目。</li>" +
       "<li>最后添加「显示通知」，内容选结果里的 <code>message</code>。以后在任意 App 点「分享」→「小橘传书」即可。</li>" +
-      "</ol></section>" +
+      "</ol>" +
+      '<div class="drop-sc-mac' + (devicePlatform() === "mac" ? " is-current" : "") + '" aria-label="在 Mac 上">' +
+      '<span class="drop-sc-mac-title">' + icon("laptop", 14) + "<span>在 Mac 上</span></span>" +
+      "<p>把同一条快捷指令勾上「用作快速操作 → 访达与服务菜单」，就能在访达右键发送文件。</p>" +
+      "<p>也可以给它设一个全局快捷键，一键发送剪贴板里的内容。</p>" +
+      "</div></section>" +
       "</div></div>"
     );
   }

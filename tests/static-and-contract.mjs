@@ -1544,7 +1544,15 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   assert.ok(dropJs.includes('"/api/drop/events?deviceId="') && dropJs.includes('es.addEventListener("delete"'), "drop.js must use /api/drop/events and the delete event");
   // 主界面零新增入口；设置卡片只在 iOS / iPadOS Safari 显示，且只有说明与「打开」
   const settingsCard = appJs.slice(appJs.indexOf("function isIosSafariEnv()"), appJs.indexOf("function renderSettingsModal()"));
-  assert.ok(/function renderDropSettingsCard\(\) \{\s*if \(!isIosSafariEnv\(\)\) return "";/.test(settingsCard), "drop settings card must render only in iOS Safari");
+  assert.ok(
+    /function renderDropSettingsCard\(\) \{\s*const mac = isMacDesktopEnv\(\);\s*if \(!mac && !isIosSafariEnv\(\)\) return "";/.test(settingsCard),
+    "drop settings card must render only in iOS Safari or on a Mac"
+  );
+  const macEnv = settingsCard.slice(settingsCard.indexOf("function isMacDesktopEnv()"), settingsCard.indexOf("function renderDropSettingsCard()"));
+  assert.ok(
+    /if \(\/Android\|FamilyHubAndroid\|Windows\/i\.test\(ua\)\) return false;/.test(macEnv) && /Number\(navigator\.maxTouchPoints\) > 1\) return false;/.test(macEnv),
+    "Mac detection must exclude Android, Windows and touch iPads"
+  );
   assert.ok(/if \(\/Android\|FamilyHubAndroid\|Windows\/i\.test\(ua\)\) return false;/.test(settingsCard), "Android App and Windows must never show the web entry");
   assert.ok(/CriOS\|FxiOS\|EdgiOS/.test(settingsCard) && /MicroMessenger/.test(settingsCard), "third-party iOS browsers and in-app WKWebViews are excluded");
   assert.ok(/const safari = \/ Safari\\\/\/\.test\(ua\) \|\| standalone;/.test(settingsCard) && /navigator\.standalone === true/.test(settingsCard), "requires Safari/ in the UA or a Safari home-screen web app");

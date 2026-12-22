@@ -155,6 +155,42 @@ function cleanSubject(raw) {
   return /^(mailto:[^\s@]+@[^\s@]+|https:\/\/[^\s]+)$/i.test(s) ? s : "";
 }
 
+// 公开站点地址 → 合规的 https:// origin（Apple 会校验 VAPID sub）：只认 https、去掉路径与 userinfo，
+// 拒绝 IP、localhost 与 .local / .localhost / .internal / .lan 等内网后缀
+function publicHttpsOrigin(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = `https://${s}`;
+  let u;
+  try {
+    u = new URL(s);
+  } catch (_e) {
+    return "";
+  }
+  if (u.protocol !== "https:" || u.username || u.password) return "";
+  const host = u.hostname.toLowerCase();
+  if (!host.includes(".") || net.isIP(host.replace(/^\[|\]$/g, ""))) return "";
+  if (/(^|\.)(localhost|local|internal|lan|home|test|invalid)$/.test(host)) return "";
+  return u.origin;
+}
+
+// VAPID sub：显式配置（DROP_VAPID_SUBJECT，其次主应用的 VAPID_SUBJECT）→ 已有的公开站点地址变量推导的 https origin
+// （DROP_PUBLIC_ORIGIN / PUBLIC_BASE_URL / APP_ORIGIN / APP_URL / APP_DOMAIN）→ 最后才用占位
+const ORIGIN_ENV_KEYS = ["DROP_PUBLIC_ORIGIN", "PUBLIC_BASE_URL", "APP_ORIGIN", "APP_URL", "APP_DOMAIN"];
+
+function resolveVapidSubject(env) {
+  const e = env || {};
+  for (const key of ["DROP_VAPID_SUBJECT", "VAPID_SUBJECT"]) {
+    const v = cleanSubject(e[key]);
+    if (v) return { subject: v, source: key };
+  }
+  for (const key of ORIGIN_ENV_KEYS) {
+    const origin = publicHttpsOrigin(e[key]);
+    if (origin) return { subject: origin, source: key };
+  }
+  return { subject: DEFAULT_SUBJECT, source: "placeholder" };
+}
+
 // 环境变量覆盖优先；否则读数据目录的密钥文件，没有就生成（0600，先写临时文件再原子替换）
 function loadOrCreateVapidKeys(dataDir, env, log) {
   const envPub = String(env.DROP_VAPID_PUBLIC_KEY || "").trim();
@@ -322,7 +358,8 @@ function install(app, core) {
   const env = core.env || process.env;
   const testOrigins = parseTestOrigins(env.DROP_PUSH_TEST_ENDPOINT_ORIGINS);
   const disabledByEnv = String(env.DROP_PUSH_ENABLED || "").trim().toLowerCase() === "false";
-  const subject = cleanSubject(env.DROP_VAPID_SUBJECT) || cleanSubject(env.VAPID_SUBJECT) || DEFAULT_SUBJECT;
+  const subjectInfo = resolveVapidSubject(env);
+  const subject = subjectInfo.subject;
   const ttlSeconds = Math.max(60, Math.min(Number(core.ttlSeconds) || 86400, 86400));
   let vapid = null;
   let vapidError = "";
@@ -608,6 +645,8 @@ function install(app, core) {
         const r = loadOrCreateVapidKeys(dataDir, env, log);
         vapid = r.keys;
         vapidError = r.error || "";
+        // 只记录 sub 的来源；占位时提醒运维配置，Apple 推送服务可能拒收占位联系人
+        log(subjectInfo.source === "placeholder" ? "warn" : "info", { evt: "drop_push_vapid_subject", source: subjectInfo.source });
       } catch (err) {
         vapid = null;
         vapidError = "vapid_init_failed";
@@ -635,6 +674,8 @@ module.exports = {
   decryptAes128gcm,
   createVapidJwt,
   vapidAuthorization,
+  resolveVapidSubject,
+  publicHttpsOrigin,
   generateVapidKeys,
   keysFromPrivate,
   loadOrCreateVapidKeys,

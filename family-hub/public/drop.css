@@ -722,6 +722,37 @@
   font-weight: 700;
 }
 
+/* 步骤下方的 Mac 提示：两行白话，Mac 上高亮 */
+.drop-sc-mac {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.drop-sc-mac.is-current {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+}
+
+.drop-sc-mac p {
+  margin: 0;
+}
+
+.drop-sc-mac-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  color: var(--text);
+}
+
 /* 暗色模式：/drop 跟随系统外观，只覆写配色变量与少量写死的浅色 */
 @media (prefers-color-scheme: dark) {
   .drop-body {

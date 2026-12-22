@@ -135,6 +135,33 @@ async function assertLayoutHealthy(page, label) {
   for (const spread of r.rows) assert.ok(spread <= 2, `${label}: uneven action row (${spread}px)`);
 }
 
+// 无头 Chromium 连不上真实推送服务：用测试生成的真实 P-256 订阅密钥替身（只替换浏览器 → 推送服务这一跳）
+async function stubPushService(page, subJson) {
+  await page.addInitScript((sj) => {
+    let current = null;
+    PushManager.prototype.getSubscription = async function () {
+      return current;
+    };
+    PushManager.prototype.subscribe = async function (opts) {
+      const key = opts && opts.applicationServerKey;
+      const bytes = key instanceof Uint8Array ? key : new Uint8Array(key);
+      window.__dropSubscribeKey = Array.from(bytes);
+      current = {
+        endpoint: sj.endpoint,
+        options: { userVisibleOnly: true, applicationServerKey: bytes.slice().buffer },
+        toJSON() {
+          return { endpoint: sj.endpoint, expirationTime: null, keys: sj.keys };
+        },
+        async unsubscribe() {
+          current = null;
+          return true;
+        },
+      };
+      return current;
+    };
+  }, subJson);
+}
+
 async function waitLive(page) {
   await page.locator(".drop-live.is-live").waitFor({ timeout: 8000 });
 }
@@ -158,6 +185,7 @@ async function pasteImage(page) {
   }, PNG_B64);
 }
 
+const MAC_SAFARI_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 const UA = {
   windows: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
   iphone: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
@@ -197,12 +225,19 @@ try {
   const IOS_WKWEBVIEW_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x1800322d) NetType/WIFI Language/zh_CN";
   const IOS_HOMESCREEN_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
   const IOS_CHROME_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0 Mobile/15E148 Safari/604.1";
+  const ANDROID_CHROME_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36";
+  const WINDOWS_EDGE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0";
+  const MAC_EDGE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0";
   for (const vp of [
     { width: 390, height: 844, tag: "iphone-safari-390", ua: UA.iphone, show: true },
     { width: 820, height: 1180, tag: "ipad-safari-820", ua: IPAD_UA, touch: true, show: true },
     { width: 390, height: 844, tag: "android-app-390", ua: ANDROID_APP_UA, show: false },
     { width: 1280, height: 800, tag: "windows-1280", ua: UA.windows, show: false },
-    { width: 1280, height: 800, tag: "mac-chrome-1280", ua: UA.mac, show: false },
+    { width: 1280, height: 800, tag: "mac-chrome-1280", ua: UA.mac, show: true, mac: true },
+    { width: 1280, height: 800, tag: "mac-safari-1280", ua: IPAD_UA, show: true, mac: true },
+    { width: 1280, height: 800, tag: "mac-edge-1280", ua: MAC_EDGE_UA, show: true, mac: true },
+    { width: 390, height: 844, tag: "android-chrome-390", ua: ANDROID_CHROME_UA, show: false },
+    { width: 1280, height: 800, tag: "windows-edge-1280", ua: WINDOWS_EDGE_UA, show: false },
     { width: 390, height: 844, tag: "iphone-chrome-390", ua: IOS_CHROME_UA, show: false },
     { width: 390, height: 844, tag: "iphone-wkwebview-390", ua: IOS_WKWEBVIEW_UA, show: false },
     { width: 390, height: 844, tag: "iphone-homescreen-390", ua: IOS_HOMESCREEN_UA, standalone: true, show: true },
@@ -235,7 +270,15 @@ try {
         assert.equal(await card.locator("input, textarea, select, button").count(), 0, "设置卡片不含任何表单或按钮");
         const text = await card.textContent();
         assert.ok(text.includes("小橘传书") && !text.includes("瞬传"));
-        assert.ok(text.includes("添加到主屏幕"));
+        assert.equal(await card.getAttribute("data-drop-platform"), vp.mac ? "mac" : "ios");
+        if (vp.mac) {
+          assert.ok(text.includes("在 Mac 上收发") && text.includes("程序坞"), text);
+          assert.ok(vp.tag === "mac-safari-1280" ? text.includes("文件 → 添加到程序坞") : text.includes("安装为应用"), text);
+          assert.ok(!text.includes("添加到主屏幕"));
+        } else {
+          assert.ok(text.includes("添加到主屏幕"));
+          assert.ok(!text.includes("程序坞"));
+        }
         assert.ok(!/令牌|快捷指令|脚本|Token/i.test(text), "不出现令牌 / 快捷指令 / 脚本");
         await card.scrollIntoViewIfNeeded();
         await shot(page, `settings-drop-${vp.tag}.png`);
@@ -1038,6 +1081,115 @@ try {
     await fetch(`${base}/api/drop/shortcut/token`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
     assert.deepEqual(dark.errors, []);
     await dark.context().close();
+  });
+
+
+  // ---------------- Mac ----------------
+  await test("Mac Safari 网页：桌面通知提示「文件 → 添加到程序坞」（无按钮）；快捷指令入口与弹窗按 Mac 自适应，步骤下方高亮两行 Mac 提示", async () => {
+    const mac = await openDrop({ width: 1280, height: 800 }, ctx.ownerCookie, MAC_SAFARI_UA);
+    const row = mac.locator('.drop-tool-notify[data-notify-mode="mac-guide"]');
+    await row.waitFor();
+    const rowText = await row.textContent();
+    assert.ok(rowText.includes("桌面通知"), rowText);
+    assert.ok(rowText.includes("Mac Safari 可点「文件 → 添加到程序坞」打开，即可开启桌面通知"), rowText);
+    assert.ok(!rowText.includes("锁屏") && !rowText.includes("主屏幕"));
+    assert.equal(await row.locator("button").count(), 0);
+    const scRow = mac.locator('.drop-tool-shortcut[data-shortcut-platform="mac"]');
+    assert.ok((await scRow.textContent()).includes("快捷指令与系统分享"));
+    assert.ok((await scRow.textContent()).includes("访达右键"));
+    await assertLayoutHealthy(mac, "drop mac safari 1280");
+    await row.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await shot(mac, "drop-mac-safari-guide-1280.png");
+    await scRow.locator('[data-op="sc-open"]').click();
+    const modal = mac.locator("#drop-sc-modal");
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    assert.equal((await mac.locator("#drop-sc-title").textContent()).trim(), "快捷指令与系统分享");
+    assert.ok((await modal.locator(".drop-sc-lead").textContent()).includes("在访达右键文件"));
+    const tip = modal.locator(".drop-sc-mac.is-current");
+    await tip.waitFor();
+    const tipText = await tip.textContent();
+    assert.ok(tipText.includes("把同一条快捷指令勾上「用作快速操作 → 访达与服务菜单」，就能在访达右键发送文件。"), tipText);
+    assert.ok(tipText.includes("也可以给它设一个全局快捷键，一键发送剪贴板里的内容。"), tipText);
+    assert.equal(await tip.locator("p").count(), 2);
+    await modalHealthy(mac, "shortcut modal mac");
+    await shot(mac, "drop-mac-shortcut-modal-1280.png");
+    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await modal.locator(".modal-body").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await shot(mac, "drop-mac-shortcut-modal-tip-1280.png");
+    await mac.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    // iPhone 上同一提示保留但不高亮；iPad 标题自适应；Windows 用通用标题
+    await phone.locator('[data-op="sc-open"]').click();
+    await phone.locator("#drop-sc-modal .drop-sc-mac").waitFor();
+    assert.equal(await phone.locator("#drop-sc-modal .drop-sc-mac.is-current").count(), 0);
+    assert.equal((await phone.locator("#drop-sc-title").textContent()).trim(), "iPhone 分享菜单设置");
+    await phone.keyboard.press("Escape");
+    await phone.locator("#drop-sc-modal").waitFor({ state: "detached" });
+    const ipad = await newPage({ width: 820, height: 1180 }, ctx.ownerCookie, { userAgent: MAC_SAFARI_UA, hasTouch: true });
+    await ipad.addInitScript(() => Object.defineProperty(navigator, "maxTouchPoints", { get: () => 5 }));
+    await ipad.goto(`${base}/drop`);
+    await waitLive(ipad);
+    await ipad.locator('.drop-tool-notify[data-notify-mode="guide"]').waitFor();
+    await ipad.locator('.drop-tool-shortcut[data-shortcut-platform="ipad"]').waitFor();
+    await ipad.locator('[data-op="sc-open"]').click();
+    assert.equal((await ipad.locator("#drop-sc-title").textContent()).trim(), "iPad 分享菜单设置");
+    await ipad.context().close();
+    const win = await openDrop({ width: 1280, height: 800 }, ctx.ownerCookie, UA.windows);
+    assert.ok((await win.locator(".drop-tool-shortcut").textContent()).includes("快捷指令与系统分享"));
+    await win.waitForTimeout(500);
+    assert.equal(await win.locator('.drop-tool-notify[data-notify-mode="mac-guide"], .drop-tool-notify[data-notify-mode="guide"]').count(), 0, "Windows 不出现 Mac / iOS 引导");
+    assert.ok(!(await win.locator("#drop-tools").textContent()).includes("程序坞"));
+    await win.context().close();
+    assert.deepEqual(mac.errors, []);
+    await mac.context().close();
+  });
+
+  await test("Mac 从程序坞打开（Safari 独立窗口）与 Mac Chrome：桌面通知直接一键开启，订阅登记到服务端后真实收到加密推送", async () => {
+    // 程序坞里的 Safari Web App：display-mode = standalone → 不再引导，直接给「开启」
+    const dock = await newPage({ width: 1280, height: 800 }, ctx.ownerCookie, { userAgent: MAC_SAFARI_UA, serviceWorkers: "allow", browser: await getNotifyBrowser() });
+    await dock.context().grantPermissions(["notifications"], { origin: base });
+    await dock.addInitScript(() => {
+      const orig = window.matchMedia.bind(window);
+      window.matchMedia = (q) => (/display-mode:\s*standalone/.test(q) ? { matches: true, media: q, addEventListener() {}, removeEventListener() {} } : orig(q));
+    });
+    await dock.goto(`${base}/drop`);
+    await waitLive(dock);
+    const dockRow = dock.locator(".drop-tool-notify");
+    await dock.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    assert.ok((await dockRow.textContent()).includes("桌面通知"));
+    assert.equal(await dockRow.locator('[data-op="push-on"]').count(), 1);
+    await dock.context().close();
+    // Mac Chrome：真实通知权限 + 推送服务替身，完整开启 → 收推送 → 关闭
+    const sub = makeBrowserSubscription(mockPush.endpoint("/ui/mac-chrome"));
+    const mc = await newPage({ width: 1280, height: 800 }, ctx.ownerCookie, { userAgent: UA.mac, serviceWorkers: "allow", browser: await getNotifyBrowser() });
+    await mc.context().grantPermissions(["notifications"], { origin: base });
+    await stubPushService(mc, sub.json);
+    await mc.goto(`${base}/drop`);
+    await waitLive(mc);
+    mc.deviceId = await mc.evaluate(() => localStorage.getItem("orangeDrop.deviceId"));
+    const row = mc.locator(".drop-tool-notify");
+    await mc.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    await row.locator('[data-op="push-on"]').click();
+    await mc.locator("#drop-toast", { hasText: "桌面通知已开启" }).waitFor();
+    await mc.locator('.drop-tool-notify[data-notify-mode="on"]').waitFor();
+    await mc.locator("#drop-toast").waitFor({ state: "hidden", timeout: 5000 });
+    await row.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await shot(mc, "drop-mac-chrome-notify-on-1280.png");
+    const before = mockPush.received.length;
+    const sent = await fetch(`${base}/api/drop/items`, {
+      method: "POST",
+      headers: { Cookie: ctx.ownerCookie, Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Mac 桌面也能收到", fromDeviceId: phone.deviceId, toUserId: ctx.owner.id, toDeviceId: mc.deviceId }),
+    });
+    assert.equal(sent.status, 201);
+    const pushed = await mockPush.waitFor((e) => e.path === "/ui/mac-chrome" && mockPush.received.indexOf(e) >= before);
+    const note = JSON.parse(dropPush.decryptAes128gcm(pushed.body, sub.privateKey, sub.auth).toString("utf8"));
+    assert.equal(note.title, "小橘传书");
+    assert.match(note.body, / 发来文字：Mac 桌面也能收到$/);
+    await row.locator('[data-op="push-off"]').click();
+    await mc.locator("#drop-toast", { hasText: "已关闭桌面通知" }).waitFor();
+    assert.deepEqual(mc.errors, []);
+    await mc.context().close();
   });
 
   await test("Service Worker 接管后 /api/drop 请求不进入任何缓存", async () => {
