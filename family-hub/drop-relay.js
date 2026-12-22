@@ -1,9 +1,11 @@
 "use strict";
 
-// 跨设备瞬传（Orange Drop）：家人之间「选设备」秒传文字、截图与文件（AirDrop / LocalSend 式体验）。
+// 小橘传书（Orange Drop，跨设备瞬传）：家人之间「选设备 / 选家人」秒传文字、截图与文件（AirDrop / LocalSend 式体验）。
+// 原生契约 /api/drop/*（Android App、Windows 客户端与未来完整桌面端），外加专供 iPhone 主屏幕收件的极简 PWA /drop。
 // - 鉴权完全复用 Orange Hub 登录态 Cookie，不签发任何令牌；所有写操作校验同源。
-// - 设备：浏览器打开 /drop 时自动登记（drop_devices，按 user_id + device_id 隔离），有活跃 SSE 即为在线。
-// - 定向：每条记录绑定 from_user/from_device 与 to_user/to_device，只有发件人与目标接收人可见、可下载、可删除。
+// - 设备：原生客户端启动后静默登记（drop_devices，按 user_id + device_id 隔离），有活跃 SSE 即为在线。
+// - 定向：每条记录绑定 from_user/from_device 与 to_user（to_device 为空表示发给该成员名下任意设备），
+//   只有发件人与目标接收人可见、可下载、可删除。
 // - 附件存独立目录，磁盘名只用随机 storage_key，用户文件名仅用于下载展示，不存在路径穿越。
 // - 默认 24 小时过期；启动与定时清理过期条目、临时文件、孤儿文件与长期未使用的设备。
 const crypto = require("node:crypto");
@@ -11,6 +13,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { once } = require("node:events");
 
+// 对外展示名（PWA 标题 / 主屏幕名称）；主 App 与桌面登录确认页仍叫 Orange Hub
+const DROP_BRAND = "小橘传书";
 const HARD_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const DEFAULT_TOTAL_QUOTA_BYTES = 500 * 1024 * 1024;
 const MAX_TEXT_CHARS = 100000;
@@ -363,6 +367,16 @@ function install(app, deps) {
   const getDb = deps.db;
   const getAuthUser = deps.auth;
   const lookupUser = deps.lookupUser;
+  // 家人目录：查询失败返回 null（调用方必须显式报错），绝不静默当成「没有家人」
+  const listUsers = () => {
+    try {
+      const users = typeof deps.listUsers === "function" ? deps.listUsers() : null;
+      return Array.isArray(users) ? users : null;
+    } catch (err) {
+      console.warn("[drop] family directory unavailable:", err && err.message ? err.message : err);
+      return null;
+    }
+  };
   const wrap = deps.wrap;
   const cfg = readConfig(deps.env || process.env, deps.hubDbPath);
   const clients = new Set();
@@ -425,6 +439,7 @@ function install(app, deps) {
       );
       CREATE INDEX IF NOT EXISTS idx_drop_items_from ON drop_items(from_user_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_drop_items_to ON drop_items(to_user_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_drop_items_to_device ON drop_items(to_user_id, to_device_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_drop_items_expires ON drop_items(expires_at);
     `);
   }
@@ -545,12 +560,17 @@ function install(app, deps) {
       to: {
         userId: row.to_user_id,
         userName: userName(row.to_user_id) || "家庭成员",
-        deviceId: row.to_device_id,
-        deviceName: deviceName(row.to_user_id, row.to_device_id, row.to_device_name),
+        deviceId: row.to_device_id || null,
+        deviceName: row.to_device_id ? deviceName(row.to_user_id, row.to_device_id, row.to_device_name) : "",
       },
+      toAnyDevice: !row.to_device_id,
       outgoing: row.from_user_id === viewerId,
       incoming: row.to_user_id === viewerId,
-      toThisDevice: row.to_user_id === viewerId && Boolean(viewerDeviceId) && row.to_device_id === viewerDeviceId,
+      // 发给某位家人（不限设备）的条目，对方名下每台设备都算「发给本机」
+      toThisDevice:
+        row.to_user_id === viewerId &&
+        Boolean(viewerDeviceId) &&
+        (row.to_device_id ? row.to_device_id === viewerDeviceId : Boolean(getDevice(viewerId, viewerDeviceId))),
       createdAt: Number(row.created_at),
       expiresAt: Number(row.expires_at),
       contentUrl: `/api/drop/items/${row.id}/content`,
@@ -592,7 +612,9 @@ function install(app, deps) {
 
   function publishDelete(row) {
     for (const c of clients) {
-      if (canSee(row, c.userId)) sendEvent(c, "drop-delete", { id: row.id });
+      if (!canSee(row, c.userId)) continue;
+      sendEvent(c, "delete", { id: row.id });
+      if (c.legacy) sendEvent(c, "drop-delete", { id: row.id });
     }
   }
 
@@ -688,7 +710,7 @@ function install(app, deps) {
   }
 
   function quotaExceeded(res) {
-    return jsonError(res, 507, "quota_exceeded", "瞬传空间已满，请删除旧条目或等待过期清理");
+    return jsonError(res, 507, "quota_exceeded", "小橘传书空间已满，请删除旧条目或等待过期清理");
   }
 
   function lazySweep() {
@@ -696,19 +718,34 @@ function install(app, deps) {
   }
 
   // ---------- 写入 ----------
-  // 解析并校验收发双方：发件设备必须是本人已登记的设备，目标设备必须是某位家人（或本人）已登记的设备。
+  // 解析并校验收发双方：发件设备必须是本人已登记的设备；目标二选一——
+  // toDeviceId（某台已登记设备，可同时带 toUserId 消歧）或只传 toUserId（该家庭成员名下任意设备，对方暂无设备也可）。
   function resolveRoute(user, fields) {
-    const fromDeviceId = String(fields.fromDevice || "");
-    const toUserId = String(fields.toUser || "");
-    const toDeviceId = String(fields.toDevice || "");
+    const fromDeviceId = firstScalar(fields.fromDeviceId, fields.fromDevice, fields.deviceId);
+    const toUserId = firstScalar(fields.toUserId, fields.toUser);
+    const toDeviceId = firstScalar(fields.toDeviceId, fields.toDevice);
     const fromDev = getDevice(user.id, fromDeviceId);
-    if (!fromDev) return { status: 400, error: "device_not_registered", message: "本机尚未登记，请刷新页面后重试" };
-    if (!toUserId || !DEVICE_ID_RE.test(toDeviceId)) return { status: 400, error: "invalid_target", message: "请选择要发送到的设备" };
-    const toDev = getDevice(toUserId, toDeviceId);
-    if (!toDev || (toUserId !== user.id && !lookupUser(toUserId))) {
-      return { status: 404, error: "target_not_found", message: "目标设备不存在或已被移除" };
+    if (!fromDev) return { status: 400, error: "device_not_registered", message: "本机尚未登记，请重新打开 App 后重试" };
+    const notFound = { status: 404, error: "target_not_found", message: "目标设备不存在或已被移除" };
+    if (toDeviceId) {
+      if (!DEVICE_ID_RE.test(toDeviceId)) return { status: 400, error: "invalid_target", message: "请选择要发送到的设备或家人" };
+      let toDev = null;
+      if (toUserId) {
+        toDev = getDevice(toUserId, toDeviceId);
+      } else {
+        // 设备标识只在账号内唯一：未指明接收人时必须恰好匹配一台，绝不猜测
+        const rows = db().prepare("SELECT * FROM drop_devices WHERE device_id = ?").all(toDeviceId);
+        if (rows.length > 1) return { status: 409, error: "ambiguous_target", message: "请同时指定接收人（toUserId）" };
+        toDev = rows[0] || null;
+      }
+      if (!toDev || (toDev.user_id !== user.id && !lookupUser(toDev.user_id))) return notFound;
+      return { ok: true, fromDev, toUserId: toDev.user_id, toDev };
     }
-    return { ok: true, fromDev, toDev };
+    if (!toUserId) return { status: 400, error: "invalid_target", message: "请选择要发送到的设备或家人" };
+    if (toUserId !== user.id && !lookupUser(toUserId)) {
+      return { status: 404, error: "target_not_found", message: "该家庭成员不存在" };
+    }
+    return { ok: true, fromDev, toUserId, toDev: null };
   }
 
   function insertItem(user, route, fields) {
@@ -718,9 +755,9 @@ function install(app, deps) {
       from_user_id: user.id,
       from_device_id: route.fromDev.device_id,
       from_device_name: route.fromDev.display_name,
-      to_user_id: route.toDev.user_id,
-      to_device_id: route.toDev.device_id,
-      to_device_name: route.toDev.display_name,
+      to_user_id: route.toUserId,
+      to_device_id: route.toDev ? route.toDev.device_id : "",
+      to_device_name: route.toDev ? route.toDev.display_name : "",
       kind: fields.kind,
       text_content: fields.text == null ? null : fields.text,
       filename: fields.filename == null ? null : fields.filename,
@@ -812,38 +849,70 @@ function install(app, deps) {
       if (Number(count.n) >= MAX_DEVICES_PER_USER) {
         return jsonError(res, 429, "too_many_devices", `最多登记 ${MAX_DEVICES_PER_USER} 台设备，请先移除不用的旧设备`);
       }
-      const name = cleanLabel(body.name) || PLATFORMS.get(platform);
+      const name = cleanLabel(body.deviceName) || cleanLabel(body.name) || PLATFORMS.get(platform);
       db()
         .prepare("INSERT INTO drop_devices (user_id, device_id, display_name, platform, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)")
         .run(user.id, deviceId, name, platform, now, now);
       scheduleDevicesBroadcast();
     }
-    res.status(existing ? 200 : 201).json({ device: deviceToApi(getDevice(user.id, deviceId), deviceId), created: !existing });
+    res.status(existing ? 200 : 201).json({ me: user, device: deviceToApi(getDevice(user.id, deviceId), deviceId), created: !existing });
   });
 
+  // 原生客户端选目标用：我的设备、家人设备（平铺，带所属成员），以及同家庭的全部其他成员（无设备也列出，可直接按人发送）
   app.get("/api/drop/devices", (req, res) => {
     const user = requireUser(req, res);
     if (!user) return;
     const thisDevice = typeof req.query.device === "string" ? req.query.device : "";
     const minSeen = Date.now() - DEVICE_STALE_MS;
     const rows = db().prepare("SELECT * FROM drop_devices WHERE last_seen_at >= ? OR user_id = ? ORDER BY last_seen_at DESC").all(minSeen, user.id);
-    const mine = [];
-    const familyMap = new Map();
+    // 先取家人目录：失败时显式 503，客户端保留原目标并提示加载失败，不会把家人误判为「已移除」
+    const users = listUsers();
+    if (!users) return jsonError(res, 503, "family_unavailable", "家人列表暂时无法加载，请稍后重试");
+    const nameById = new Map();
+    for (const u of users) if (u && u.id && u.displayName) nameById.set(String(u.id), String(u.displayName));
+    const myDevices = [];
+    const familyDevices = [];
+    const counts = new Map();
     for (const r of rows) {
       if (r.user_id === user.id) {
-        mine.push(deviceToApi(r, thisDevice));
+        myDevices.push(deviceToApi(r, thisDevice));
         continue;
       }
-      const name = userName(r.user_id);
+      const name = nameById.get(r.user_id);
       if (!name) continue; // 账号已不存在
-      if (!familyMap.has(r.user_id)) familyMap.set(r.user_id, { userId: r.user_id, userName: name, devices: [] });
-      familyMap.get(r.user_id).devices.push(deviceToApi(r, ""));
+      familyDevices.push(Object.assign(deviceToApi(r, ""), { userId: r.user_id, userName: name }));
+      counts.set(r.user_id, (counts.get(r.user_id) || 0) + 1);
     }
-    mine.sort(sortDevices);
-    const family = [...familyMap.values()];
-    for (const f of family) f.devices.sort(sortDevices);
-    family.sort((a, b) => a.userName.localeCompare(b.userName, "zh-CN"));
-    res.json({ me: user, thisDeviceId: getDevice(user.id, thisDevice) ? thisDevice : null, mine, family });
+    const familyMembers = [];
+    for (const [id, name] of nameById) {
+      if (id !== user.id) familyMembers.push({ userId: id, name, devicesCount: counts.get(id) || 0 });
+    }
+    const byName = (x, y) => x.localeCompare(y, "zh-CN");
+    myDevices.sort(sortDevices);
+    familyDevices.sort((x, y) => byName(x.userName, y.userName) || sortDevices(x, y));
+    familyMembers.sort((x, y) => byName(x.name, y.name));
+    // 旧字段别名（thisDeviceId / mine / family）：部署切换瞬间仍在运行的旧版 /drop 页面不会白屏
+    const legacyFamily = [];
+    const legacyById = new Map();
+    for (const d of familyDevices) {
+      if (!legacyById.has(d.userId)) {
+        const g = { userId: d.userId, userName: d.userName, devices: [] };
+        legacyById.set(d.userId, g);
+        legacyFamily.push(g);
+      }
+      legacyById.get(d.userId).devices.push(d);
+    }
+    const currentDeviceId = getDevice(user.id, thisDevice) ? thisDevice : null;
+    res.json({
+      me: user,
+      currentDeviceId,
+      myDevices,
+      familyDevices,
+      familyMembers,
+      thisDeviceId: currentDeviceId,
+      mine: myDevices,
+      family: legacyFamily,
+    });
   });
 
   app.patch("/api/drop/devices/:id", (req, res) => {
@@ -881,12 +950,27 @@ function install(app, deps) {
     lazySweep();
     const thisDevice = typeof req.query.device === "string" ? req.query.device : "";
     const limit = clampInt(req.query.limit, 100, 1, 200);
-    const rows = db()
-      .prepare(
-        `SELECT * FROM drop_items WHERE expires_at > ? AND (from_user_id = ? OR to_user_id = ?)
-         ORDER BY created_at DESC, rowid DESC LIMIT ?`
-      )
-      .all(Date.now(), user.id, user.id, limit);
+    // ?direction=incoming（或 inbox=1）只拉发给本人的条目：原生端离线收件不会被自己的大量发件挤出 limit
+    const incomingOnly = req.query.direction === "incoming" || req.query.inbox === "1";
+    // 带 device 时把「发给本机或发给本人全部设备」的过滤下推到 SQL（LIMIT 之前），别的设备的大量收件挤不掉本机的
+    const inboxDevice = incomingOnly && getDevice(user.id, thisDevice) ? thisDevice : "";
+    const rows = incomingOnly
+      ? inboxDevice
+        ? db()
+            .prepare(
+              `SELECT * FROM drop_items WHERE expires_at > ? AND to_user_id = ? AND (to_device_id = '' OR to_device_id IS NULL OR to_device_id = ?)
+               ORDER BY created_at DESC, rowid DESC LIMIT ?`
+            )
+            .all(Date.now(), user.id, inboxDevice, limit)
+        : db()
+            .prepare("SELECT * FROM drop_items WHERE expires_at > ? AND to_user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+            .all(Date.now(), user.id, limit)
+      : db()
+          .prepare(
+            `SELECT * FROM drop_items WHERE expires_at > ? AND (from_user_id = ? OR to_user_id = ?)
+             ORDER BY created_at DESC, rowid DESC LIMIT ?`
+          )
+          .all(Date.now(), user.id, user.id, limit);
     res.json({
       items: rows.map((r) => toApi(r, user.id, thisDevice)),
       me: user,
@@ -904,9 +988,11 @@ function install(app, deps) {
     res.set("Cross-Origin-Resource-Policy", "same-origin");
     res.set("Referrer-Policy", "no-referrer");
     if (row.kind === "text") {
+      const body = Buffer.from(row.text_content || "", "utf8");
       res.set("Content-Type", "text/plain; charset=utf-8");
+      res.set("Content-Length", String(body.length));
       if (forceDownload) res.set("Content-Disposition", contentDisposition("attachment", defaultFilename("", Number(row.created_at)).replace(/\.bin$/, ".txt")));
-      return res.status(200).send(Buffer.from(row.text_content || "", "utf8"));
+      return res.status(200).send(body);
     }
     const p = filePathFor(row.storage_key);
     let st = null;
@@ -931,7 +1017,7 @@ function install(app, deps) {
     rs.pipe(res);
   }
 
-  app.get("/api/drop/items/:id/content", (req, res) => {
+  app.get(["/api/drop/items/:id/file", "/api/drop/items/:id/content"], (req, res) => {
     const user = requireUser(req, res);
     if (!user) return;
     const row = getVisibleRow(req.params.id, user.id);
@@ -1041,12 +1127,13 @@ function install(app, deps) {
     })
   );
 
-  app.get("/api/drop/stream", (req, res) => {
+  app.get(["/api/drop/events", "/api/drop/stream"], (req, res) => {
     const user = requireUser(req, res);
     if (!user) return;
-    const want = typeof req.query.device === "string" ? req.query.device : "";
+    const legacy = req.path === "/api/drop/stream";
+    const want = firstScalar(req.query.deviceId, req.query.device);
     const dev = want ? getDevice(user.id, want) : null;
-    if (want && !dev) return jsonError(res, 404, "device_not_registered", "本机尚未登记，请刷新页面");
+    if (want && !dev) return jsonError(res, 404, "device_not_registered", "本机尚未登记，请重新打开 App");
     res.status(200);
     res.set({
       "Content-Type": "text/event-stream; charset=utf-8",
@@ -1055,7 +1142,7 @@ function install(app, deps) {
       "X-Accel-Buffering": "no",
     });
     if (typeof res.flushHeaders === "function") res.flushHeaders();
-    const client = { userId: user.id, deviceId: dev ? dev.device_id : "", res, timer: null, at: Date.now() };
+    const client = { userId: user.id, deviceId: dev ? dev.device_id : "", res, timer: null, at: Date.now(), legacy };
     const mine = [...clients].filter((c) => c.userId === user.id).sort((a, b) => a.at - b.at);
     while (mine.length >= MAX_STREAMS_PER_USER) closeClient(mine.shift());
     clients.add(client);
@@ -1076,7 +1163,7 @@ function install(app, deps) {
     req.on("close", () => closeClient(client));
   });
 
-  // ---------- 隐藏落地页 /drop（不挂主导航） ----------
+  // ---------- 极简 PWA /drop：专供 iPhone / iPad 主屏幕收件（主界面不挂入口，设置里只在 iOS Safari 显示） ----------
   function escHtml(v) {
     return String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   }
@@ -1096,8 +1183,8 @@ function install(app, deps) {
   <meta name="referrer" content="same-origin" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-title" content="瞬传" />
-  <title>瞬传 · ${escHtml(appName)}</title>
+  <meta name="apple-mobile-web-app-title" content="${DROP_BRAND}" />
+  <title>${DROP_BRAND}</title>
   <link rel="manifest" href="/drop/manifest.webmanifest?v=${assetVer}" />
   <link rel="icon" type="image/png" href="${escHtml(icon)}" />
   <link rel="apple-touch-icon" href="${escHtml(icon)}" />
@@ -1128,8 +1215,8 @@ function install(app, deps) {
     res.send(
       JSON.stringify(
         {
-          name: `瞬传 · ${deps.appName || "Orange Hub"}`,
-          short_name: "瞬传",
+          name: DROP_BRAND,
+          short_name: DROP_BRAND,
           start_url: "/drop",
           scope: "/drop",
           display: "standalone",
@@ -1152,7 +1239,7 @@ function install(app, deps) {
     if (res.headersSent) return next(err);
     if (err && (err.type === "entity.too.large" || err.status === 413)) return jsonError(res, 413, "payload_too_large", "内容过大");
     if (err && err.type === "entity.parse.failed") return jsonError(res, 400, "invalid_json", "请求格式错误");
-    if (err && err.status === 503) return jsonError(res, 503, "not_ready", "瞬传服务正在启动");
+    if (err && err.status === 503) return jsonError(res, 503, "not_ready", "小橘传书服务正在启动");
     return next(err);
   });
 

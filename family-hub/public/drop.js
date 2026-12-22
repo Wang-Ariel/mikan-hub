@@ -1,4 +1,4 @@
-/* Orange Drop（跨设备瞬传）独立落地页 /drop：选设备直接发送，零令牌、零配置。
+/* 小橘传书（Orange Drop）极简 PWA /drop：专供 iPhone / iPad 主屏幕收发，选设备或选家人直接发送，零令牌、零配置。
  * - 本机首次打开自动生成 deviceId（localStorage）并登记，按系统识别默认名，可就地改名、移除不用的旧设备。
  * - 「发送到」分两组：我的设备、家人设备（成员名 + 设备名 + 在线绿点）；点选哪台就发给哪台，自动记住上次选择。
  * - 文字 / 链接、页面任意处 Ctrl+V 截图、批量选择 / 拖拽文件；SSE 实时同步，mutationSeq 防旧快照覆盖。
@@ -28,7 +28,8 @@
     tablet: '<rect width="16" height="20" x="4" y="2" rx="2.5"/><path d="M11 18h2"/>',
     laptop: '<rect width="18" height="12" x="3" y="4" rx="2"/><path d="M2 20h20"/>',
     edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
-    check: '<path d="M20 6 9 17l-5-5"/>'
+    check: '<path d="M20 6 9 17l-5-5"/>',
+    user: '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>'
   };
 
   function icon(name, size) {
@@ -129,6 +130,7 @@
     target: null, // { userId, deviceId }
     targetInitialized: false, // 首次自动选默认目标后置为 true，之后只由用户点选改变
     targetLost: false, // 当前目标设备已从列表消失，需重新选择
+    targetLostOnLoad: false, // 上次会话里目标已被移除（localStorage 哨兵），刷新后仍需用户显式重新选择
     items: [],
     sending: false,
     progress: "",
@@ -203,6 +205,13 @@
 
   // ---------- 设备 ----------
   function findDevice(userId, deviceId) {
+    if (!deviceId) {
+      // 按人发送：只要该家人仍在家庭成员列表里即有效（对方没有设备也可以）
+      for (var p = 0; p < state.family.length; p++) {
+        if (state.family[p].userId === userId) return { device: null, owner: state.family[p], person: true };
+      }
+      return null;
+    }
     if (state.me && userId === state.me.id) {
       for (var i = 0; i < state.mine.length; i++) if (state.mine[i].id === deviceId) return { device: state.mine[i], owner: null };
       return null;
@@ -223,8 +232,8 @@
 
   function otherDeviceCount() {
     var n = state.mine.length - (thisDevice() ? 1 : 0);
-    for (var f = 0; f < state.family.length; f++) n += state.family[f].devices.length;
-    return n;
+    // 每位家人本身就是一个可选目标（发给 TA 名下任意设备）
+    return n + state.family.length;
   }
 
   // 记住的目标仍有效就沿用；否则优先选中本人的另一台设备（在线优先），没有就发给本机暂存
@@ -237,9 +246,16 @@
       try {
         saved = JSON.parse(localStorage.getItem(TARGET_KEY) || "null");
       } catch (_e) {}
-      if (saved && saved.userId && saved.deviceId) {
-        if (findDevice(saved.userId, saved.deviceId)) {
-          state.target = { userId: saved.userId, deviceId: saved.deviceId };
+      // 上次的目标已被移除：哨兵一直保留到用户显式重新点选，刷新页面也绝不当成首次访问去自动改选
+      if (saved && saved.lost === true) {
+        state.target = null;
+        state.targetLost = true;
+        state.targetLostOnLoad = true;
+        return;
+      }
+      if (saved && saved.userId) {
+        if (findDevice(saved.userId, saved.deviceId || "")) {
+          state.target = { userId: saved.userId, deviceId: saved.deviceId || "" };
         } else {
           // 记住的目标已不存在：同样不自动改选，要求用户重新选择
           markTargetLost();
@@ -264,7 +280,7 @@
     state.target = null;
     state.targetLost = true;
     try {
-      localStorage.removeItem(TARGET_KEY);
+      localStorage.setItem(TARGET_KEY, JSON.stringify({ lost: true, at: Date.now() }));
     } catch (_e) {}
     toast("目标设备已移除，请重新选择设备");
   }
@@ -272,6 +288,7 @@
   function setTarget(userId, deviceId) {
     state.target = { userId: userId, deviceId: deviceId };
     state.targetLost = false;
+    state.targetLostOnLoad = false;
     try {
       localStorage.setItem(TARGET_KEY, JSON.stringify(state.target));
     } catch (_e) {}
@@ -280,6 +297,7 @@
   function targetLabel(t) {
     var hit = t ? findDevice(t.userId, t.deviceId) : null;
     if (!hit) return "";
+    if (hit.person) return hit.owner.userName + "（全部设备）";
     if (!hit.owner) return hit.device.id === state.deviceId ? "本机" : hit.device.name;
     return hit.owner.userName + " 的 " + hit.device.name;
   }
@@ -297,6 +315,26 @@
     });
   }
 
+  // familyMembers（含尚无设备的家人）+ familyDevices（平铺）→ 按成员分组：[{ userId, userName, devices }]
+  function groupFamily(members, devices) {
+    var out = [];
+    var byId = {};
+    (Array.isArray(members) ? members : []).forEach(function (m) {
+      if (!m || !m.userId || byId[m.userId]) return;
+      byId[m.userId] = { userId: m.userId, userName: m.name || "家人", devices: [] };
+      out.push(byId[m.userId]);
+    });
+    (Array.isArray(devices) ? devices : []).forEach(function (d) {
+      if (!d || !d.userId) return;
+      if (!byId[d.userId]) {
+        byId[d.userId] = { userId: d.userId, userName: d.userName || "家人", devices: [] };
+        out.push(byId[d.userId]);
+      }
+      byId[d.userId].devices.push(d);
+    });
+    return out;
+  }
+
   // 设备列表请求按单调序号丢弃迟到的旧响应，避免旧列表覆盖新列表
   var devicesReqSeq = 0;
   function loadDevices() {
@@ -304,12 +342,19 @@
     return api("/api/drop/devices?device=" + encodeURIComponent(state.deviceId)).then(function (res) {
       if (seq !== devicesReqSeq) return;
       if (res.status === 401) return toLogin();
-      if (!res.ok) throw new Error("HTTP " + res.status);
+      if (!res.ok) {
+        toast("家人列表加载失败，已保留当前选择");
+        throw new Error("HTTP " + res.status);
+      }
       return res.json().then(function (data) {
         if (seq !== devicesReqSeq) return;
+        if (!data || !Array.isArray(data.myDevices) || !Array.isArray(data.familyDevices) || !Array.isArray(data.familyMembers)) {
+          toast("家人列表加载失败，已保留当前选择");
+          throw new Error("incomplete devices payload");
+        }
         state.me = data.me || state.me;
-        state.mine = Array.isArray(data.mine) ? data.mine : [];
-        state.family = Array.isArray(data.family) ? data.family : [];
+        state.mine = Array.isArray(data.myDevices) ? data.myDevices : [];
+        state.family = groupFamily(data.familyMembers, data.familyDevices);
         ensureTarget();
         renderTargets();
       });
@@ -397,7 +442,7 @@
 
   function openStream() {
     if (stream || typeof EventSource !== "function") return;
-    var es = new EventSource("/api/drop/stream?device=" + encodeURIComponent(state.deviceId));
+    var es = new EventSource("/api/drop/events?deviceId=" + encodeURIComponent(state.deviceId));
     stream = es;
     // 每次（含首次）建连成功都补拉一次：首屏加载与建连之间、断线期间到达的条目与设备变化都不会漏。
     es.addEventListener("ready", function () {
@@ -414,7 +459,7 @@
         renderListSlot();
       } catch (_e) {}
     });
-    es.addEventListener("drop-delete", function (ev) {
+    es.addEventListener("delete", function (ev) {
       try {
         removeItem(JSON.parse(ev.data).id);
         renderListSlot();
@@ -463,12 +508,14 @@
 
   // ---------- 发送（提交时冻结目标设备） ----------
   function routeFields(t) {
-    return { fromDevice: state.deviceId, toUser: t.userId, toDevice: t.deviceId };
+    var f = { fromDeviceId: state.deviceId, toUserId: t.userId };
+    if (t.deviceId) f.toDeviceId = t.deviceId;
+    return f;
   }
 
   function currentTarget() {
     if (!state.target) {
-      toast(state.targetLost ? "目标设备已移除，请重新选择设备" : "请先选择要发送到的设备");
+      toast(state.targetLost ? "目标设备已移除，请重新选择设备" : "请先选择要发送到的设备或家人");
       return null;
     }
     return { userId: state.target.userId, deviceId: state.target.deviceId, label: targetLabel(state.target) || "目标设备" };
@@ -520,9 +567,9 @@
       }
       var fd = new FormData();
       var f = routeFields(t);
-      fd.append("fromDevice", f.fromDevice);
-      fd.append("toUser", f.toUser);
-      fd.append("toDevice", f.toDevice);
+      Object.keys(f).forEach(function (k) {
+        fd.append(k, f[k]);
+      });
       fd.append("file", file, file.name || "drop.bin");
       var xhr = new XMLHttpRequest();
       xhr.open("POST", "/api/drop/items");
@@ -700,8 +747,8 @@
       '<header class="drop-header">' +
       '<div class="drop-brand">' +
       '<span class="drop-logo">' + icon("zap", 18) + "</span>" +
-      '<div><h1 class="drop-title">瞬传</h1>' +
-      '<div class="drop-sub">选设备秒传文字与文件 · ' + esc(Number(BOOT.ttlHours) || 24) + " 小时后自动清除</div></div>" +
+      '<div><h1 class="drop-title">小橘传书</h1>' +
+      '<div class="drop-sub">选设备或家人秒传文字与文件 · ' + esc(Number(BOOT.ttlHours) || 24) + " 小时后自动清除</div></div>" +
       "</div>" +
       '<a class="btn btn-secondary btn-sm drop-home" href="/">' + icon("arrowLeft", 14) + "<span>返回主页</span></a>" +
       "</header>"
@@ -725,13 +772,29 @@
     );
   }
 
+  // 家人选项：发给 TA 名下任意设备（TA 还没有设备也可以，登录后即可收到）
+  function personChip(m) {
+    var selected = state.target && state.target.userId === m.userId && !state.target.deviceId;
+    var sub = m.devices.length ? m.devices.length + " 台设备都能收到" : "登录后即可收到";
+    return (
+      '<button type="button" class="drop-device drop-person' + (selected ? " is-selected" : "") + '" data-op="target" data-user="' + esc(m.userId) + '" data-device=""' +
+      ' aria-pressed="' + (selected ? "true" : "false") + '" title="' + esc("发给 " + m.userName + "（全部设备）") + '">' +
+      '<span class="drop-device-ico">' + icon("user", 18) + "</span>" +
+      '<span class="drop-device-text"><span class="drop-device-owner">' + esc(sub) + '</span><span class="drop-device-name">' + esc(m.userName) + "</span></span>" +
+      (selected ? '<span class="drop-device-check">' + icon("check", 14) + "</span>" : "") +
+      "</button>"
+    );
+  }
+
   function renderTargetsInner() {
     if (!state.me) return "";
     var mine = state.mine.map(function (d) {
       return deviceChip(state.me.id, d, "");
     });
     var family = [];
+    var people = [];
     state.family.forEach(function (m) {
+      people.push(personChip(m));
       m.devices.forEach(function (d) {
         family.push(deviceChip(m.userId, d, m.userName));
       });
@@ -774,8 +837,11 @@
       '<div class="drop-group-label">我的设备</div><div class="drop-device-grid" id="drop-mine">' + mine.join("") + "</div>" +
       manage +
       '<div class="drop-group-label">家人设备</div>' +
-      (family.length ? '<div class="drop-device-grid" id="drop-family">' + family.join("") + "</div>" : '<div class="drop-hint">家人在自己的手机或电脑上打开瞬传后会出现在这里</div>') +
-      (state.targetLost ? '<div class="drop-tip drop-tip-warn" role="alert">目标设备已移除，请重新选择设备</div>' : "") +
+      (family.length ? '<div class="drop-device-grid" id="drop-family">' + family.join("") + "</div>" : '<div class="drop-hint">家人登录 Orange Hub 后，TA 的设备会出现在这里</div>') +
+      (people.length ? '<div class="drop-group-label">家人</div><div class="drop-device-grid" id="drop-people">' + people.join("") + "</div>" : "") +
+      (state.targetLost
+        ? '<div class="drop-tip drop-tip-warn" role="alert">' + (state.targetLostOnLoad ? "上次目标已移除，请重新选择" : "目标设备已移除，请重新选择设备") + "</div>"
+        : "") +
       (alone ? '<div class="drop-tip">在另一台设备登录打开即可直接互传，现在发送会暂存到本机</div>' : "")
     );
   }
@@ -797,6 +863,7 @@
   }
 
   function endpointLabel(p, mineSide) {
+    if (!p.deviceId) return mineSide ? "我的全部设备" : p.userName + "（全部设备）";
     if (mineSide) return p.deviceId === state.deviceId ? "本机" : p.deviceName;
     return p.userName + " 的 " + p.deviceName;
   }
@@ -952,7 +1019,7 @@
       root.innerHTML =
         renderHeader() +
         '<section class="drop-card drop-state drop-removed"><h2>本机已从设备列表移除</h2>' +
-        '<p class="drop-hint">它不会再收到瞬传内容。如需继续使用，请点击重新加入。</p>' +
+        '<p class="drop-hint">它不会再收到小橘传书的内容。如需继续使用，请点击重新加入。</p>' +
         '<button type="button" class="btn btn-primary" data-op="rejoin"><span>重新加入</span></button></section>';
       shellBuilt = false;
       return;
@@ -1072,6 +1139,7 @@
       state.targetInitialized = false;
       state.target = null;
       state.targetLost = false;
+      state.targetLostOnLoad = false;
       render();
       boot();
     } else if (op === "reload") {

@@ -15,6 +15,8 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <!-- 瞬传「保存」在 Android 8–9 写入公共 Download/OrangeHub/ 时需要；未授权则退回应用专属下载目录 -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
@@ -83,6 +85,40 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity-alias>
+
+        <!--
+            系统分享菜单「小橘传书」：透明轻量 Activity，直接弹原生底部选设备面板，不启动 WebView 主界面。
+        -->
+        <activity
+            android:name=".DropShareActivity"
+            android:exported="true"
+            android:label="@string/drop_share_label"
+            android:icon="@mipmap/ic_launcher"
+            android:theme="@style/Theme.OrangeHub.DropSheet"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="standard"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode">
+            <intent-filter android:label="@string/drop_share_label">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter android:label="@string/drop_share_label">
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- 瞬传收件通知按钮（复制 / 保存），仅接收本应用 PendingIntent -->
+        <receiver
+            android:name=".DropActionReceiver"
+            android:exported="false" />
 
         <service
             android:name=".NotificationPushService"

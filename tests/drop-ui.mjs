@@ -1,4 +1,4 @@
-// Gate 4：跨设备瞬传（Orange Drop）真实浏览器验收（零令牌「选设备」方案）。
+// Gate 4：小橘传书（Orange Drop）极简 PWA /drop 真实浏览器验收（专供 iPhone 主屏幕收件；零令牌「选设备 / 选家人」方案）。
 // 1280×800 桌面 + 390×844 / 412×915 手机：主界面零新增入口、设置页极简卡片、打开即自动登记设备、
 // 「我的设备 / 家人设备」分组点选、本机改名、移除旧设备、定向实时收发与隔离、mutationSeq 防旧快照覆盖、
 // 混合上传汇总、单设备轻提示、刷新保态与 Service Worker 不缓存。
@@ -79,6 +79,7 @@ async function newPage(viewport, cookie, opts = {}) {
     deviceScaleFactor: viewport.width < 500 ? 2 : 1,
     serviceWorkers: opts.serviceWorkers || "block",
     userAgent: opts.userAgent,
+    hasTouch: Boolean(opts.hasTouch),
   });
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
   if (cookie) await context.addCookies([{ name: "access_token", value: cookie.replace("access_token=", ""), url: base }]);
@@ -169,12 +170,27 @@ async function sendFromPage(page, text) {
 try {
   browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}) });
 
+  // 主界面零新增入口；设置弹窗里的「小橘传书」打开卡片只在 iOS / iPadOS Safari 显示
+  const ANDROID_APP_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0 Mobile Safari/537.36 FamilyHubAndroid/0.1.2";
+  const IPAD_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+  // 第三方 App 内嵌的 WKWebView（如微信）没有「Safari/」；Safari 主屏幕 Web App 同样没有，但 navigator.standalone === true
+  const IOS_WKWEBVIEW_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x1800322d) NetType/WIFI Language/zh_CN";
+  const IOS_HOMESCREEN_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+  const IOS_CHROME_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0 Mobile/15E148 Safari/604.1";
   for (const vp of [
-    { width: 390, height: 844, tag: "mobile-390" },
-    { width: 1280, height: 800, tag: "desktop-1280" },
+    { width: 390, height: 844, tag: "iphone-safari-390", ua: UA.iphone, show: true },
+    { width: 820, height: 1180, tag: "ipad-safari-820", ua: IPAD_UA, touch: true, show: true },
+    { width: 390, height: 844, tag: "android-app-390", ua: ANDROID_APP_UA, show: false },
+    { width: 1280, height: 800, tag: "windows-1280", ua: UA.windows, show: false },
+    { width: 1280, height: 800, tag: "mac-chrome-1280", ua: UA.mac, show: false },
+    { width: 390, height: 844, tag: "iphone-chrome-390", ua: IOS_CHROME_UA, show: false },
+    { width: 390, height: 844, tag: "iphone-wkwebview-390", ua: IOS_WKWEBVIEW_UA, show: false },
+    { width: 390, height: 844, tag: "iphone-homescreen-390", ua: IOS_HOMESCREEN_UA, standalone: true, show: true },
   ]) {
-    await test(`主界面零新增入口；设置页「跨设备瞬传」只有说明与「打开」（${vp.tag}）`, async () => {
-      const page = await newPage({ width: vp.width, height: vp.height }, ctx.ownerCookie);
+    await test(`主界面零新增入口；设置页「小橘传书」卡片${vp.show ? "仅说明与「打开」" : "不显示"}（${vp.tag}）`, async () => {
+      const page = await newPage({ width: vp.width, height: vp.height }, ctx.ownerCookie, { userAgent: vp.ua, hasTouch: vp.touch });
+      if (vp.touch) await page.addInitScript(() => Object.defineProperty(navigator, "maxTouchPoints", { get: () => 5 }));
+      if (vp.standalone) await page.addInitScript(() => Object.defineProperty(navigator, "standalone", { get: () => true }));
       await page.goto(`${base}/`);
       await page.locator(".topbar").waitFor();
       await page.waitForTimeout(400);
@@ -182,21 +198,28 @@ try {
         text: document.body.innerText,
         dropLinks: document.querySelectorAll('a[href="/drop"], [data-action*="drop"]').length,
       }));
-      assert.ok(!main.text.includes("瞬传"), "主界面不应出现瞬传入口");
+      assert.ok(!main.text.includes("小橘传书") && !main.text.includes("瞬传"), "主界面不应出现小橘传书入口");
       assert.equal(main.dropLinks, 0);
       await page.click('[data-action="nav-mine"]');
       await page.waitForTimeout(300);
-      assert.equal(await page.locator('a[href="/drop"]').count(), 0, "「我的」页面不应出现瞬传入口");
+      assert.equal(await page.locator('a[href="/drop"]').count(), 0, "「我的」页面不应出现小橘传书入口");
       await page.click('[data-action="open-settings"]');
+      await page.locator('[data-action="signout"]').waitFor();
       const card = page.locator("#drop-settings-card");
-      await card.waitFor();
-      assert.equal(await card.locator('a[href="/drop"]').count(), 1);
-      assert.equal(await card.locator("input, textarea, select, button").count(), 0, "设置卡片不含任何表单或按钮");
-      const text = await card.textContent();
-      assert.ok(text.includes("手机、电脑之间选设备秒传文字与文件，24 小时后自动清除"));
-      assert.ok(!/令牌|快捷指令|脚本|Token/i.test(text), "不再出现令牌 / 快捷指令 / 脚本");
-      await card.scrollIntoViewIfNeeded();
-      await shot(page, `settings-drop-${vp.tag}.png`);
+      if (!vp.show) {
+        assert.equal(await card.count(), 0, `${vp.tag} 不应显示网页入口`);
+        assert.equal(await page.locator('a[href="/drop"]').count(), 0);
+      } else {
+        await card.waitFor();
+        assert.equal(await card.locator('a[href="/drop"]').count(), 1);
+        assert.equal(await card.locator("input, textarea, select, button").count(), 0, "设置卡片不含任何表单或按钮");
+        const text = await card.textContent();
+        assert.ok(text.includes("小橘传书") && !text.includes("瞬传"));
+        assert.ok(text.includes("添加到主屏幕"));
+        assert.ok(!/令牌|快捷指令|脚本|Token/i.test(text), "不出现令牌 / 快捷指令 / 脚本");
+        await card.scrollIntoViewIfNeeded();
+        await shot(page, `settings-drop-${vp.tag}.png`);
+      }
       await assertLayoutHealthy(page, `settings ${vp.tag}`);
       assert.deepEqual(page.errors, []);
       await page.context().close();
@@ -301,6 +324,30 @@ try {
     await desk.locator(".drop-item", { hasText: "旅行清单 2026.pdf" }).waitFor({ state: "detached" });
   });
 
+  await test("点选「家人」按人发送：不指定设备，该家人名下设备都收到并标为发给本机；另一位家人收不到；路由显示「（全部设备）」", async () => {
+    const person = desk.locator("#drop-people").locator(`.drop-device[data-user="${ctx.familyUser.id}"][data-device=""]`);
+    await person.waitFor();
+    assert.ok((await person.textContent()).includes("台设备都能收到"));
+    await person.click();
+    assert.equal(await person.getAttribute("aria-pressed"), "true");
+    const posted = desk.waitForRequest((r) => r.url().endsWith("/api/drop/items") && r.method() === "POST");
+    await sendFromPage(desk, "按人发送给家人的全部设备");
+    const body = JSON.parse((await posted).postData() || "{}");
+    assert.equal(body.toUserId, ctx.familyUser.id);
+    assert.ok(!("toDeviceId" in body), "按人发送不带 toDeviceId");
+    const card = fam.locator(".drop-item", { hasText: "按人发送给家人的全部设备" });
+    await card.waitFor();
+    assert.ok((await card.textContent()).includes("发给本机"));
+    const mineCard = desk.locator(".drop-item", { hasText: "按人发送给家人的全部设备" });
+    await mineCard.waitFor();
+    assert.ok((await mineCard.textContent()).includes("（全部设备）"));
+    await other.waitForTimeout(600);
+    assert.ok(!(await other.locator("#drop-list-slot").textContent()).includes("按人发送给家人的全部设备"));
+    await desk.locator("#drop-people").scrollIntoViewIfNeeded();
+    await shot(desk, "drop-people-desktop-1280.png");
+    await selectTarget(desk, fam.deviceId);
+  });
+
   await test("提交即冻结目标设备：发送在途时改选别的设备，本次仍发往原设备，新草稿不被清空", async () => {
     await selectTarget(desk, phone.deviceId);
     const held = [];
@@ -327,7 +374,7 @@ try {
     await phone.route("**/api/drop/items", async (route) => {
       if (route.request().method() !== "POST") return route.continue();
       if ((route.request().postData() || "").includes("mix-b.txt")) {
-        return route.fulfill({ status: 507, contentType: "application/json", body: JSON.stringify({ statusCode: 507, error: "quota_exceeded", message: "瞬传空间已满" }) });
+        return route.fulfill({ status: 507, contentType: "application/json", body: JSON.stringify({ statusCode: 507, error: "quota_exceeded", message: "小橘传书空间已满" }) });
       }
       return route.continue();
     });
@@ -337,7 +384,7 @@ try {
     ]);
     const t = phone.locator("#drop-toast", { hasText: "成功 1 个，失败 1 个" });
     await t.waitFor();
-    assert.ok((await t.textContent()).includes("「mix-b.txt」瞬传空间已满"));
+    assert.ok((await t.textContent()).includes("「mix-b.txt」小橘传书空间已满"));
     await desk.locator(".drop-item", { hasText: "mix-a.txt" }).waitFor();
     await phone.unroute("**/api/drop/items");
   });
@@ -436,6 +483,69 @@ try {
     desk.off("request", countPosts);
   });
 
+  await test("P1-3 目标移除后刷新页面：选 C → 移除 C → 刷新，仍无选中、提示「上次目标已移除，请重新选择」，绝不静默改选 B", async () => {
+    const c = newDeviceId("vanish-c");
+    await apiRegister(c, "设备 C");
+    const page = await openDrop({ width: 390, height: 844 }, ctx.ownerCookie, UA.iphone);
+    await chip(page, c).waitFor();
+    await selectTarget(page, c);
+    await apiRemove(c);
+    await page.locator(".drop-tip-warn", { hasText: "目标设备已移除" }).waitFor();
+    assert.equal(await page.locator('.drop-device[aria-pressed="true"]').count(), 0);
+    let posts = 0;
+    page.on("request", (req) => {
+      if (req.method() === "POST" && new URL(req.url()).pathname === "/api/drop/items") posts++;
+    });
+    for (let i = 0; i < 2; i++) {
+      await page.reload();
+      await waitLive(page);
+      await page.locator(".drop-tip-warn", { hasText: "上次目标已移除，请重新选择" }).waitFor();
+      assert.equal(await page.locator('.drop-device[aria-pressed="true"]').count(), 0, `第 ${i + 1} 次刷新后不得静默改选其他设备`);
+    }
+    await page.fill("#drop-text", "不应发出");
+    await page.click('[data-op="send"]');
+    await page.waitForTimeout(300);
+    assert.equal(posts, 0, "重新选定前零 POST");
+    // 显式重新点选后哨兵清除，再刷新沿用新的选择
+    await selectTarget(page, desk.deviceId);
+    assert.equal(await page.locator(".drop-tip-warn").count(), 0);
+    await page.reload();
+    await waitLive(page);
+    assert.equal(await chip(page, desk.deviceId).getAttribute("aria-pressed"), "true");
+    const me = page.deviceId;
+    await page.context().close();
+    await apiRemove(me);
+  });
+
+  await test("P1-4 家人目录加载失败（503 或缺少 familyMembers）：保留当前「家人」目标、提示加载失败，绝不误报已移除", async () => {
+    const page = await openDrop({ width: 390, height: 844 }, ctx.ownerCookie, UA.iphone);
+    const person = page.locator("#drop-people").locator(`.drop-device[data-user="${ctx.familyUser.id}"][data-device=""]`);
+    await person.waitFor();
+    await person.click();
+    assert.equal(await person.getAttribute("aria-pressed"), "true");
+    // 缺字段的「部分响应」用预先取好的真实快照构造静态响应，避免路由处理中途 unroute 时响应被释放
+    const partial = await (await page.request.get(`${base}/api/drop/devices?device=${encodeURIComponent(page.deviceId)}`)).json();
+    delete partial.familyMembers;
+    delete partial.familyDevices;
+    for (const mode of ["503", "partial"]) {
+      await page.route("**/api/drop/devices?**", (route) =>
+        mode === "503"
+          ? route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ statusCode: 503, error: "family_unavailable", message: "家人列表暂时无法加载" }) })
+          : route.fulfill({ json: partial })
+      );
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.locator("#drop-toast", { hasText: "家人列表加载失败" }).waitFor();
+      assert.equal(await page.locator(".drop-tip-warn").count(), 0, `${mode}: 不得提示目标已移除`);
+      assert.equal(await person.getAttribute("aria-pressed"), "true", `${mode}: 必须保留原目标`);
+      const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("orangeDrop.target") || "null"));
+      assert.equal(saved && saved.userId, ctx.familyUser.id, `${mode}: 记住的目标不被清除`);
+      await page.unroute("**/api/drop/devices?**");
+    }
+    const me = page.deviceId;
+    await page.context().close();
+    await apiRemove(me);
+  });
+
   await test("被移除的在线设备：收到 device_removed 后停止重连、不自动重新登记，点「重新加入」才恢复", async () => {
     const victim = await openDrop({ width: 390, height: 844 }, ctx.ownerCookie, UA.iphone);
     let registers = 0;
@@ -448,7 +558,7 @@ try {
     await victim.waitForTimeout(4500);
     assert.equal(registers, 0, "不得自动重新登记");
     const list = await (await fetch(`${base}/api/drop/devices`, { headers: { Cookie: ctx.ownerCookie } })).json();
-    assert.ok(!list.mine.some((d) => d.id === victim.deviceId), "被移除的设备不得复活");
+    assert.ok(!list.myDevices.some((d) => d.id === victim.deviceId), "被移除的设备不得复活");
     await chip(desk, victim.deviceId).waitFor({ state: "detached" });
     await shot(victim, "drop-removed-mobile-390.png");
     await victim.click('[data-op="rejoin"]');
@@ -503,7 +613,7 @@ try {
     await desk.click('[data-op="rename-save"]');
     await desk.locator("#drop-toast", { hasText: "已改名，设备列表刷新失败" }).waitFor();
     await desk.unroute("**/api/drop/devices?**");
-    const me = (await (await fetch(`${base}/api/drop/devices?device=${desk.deviceId}`, { headers: { Cookie: ctx.ownerCookie } })).json()).mine.find((d) => d.isThis);
+    const me = (await (await fetch(`${base}/api/drop/devices?device=${desk.deviceId}`, { headers: { Cookie: ctx.ownerCookie } })).json()).myDevices.find((d) => d.isThis);
     assert.equal(me.name, "书房电脑", "改名确实已生效");
     const extra = newDeviceId("extra");
     await apiRegister(extra, "待移除");
@@ -516,7 +626,7 @@ try {
     await desk.locator("#drop-toast", { hasText: "已移除设备，设备列表刷新失败" }).waitFor();
     await desk.unroute("**/api/drop/devices?**");
     const after = await (await fetch(`${base}/api/drop/devices`, { headers: { Cookie: ctx.ownerCookie } })).json();
-    assert.ok(!after.mine.some((d) => d.id === extra), "移除确实已生效");
+    assert.ok(!after.myDevices.some((d) => d.id === extra), "移除确实已生效");
     await desk.click('[data-op="manage"]');
   });
 
@@ -563,7 +673,8 @@ try {
     await row.locator('[data-op="remove-device"]', { hasText: "确认移除" }).click();
     await desk.locator("#drop-toast", { hasText: "已移除设备，设备列表刷新失败" }).waitFor();
     assert.equal(await desk.locator('.drop-device[aria-pressed="true"]').count(), 0, "当前目标必须立即清空");
-    assert.equal(await desk.evaluate(() => localStorage.getItem("orangeDrop.target")), null, "记住的目标必须同步清除");
+    const savedAfter = await desk.evaluate(() => JSON.parse(localStorage.getItem("orangeDrop.target") || "null"));
+    assert.ok(savedAfter && savedAfter.lost === true && !savedAfter.userId, "记住的目标必须同步清除，只留「已移除」哨兵（刷新后不自动改选）");
     await desk.fill("#drop-text", "不应发往已删设备");
     await desk.click('[data-op="send"]');
     await desk.locator("#drop-toast", { hasText: "目标设备已移除，请重新选择设备" }).waitFor();
@@ -582,8 +693,9 @@ try {
     const solo = await newPage({ width: 390, height: 844 }, ctx.ownerCookie, { userAgent: UA.iphone });
     await solo.route("**/api/drop/devices?**", async (route) => {
       const real = await (await route.fetch()).json();
-      real.mine = real.mine.filter((d) => d.isThis);
-      real.family = [];
+      real.myDevices = real.myDevices.filter((d) => d.isThis);
+      real.familyDevices = [];
+      real.familyMembers = [];
       return route.fulfill({ json: real });
     });
     await solo.goto(`${base}/drop`);
@@ -639,7 +751,7 @@ try {
       return { controlled, cached };
     });
     assert.ok(r.controlled, "/drop 页面应受 Service Worker 控制");
-    assert.ok(!r.cached.some((p) => p.startsWith("/api/drop") || p.startsWith("/drop")), `SW 缓存中出现瞬传数据: ${r.cached.join(", ")}`);
+    assert.ok(!r.cached.some((p) => p.startsWith("/api/drop") || p.startsWith("/drop")), `SW 缓存中出现小橘传书数据: ${r.cached.join(", ")}`);
     await swPage.context().close();
   });
 

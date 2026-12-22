@@ -20063,16 +20063,30 @@
     `;
   }
 
-  // 跨设备瞬传：设置页只保留一句说明与「打开」入口，选设备、收发都在独立页面 /drop 完成
+  // 小橘传书 /drop 极简 PWA 只服务 iPhone / iPad（Safari 及其主屏幕 Web App）：
+  // 安卓 App 有原生分享与通知，Windows 有原生客户端，其他环境一律不显示多余的网页入口。
+  function isIosSafariEnv() {
+    const ua = String((typeof navigator !== "undefined" && navigator.userAgent) || "");
+    if (/Android|FamilyHubAndroid|Windows/i.test(ua)) return false;
+    const touchMac = /Macintosh/.test(ua) && typeof navigator !== "undefined" && Number(navigator.maxTouchPoints) > 1;
+    const ios = /iPhone|iPad|iPod/.test(ua) || touchMac;
+    // Safari 本体（UA 含 Safari/）或其主屏幕 Web App（navigator.standalone）；第三方 App 内嵌的 WKWebView（如微信）一律不算
+    const standalone = typeof navigator !== "undefined" && navigator.standalone === true;
+    const safari = / Safari\//.test(ua) || standalone;
+    return ios && /AppleWebKit/.test(ua) && safari && !/CriOS|FxiOS|EdgiOS|OPiOS|GSA\/|MicroMessenger|QQ\/|Weibo|DingTalk|FBAN|FBAV|Instagram|Line\//.test(ua);
+  }
+
+  // 设置页仅一张说明 + 打开卡片（仅 iOS Safari 显示）；选设备、收发都在 /drop 完成
   function renderDropSettingsCard() {
+    if (!isIosSafariEnv()) return "";
     return `
       <section class="notif-settings-card drop-settings-card" id="drop-settings-card">
         <div class="notif-card-head">
-          <span style="display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:700;min-width:0">${icon("zap", 16)}<span>跨设备瞬传</span></span>
+          <span style="display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:700;min-width:0">${icon("zap", 16)}<span>小橘传书</span></span>
           <a class="btn btn-secondary btn-sm" href="/drop" target="_blank" rel="noopener">${icon("external", 14)}<span>打开</span></a>
         </div>
-        <div style="font-size:12px;color:var(--text-secondary);margin-top:6px;line-height:1.5">手机、电脑之间选设备秒传文字与文件，24 小时后自动清除</div>
-        <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;line-height:1.5">手机浏览器打开后可「添加到桌面」</div>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:6px;line-height:1.5">在 iPhone 上收发家人和其他设备传来的文字与文件，24 小时后自动清除</div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;line-height:1.5">在 Safari 中打开后点「分享 → 添加到主屏幕」</div>
       </section>
     `;
   }

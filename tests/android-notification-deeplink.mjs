@@ -20,7 +20,7 @@
  *  - Preserved R3 Minor 2 (strictly idempotent 512-char canonical length fail-closed check),
  *    R1 Major 1 (HMAC-SHA256 provenance, ACTION_OPEN_NOTIFICATION_DEEPLINK gating, bounded replay
  *    cache), R1 Minor 3 (Custom Tab / ACTION_VIEW exception guard)
- *  - Redlines: parameterized ANDROID_APPLICATION_ID, signingConfigs, Orange Hub branding, version 0.1.1 (baseVersionCode=2 + ANDROID_VERSION_CODE_OFFSET)
+ *  - Redlines: parameterized ANDROID_APPLICATION_ID, signingConfigs, Orange Hub branding, version 0.1.2 (baseVersionCode=3 + ANDROID_VERSION_CODE_OFFSET)
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -1053,9 +1053,9 @@ export function runAndroidNotificationDeepLinkChecks() {
   );
   assert.ok(gradle.includes("signingConfigs") && gradle.includes("ANDROID_KEYSTORE") && gradle.includes("FAMILYHUB_KEYSTORE"));
   assert.ok(
-    gradle.includes("val baseVersionCode = 2") &&
+    gradle.includes("val baseVersionCode = 3") &&
       gradle.includes("versionCode = effectiveVersionCode") &&
-      gradle.includes('versionName = "0.1.1"') &&
+      gradle.includes('versionName = "0.1.2"') &&
       gradle.includes("ANDROID_VERSION_CODE_OFFSET") &&
       gradle.includes("ANDROID_VERSION_CODE_OVERRIDE")
   );

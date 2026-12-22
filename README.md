@@ -189,6 +189,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 Match `MOBILE_URL_SCHEME` to the server. The `WebViewCompat` bridge is bound to the Hub origin. Sign in, bind Immich, grant media access and choose folders and Wi-Fi/charging constraints in photo backup settings. WorkManager schedules background uploads. Allow notifications for native SSE or periodic polling.
 
+**小橘传书 (Orange Drop).** Once signed in, the app silently registers the phone for cross-device transfer; no web page is involved. In any app choose **Share → 小橘传书** to open a native bottom sheet grouped into your devices, family devices and family members (members without a device can still be chosen). One tap sends text, links or files up to 50 MB each; items expire after 24 hours and are visible only to sender and recipient. Incoming items raise a 小橘传书 notification: **复制** puts text on the clipboard, **保存** downloads files to `Download/OrangeHub/`. On iPhone and iPad, **我的 → ⚙ → 小橘传书** (shown only in iOS/iPadOS Safari) opens the minimal `/drop` PWA; add it to the Home Screen to receive. Native and desktop clients use the session cookie with `/api/drop/*` (live events at `/api/drop/events?deviceId=…`, downloads at `/api/drop/items/:id/file`). Desktop clients sign in without tokens: `POST /api/desktop/auth/start` with a PKCE S256 `codeChallenge`, open the returned `/desktop-auth?pair=…` in a signed-in browser and choose **允许登录**, then `POST /api/desktop/auth/poll` with the `codeVerifier` receives the standard session cookie once.
+
 For in-app updates, publish signed APKs via the configured `ANDROID_APP_SHARE_ID`. The Hub checks for updates on startup; you can also use **我的 → ⚙ → 检查更新**. Choose **立即更新**. The app verifies the APK's SHA-256 and matches its signer to the installed app before handing installation to Android; approve the system prompt. A debug build cannot upgrade in place to a differently signed release.
 
 ### 4. Desktop bulk uploader
@@ -254,7 +256,7 @@ bash scripts/ci-local.sh
 
 Before pushing, check both Web and Android impact and follow the [design guidelines](DESIGN_GUIDELINES.md) and [engineering guide](AGENTS.md). **Auto-CD is off by default**: eligible `main` pushes require `vars.ENABLE_AUTO_CD == 'true'` and a configured host. The [deployment helper](scripts/ci-deploy-to-vm.py) uses `VM_SSH_KEY`, pinned `VM_SSH_KNOWN_HOSTS`, an exclusive host lock, candidate validation and rollback.
 
-Keep release keystores on the build host, never in Git or CI secrets. The [Android build](android/app/build.gradle.kts) is currently `0.1.1` with `baseVersionCode = 2`; every change under `android/` bumps `baseVersionCode`. For upgrade continuity set a nonnegative `ANDROID_VERSION_CODE_OFFSET` or a positive `ANDROID_VERSION_CODE_OVERRIDE` (takes precedence) in the build environment or the release host's `.keystore-v2.env`.
+Keep release keystores on the build host, never in Git or CI secrets. The [Android build](android/app/build.gradle.kts) is currently `0.1.2` with `baseVersionCode = 3`; every change under `android/` bumps `baseVersionCode`. For upgrade continuity set a nonnegative `ANDROID_VERSION_CODE_OFFSET` or a positive `ANDROID_VERSION_CODE_OVERRIDE` (takes precedence) in the build environment or the release host's `.keystore-v2.env`.
 
 ## License
 

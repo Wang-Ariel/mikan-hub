@@ -28,6 +28,8 @@ const DIRECT_UI_FILES = new Set([
   "tests/album-review-ui.mjs",
   "tests/drop-ui.mjs",
   "family-hub/drop-relay.js",
+  "tests/desktop-auth-ui.mjs",
+  "family-hub/desktop-auth.js",
   "tests/ui-static-guard.mjs",
   "tests/package.json",
   "tests/package-lock.json",
