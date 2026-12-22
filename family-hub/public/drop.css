@@ -557,6 +557,282 @@
   bottom: calc(24px + env(safe-area-inset-bottom, 0px));
 }
 
+/* 锁屏通知与 iPhone 分享菜单：一张克制的小卡片，每行「图标 · 说明 · 一个按钮」 */
+.drop-tools {
+  display: flex;
+  flex-direction: column;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.drop-tool {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  min-width: 0;
+}
+
+.drop-tool + .drop-tool {
+  border-top: 1px solid var(--border);
+}
+
+.drop-tool-ico {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.drop-tool-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.drop-tool-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.drop-tool-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.drop-tool > .btn {
+  flex-shrink: 0;
+  min-width: 64px;
+}
+
+.drop-tool-notify[data-notify-mode="guide"] .drop-tool-desc {
+  color: var(--primary-hover);
+}
+
+.drop-tool-notify[data-notify-mode="sync-failed"] .drop-tool-desc,
+.drop-tool-notify[data-notify-mode="off-pending"] .drop-tool-desc {
+  color: var(--danger);
+}
+
+/* iPhone 分享菜单设置弹窗 */
+.drop-modal-open {
+  overflow: hidden;
+}
+
+.drop-sc-card .modal-header {
+  background: var(--surface);
+}
+
+.drop-sc {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.drop-sc-lead {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.drop-sc-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+
+.drop-sc-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.drop-sc-wide {
+  width: 100%;
+}
+
+.drop-sc-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  height: 40px;
+  padding: 0 12px;
+  background: var(--surface-soft);
+  text-overflow: ellipsis;
+}
+
+.drop-sc-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.drop-sc-meta code,
+.drop-sc-steps code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+}
+
+/* 路径与参数名整块换行：放不下就整体换到下一行，只有比整行还长时才在内部折断 */
+.drop-sc-steps code {
+  display: inline-block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow-wrap: anywhere;
+  vertical-align: baseline;
+  line-height: 1.45;
+}
+
+@media (max-width: 340px) {
+  .drop-sc-steps code {
+    white-space: normal;
+  }
+}
+
+.drop-sc-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 40px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.drop-sc-status .spinner {
+  width: 22px;
+  height: 22px;
+  margin: 0 auto;
+}
+
+.drop-sc-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.drop-sc-steps li::marker {
+  color: var(--primary);
+  font-weight: 700;
+}
+
+/* 步骤下方的 Mac 提示：两行白话，Mac 上高亮 */
+.drop-sc-mac {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.drop-sc-mac.is-current {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+}
+
+.drop-sc-mac p {
+  margin: 0;
+}
+
+.drop-sc-mac-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+/* 暗色模式：/drop 跟随系统外观，只覆写配色变量与少量写死的浅色 */
+@media (prefers-color-scheme: dark) {
+  .drop-body {
+    color-scheme: dark;
+    --bg: #0f1115;
+    --bg-accent: #161a20;
+    --surface: #171a21;
+    --surface-soft: #1f232b;
+    --border: rgba(226, 232, 240, 0.1);
+    --border-strong: rgba(226, 232, 240, 0.18);
+    --text: #e5e7eb;
+    --text-secondary: #a3acb9;
+    --text-muted: #6b7280;
+    --primary: #fb923c;
+    --primary-hover: #fdba74;
+    --primary-soft: rgba(251, 146, 60, 0.14);
+    --primary-border: rgba(251, 146, 60, 0.35);
+    --family: #34d399;
+    --family-soft: rgba(52, 211, 153, 0.12);
+    --family-border: rgba(52, 211, 153, 0.32);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.12);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-lg: 0 24px 50px -16px rgba(0, 0, 0, 0.7);
+    background: var(--bg);
+    background-image: radial-gradient(at 12% 0%, rgba(251, 146, 60, 0.08) 0px, transparent 48%);
+  }
+  .drop-body .btn-primary {
+    color: #1a0e05;
+    box-shadow: none;
+  }
+  .drop-body .btn-ghost:hover:not(:disabled) {
+    background: rgba(226, 232, 240, 0.08);
+  }
+  .drop-body .btn-danger {
+    background: rgba(248, 113, 113, 0.12);
+    color: #fca5a5;
+    border-color: rgba(248, 113, 113, 0.35);
+  }
+  .drop-body .badge-family {
+    background: rgba(52, 211, 153, 0.12);
+  }
+  .drop-body .modal-backdrop {
+    background: rgba(0, 0, 0, 0.6);
+  }
+  .drop-body .modal-header {
+    background: var(--surface);
+  }
+  .drop-body .modal-card::before {
+    background: rgba(226, 232, 240, 0.2);
+  }
+  .drop-body .toast {
+    background: #e5e7eb;
+    color: #0f1115;
+  }
+  .drop-body .drop-dropzone {
+    background: rgba(23, 26, 33, 0.92);
+  }
+}
+
 @media (min-width: 761px) {
   .drop-app {
     padding-top: 28px;

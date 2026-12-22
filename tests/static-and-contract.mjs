@@ -521,7 +521,7 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
     assert.ok(hasPythonTestCommand(ciActiveLines, file), `ci.yml must execute tests/${file}`);
     assert.ok(hasPythonTestCommand(ciLocalActiveLines, file), `scripts/ci-local.sh must execute tests/${file}`);
   }
-  for (const file of ["album-review.mjs", "shared-family.mjs", "album-meta.mjs", "duplicate-review.mjs", "vision-picker.mjs", "api-integration.mjs"]) {
+  for (const file of ["album-review.mjs", "shared-family.mjs", "album-meta.mjs", "duplicate-review.mjs", "vision-picker.mjs", "api-integration.mjs", "drop-relay.mjs", "drop-push.mjs", "drop-shortcut.mjs"]) {
     assert.ok(hasNodeCommand(ciActiveLines, file), `ci.yml Gate 3 must execute tests/${file}`);
     assert.ok(hasNodeCommand(ciLocalActiveLines, file), `scripts/ci-local.sh Gate 3 must execute tests/${file}`);
   }
@@ -530,8 +530,20 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
   const petDockerfile = read("contrib/pet-review/Dockerfile");
   const petDockerignore = read("contrib/pet-review/Dockerfile.dockerignore");
   const serverSrc = read("family-hub/server.js");
-  for (const m of serverSrc.matchAll(/require\(\s*["']\.\/([A-Za-z0-9._-]+)["']\s*\)/g)) {
-    const mod = m[1].endsWith(".js") ? m[1] : `${m[1]}.js`;
+  // 含被本地模块再引用的同目录模块（如 drop-relay.js → drop-push.js / drop-shortcut.js），漏拷即生产启动崩溃
+  const localMods = new Set();
+  const collectLocal = (src) => {
+    for (const m of src.matchAll(/require\(\s*["']\.\/([A-Za-z0-9._-]+)["']\s*\)/g)) {
+      const mod = m[1].endsWith(".js") ? m[1] : `${m[1]}.js`;
+      if (localMods.has(mod)) continue;
+      localMods.add(mod);
+      const file = path.join(ROOT, "family-hub", mod);
+      if (fs.existsSync(file) && fs.statSync(file).isFile()) collectLocal(fs.readFileSync(file, "utf8"));
+    }
+  };
+  collectLocal(serverSrc);
+  assert.ok(localMods.has("drop-push.js") && localMods.has("drop-shortcut.js"), "transitive local modules are discovered");
+  for (const mod of localMods) {
     assert.ok(dockerfile.includes(mod), `family-hub/Dockerfile must COPY ${mod}`);
     assert.ok(petDockerfile.includes(`family-hub/${mod}`), `contrib/pet-review/Dockerfile must COPY family-hub/${mod}`);
     assert.ok(petDockerignore.includes(`!family-hub/${mod}`), `contrib/pet-review/Dockerfile.dockerignore must whitelist !family-hub/${mod}`);
@@ -1482,18 +1494,47 @@ step("Unified header surface contract (topbar + sticky pill bar share one froste
 });
 
 step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-only /drop PWA entry, zero new deps, token-free session auth, desktop PKCE sign-in, SW/Caddy/Docker wiring", () => {
-  for (const rel of ["family-hub/drop-relay.js", "family-hub/desktop-auth.js", "family-hub/public/drop.js"]) {
+  for (const rel of ["family-hub/drop-relay.js", "family-hub/drop-push.js", "family-hub/drop-shortcut.js", "family-hub/desktop-auth.js", "family-hub/public/drop.js"]) {
     execFileSync(process.execPath, ["--check", path.join(ROOT, rel)], { stdio: "pipe" });
   }
   const relay = read("family-hub/drop-relay.js");
   const desk = read("family-hub/desktop-auth.js");
+  const dropPushSrc = read("family-hub/drop-push.js");
+  const dropShortcutSrc = read("family-hub/drop-shortcut.js");
   const appJs = read("family-hub/public/app.js");
   const server = read("family-hub/server.js");
-  // 零新增外部依赖：两个模块都只引用 node: 内置模块
-  for (const [name, src] of [["drop-relay.js", relay], ["desktop-auth.js", desk]]) {
+  // 零新增外部依赖：各模块只引用 node: 内置模块（drop-relay 另外只挂载同目录的锁屏通知与快捷指令模块）
+  for (const [name, src, local] of [
+    ["drop-relay.js", relay, ["./drop-push", "./drop-shortcut"]],
+    ["drop-push.js", dropPushSrc, []],
+    ["drop-shortcut.js", dropShortcutSrc, []],
+    ["desktop-auth.js", desk, []],
+  ]) {
     const requires = [...src.matchAll(/require\(\s*["']([^"']+)["']\s*\)/g)].map((m) => m[1]);
-    assert.ok(requires.length > 0 && requires.every((r) => r.startsWith("node:")), `${name} may only require node: builtins, got ${requires.join(", ")}`);
+    assert.ok(requires.length > 0 && requires.every((r) => r.startsWith("node:") || local.includes(r)), `${name} may only require node: builtins, got ${requires.join(", ")}`);
   }
+  // 复审 P2-03：文档里给运维的小橘传书开关与覆盖项，必须在 docker-compose 里显式透传（否则写了也不生效）
+  const compose = read("docker-compose.yml");
+  const readmeEn = read("README.md");
+  const readmeZh = read("README.zh-CN.md");
+  for (const key of ["DROP_PUSH_ENABLED", "DROP_VAPID_SUBJECT", "DROP_VAPID_PUBLIC_KEY", "DROP_VAPID_PRIVATE_KEY", "DROP_PUBLIC_ORIGIN", "ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL"]) {
+    assert.ok(readmeZh.includes(`\`${key}`) && readmeEn.includes(`\`${key}`), `${key} must be documented in both READMEs`);
+    assert.ok(compose.includes(`- ${key}=\${${key}:-}`), `docker-compose.yml must pass ${key} through to family-hub`);
+  }
+  // 复审 R2 P2-02：逐订阅投递里的意外异常也要留下脱敏分类日志（订阅 id 前缀 + 内部分类），不能被空 catch 吞掉
+  const deliverCatch = dropPushSrc.slice(dropPushSrc.indexOf("deliver(s, buf).catch("), dropPushSrc.indexOf("for (const r of results)"));
+  assert.ok(/evt: "drop_push_failed"/.test(deliverCatch) && /sub: s\.id\.slice\(0, 8\)/.test(deliverCatch) && /error: "internal_error"/.test(deliverCatch), "deliver() exceptions must be logged per subscription with a redacted category");
+  assert.ok(!/endpoint/.test(deliverCatch), "the per-subscription exception log must never include the endpoint");
+  // Web Push 不借用 web-push 包：RFC 8291 / 8292 全部基于 node:crypto
+  assert.ok(!/web-push/.test(dropPushSrc.replace(/\/\/.*$/gm, "")), "drop-push.js must not use the web-push package");
+  assert.ok(/aes-128-gcm/.test(dropPushSrc) && /hkdfSync/.test(dropPushSrc) && /dsaEncoding: "ieee-p1363"/.test(dropPushSrc), "drop-push.js implements aes128gcm + ES256 VAPID with node:crypto");
+  // 快捷指令密钥只存哈希，Bearer 只在两个快捷指令端点生效
+  assert.ok(/token_hash TEXT NOT NULL UNIQUE/.test(dropShortcutSrc) && !/token TEXT/.test(dropShortcutSrc), "shortcut tokens are stored hashed only");
+  assert.equal((dropShortcutSrc.match(/const auth = requireShortcut\(req, res\);/g) || []).length, 2, "Bearer auth is used by exactly /targets and /send");
+  // /drop 的 Service Worker：独立作用域只负责锁屏通知，不预缓存、不拦截
+  const swSrc = read("family-hub/public/family-sw.js");
+  assert.ok(/const IS_DROP_SCOPE = /.test(swSrc) && /if \(IS_DROP_SCOPE\) return;/.test(swSrc), "drop-scoped SW instance must not intercept fetches");
+  assert.ok(/parsed\.kind === DROP_NOTIFY_KIND/.test(swSrc) && /notifData\.drop === true/.test(swSrc), "SW handles 小橘传书 push + click");
   // 极简 PWA /drop 专供 iPhone 主屏幕收件：对外名称「小橘传书」，独立资源，不加载主应用
   const dropJs = read("family-hub/public/drop.js");
   const dropCss = read("family-hub/public/drop.css");
@@ -1515,7 +1556,15 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   assert.ok(dropJs.includes('"/api/drop/events?deviceId="') && dropJs.includes('es.addEventListener("delete"'), "drop.js must use /api/drop/events and the delete event");
   // 主界面零新增入口；设置卡片只在 iOS / iPadOS Safari 显示，且只有说明与「打开」
   const settingsCard = appJs.slice(appJs.indexOf("function isIosSafariEnv()"), appJs.indexOf("function renderSettingsModal()"));
-  assert.ok(/function renderDropSettingsCard\(\) \{\s*if \(!isIosSafariEnv\(\)\) return "";/.test(settingsCard), "drop settings card must render only in iOS Safari");
+  assert.ok(
+    /function renderDropSettingsCard\(\) \{\s*const mac = isMacDesktopEnv\(\);\s*if \(!mac && !isIosSafariEnv\(\)\) return "";/.test(settingsCard),
+    "drop settings card must render only in iOS Safari or on a Mac"
+  );
+  const macEnv = settingsCard.slice(settingsCard.indexOf("function isMacDesktopEnv()"), settingsCard.indexOf("function renderDropSettingsCard()"));
+  assert.ok(
+    /if \(\/Android\|FamilyHubAndroid\|Windows\/i\.test\(ua\)\) return false;/.test(macEnv) && /Number\(navigator\.maxTouchPoints\) > 1\) return false;/.test(macEnv),
+    "Mac detection must exclude Android, Windows and touch iPads"
+  );
   assert.ok(/if \(\/Android\|FamilyHubAndroid\|Windows\/i\.test\(ua\)\) return false;/.test(settingsCard), "Android App and Windows must never show the web entry");
   assert.ok(/CriOS\|FxiOS\|EdgiOS/.test(settingsCard) && /MicroMessenger/.test(settingsCard), "third-party iOS browsers and in-app WKWebViews are excluded");
   assert.ok(/const safari = \/ Safari\\\/\/\.test\(ua\) \|\| standalone;/.test(settingsCard) && /navigator\.standalone === true/.test(settingsCard), "requires Safari/ in the UA or a Safari home-screen web app");
@@ -1558,12 +1607,18 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   assert.ok(/path \/api\/family\/notifications\/stream \/api\/drop\/stream \/api\/drop\/events\r?\n/.test(caddy), "Caddy SSE matcher must include /api/drop/stream and /api/drop/events");
   assert.ok(caddy.includes("/drop /drop/* /api/drop /api/drop/* /desktop-auth /api/desktop /api/desktop/*"), "Caddy family_hub matcher must route /drop, /api/drop/*, /desktop-auth and /api/desktop/*");
   const dockerfile = read("family-hub/Dockerfile");
-  assert.ok(dockerfile.includes("COPY drop-relay.js desktop-auth.js ./"), "family-hub image must ship the drop and desktop-auth modules");
+  assert.ok(dockerfile.includes("COPY drop-relay.js drop-push.js drop-shortcut.js desktop-auth.js ./"), "family-hub image must ship the drop (relay + push + shortcut) and desktop-auth modules");
   const petDocker = read("contrib/pet-review/Dockerfile");
   const petIgnore = read("contrib/pet-review/Dockerfile.dockerignore");
-  assert.ok(petDocker.includes("COPY family-hub/drop-relay.js family-hub/desktop-auth.js ./"), "pet image must ship both modules");
-  assert.ok(petIgnore.includes("!family-hub/drop-relay.js") && petIgnore.includes("!family-hub/desktop-auth.js"), "pet dockerignore must allow both modules");
-  // 零令牌：只复用登录态，不存在令牌表 / Bearer 鉴权 / 脚本客户端
+  assert.ok(
+    petDocker.includes("COPY family-hub/drop-relay.js family-hub/drop-push.js family-hub/drop-shortcut.js family-hub/desktop-auth.js ./"),
+    "pet image must ship the drop and desktop-auth modules"
+  );
+  for (const mod of ["drop-relay.js", "drop-push.js", "drop-shortcut.js", "desktop-auth.js"]) {
+    assert.ok(petIgnore.includes(`!family-hub/${mod}`), `pet dockerignore must allow ${mod}`);
+  }
+  // 零令牌：小橘传书主体只复用登录态，不存在令牌表 / Bearer 鉴权 / 脚本客户端；
+  // 唯一例外是 drop-shortcut.js 里只能发送的 iOS 快捷指令密钥（哈希存储，只在 /targets 与 /send 生效，见上）
   assert.ok(!/CREATE TABLE[^;]*drop_tokens/.test(relay) && !/token_hash|Bearer|req\.headers\.authorization|getHeader\(req, "authorization"\)/i.test(relay), "drop must not issue or accept device tokens");
   assert.ok(/function requireUser\(req, res\)[\s\S]*?getAuthUser\(req\)/.test(relay), "drop auth must reuse the Orange Hub login session");
   assert.ok(!/Bearer|req\.headers\.authorization/i.test(desk), "desktop sign-in must not invent a bearer-token channel");

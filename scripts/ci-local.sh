@@ -120,6 +120,8 @@ PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B test_android_publish_helper.py
 node album-review.mjs
 node shared-family.mjs
 node drop-relay.mjs
+node drop-push.mjs
+node drop-shortcut.mjs
 node desktop-auth.mjs
 node duplicate-review.mjs
 node vision-picker.mjs

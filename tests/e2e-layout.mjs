@@ -3063,6 +3063,15 @@ const TINY_PNG = Buffer.from(
   "base64"
 );
 
+// 退出登录成功的唯一标志是 handleSignOut() 最后的 window.location.reload()（只会发生在 /api/auth/signOut 成功之后）。
+// 不能用 waitForNavigation：点「退出登录」时确认弹窗会 history.pushState（openConfirmDialog → pushOverlayHistory），
+// Playwright 把这次同页导航也算作导航完成，再等 500ms networkidle 就提前放行；CI 慢机上弹窗打开到点「确认退出」
+// 之间一旦安静超过 500ms，断言就会抢在 DELETE → signOut 之前执行（signOutHits 仍为 0）。这里只等真正的整页 load。
+async function waitForSignOutReload(page) {
+  await page.waitForEvent("load", { timeout: 20000 });
+  await page.waitForLoadState("networkidle");
+}
+
 async function mockAvatars(bctx) {
   await bctx.route("**/api/avatars/**", (route) =>
     route.fulfill({ status: 200, contentType: "image/png", body: TINY_PNG })
@@ -6930,7 +6939,7 @@ try {
     // Now server recovers (200 {ok:true, deleted:true}) -> direct retry of sign-out executes DELETE and completes sign-out!
     m4Events.length = 0;
     m4DeleteMode = "ok-200";
-    const navAfterRetryM4 = pageM4.waitForNavigation({ waitUntil: "networkidle" });
+    const navAfterRetryM4 = waitForSignOutReload(pageM4);
     await pageM4.click('[data-action="signout"]');
     await pageM4.waitForSelector('[data-action="confirm-dialog-ok"]');
     await pageM4.click('[data-action="confirm-dialog-ok"]');
@@ -6960,7 +6969,7 @@ try {
     await pageM4.click('[data-action="confirm-dialog-ok"]');
     await pageM4.waitForTimeout(150);
     assert.equal(m4SignOutHits, 0, "M4: /api/auth/signOut MUST wait for in-flight /register before proceeding");
-    const navAfterM4 = pageM4.waitForNavigation({ waitUntil: "networkidle" });
+    const navAfterM4 = waitForSignOutReload(pageM4);
     holdNotifRegResolve();
     await navAfterM4;
     assert.equal(m4SignOutHits, 1, "M4: /api/auth/signOut should run once after in-flight registration & DELETE settle");
@@ -7065,7 +7074,7 @@ try {
 
     // 3. Server DELETE recovers -> post-reload retry sends real DELETE /devices/:capturedCandWebId -> server deletes realOldWebId!
     m4WebFailDelete = false;
-    const navM4Web = pageM4Web.waitForNavigation({ waitUntil: "networkidle" });
+    const navM4Web = waitForSignOutReload(pageM4Web);
     await pageM4Web.click('[data-action="signout"]');
     await pageM4Web.waitForSelector('[data-action="confirm-dialog-ok"]');
     await pageM4Web.click('[data-action="confirm-dialog-ok"]');
@@ -7516,7 +7525,7 @@ try {
         );
 
         // Sign-out MUST execute DELETE for retained candidate ID (and returned deviceId on storage-write-fail) BEFORE /api/auth/signOut!
-        const navDone = pageM4Bad.waitForNavigation({ waitUntil: "networkidle" });
+        const navDone = waitForSignOutReload(pageM4Bad);
         await pageM4Bad.click('[data-action="signout"]');
         await pageM4Bad.waitForSelector('[data-action="confirm-dialog-ok"]');
         await pageM4Bad.click('[data-action="confirm-dialog-ok"]');

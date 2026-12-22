@@ -20076,17 +20076,35 @@
     return ios && /AppleWebKit/.test(ua) && safari && !/CriOS|FxiOS|EdgiOS|OPiOS|GSA\/|MicroMessenger|QQ\/|Weibo|DingTalk|FBAN|FBAV|Instagram|Line\//.test(ua);
   }
 
-  // 设置页仅一张说明 + 打开卡片（仅 iOS Safari 显示）；选设备、收发都在 /drop 完成
+  // Mac 桌面浏览器（Safari / Chrome / Edge / Firefox）；带触控的「Macintosh」是 iPad，Android 与 Windows 一律不算
+  function isMacDesktopEnv() {
+    const ua = String((typeof navigator !== "undefined" && navigator.userAgent) || "");
+    if (/Android|FamilyHubAndroid|Windows/i.test(ua)) return false;
+    if (/iPhone|iPad|iPod/.test(ua)) return false;
+    if (!/Macintosh|Mac OS X/.test(ua)) return false;
+    if (typeof navigator !== "undefined" && Number(navigator.maxTouchPoints) > 1) return false;
+    return /AppleWebKit|Gecko\//.test(ua);
+  }
+
+  // 设置页仅一张说明 + 打开卡片（只在 iOS / iPadOS Safari 与 Mac 显示）；选设备、收发都在 /drop 完成
   function renderDropSettingsCard() {
-    if (!isIosSafariEnv()) return "";
+    const mac = isMacDesktopEnv();
+    if (!mac && !isIosSafariEnv()) return "";
+    const desc = mac ? "在 Mac 上收发家人和其他设备传来的文字与文件，24 小时后自动清除" : "在 iPhone 上收发家人和其他设备传来的文字与文件，24 小时后自动清除";
+    const macChromium = mac && /Chrome\/|Chromium|Edg\//.test(String(navigator.userAgent || ""));
+    const hint = !mac
+      ? "在 Safari 中打开后点「分享 → 添加到主屏幕」"
+      : macChromium
+        ? "在浏览器里直接打开即可，也可以安装为应用放进程序坞"
+        : "Safari 中点「文件 → 添加到程序坞」，像应用一样打开";
     return `
-      <section class="notif-settings-card drop-settings-card" id="drop-settings-card">
+      <section class="notif-settings-card drop-settings-card" id="drop-settings-card" data-drop-platform="${mac ? "mac" : "ios"}">
         <div class="notif-card-head">
           <span style="display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:700;min-width:0">${icon("zap", 16)}<span>小橘传书</span></span>
           <a class="btn btn-secondary btn-sm" href="/drop" target="_blank" rel="noopener">${icon("external", 14)}<span>打开</span></a>
         </div>
-        <div style="font-size:12px;color:var(--text-secondary);margin-top:6px;line-height:1.5">在 iPhone 上收发家人和其他设备传来的文字与文件，24 小时后自动清除</div>
-        <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;line-height:1.5">在 Safari 中打开后点「分享 → 添加到主屏幕」</div>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:6px;line-height:1.5">${desc}</div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;line-height:1.5">${hint}</div>
       </section>
     `;
   }

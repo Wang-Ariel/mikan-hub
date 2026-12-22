@@ -1,14 +1,18 @@
 // Gate 4：小橘传书（Orange Drop）极简 PWA /drop 真实浏览器验收（专供 iPhone 主屏幕收件；零令牌「选设备 / 选家人」方案）。
 // 1280×800 桌面 + 390×844 / 412×915 手机：主界面零新增入口、设置页极简卡片、打开即自动登记设备、
 // 「我的设备 / 家人设备」分组点选、本机改名、移除旧设备、定向实时收发与隔离、mutationSeq 防旧快照覆盖、
-// 混合上传汇总、单设备轻提示、刷新保态与 Service Worker 不缓存。
+// 混合上传汇总、单设备轻提示、刷新保态与 Service Worker 不缓存；
+// 以及锁屏通知（iOS Safari 非主屏幕引导 / 主屏幕 standalone 一键开启并真实收到加密推送 / Service Worker 展示与点击）
+// 与「iPhone 分享菜单设置」弹窗生成 / 复制 / 重新生成 / 停用密钥全闭环（亮 / 暗色）。
 // 截图仅在设置 DROP_UI_SCREENSHOT_DIR 或 UI_GUARD_SCREENSHOT_DIR 时写入（仓库外的临时目录）。
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { createRequire } from "node:module";
 import { chromium } from "playwright";
-import { startFixtureServer } from "./fixture-server.mjs";
+import { REPO_ROOT, startFixtureServer } from "./fixture-server.mjs";
+import { makeBrowserSubscription, startMockPushService, verifyVapidHeader } from "./drop-push-mock.mjs";
 
 console.log("=== Gate 4: Orange Drop UI (desktop 1280x800 + mobile 390x844 / 412x915) ===");
 const SHOT_DIR = process.env.DROP_UI_SCREENSHOT_DIR || process.env.UI_GUARD_SCREENSHOT_DIR || "";
@@ -57,9 +61,24 @@ function makePng(w, h) {
 }
 const PNG_B64 = makePng(64, 32).toString("base64");
 
-const ctx = await startFixtureServer();
+const dropPush = createRequire(import.meta.url)(path.join(REPO_ROOT, "family-hub", "drop-push.js"));
+const ICLOUD_SHORTCUT = "https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef";
+const mockPush = await startMockPushService();
+const ctx = await startFixtureServer({
+  env: {
+    NODE_EXTRA_CA_CERTS: mockPush.certPath,
+    DROP_PUSH_TEST_ENDPOINT_ORIGINS: mockPush.origin,
+    ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: ICLOUD_SHORTCUT,
+  },
+});
 const base = ctx.baseUrl;
 let browser;
+// 通知权限只有新版无头 Chromium（channel: chromium）能真实授予；旧的 headless shell 永远返回 denied
+let notifyBrowser;
+async function getNotifyBrowser() {
+  if (!notifyBrowser) notifyBrowser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || "chromium" });
+  return notifyBrowser;
+}
 let passed = 0;
 async function test(name, fn) {
   await fn();
@@ -74,12 +93,13 @@ async function shot(page, name) {
 }
 
 async function newPage(viewport, cookie, opts = {}) {
-  const context = await browser.newContext({
+  const context = await (opts.browser || browser).newContext({
     viewport,
     deviceScaleFactor: viewport.width < 500 ? 2 : 1,
     serviceWorkers: opts.serviceWorkers || "block",
     userAgent: opts.userAgent,
     hasTouch: Boolean(opts.hasTouch),
+    colorScheme: opts.colorScheme || "light",
   });
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
   if (cookie) await context.addCookies([{ name: "access_token", value: cookie.replace("access_token=", ""), url: base }]);
@@ -115,6 +135,43 @@ async function assertLayoutHealthy(page, label) {
   for (const spread of r.rows) assert.ok(spread <= 2, `${label}: uneven action row (${spread}px)`);
 }
 
+// 无头 Chromium 连不上真实推送服务：用测试生成的真实 P-256 订阅密钥替身（只替换浏览器 → 推送服务这一跳）
+async function stubPushService(page, subJson) {
+  await page.addInitScript((sj) => {
+    const make = (keyBytes) => ({
+      endpoint: sj.endpoint,
+      options: { userVisibleOnly: true, applicationServerKey: new Uint8Array(keyBytes).buffer },
+      toJSON() {
+        return { endpoint: sj.endpoint, expirationTime: null, keys: sj.keys };
+      },
+      async unsubscribe() {
+        // localStorage.__failUnsub = "1" 模拟浏览器退订失败（返回 false）
+        if (localStorage.getItem("__failUnsub") === "1") return false;
+        localStorage.removeItem("__stubSubKey");
+        current = null;
+        return true;
+      },
+    });
+    // 浏览器订阅跨刷新保留（真实浏览器的 PushSubscription 也是持久的）
+    let current = null;
+    try {
+      const saved = JSON.parse(localStorage.getItem("__stubSubKey") || "null");
+      if (Array.isArray(saved)) current = make(saved);
+    } catch {}
+    PushManager.prototype.getSubscription = async function () {
+      return current;
+    };
+    PushManager.prototype.subscribe = async function (opts) {
+      const key = opts && opts.applicationServerKey;
+      const bytes = key instanceof Uint8Array ? key : new Uint8Array(key);
+      window.__dropSubscribeKey = Array.from(bytes);
+      localStorage.setItem("__stubSubKey", JSON.stringify(Array.from(bytes)));
+      current = make(Array.from(bytes));
+      return current;
+    };
+  }, subJson);
+}
+
 async function waitLive(page) {
   await page.locator(".drop-live.is-live").waitFor({ timeout: 8000 });
 }
@@ -138,6 +195,7 @@ async function pasteImage(page) {
   }, PNG_B64);
 }
 
+const MAC_SAFARI_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 const UA = {
   windows: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
   iphone: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
@@ -145,8 +203,8 @@ const UA = {
   mac: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
 };
 
-async function openDrop(viewport, cookie, ua) {
-  const page = await newPage(viewport, cookie, { userAgent: ua });
+async function openDrop(viewport, cookie, ua, opts = {}) {
+  const page = await newPage(viewport, cookie, { userAgent: ua, ...opts });
   await page.goto(`${base}/drop`);
   await waitLive(page);
   page.deviceId = await page.evaluate(() => localStorage.getItem("orangeDrop.deviceId"));
@@ -177,12 +235,19 @@ try {
   const IOS_WKWEBVIEW_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x1800322d) NetType/WIFI Language/zh_CN";
   const IOS_HOMESCREEN_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
   const IOS_CHROME_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0 Mobile/15E148 Safari/604.1";
+  const ANDROID_CHROME_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36";
+  const WINDOWS_EDGE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0";
+  const MAC_EDGE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0";
   for (const vp of [
     { width: 390, height: 844, tag: "iphone-safari-390", ua: UA.iphone, show: true },
     { width: 820, height: 1180, tag: "ipad-safari-820", ua: IPAD_UA, touch: true, show: true },
     { width: 390, height: 844, tag: "android-app-390", ua: ANDROID_APP_UA, show: false },
     { width: 1280, height: 800, tag: "windows-1280", ua: UA.windows, show: false },
-    { width: 1280, height: 800, tag: "mac-chrome-1280", ua: UA.mac, show: false },
+    { width: 1280, height: 800, tag: "mac-chrome-1280", ua: UA.mac, show: true, mac: true },
+    { width: 1280, height: 800, tag: "mac-safari-1280", ua: IPAD_UA, show: true, mac: true },
+    { width: 1280, height: 800, tag: "mac-edge-1280", ua: MAC_EDGE_UA, show: true, mac: true },
+    { width: 390, height: 844, tag: "android-chrome-390", ua: ANDROID_CHROME_UA, show: false },
+    { width: 1280, height: 800, tag: "windows-edge-1280", ua: WINDOWS_EDGE_UA, show: false },
     { width: 390, height: 844, tag: "iphone-chrome-390", ua: IOS_CHROME_UA, show: false },
     { width: 390, height: 844, tag: "iphone-wkwebview-390", ua: IOS_WKWEBVIEW_UA, show: false },
     { width: 390, height: 844, tag: "iphone-homescreen-390", ua: IOS_HOMESCREEN_UA, standalone: true, show: true },
@@ -215,7 +280,15 @@ try {
         assert.equal(await card.locator("input, textarea, select, button").count(), 0, "设置卡片不含任何表单或按钮");
         const text = await card.textContent();
         assert.ok(text.includes("小橘传书") && !text.includes("瞬传"));
-        assert.ok(text.includes("添加到主屏幕"));
+        assert.equal(await card.getAttribute("data-drop-platform"), vp.mac ? "mac" : "ios");
+        if (vp.mac) {
+          assert.ok(text.includes("在 Mac 上收发") && text.includes("程序坞"), text);
+          assert.ok(vp.tag === "mac-safari-1280" ? text.includes("文件 → 添加到程序坞") : text.includes("安装为应用"), text);
+          assert.ok(!text.includes("添加到主屏幕"));
+        } else {
+          assert.ok(text.includes("添加到主屏幕"));
+          assert.ok(!text.includes("程序坞"));
+        }
         assert.ok(!/令牌|快捷指令|脚本|Token/i.test(text), "不出现令牌 / 快捷指令 / 脚本");
         await card.scrollIntoViewIfNeeded();
         await shot(page, `settings-drop-${vp.tag}.png`);
@@ -692,11 +765,14 @@ try {
   await test("只有本机一台设备时：默认发给本机暂存并给出轻提示", async () => {
     const solo = await newPage({ width: 390, height: 844 }, ctx.ownerCookie, { userAgent: UA.iphone });
     await solo.route("**/api/drop/devices?**", async (route) => {
-      const real = await (await route.fetch()).json();
-      real.myDevices = real.myDevices.filter((d) => d.isThis);
-      real.familyDevices = [];
-      real.familyMembers = [];
-      return route.fulfill({ json: real });
+      // 页面关闭时仍可能有在途的补拉请求：响应已释放就直接放弃，不让测试进程因未处理的拒绝退出
+      try {
+        const real = await (await route.fetch()).json();
+        real.myDevices = real.myDevices.filter((d) => d.isThis);
+        real.familyDevices = [];
+        real.familyMembers = [];
+        await route.fulfill({ json: real });
+      } catch {}
     });
     await solo.goto(`${base}/drop`);
     await waitLive(solo);
@@ -726,6 +802,587 @@ try {
     await chip(desk, phone.deviceId).waitFor();
     assert.equal(await chip(desk, phone.deviceId).getAttribute("aria-pressed"), "true", "记住上次选择的目标");
     for (const p of [desk, phone, fam, other]) assert.deepEqual(p.errors, []);
+  });
+
+
+  // ---------------- 锁屏通知 ----------------
+  await test("iPhone Safari（非主屏幕）：锁屏通知显示白话引导「先点底部分享 → 添加到主屏幕…」，没有开启按钮；分享菜单入口克制可见", async () => {
+    const safari = await newPage({ width: 390, height: 844 }, ctx.ownerCookie, { userAgent: UA.iphone, hasTouch: true });
+    // 真实 iOS Safari 网页里没有 PushManager / Notification
+    await safari.addInitScript(() => {
+      delete window.PushManager;
+      delete window.Notification;
+    });
+    await safari.goto(`${base}/drop`);
+    await waitLive(safari);
+    const row = safari.locator('.drop-tool-notify[data-notify-mode="guide"]');
+    await row.waitFor();
+    const text = await row.textContent();
+    assert.ok(text.includes("锁屏通知"));
+    assert.ok(text.includes("先点底部分享 → 添加到主屏幕，从桌面图标打开即可开启锁屏通知"), text);
+    assert.equal(await row.locator("button").count(), 0, "引导态没有按钮");
+    const tools = await safari.locator("#drop-tools").textContent();
+    assert.ok(tools.includes("iPhone 分享菜单"));
+    assert.ok(!/VAPID|Bearer|token|endpoint|订阅|密钥/i.test(tools), "首页卡片不出现技术术语");
+    await assertLayoutHealthy(safari, "drop safari guide 390");
+    await shot(safari, "drop-home-390.png");
+    await row.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await shot(safari, "drop-ios-safari-guide-390.png");
+    assert.deepEqual(safari.errors, []);
+    await safari.context().close();
+  });
+
+  await test("主屏幕 standalone：一键开启锁屏通知 → /drop 独立 Service Worker 订阅登记到服务端 → 电脑发来内容，推送服务收到真实加密推送可解密 → 一键关闭", async () => {
+    const sub = makeBrowserSubscription(mockPush.endpoint("/ui/iphone-standalone"));
+    const pwa = await newPage({ width: 390, height: 844 }, ctx.ownerCookie, {
+      userAgent: UA.iphone,
+      hasTouch: true,
+      serviceWorkers: "allow",
+      browser: await getNotifyBrowser(),
+    });
+    await pwa.context().grantPermissions(["notifications"], { origin: base });
+    await pwa.addInitScript((subJson) => {
+      Object.defineProperty(navigator, "standalone", { get: () => true });
+      // 无头 Chromium 连不上真实推送服务：用测试生成的真实 P-256 订阅密钥替身（只替换浏览器 → 推送服务这一跳）
+      let current = null;
+      PushManager.prototype.getSubscription = async function () {
+        return current;
+      };
+      PushManager.prototype.subscribe = async function (opts) {
+        const key = opts && opts.applicationServerKey;
+        const bytes = key instanceof Uint8Array ? key : new Uint8Array(key);
+        window.__dropSubscribeKey = Array.from(bytes);
+        current = {
+          endpoint: subJson.endpoint,
+          options: { userVisibleOnly: true, applicationServerKey: bytes.slice().buffer },
+          toJSON() {
+            return { endpoint: subJson.endpoint, expirationTime: null, keys: subJson.keys };
+          },
+          async unsubscribe() {
+            current = null;
+            return true;
+          },
+        };
+        return current;
+      };
+    }, sub.json);
+    await pwa.goto(`${base}/drop`);
+    await waitLive(pwa);
+    assert.equal(await pwa.evaluate(() => Notification.permission), "granted", "real notification permission granted in the browser");
+    pwa.deviceId = await pwa.evaluate(() => localStorage.getItem("orangeDrop.deviceId"));
+    const row = pwa.locator(".drop-tool-notify");
+    await pwa.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    assert.ok((await row.textContent()).includes("新内容到达时在锁屏提醒"));
+    await assertLayoutHealthy(pwa, "drop standalone off 390");
+    await row.locator('[data-op="push-on"]').click();
+    await pwa.locator("#drop-toast", { hasText: "锁屏通知已开启" }).waitFor();
+    await pwa.locator('.drop-tool-notify[data-notify-mode="on"]').waitFor();
+    assert.ok((await row.textContent()).includes("已开启"));
+    assert.equal(await row.locator('[data-op="push-off"]').count(), 1);
+    // 订阅用的是服务端 VAPID 公钥；/drop 有自己的 Service Worker 注册（scope=/drop），不碰主应用注册
+    const info = await (await fetch(`${base}/api/drop/push/vapid-public-key?deviceId=${pwa.deviceId}`, { headers: { Cookie: ctx.ownerCookie } })).json();
+    assert.equal(info.subscribed, true);
+    assert.equal(Buffer.from(await pwa.evaluate(() => window.__dropSubscribeKey)).toString("base64url"), info.publicKey);
+    const scopes = await pwa.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).map((r) => new URL(r.scope).pathname));
+    assert.ok(scopes.includes("/drop"), scopes.join(","));
+    await assertLayoutHealthy(pwa, "drop standalone on 390");
+    await pwa.locator("#drop-toast").waitFor({ state: "hidden", timeout: 5000 });
+    await row.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await shot(pwa, "drop-standalone-notify-on-390.png");
+    // 电脑发来一条：推送服务收到真实 aes128gcm 推送，用这台 iPhone 的私钥解密得到「小橘传书」通知
+    const before = mockPush.received.length;
+    const sent = await fetch(`${base}/api/drop/items`, {
+      method: "POST",
+      headers: { Cookie: ctx.ownerCookie, Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "锁屏也能看到", fromDeviceId: desk.deviceId, toUserId: ctx.owner.id, toDeviceId: pwa.deviceId }),
+    });
+    assert.equal(sent.status, 201);
+    const pushed = await mockPush.waitFor((e) => e.path === "/ui/iphone-standalone" && mockPush.received.indexOf(e) >= before);
+    verifyVapidHeader(pushed.headers.authorization, { publicKey: info.publicKey, audience: mockPush.origin });
+    const note = JSON.parse(dropPush.decryptAes128gcm(pushed.body, sub.privateKey, sub.auth).toString("utf8"));
+    assert.equal(note.title, "小橘传书");
+    assert.match(note.body, / 发来文字：锁屏也能看到$/);
+    assert.equal(note.url, "/drop");
+    await pwa.locator(".drop-item", { hasText: "锁屏也能看到" }).waitFor();
+    // 关闭
+    await row.locator('[data-op="push-off"]').click();
+    await pwa.locator("#drop-toast", { hasText: "已关闭锁屏通知" }).waitFor();
+    await pwa.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    const after = await (await fetch(`${base}/api/drop/push/vapid-public-key?deviceId=${pwa.deviceId}`, { headers: { Cookie: ctx.ownerCookie } })).json();
+    assert.equal(after.subscribed, false);
+    assert.deepEqual(pwa.errors, []);
+    await pwa.context().close();
+  });
+
+  await test("Service Worker 收到小橘传书推送：展示「小橘传书」系统通知（按条目 tag 去重、data.url=/drop），不影响主应用通知", async () => {
+    const swp = await newPage({ width: 390, height: 844 }, ctx.ownerCookie, { userAgent: UA.windows, serviceWorkers: "allow", browser: await getNotifyBrowser() });
+    await swp.context().grantPermissions(["notifications"], { origin: base });
+    await swp.goto(`${base}/drop`);
+    await waitLive(swp);
+    const cdp = await swp.context().newCDPSession(swp);
+    const regs = new Map();
+    cdp.on("ServiceWorker.workerRegistrationUpdated", (e) => {
+      for (const r of e.registrations) regs.set(r.scopeURL, r.registrationId);
+    });
+    await cdp.send("ServiceWorker.enable");
+    await swp.evaluate(async () => {
+      const reg = await navigator.serviceWorker.register("/family-sw.js", { scope: "/drop", updateViaCache: "none" });
+      if (!reg.active) {
+        await new Promise((resolve) => {
+          const w = reg.installing || reg.waiting;
+          w.addEventListener("statechange", () => w.state === "activated" && resolve());
+        });
+      }
+    });
+    const deadline = Date.now() + 5000;
+    while (!regs.has(`${base}/drop`) && Date.now() < deadline) await swp.waitForTimeout(50);
+    const registrationId = regs.get(`${base}/drop`);
+    assert.ok(registrationId, "drop-scoped registration visible over CDP");
+    const id = "f".repeat(32);
+    const payload = dropPush.buildNotificationPayload({ id, kind: "text", text_content: "SW 展示测试" }, "家用电脑");
+    await cdp.send("ServiceWorker.deliverPushMessage", { origin: base, registrationId, data: JSON.stringify(payload) });
+    const shown = await swp.evaluate(async () => {
+      const reg = (await navigator.serviceWorker.getRegistrations()).find((r) => new URL(r.scope).pathname === "/drop");
+      for (let i = 0; i < 40; i++) {
+        const list = await reg.getNotifications();
+        if (list.length) return list.map((n) => ({ title: n.title, body: n.body, tag: n.tag, data: n.data }));
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return [];
+    });
+    assert.equal(shown.length, 1);
+    assert.equal(shown[0].title, "小橘传书");
+    assert.equal(shown[0].body, "家用电脑 发来文字：SW 展示测试");
+    assert.equal(shown[0].tag, `xiaoju-drop-${id}`);
+    assert.deepEqual(shown[0].data, { drop: true, target: "/drop", url: "/drop" });
+    // /drop 作用域的实例不预缓存、不拦截请求：小橘传书数据绝不进入缓存
+    const cached = await swp.evaluate(async () => {
+      const out = [];
+      for (const name of await caches.keys()) for (const req of await (await caches.open(name)).keys()) out.push(new URL(req.url).pathname);
+      return out;
+    });
+    assert.ok(!cached.some((p) => p.startsWith("/api/drop") || p.startsWith("/drop")), cached.join(","));
+    await swp.evaluate(async () => {
+      const reg = (await navigator.serviceWorker.getRegistrations()).find((r) => new URL(r.scope).pathname === "/drop");
+      for (const n of await reg.getNotifications()) n.close();
+    });
+    await swp.context().close();
+  });
+
+  // ---------------- iPhone 分享菜单设置 ----------------
+  async function modalHealthy(page, label) {
+    const r = await page.evaluate(() => {
+      const card = document.querySelector("#drop-sc-modal .modal-card");
+      const rect = card.getBoundingClientRect();
+      const doc = document.documentElement;
+      const clipped = [...card.querySelectorAll(".btn")].filter((b) => {
+        const br = b.getBoundingClientRect();
+        return br.width > 0 && (br.height < 34 || br.right > rect.right + 0.5 || br.left < rect.left - 0.5 || b.scrollWidth > b.clientWidth + 1);
+      }).map((b) => b.textContent.trim());
+      return { overflow: doc.scrollWidth - doc.clientWidth, inner: card.scrollWidth - card.clientWidth, clipped, left: rect.left, right: rect.right, vw: innerWidth };
+    });
+    assert.ok(r.overflow <= 0 && r.inner <= 0, `${label}: overflow ${r.overflow}/${r.inner}`);
+    assert.deepEqual(r.clipped, [], `${label}: clipped buttons`);
+    assert.ok(r.left >= -0.5 && r.right <= r.vw + 0.5, `${label}: modal off-screen`);
+  }
+
+  await test("「iPhone 分享菜单设置」弹窗：生成密钥只显示一次 → 一键复制（剪贴板即明文且可调用 /targets）→ 复制地址 → 重开只见前缀 → 重新生成旧密钥失效 → 两步确认停用；Esc / 遮罩关闭", async () => {
+    await phone.locator('[data-op="sc-open"]').click();
+    const modal = phone.locator("#drop-sc-modal");
+    await modal.waitFor();
+    assert.equal(await modal.getAttribute("role"), "dialog");
+    assert.equal(await modal.getAttribute("aria-modal"), "true");
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    const text0 = await modal.textContent();
+    assert.ok(text0.includes("在任意 App 点「分享」→「小橘传书」"));
+    assert.equal(await modal.locator(`a[href="${ICLOUD_SHORTCUT}"]`).count(), 1, "一键添加快捷指令");
+    assert.ok(text0.includes("5 步") || text0.includes("手动设置"));
+    assert.equal(await modal.locator(".drop-sc-steps li").count(), 5);
+    // 复审 P1-01：指引改为从 byLabel 取固定编号作为 target；中文「服务地址」与英文路径分开，路径整块不在中文处折断
+    const steps = await modal.locator(".drop-sc-steps").textContent();
+    assert.ok(steps.includes("获取词典值") && steps.includes("byLabel") && steps.includes("固定编号"), steps);
+    assert.ok(steps.includes("「服务地址」后接 /api/drop/shortcut/targets") && steps.includes("「服务地址」后接 /api/drop/shortcut/send"), steps);
+    const codes = await modal.locator(".drop-sc-steps code").evaluateAll((els) =>
+      els.map((el) => ({ text: el.textContent, lines: Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)) }))
+    );
+    assert.ok(!codes.some((c) => c.text.includes("服务地址")), "code 里不再混入中文「服务地址」");
+    for (const c of codes) assert.equal(c.lines, 1, `「${c.text}」不应在内部折行`);
+    await modalHealthy(phone, "shortcut modal empty");
+    // 生成
+    await modal.locator('[data-op="sc-create"]').click();
+    await phone.locator("#drop-toast", { hasText: "已生成新密钥" }).waitFor();
+    const token = await phone.inputValue("#drop-sc-token");
+    assert.match(token, /^ohs_[A-Za-z0-9_-]{43}$/);
+    assert.ok((await modal.textContent()).includes("只显示这一次"));
+    await modal.locator('[data-op="sc-copy-token"]').click();
+    await phone.locator("#drop-toast", { hasText: "已复制" }).waitFor();
+    assert.equal(await phone.evaluate(() => navigator.clipboard.readText()), token);
+    const tg = await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(tg.status, 200);
+    const tj = await tg.json();
+    assert.ok(tj.labels.length >= 1 && tj.from.deviceId === phone.deviceId, "token bound to this iPhone");
+    await modal.locator('[data-op="sc-copy-url"]').click();
+    await phone.waitForTimeout(150);
+    assert.equal(await phone.evaluate(() => navigator.clipboard.readText()), base);
+    await modalHealthy(phone, "shortcut modal token");
+    await phone.locator("#drop-toast").waitFor({ state: "hidden", timeout: 5000 });
+    await shot(phone, "drop-shortcut-modal-light-390.png");
+    await modal.locator(".modal-body").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await shot(phone, "drop-shortcut-modal-steps-390.png");
+    // Esc 关闭：明文随之丢弃
+    await phone.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    assert.equal(await phone.locator("#drop-sc-token").count(), 0);
+    // 重开：只显示前缀与绑定设备，不再出现明文
+    await phone.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-revoke"]').waitFor();
+    const text1 = await modal.textContent();
+    assert.ok(text1.includes(token.slice(0, 8)), "prefix shown");
+    assert.ok(!text1.includes(token.slice(8)), "plaintext never shown again");
+    assert.equal(await phone.locator("#drop-sc-token").count(), 0);
+    assert.ok(text1.includes("我的 iPhone"));
+    // 重新生成：旧密钥立即失效
+    await modal.locator('[data-op="sc-create"]').click();
+    await phone.locator("#drop-sc-token").waitFor();
+    const token2 = await phone.inputValue("#drop-sc-token");
+    assert.notEqual(token2, token);
+    assert.equal((await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${token}` } })).status, 401);
+    assert.equal((await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${token2}` } })).status, 200);
+    // 停用：两步确认
+    await modal.locator('[data-op="sc-revoke"]').click();
+    await modal.locator('[data-op="sc-revoke"].btn-danger', { hasText: "确认停用" }).waitFor();
+    assert.equal((await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${token2}` } })).status, 200, "first tap only arms");
+    await modal.locator('[data-op="sc-revoke"]').click();
+    await phone.locator("#drop-toast", { hasText: "已停用" }).waitFor();
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    assert.equal((await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${token2}` } })).status, 401);
+    // 点遮罩关闭
+    await phone.mouse.click(195, 30);
+    await modal.waitFor({ state: "detached" });
+    assert.deepEqual(phone.errors, []);
+  });
+
+  await test("「iPhone 分享菜单设置」暗色模式：跟随系统外观，对比清晰、无溢出；桌面 1280 居中弹窗", async () => {
+    const dark = await openDrop({ width: 390, height: 844 }, ctx.ownerCookie, UA.iphone, { colorScheme: "dark" });
+    const bg = await dark.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    assert.equal(bg, "rgb(15, 17, 21)", "dark page background");
+    await assertLayoutHealthy(dark, "drop dark 390");
+    await shot(dark, "drop-home-dark-390.png");
+    await dark.locator('[data-op="sc-open"]').click();
+    const modal = dark.locator("#drop-sc-modal");
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    await modal.locator('[data-op="sc-create"]').click();
+    await dark.locator("#drop-sc-token").waitFor();
+    const colors = await dark.evaluate(() => {
+      const card = document.querySelector("#drop-sc-modal .modal-card");
+      const title = document.querySelector("#drop-sc-title");
+      return { card: getComputedStyle(card).backgroundColor, title: getComputedStyle(title).color };
+    });
+    assert.equal(colors.card, "rgb(23, 26, 33)");
+    assert.equal(colors.title, "rgb(229, 231, 235)");
+    await modalHealthy(dark, "shortcut modal dark");
+    await dark.locator("#drop-toast").waitFor({ state: "hidden", timeout: 5000 });
+    await shot(dark, "drop-shortcut-modal-dark-390.png");
+    await dark.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    // 桌面宽屏：弹窗居中、不铺满
+    await desk.locator('[data-op="sc-open"]').click();
+    const dm = desk.locator("#drop-sc-modal");
+    await dm.locator('[data-op="sc-revoke"]').waitFor();
+    await modalHealthy(desk, "shortcut modal desktop");
+    const box = await dm.locator(".modal-card").boundingBox();
+    assert.ok(box.width <= 441 && Math.abs(box.x + box.width / 2 - 640) < 2, `desktop modal centered (${box.x}, ${box.width})`);
+    await shot(desk, "drop-shortcut-modal-desktop-1280.png");
+    await desk.keyboard.press("Escape");
+    await dm.waitFor({ state: "detached" });
+    // 收尾：停用密钥
+    await fetch(`${base}/api/drop/shortcut/token`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
+    assert.deepEqual(dark.errors, []);
+    await dark.context().close();
+  });
+
+
+
+  // ---------------- 复审 P1-02：通知开关状态必须真实 ----------------
+  async function openNotifyPage(path) {
+    const sub = makeBrowserSubscription(mockPush.endpoint(path));
+    const pg = await newPage({ width: 390, height: 844 }, ctx.ownerCookie, { userAgent: UA.windows, serviceWorkers: "allow", browser: await getNotifyBrowser() });
+    await pg.context().grantPermissions(["notifications"], { origin: base });
+    await stubPushService(pg, sub.json);
+    await pg.goto(`${base}/drop`);
+    await waitLive(pg);
+    pg.deviceId = await pg.evaluate(() => localStorage.getItem("orangeDrop.deviceId"));
+    await pg.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    await pg.locator('[data-op="push-on"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="on"]').waitFor();
+    await pg.locator("#drop-toast").waitFor({ state: "hidden", timeout: 5000 });
+    return pg;
+  }
+  const serverSubscribed = async (deviceId) =>
+    (await (await fetch(`${base}/api/drop/push/vapid-public-key?deviceId=${deviceId}`, { headers: { Cookie: ctx.ownerCookie } })).json()).subscribed;
+  const foreground = (pg) => pg.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+
+  await test("复审 P1-02 补登记失败：服务端丢了订阅、浏览器还在时，补登记被拒（500）绝不显示「已开启」，如实提示可重试；恢复后点「重试」才真正开启", async () => {
+    const pg = await openNotifyPage("/ui/p102-resync");
+    // 服务端清理了订阅（如 410 清理），浏览器订阅仍在
+    await fetch(`${base}/api/drop/push/subscribe`, {
+      method: "DELETE",
+      headers: { Cookie: ctx.ownerCookie, Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceId: pg.deviceId }),
+    });
+    assert.equal(await serverSubscribed(pg.deviceId), false);
+    await pg.route("**/api/drop/push/subscribe", (route) =>
+      route.request().method() === "POST" ? route.fulfill({ status: 500, json: { statusCode: 500, error: "boom", message: "服务器开小差" } }) : route.continue()
+    );
+    await foreground(pg);
+    await pg.locator('.drop-tool-notify[data-notify-mode="sync-failed"]').waitFor();
+    const row = pg.locator(".drop-tool-notify");
+    assert.ok((await row.textContent()).includes("没能同步到服务器"));
+    assert.equal(await row.locator('[data-op="push-off"]').count(), 0, "未确认前不显示「已开启」的关闭按钮");
+    assert.equal(await serverSubscribed(pg.deviceId), false);
+    await shot(pg, "drop-notify-sync-failed-390.png");
+    await pg.unroute("**/api/drop/push/subscribe");
+    await row.locator('[data-op="push-on"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="on"]').waitFor();
+    assert.equal(await serverSubscribed(pg.deviceId), true);
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
+  await test("复审 P1-02 关闭后绝不自动重开：浏览器退订失败时如实提示「关闭未完成」；切回前台、刷新页面都不会重新登记；点「重试」后真正关闭", async () => {
+    const pg = await openNotifyPage("/ui/p102-optout");
+    await pg.evaluate(() => localStorage.setItem("__failUnsub", "1"));
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator("#drop-toast", { hasText: "关闭未完成：浏览器没有退订成功" }).waitFor();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off-pending"]').waitFor();
+    assert.equal(await serverSubscribed(pg.deviceId), false, "服务端已解绑");
+    assert.equal(await pg.evaluate(() => localStorage.getItem("orangeDrop.pushOptOut")), "1", "关闭意图已记下");
+    await shot(pg, "drop-notify-off-pending-390.png");
+    // 切回前台：浏览器订阅仍在，但绝不自动重新登记开启
+    await foreground(pg);
+    await pg.waitForTimeout(800);
+    assert.notEqual(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "on");
+    assert.equal(await serverSubscribed(pg.deviceId), false, "切回前台不重新登记");
+    await pg.reload();
+    await waitLive(pg);
+    await pg.waitForTimeout(800);
+    assert.notEqual(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "on");
+    assert.equal(await serverSubscribed(pg.deviceId), false, "刷新页面也不重新登记");
+    // 浏览器恢复正常后重试 → 真正关闭
+    await pg.evaluate(() => localStorage.removeItem("__failUnsub"));
+    const mode = await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode");
+    if (mode === "off-pending") {
+      await pg.locator('[data-op="push-off"]').click();
+      await pg.locator("#drop-toast", { hasText: "已关闭" }).waitFor();
+    }
+    await pg.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    // 用户主动再点「开启」才清除关闭意图
+    await pg.locator('[data-op="push-on"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="on"]').waitFor();
+    assert.equal(await pg.evaluate(() => localStorage.getItem("orangeDrop.pushOptOut")), null);
+    assert.equal(await serverSubscribed(pg.deviceId), true);
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
+  await test("复审 P1-02 服务端解绑失败：提示「服务器没有确认关闭」并保留「重试」，切回前台仍不重开；恢复后重试真正关闭", async () => {
+    const pg = await openNotifyPage("/ui/p102-server");
+    await pg.route("**/api/drop/push/subscribe", (route) =>
+      route.request().method() === "DELETE" ? route.fulfill({ status: 500, json: { statusCode: 500, error: "boom", message: "服务器开小差" } }) : route.continue()
+    );
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator("#drop-toast", { hasText: "关闭未完成：服务器没有确认关闭" }).waitFor();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off-pending"]').waitFor();
+    assert.equal(await serverSubscribed(pg.deviceId), true, "服务端确实还留着订阅，界面没有谎称已关闭");
+    await foreground(pg);
+    await pg.waitForTimeout(600);
+    assert.equal(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "off-pending");
+    await pg.unroute("**/api/drop/push/subscribe");
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    assert.equal(await serverSubscribed(pg.deviceId), false);
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
+
+  await test("复审 R2 P1-02：本机存储写失败时关闭意图仍在本次会话生效——浏览器退订失败 + 切回前台，绝不自动重新登记、保持「关闭未完成」", async () => {
+    const pg = await openNotifyPage("/ui/r2-mem-optout");
+    await pg.evaluate(() => {
+      localStorage.setItem("__failUnsub", "1");
+      const orig = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) {
+        if (k === "orangeDrop.pushOptOut") throw new Error("QuotaExceededError");
+        return orig.call(this, k, v);
+      };
+    });
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off-pending"]').waitFor();
+    assert.equal(await pg.evaluate(() => localStorage.getItem("orangeDrop.pushOptOut")), null, "前置：本机存储确实没写进去");
+    await foreground(pg);
+    await pg.waitForTimeout(900);
+    assert.equal(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "off-pending");
+    assert.equal(await serverSubscribed(pg.deviceId), false, "不因存储失败而自动重新登记");
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
+  await test("复审 R2 P1-02：已关闭但浏览器订阅仍在时，切回前台重试退订若仍失败，必须保持「关闭未完成」（不误报已关闭）；刷新后同样；退订恢复后才变「已关闭」", async () => {
+    const pg = await openNotifyPage("/ui/r2-retry-unsub");
+    await pg.evaluate(() => localStorage.setItem("__failUnsub", "1"));
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off-pending"]').waitFor();
+    assert.equal(await serverSubscribed(pg.deviceId), false);
+    await foreground(pg);
+    await pg.waitForTimeout(900);
+    assert.equal(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "off-pending", "前台重试退订仍失败");
+    await pg.reload();
+    await waitLive(pg);
+    await pg.waitForTimeout(900);
+    assert.equal(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "off-pending", "刷新后仍如实显示");
+    await pg.evaluate(() => localStorage.removeItem("__failUnsub"));
+    await foreground(pg);
+    await pg.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    assert.equal(await pg.evaluate(async () => !!(await (await navigator.serviceWorker.getRegistrations())[0]?.pushManager.getSubscription())), false, "浏览器订阅已真正退掉");
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
+  await test("复审 R2 P1-02 竞态：补登记请求在途时用户点了关闭——迟到的补登记结果绝不把界面改回「已开启」，并自动向服务端补解绑", async () => {
+    const pg = await openNotifyPage("/ui/r2-race");
+    await fetch(`${base}/api/drop/push/subscribe`, {
+      method: "DELETE",
+      headers: { Cookie: ctx.ownerCookie, Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceId: pg.deviceId }),
+    });
+    let postSeen = false;
+    await pg.route("**/api/drop/push/subscribe", async (route) => {
+      if (route.request().method() === "POST") {
+        postSeen = true;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      return route.continue();
+    });
+    await foreground(pg);
+    for (let i = 0; i < 40 && !postSeen; i++) await pg.waitForTimeout(50);
+    assert.ok(postSeen, "前置：补登记请求已发出");
+    await pg.locator('[data-op="push-off"]').click();
+    await pg.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    await pg.waitForTimeout(2500);
+    assert.equal(await pg.locator(".drop-tool-notify").getAttribute("data-notify-mode"), "off", "迟到的补登记不覆盖用户的关闭");
+    assert.equal(await serverSubscribed(pg.deviceId), false, "迟到登记成功后已自动补解绑");
+    await pg.unroute("**/api/drop/push/subscribe");
+    assert.deepEqual(pg.errors, []);
+    await pg.context().close();
+  });
+
+  // ---------------- Mac ----------------
+  await test("Mac Safari 网页：桌面通知提示「文件 → 添加到程序坞」（无按钮）；快捷指令入口与弹窗按 Mac 自适应，步骤下方高亮两行 Mac 提示", async () => {
+    const mac = await openDrop({ width: 1280, height: 800 }, ctx.ownerCookie, MAC_SAFARI_UA);
+    const row = mac.locator('.drop-tool-notify[data-notify-mode="mac-guide"]');
+    await row.waitFor();
+    const rowText = await row.textContent();
+    assert.ok(rowText.includes("桌面通知"), rowText);
+    assert.ok(rowText.includes("Mac Safari 可点「文件 → 添加到程序坞」打开，即可开启桌面通知"), rowText);
+    assert.ok(!rowText.includes("锁屏") && !rowText.includes("主屏幕"));
+    assert.equal(await row.locator("button").count(), 0);
+    const scRow = mac.locator('.drop-tool-shortcut[data-shortcut-platform="mac"]');
+    assert.ok((await scRow.textContent()).includes("快捷指令与系统分享"));
+    assert.ok((await scRow.textContent()).includes("访达右键"));
+    await assertLayoutHealthy(mac, "drop mac safari 1280");
+    await row.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await shot(mac, "drop-mac-safari-guide-1280.png");
+    await scRow.locator('[data-op="sc-open"]').click();
+    const modal = mac.locator("#drop-sc-modal");
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    assert.equal((await mac.locator("#drop-sc-title").textContent()).trim(), "快捷指令与系统分享");
+    assert.ok((await modal.locator(".drop-sc-lead").textContent()).includes("在访达右键文件"));
+    const tip = modal.locator(".drop-sc-mac.is-current");
+    await tip.waitFor();
+    const tipText = await tip.textContent();
+    assert.ok(tipText.includes("把同一条快捷指令勾上「用作快速操作 → 访达与服务菜单」，就能在访达右键发送文件。"), tipText);
+    assert.ok(tipText.includes("也可以给它设一个全局快捷键，一键发送剪贴板里的内容。"), tipText);
+    assert.equal(await tip.locator("p").count(), 2);
+    await modalHealthy(mac, "shortcut modal mac");
+    await shot(mac, "drop-mac-shortcut-modal-1280.png");
+    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await modal.locator(".modal-body").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await shot(mac, "drop-mac-shortcut-modal-tip-1280.png");
+    await mac.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    // iPhone 上同一提示保留但不高亮；iPad 标题自适应；Windows 用通用标题
+    await phone.locator('[data-op="sc-open"]').click();
+    await phone.locator("#drop-sc-modal .drop-sc-mac").waitFor();
+    assert.equal(await phone.locator("#drop-sc-modal .drop-sc-mac.is-current").count(), 0);
+    assert.equal((await phone.locator("#drop-sc-title").textContent()).trim(), "iPhone 分享菜单设置");
+    await phone.keyboard.press("Escape");
+    await phone.locator("#drop-sc-modal").waitFor({ state: "detached" });
+    const ipad = await newPage({ width: 820, height: 1180 }, ctx.ownerCookie, { userAgent: MAC_SAFARI_UA, hasTouch: true });
+    await ipad.addInitScript(() => Object.defineProperty(navigator, "maxTouchPoints", { get: () => 5 }));
+    await ipad.goto(`${base}/drop`);
+    await waitLive(ipad);
+    await ipad.locator('.drop-tool-notify[data-notify-mode="guide"]').waitFor();
+    await ipad.locator('.drop-tool-shortcut[data-shortcut-platform="ipad"]').waitFor();
+    await ipad.locator('[data-op="sc-open"]').click();
+    assert.equal((await ipad.locator("#drop-sc-title").textContent()).trim(), "iPad 分享菜单设置");
+    await ipad.context().close();
+    const win = await openDrop({ width: 1280, height: 800 }, ctx.ownerCookie, UA.windows);
+    assert.ok((await win.locator(".drop-tool-shortcut").textContent()).includes("快捷指令与系统分享"));
+    await win.waitForTimeout(500);
+    assert.equal(await win.locator('.drop-tool-notify[data-notify-mode="mac-guide"], .drop-tool-notify[data-notify-mode="guide"]').count(), 0, "Windows 不出现 Mac / iOS 引导");
+    assert.ok(!(await win.locator("#drop-tools").textContent()).includes("程序坞"));
+    await win.context().close();
+    assert.deepEqual(mac.errors, []);
+    await mac.context().close();
+  });
+
+  await test("Mac 从程序坞打开（Safari 独立窗口）与 Mac Chrome：桌面通知直接一键开启，订阅登记到服务端后真实收到加密推送", async () => {
+    // 程序坞里的 Safari Web App：display-mode = standalone → 不再引导，直接给「开启」
+    const dock = await newPage({ width: 1280, height: 800 }, ctx.ownerCookie, { userAgent: MAC_SAFARI_UA, serviceWorkers: "allow", browser: await getNotifyBrowser() });
+    await dock.context().grantPermissions(["notifications"], { origin: base });
+    await dock.addInitScript(() => {
+      const orig = window.matchMedia.bind(window);
+      window.matchMedia = (q) => (/display-mode:\s*standalone/.test(q) ? { matches: true, media: q, addEventListener() {}, removeEventListener() {} } : orig(q));
+    });
+    await dock.goto(`${base}/drop`);
+    await waitLive(dock);
+    const dockRow = dock.locator(".drop-tool-notify");
+    await dock.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    assert.ok((await dockRow.textContent()).includes("桌面通知"));
+    assert.equal(await dockRow.locator('[data-op="push-on"]').count(), 1);
+    await dock.context().close();
+    // Mac Chrome：真实通知权限 + 推送服务替身，完整开启 → 收推送 → 关闭
+    const sub = makeBrowserSubscription(mockPush.endpoint("/ui/mac-chrome"));
+    const mc = await newPage({ width: 1280, height: 800 }, ctx.ownerCookie, { userAgent: UA.mac, serviceWorkers: "allow", browser: await getNotifyBrowser() });
+    await mc.context().grantPermissions(["notifications"], { origin: base });
+    await stubPushService(mc, sub.json);
+    await mc.goto(`${base}/drop`);
+    await waitLive(mc);
+    mc.deviceId = await mc.evaluate(() => localStorage.getItem("orangeDrop.deviceId"));
+    const row = mc.locator(".drop-tool-notify");
+    await mc.locator('.drop-tool-notify[data-notify-mode="off"]').waitFor();
+    await row.locator('[data-op="push-on"]').click();
+    await mc.locator("#drop-toast", { hasText: "桌面通知已开启" }).waitFor();
+    await mc.locator('.drop-tool-notify[data-notify-mode="on"]').waitFor();
+    await mc.locator("#drop-toast").waitFor({ state: "hidden", timeout: 5000 });
+    await row.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await shot(mc, "drop-mac-chrome-notify-on-1280.png");
+    const before = mockPush.received.length;
+    const sent = await fetch(`${base}/api/drop/items`, {
+      method: "POST",
+      headers: { Cookie: ctx.ownerCookie, Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Mac 桌面也能收到", fromDeviceId: phone.deviceId, toUserId: ctx.owner.id, toDeviceId: mc.deviceId }),
+    });
+    assert.equal(sent.status, 201);
+    const pushed = await mockPush.waitFor((e) => e.path === "/ui/mac-chrome" && mockPush.received.indexOf(e) >= before);
+    const note = JSON.parse(dropPush.decryptAes128gcm(pushed.body, sub.privateKey, sub.auth).toString("utf8"));
+    assert.equal(note.title, "小橘传书");
+    assert.match(note.body, / 发来文字：Mac 桌面也能收到$/);
+    await row.locator('[data-op="push-off"]').click();
+    await mc.locator("#drop-toast", { hasText: "已关闭桌面通知" }).waitFor();
+    assert.deepEqual(mc.errors, []);
+    await mc.context().close();
   });
 
   await test("Service Worker 接管后 /api/drop 请求不进入任何缓存", async () => {
@@ -758,5 +1415,7 @@ try {
   console.log(`=== Orange Drop UI: ${passed} passed${SHOT_DIR ? ` (screenshots: ${SHOT_DIR})` : ""} ===`);
 } finally {
   if (browser) await browser.close();
+  if (notifyBrowser) await notifyBrowser.close();
   await ctx.stop();
+  await mockPush.close();
 }
