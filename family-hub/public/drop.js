@@ -2,7 +2,9 @@
  * - 本机首次打开自动生成 deviceId（localStorage）并登记，按系统识别默认名，可就地改名、移除不用的旧设备。
  * - 「发送到」分两组：我的设备、家人设备（成员名 + 设备名 + 在线绿点）；点选哪台就发给哪台，自动记住上次选择。
  * - 文字 / 链接、页面任意处 Ctrl+V 截图、批量选择 / 拖拽文件；SSE 实时同步，mutationSeq 防旧快照覆盖。
- * - 所有用户内容都以转义后插入，链接只识别 http(s)。 */
+ * - 所有用户内容都以转义后插入，链接只识别 http(s)。
+ * - 锁屏通知：主屏幕打开（iOS 16.4+）或支持 Web Push 的浏览器一键开启 / 关闭；iOS Safari 里先引导「添加到主屏幕」。
+ * - iPhone 分享菜单：一把只能发送的专属密钥 + 快捷指令，在任意 App 点「分享」直接发到家里的设备。 */
 (function () {
   "use strict";
 
@@ -29,7 +31,11 @@
     laptop: '<rect width="18" height="12" x="3" y="4" rx="2"/><path d="M2 20h20"/>',
     edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
-    user: '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>'
+    user: '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+    bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+    share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
+    close: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+    plus: '<path d="M12 5v14"/><path d="M5 12h14"/>'
   };
 
   function icon(name, size) {
@@ -140,7 +146,11 @@
     renaming: false,
     managing: false,
     expanded: {},
-    mutationSeq: 0 // 本地增删或收到 SSE 增删事件时递增，用来识别「请求期间已过时」的列表快照
+    mutationSeq: 0, // 本地增删或收到 SSE 增删事件时递增，用来识别「请求期间已过时」的列表快照
+    // 锁屏通知：mode = hidden | guide（iOS Safari 先添加到主屏幕） | old-ios | denied | off | on
+    notify: { mode: "hidden", busy: false, publicKey: "" },
+    // iPhone 分享菜单设置弹窗；token 为刚生成的明文，只在弹窗打开期间保留
+    shortcut: { open: false, phase: "idle", meta: null, token: "", busy: false, confirmRevoke: false }
   };
 
   var toastTimer = null;
@@ -400,6 +410,7 @@
           state.phase = "ready";
           render();
           openStream();
+          loadPushState();
         });
       })
       .catch(function () {
@@ -735,6 +746,329 @@
     return Promise.resolve();
   }
 
+  // ---------- 锁屏通知（Web Push） ----------
+  var PUSH_SUPPORTED = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+  function isIos() {
+    var ua = navigator.userAgent || "";
+    return /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+  }
+
+  function isStandalone() {
+    if (window.navigator.standalone === true) return true;
+    try {
+      return Boolean(window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function b64uToBytes(s) {
+    var pad = "====".slice((s.length % 4) || 4);
+    var bin = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64u(buf) {
+    var bytes = new Uint8Array(buf);
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function scopePath(scope) {
+    try {
+      return new URL(scope).pathname.replace(/\/+$/, "");
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  // /drop 用独立作用域的注册，推送订阅与主应用互不影响
+  function findDropRegistration() {
+    if (!navigator.serviceWorker || typeof navigator.serviceWorker.getRegistrations !== "function") return Promise.resolve(null);
+    return navigator.serviceWorker.getRegistrations().then(function (regs) {
+      for (var i = 0; i < regs.length; i++) if (scopePath(regs[i].scope) === "/drop") return regs[i];
+      return null;
+    });
+  }
+
+  function waitActive(reg) {
+    if (reg.active) return Promise.resolve(reg);
+    return new Promise(function (resolve, reject) {
+      var w = reg.installing || reg.waiting;
+      if (!w) return reject(new Error("no worker"));
+      var timer = setTimeout(function () {
+        reject(new Error("worker timeout"));
+      }, 15000);
+      w.addEventListener("statechange", function () {
+        if (w.state === "activated") {
+          clearTimeout(timer);
+          resolve(reg);
+        } else if (w.state === "redundant") {
+          clearTimeout(timer);
+          reject(new Error("worker redundant"));
+        }
+      });
+    });
+  }
+
+  function ensureDropRegistration() {
+    return findDropRegistration().then(function (reg) {
+      return reg || navigator.serviceWorker.register("/family-sw.js", { scope: "/drop", updateViaCache: "none" });
+    }).then(waitActive);
+  }
+
+  function sameKey(sub, publicKey) {
+    try {
+      var k = sub && sub.options && sub.options.applicationServerKey;
+      return Boolean(k) && bytesToB64u(k) === publicKey;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function postSubscription(sub) {
+    var data = typeof sub.toJSON === "function" ? sub.toJSON() : sub;
+    return api("/api/drop/push/subscribe", jsonBody({ deviceId: state.deviceId, subscription: data })).then(function (res) {
+      if (!res.ok) return readError(res).then(function (msg) {
+        throw new Error(msg);
+      });
+      return true;
+    });
+  }
+
+  function loadPushState() {
+    var n = state.notify;
+    if (!PUSH_SUPPORTED) {
+      if (isIos()) n.mode = isStandalone() ? "old-ios" : "guide";
+      else n.mode = "hidden";
+      renderTools();
+      return Promise.resolve();
+    }
+    if (isIos() && !isStandalone()) {
+      n.mode = "guide";
+      renderTools();
+      return Promise.resolve();
+    }
+    return api("/api/drop/push/vapid-public-key?deviceId=" + encodeURIComponent(state.deviceId))
+      .then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      })
+      .then(function (info) {
+        if (!info || !info.enabled || !info.publicKey) {
+          n.mode = "hidden";
+          return;
+        }
+        n.publicKey = info.publicKey;
+        if (Notification.permission === "denied") {
+          n.mode = "denied";
+          return;
+        }
+        return findDropRegistration().then(function (reg) {
+          if (!reg || Notification.permission !== "granted") {
+            n.mode = "off";
+            return;
+          }
+          return reg.pushManager.getSubscription().then(function (sub) {
+            if (!sub) {
+              n.mode = "off";
+              return;
+            }
+            if (!sameKey(sub, info.publicKey)) {
+              // 服务端换了密钥：旧订阅已无法使用，静默退订，等用户重新开启
+              n.mode = "off";
+              return sub.unsubscribe().catch(function () {});
+            }
+            n.mode = "on";
+            // 服务端清理过失效订阅但浏览器仍有：自动补登记，保证真的能收到
+            if (!info.subscribed) return postSubscription(sub).catch(function () {});
+          });
+        });
+      })
+      .catch(function () {
+        n.mode = "hidden";
+      })
+      .then(function () {
+        renderTools();
+      });
+  }
+
+  function enablePush() {
+    var n = state.notify;
+    if (n.busy || !PUSH_SUPPORTED || !n.publicKey) return;
+    n.busy = true;
+    renderTools();
+    // 权限请求必须紧跟用户点击（iOS 要求），之后再注册 Service Worker 与订阅
+    var asked;
+    try {
+      asked = Promise.resolve(Notification.requestPermission());
+    } catch (_e) {
+      asked = Promise.resolve(Notification.permission);
+    }
+    asked
+      .then(function (perm) {
+        if (perm !== "granted") {
+          n.mode = perm === "denied" ? "denied" : "off";
+          toast("需要允许通知才能开启");
+          return;
+        }
+        return ensureDropRegistration()
+          .then(function (reg) {
+            return reg.pushManager.getSubscription().then(function (old) {
+              if (old && !sameKey(old, n.publicKey)) return old.unsubscribe().then(function () {
+                return null;
+              });
+              return old;
+            }).then(function (existing) {
+              return existing || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(n.publicKey) });
+            });
+          })
+          .then(postSubscription)
+          .then(function () {
+            n.mode = "on";
+            toast("锁屏通知已开启");
+          });
+      })
+      .catch(function (err) {
+        toast("开启失败：" + ((err && err.message) || "请稍后重试"));
+      })
+      .then(function () {
+        n.busy = false;
+        renderTools();
+      });
+  }
+
+  function disablePush() {
+    var n = state.notify;
+    if (n.busy) return;
+    n.busy = true;
+    renderTools();
+    findDropRegistration()
+      .then(function (reg) {
+        return reg ? reg.pushManager.getSubscription() : null;
+      })
+      .then(function (sub) {
+        return sub ? sub.unsubscribe().catch(function () {}) : null;
+      })
+      .then(function () {
+        return api("/api/drop/push/subscribe", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceId: state.deviceId })
+        });
+      })
+      .then(function (res) {
+        if (!res.ok) return readError(res).then(function (msg) {
+          throw new Error(msg);
+        });
+        n.mode = "off";
+        toast("已关闭锁屏通知");
+      })
+      .catch(function (err) {
+        toast("关闭失败：" + ((err && err.message) || "请稍后重试"));
+      })
+      .then(function () {
+        n.busy = false;
+        renderTools();
+      });
+  }
+
+  // ---------- iPhone 分享菜单（快捷指令专属密钥） ----------
+  function openShortcut() {
+    var sc = state.shortcut;
+    sc.open = true;
+    sc.token = "";
+    sc.confirmRevoke = false;
+    sc.phase = "loading";
+    renderShortcutModal();
+    loadShortcutMeta();
+  }
+
+  function closeShortcut() {
+    var sc = state.shortcut;
+    sc.open = false;
+    sc.token = "";
+    sc.confirmRevoke = false;
+    renderShortcutModal();
+  }
+
+  function loadShortcutMeta() {
+    var sc = state.shortcut;
+    return api("/api/drop/shortcut/token")
+      .then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      })
+      .then(function (meta) {
+        sc.meta = meta;
+        sc.phase = "ready";
+      })
+      .catch(function () {
+        sc.phase = "error";
+      })
+      .then(renderShortcutModal);
+  }
+
+  function createShortcutToken() {
+    var sc = state.shortcut;
+    if (sc.busy) return;
+    sc.busy = true;
+    sc.confirmRevoke = false;
+    renderShortcutModal();
+    api("/api/drop/shortcut/token", jsonBody({ deviceId: state.deviceId }))
+      .then(function (res) {
+        if (!res.ok) return readError(res).then(function (msg) {
+          throw new Error(msg);
+        });
+        return res.json().then(function (data) {
+          sc.token = data.token || "";
+          sc.meta = data;
+          sc.phase = "ready";
+          toast(data.token ? "已生成新密钥，请马上复制" : "已生成");
+        });
+      })
+      .catch(function (err) {
+        toast((err && err.message) || "生成失败，请稍后重试");
+      })
+      .then(function () {
+        sc.busy = false;
+        renderShortcutModal();
+      });
+  }
+
+  function revokeShortcutToken() {
+    var sc = state.shortcut;
+    if (sc.busy) return;
+    if (!sc.confirmRevoke) {
+      sc.confirmRevoke = true;
+      renderShortcutModal();
+      return;
+    }
+    sc.busy = true;
+    renderShortcutModal();
+    api("/api/drop/shortcut/token", { method: "DELETE" })
+      .then(function (res) {
+        if (!res.ok) return readError(res).then(function (msg) {
+          throw new Error(msg);
+        });
+        sc.token = "";
+        sc.meta = Object.assign({}, sc.meta || {}, { hasToken: false, prefix: null, createdAt: null, lastUsedAt: null });
+        toast("已停用，旧的快捷指令不能再发送");
+      })
+      .catch(function (err) {
+        toast((err && err.message) || "停用失败，请稍后重试");
+      })
+      .then(function () {
+        sc.busy = false;
+        sc.confirmRevoke = false;
+        renderShortcutModal();
+      });
+  }
+
   // ---------- 渲染 ----------
   function liveLabel() {
     if (state.live === "live") return '<span class="drop-live is-live"><span class="drop-dot" aria-hidden="true"></span>实时同步中</span>';
@@ -862,6 +1196,142 @@
     );
   }
 
+  function renderToolsInner() {
+    var n = state.notify;
+    var rows = [];
+    if (n.mode !== "hidden") {
+      var text = "";
+      var action = "";
+      if (n.mode === "guide") text = "先点底部分享 → 添加到主屏幕，从桌面图标打开即可开启锁屏通知";
+      else if (n.mode === "old-ios") text = "升级到 iOS 16.4 或更新版本后即可开启锁屏通知";
+      else if (n.mode === "denied") text = "通知已被系统关闭，可在系统设置里重新允许";
+      else if (n.mode === "on") {
+        text = "已开启，新内容到达时在锁屏提醒";
+        action = '<button type="button" class="btn btn-secondary btn-sm" data-op="push-off"' + (n.busy ? " disabled" : "") + "><span>关闭</span></button>";
+      } else {
+        text = "新内容到达时在锁屏提醒";
+        action = '<button type="button" class="btn btn-primary btn-sm" data-op="push-on"' + (n.busy ? " disabled" : "") + "><span>开启</span></button>";
+      }
+      rows.push(
+        '<div class="drop-tool drop-tool-notify" data-notify-mode="' + esc(n.mode) + '">' +
+        '<span class="drop-tool-ico">' + icon("bell", 18) + "</span>" +
+        '<div class="drop-tool-text"><span class="drop-tool-title">锁屏通知</span><span class="drop-tool-desc">' + esc(text) + "</span></div>" +
+        action +
+        "</div>"
+      );
+    }
+    rows.push(
+      '<div class="drop-tool drop-tool-shortcut">' +
+      '<span class="drop-tool-ico">' + icon("share", 18) + "</span>" +
+      '<div class="drop-tool-text"><span class="drop-tool-title">iPhone 分享菜单</span><span class="drop-tool-desc">在任意 App 点「分享」直接发到家里的设备</span></div>' +
+      '<button type="button" class="btn btn-secondary btn-sm" data-op="sc-open" aria-haspopup="dialog"><span>设置</span></button>' +
+      "</div>"
+    );
+    return rows.join("");
+  }
+
+  function renderTools() {
+    var el = document.getElementById("drop-tools");
+    if (el) el.innerHTML = renderToolsInner();
+  }
+
+  function shortcutKeySection() {
+    var sc = state.shortcut;
+    if (sc.phase === "loading") return '<div class="drop-sc-status" aria-busy="true"><div class="spinner"></div></div>';
+    if (sc.phase === "error") {
+      return (
+        '<div class="drop-sc-status"><span>加载失败，请检查网络后重试</span>' +
+        '<button type="button" class="btn btn-secondary btn-sm" data-op="sc-retry">' + icon("refresh", 14) + "<span>重新加载</span></button></div>"
+      );
+    }
+    var m = sc.meta || {};
+    var busy = sc.busy ? " disabled" : "";
+    if (sc.token) {
+      return (
+        '<div class="drop-sc-field"><label class="drop-sr" for="drop-sc-token">专属密钥</label>' +
+        '<input id="drop-sc-token" class="form-input drop-sc-code" readonly value="' + esc(sc.token) + '" /></div>' +
+        '<div class="drop-tip drop-tip-warn">只显示这一次，请马上复制到快捷指令里</div>' +
+        '<div class="action-grid-2"><button type="button" class="btn btn-primary btn-sm" data-op="sc-copy-token">' + icon("copy", 14) + "<span>复制密钥</span></button>" +
+        '<button type="button" class="btn btn-sm ' + (sc.confirmRevoke ? "btn-danger" : "btn-secondary") + '" data-op="sc-revoke"' + busy + "><span>" + (sc.confirmRevoke ? "确认停用" : "停用") + "</span></button></div>"
+      );
+    }
+    if (m.hasToken) {
+      var used = m.lastUsedAt ? "上次使用 " + formatAgo(m.lastUsedAt) : "还没有使用过";
+      return (
+        '<div class="drop-sc-meta"><span>已生成，以 <code>' + esc(m.prefix || "") + "</code> 开头</span>" +
+        "<span>" + esc((m.deviceName ? "绑定「" + m.deviceName + "」 · " : "") + used) + "</span></div>" +
+        '<div class="action-grid-2"><button type="button" class="btn btn-secondary btn-sm" data-op="sc-create"' + busy + "><span>重新生成</span></button>" +
+        '<button type="button" class="btn btn-sm ' + (sc.confirmRevoke ? "btn-danger" : "btn-secondary") + '" data-op="sc-revoke"' + busy + "><span>" + (sc.confirmRevoke ? "确认停用" : "停用") + "</span></button></div>"
+      );
+    }
+    return (
+      '<div class="drop-sc-meta"><span>还没有专属密钥。它只能用来发送，随时可以停用。</span></div>' +
+      '<button type="button" class="btn btn-primary btn-sm drop-sc-wide" data-op="sc-create"' + busy + ">" + icon("plus", 14) + "<span>生成密钥</span></button>"
+    );
+  }
+
+  function renderShortcutModalInner() {
+    var sc = state.shortcut;
+    var origin = location.origin;
+    var addUrl = (sc.meta && sc.meta.shortcutUrl) || BOOT.shortcutUrl || "";
+    var safeAdd = /^https:\/\/www\.icloud\.com\/shortcuts\//.test(addUrl) ? addUrl : "";
+    return (
+      '<div class="modal-card narrow drop-sc-card">' +
+      '<div class="modal-header"><h2 class="modal-title" id="drop-sc-title">iPhone 分享菜单设置</h2>' +
+      '<button type="button" class="btn btn-secondary btn-icon" data-op="sc-close" aria-label="关闭" title="关闭">' + icon("close", 16) + "</button></div>" +
+      '<div class="modal-body drop-sc">' +
+      '<p class="drop-sc-lead">设置一次后，在任意 App 点「分享」→「小橘传书」，就能直接发到家里的设备。</p>' +
+      (safeAdd
+        ? '<a class="btn btn-primary drop-sc-wide" href="' + esc(safeAdd) + '" target="_blank" rel="noopener noreferrer">' + icon("plus", 16) + "<span>一键添加</span></a>"
+        : "") +
+      '<section class="drop-sc-block" aria-labelledby="drop-sc-key-title"><h3 class="drop-sc-label" id="drop-sc-key-title">专属密钥</h3>' + shortcutKeySection() + "</section>" +
+      '<section class="drop-sc-block" aria-labelledby="drop-sc-url-title"><h3 class="drop-sc-label" id="drop-sc-url-title">服务地址</h3>' +
+      '<div class="drop-sc-field"><label class="drop-sr" for="drop-sc-origin">服务地址</label><input id="drop-sc-origin" class="form-input drop-sc-code" readonly value="' + esc(origin) + '" /></div>' +
+      '<button type="button" class="btn btn-secondary btn-sm drop-sc-wide" data-op="sc-copy-url">' + icon("copy", 14) + "<span>复制地址</span></button></section>" +
+      '<section class="drop-sc-block" aria-labelledby="drop-sc-steps-title"><h3 class="drop-sc-label" id="drop-sc-steps-title">' + (safeAdd ? "也可以手动设置" : "4 步设置") + "</h3>" +
+      '<ol class="drop-sc-steps">' +
+      "<li>打开「快捷指令」App 新建一个，命名「小橘传书」，在详细信息里打开「在共享表单中显示」，接收「文本、URL、图像、文件」。</li>" +
+      "<li>添加「获取 URL 内容」：网址填 <code>服务地址/api/drop/shortcut/targets</code>，头部加 <code>Authorization</code>，值填 <code>Bearer 专属密钥</code>；再添加「从列表中选取」，选结果里的 <code>labels</code>。</li>" +
+      "<li>再添加「获取 URL 内容」：网址填 <code>服务地址/api/drop/shortcut/send</code>，方法 POST，头部同上，请求体选「表单」：<code>file</code> 选快捷指令输入，<code>target</code> 选上一步选中的项目。</li>" +
+      "<li>最后添加「显示通知」，内容选结果里的 <code>message</code>。以后在任意 App 点「分享」→「小橘传书」即可。</li>" +
+      "</ol></section>" +
+      "</div></div>"
+    );
+  }
+
+  var shortcutReturnFocus = null;
+  function renderShortcutModal() {
+    var host = document.getElementById("drop-sc-modal");
+    if (!state.shortcut.open) {
+      if (host) host.parentNode.removeChild(host);
+      document.body.classList.remove("drop-modal-open");
+      if (shortcutReturnFocus && typeof shortcutReturnFocus.focus === "function") shortcutReturnFocus.focus();
+      shortcutReturnFocus = null;
+      return;
+    }
+    var fresh = !host;
+    if (!host) {
+      shortcutReturnFocus = document.activeElement;
+      host = document.createElement("div");
+      host.id = "drop-sc-modal";
+      host.className = "modal-backdrop drop-sc-backdrop";
+      host.setAttribute("role", "dialog");
+      host.setAttribute("aria-modal", "true");
+      host.setAttribute("aria-labelledby", "drop-sc-title");
+      document.body.appendChild(host);
+      document.body.classList.add("drop-modal-open");
+    }
+    var body = host.querySelector(".modal-body");
+    var scroll = body ? body.scrollTop : 0;
+    host.innerHTML = renderShortcutModalInner();
+    var nb = host.querySelector(".modal-body");
+    if (nb) nb.scrollTop = scroll;
+    if (fresh) {
+      var closeBtn = host.querySelector('[data-op="sc-close"]');
+      if (closeBtn) closeBtn.focus();
+    }
+  }
+
   function endpointLabel(p, mineSide) {
     if (!p.deviceId) return mineSide ? "我的全部设备" : p.userName + "（全部设备）";
     if (mineSide) return p.deviceId === state.deviceId ? "本机" : p.deviceName;
@@ -946,6 +1416,7 @@
     root.innerHTML =
       renderHeader() +
       renderComposer() +
+      '<section class="drop-card drop-tools" id="drop-tools" aria-label="通知与分享菜单">' + renderToolsInner() + "</section>" +
       '<div id="drop-list-slot"></div>' +
       '<div class="drop-dropzone" id="drop-dropzone" hidden><div>' + icon("upload", 28) + "<span>松开即可发送</span></div></div>";
     shellBuilt = true;
@@ -1147,7 +1618,32 @@
       state.errorText = "";
       render();
       boot();
+    } else if (op === "push-on") {
+      enablePush();
+    } else if (op === "push-off") {
+      disablePush();
+    } else if (op === "sc-open") {
+      openShortcut();
+    } else if (op === "sc-close") {
+      closeShortcut();
+    } else if (op === "sc-retry") {
+      state.shortcut.phase = "loading";
+      renderShortcutModal();
+      loadShortcutMeta();
+    } else if (op === "sc-create") {
+      createShortcutToken();
+    } else if (op === "sc-revoke") {
+      revokeShortcutToken();
+    } else if (op === "sc-copy-token") {
+      copyText(state.shortcut.token);
+    } else if (op === "sc-copy-url") {
+      copyText(location.origin);
     }
+  });
+
+  // 点弹窗外的遮罩关闭
+  document.addEventListener("click", function (e) {
+    if (state.shortcut.open && e.target && e.target.id === "drop-sc-modal") closeShortcut();
   });
 
   document.addEventListener("change", function (e) {
@@ -1160,6 +1656,11 @@
   });
 
   document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && state.shortcut.open) {
+      e.preventDefault();
+      closeShortcut();
+      return;
+    }
     if (!e.target) return;
     if (e.target.id === "drop-text" && e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
@@ -1173,7 +1674,7 @@
 
   // Ctrl+V：截图 / 文件直接上传；焦点不在输入框时文字也直接发送。
   document.addEventListener("paste", function (e) {
-    if (state.phase !== "ready") return;
+    if (state.phase !== "ready" || state.shortcut.open) return;
     var cd = e.clipboardData;
     if (!cd) return;
     var files = [];
@@ -1242,6 +1743,7 @@
     if (!document.hidden && state.phase === "ready") {
       loadItems().catch(function () {});
       loadDevices().catch(function () {});
+      if (!state.notify.busy) loadPushState();
     }
   });
 

@@ -987,7 +987,8 @@ try {
     const db2 = openDb();
     const tables = db2.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'drop_%'").all().map((r) => r.name).sort();
     db2.close();
-    assert.deepEqual(tables, ["drop_devices", "drop_items"], "旧版令牌表必须被移除");
+    // 旧版「设备令牌」表必须被移除；锁屏通知订阅与只能发送的快捷指令密钥（哈希）是新的独立表
+    assert.deepEqual(tables, ["drop_devices", "drop_items", "drop_push_subscriptions", "drop_shortcut_tokens"], "旧版令牌表必须被移除");
     assert.ok(fs.existsSync(path.join(dataDir, keepKey)));
     assert.ok(!fs.existsSync(path.join(dataDir, goneKey)));
     assert.ok(!fs.existsSync(orphan) && !fs.existsSync(staleTmp));

@@ -218,6 +218,8 @@ jobs:
             node album-review.mjs
             node shared-family.mjs
             node drop-relay.mjs
+            node drop-push.mjs
+            node drop-shortcut.mjs
             node desktop-auth.mjs
             node album-meta.mjs
             node duplicate-review.mjs

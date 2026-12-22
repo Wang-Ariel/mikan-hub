@@ -8,10 +8,13 @@
 //   只有发件人与目标接收人可见、可下载、可删除。
 // - 附件存独立目录，磁盘名只用随机 storage_key，用户文件名仅用于下载展示，不存在路径穿越。
 // - 默认 24 小时过期；启动与定时清理过期条目、临时文件、孤儿文件与长期未使用的设备。
+// - 锁屏通知（drop-push.js，Web Push）与 iOS 快捷指令直发（drop-shortcut.js）作为独立模块挂在同一套条目与设备之上。
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { once } = require("node:events");
+const dropPush = require("./drop-push");
+const dropShortcut = require("./drop-shortcut");
 
 // 对外展示名（PWA 标题 / 主屏幕名称）；主 App 与桌面登录确认页仍叫 Orange Hub
 const DROP_BRAND = "小橘传书";
@@ -351,6 +354,37 @@ async function streamMultipart(req, boundary, { tmpPath, limit }) {
   return { fields, file, complete: state === "done", aborted, fileOverflow };
 }
 
+// 原始二进制请求体落盘（快捷指令「文件」直传）：超过 limit 即停止落盘，只记录前 16 字节用于识别图片
+async function streamRawToFile(req, tmpPath, limit) {
+  const ws = fs.createWriteStream(tmpPath, { flags: "wx" });
+  let size = 0;
+  let head = Buffer.alloc(0);
+  let overflow = false;
+  let total = 0;
+  // 超限后停止写盘但继续丢弃剩余数据（上限同 multipart），让客户端能读到 413；再超就直接断开
+  const hardStop = limit + Math.max(8 * 1024 * 1024, limit);
+  try {
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (overflow || size + chunk.length > limit) {
+        overflow = true;
+        if (total > hardStop) {
+          req.destroy();
+          break;
+        }
+        continue;
+      }
+      if (head.length < 16) head = Buffer.concat([head, chunk.subarray(0, 16 - head.length)]);
+      size += chunk.length;
+      if (!ws.write(chunk)) await once(ws, "drain");
+    }
+  } finally {
+    ws.end();
+    await once(ws, "close").catch(() => {});
+  }
+  return { size, head, overflow };
+}
+
 function platformFromUa(ua) {
   const s = String(ua || "");
   if (/iPad/i.test(s)) return "ipad";
@@ -386,6 +420,8 @@ function install(app, deps) {
   let devicesBroadcastTimer = null;
   let started = false;
   let stopping = false;
+  let pushService = null;
+  let shortcutService = null;
 
   function db() {
     const d = getDb();
@@ -648,6 +684,7 @@ function install(app, deps) {
     for (const d of stale) {
       if (isOnline(d.user_id, d.device_id)) continue;
       db().prepare("DELETE FROM drop_devices WHERE user_id = ? AND device_id = ?").run(d.user_id, d.device_id);
+      forgetDevice(d.user_id, d.device_id);
       removed++;
     }
     if (removed) scheduleDevicesBroadcast();
@@ -703,14 +740,22 @@ function install(app, deps) {
     return usedBytes() + inflightBytes + size <= cfg.totalQuotaBytes;
   }
 
-  function tooLarge(res) {
-    return jsonError(res, 413, "file_too_large", `单个文件不能超过 ${Math.round(cfg.maxFileBytes / 1024 / 1024)} MB`, {
-      maxFileBytes: cfg.maxFileBytes,
-    });
+  function tooLarge(res, extra) {
+    return jsonError(
+      res,
+      413,
+      "file_too_large",
+      `单个文件不能超过 ${Math.round(cfg.maxFileBytes / 1024 / 1024)} MB`,
+      Object.assign({ maxFileBytes: cfg.maxFileBytes }, extra || {})
+    );
   }
 
-  function quotaExceeded(res) {
-    return jsonError(res, 507, "quota_exceeded", "小橘传书空间已满，请删除旧条目或等待过期清理");
+  function quotaExceeded(res, extra) {
+    return jsonError(res, 507, "quota_exceeded", "小橘传书空间已满，请删除旧条目或等待过期清理", extra);
+  }
+
+  function releaseQuota(bytes) {
+    inflightBytes -= Math.max(0, bytes);
   }
 
   function lazySweep() {
@@ -792,6 +837,8 @@ function install(app, deps) {
       );
     touchDevice(user.id, route.fromDev.device_id, false);
     publishItem(row);
+    // 锁屏通知：异步 best-effort，绝不阻塞或影响本次发送响应
+    if (pushService) pushService.notifyItem(row);
     return row;
   }
 
@@ -807,6 +854,16 @@ function install(app, deps) {
     return Number(r.n) >= MAX_ITEMS_PER_USER;
   }
 
+  // 已落盘的临时文件转为正式条目（识别类型、清洗文件名、随机存储名）
+  function storeFile(user, route, { tmpPath, size, declaredMime, rawName, head }) {
+    const filenameGuess = sanitizeFilename(rawName, "");
+    const { mime, kind } = classifyFile(declaredMime, filenameGuess, head);
+    const filename = filenameGuess || defaultFilename(mime, Date.now());
+    const storageKey = randomHex(16);
+    fs.renameSync(tmpPath, filePathFor(storageKey));
+    return insertItem(user, route, { kind, filename, mime, size, storageKey });
+  }
+
   function finalizeFile(res, user, route, { tmpPath, size, overflow, declaredMime, rawName, head, viewerDevice }) {
     if (overflow) {
       unlinkQuiet(tmpPath);
@@ -816,13 +873,19 @@ function install(app, deps) {
       unlinkQuiet(tmpPath);
       return jsonError(res, 400, "empty_file", "文件内容为空");
     }
-    const filenameGuess = sanitizeFilename(rawName, "");
-    const { mime, kind } = classifyFile(declaredMime, filenameGuess, head);
-    const filename = filenameGuess || defaultFilename(mime, Date.now());
-    const storageKey = randomHex(16);
-    fs.renameSync(tmpPath, filePathFor(storageKey));
-    const row = insertItem(user, route, { kind, filename, mime, size, storageKey });
+    const row = storeFile(user, route, { tmpPath, size, declaredMime, rawName, head });
     return res.status(201).json({ item: toApi(row, user.id, viewerDevice) });
+  }
+
+  // 设备被移除或长期未用被清理：它的锁屏通知订阅与绑定的快捷指令密钥一并作废
+  function forgetDevice(userId, deviceId) {
+    if (pushService) pushService.forgetDevice(userId, deviceId);
+    if (shortcutService) shortcutService.forgetDevice(userId, deviceId);
+  }
+
+  function activeDevices(userId) {
+    const minSeen = Date.now() - DEVICE_STALE_MS;
+    return db().prepare("SELECT * FROM drop_devices WHERE last_seen_at >= ? OR user_id = ? ORDER BY last_seen_at DESC").all(minSeen, userId);
   }
 
   // ---------- 路由 ----------
@@ -832,6 +895,46 @@ function install(app, deps) {
     next();
   };
   app.use("/api/drop", noStore);
+
+  // 锁屏通知与 iOS 快捷指令：独立模块，共用本模块的鉴权、设备、条目与上传管线
+  const core = {
+    env: deps.env || process.env,
+    config: cfg,
+    ttlSeconds: Math.floor(cfg.ttlMs / 1000),
+    MAX_FIELD_BYTES,
+    wrap,
+    db,
+    getHeader,
+    jsonError,
+    requireUser,
+    requireWriter,
+    lookupUser,
+    listUsers,
+    userName,
+    deviceName,
+    getDevice,
+    activeDevices,
+    deviceToApi,
+    sortDevices,
+    touchDevice,
+    resolveRoute,
+    validateText,
+    itemLimitReached,
+    insertItem,
+    storeFile,
+    reserveQuota,
+    releaseQuota,
+    fitsQuota,
+    tooLarge,
+    quotaExceeded,
+    drainBody,
+    streamMultipart,
+    streamRawToFile,
+    unlinkQuiet,
+    tmpPath: () => path.join(cfg.dataDir, `.tmp-${randomHex(16)}`),
+  };
+  pushService = dropPush.install(app, core);
+  shortcutService = dropShortcut.install(app, core);
 
   app.post("/api/drop/devices/register", (req, res) => {
     const user = requireWriter(req, res);
@@ -863,8 +966,7 @@ function install(app, deps) {
     const user = requireUser(req, res);
     if (!user) return;
     const thisDevice = typeof req.query.device === "string" ? req.query.device : "";
-    const minSeen = Date.now() - DEVICE_STALE_MS;
-    const rows = db().prepare("SELECT * FROM drop_devices WHERE last_seen_at >= ? OR user_id = ? ORDER BY last_seen_at DESC").all(minSeen, user.id);
+    const rows = activeDevices(user.id);
     // 先取家人目录：失败时显式 503，客户端保留原目标并提示加载失败，不会把家人误判为「已移除」
     const users = listUsers();
     if (!users) return jsonError(res, 503, "family_unavailable", "家人列表暂时无法加载，请稍后重试");
@@ -933,6 +1035,7 @@ function install(app, deps) {
     const row = getDevice(user.id, req.params.id);
     if (!row) return jsonError(res, 404, "not_found", "未找到该设备");
     db().prepare("DELETE FROM drop_devices WHERE user_id = ? AND device_id = ?").run(user.id, row.device_id);
+    forgetDevice(user.id, row.device_id);
     // 先告知被移除的设备（前端据此停止重连、不自动重新登记），再断开它的实时连接
     for (const c of [...clients]) {
       if (c.userId === user.id && c.deviceId === row.device_id) {
@@ -1172,13 +1275,21 @@ function install(app, deps) {
     const assetVer = encodeURIComponent(String(deps.assetVer || ""));
     const appName = String(deps.appName || "Orange Hub");
     const icon = deps.iconHref || `/assets/family/icons/icon-192.png?v=${assetVer}`;
-    const boot = JSON.stringify({ appName, ttlHours: cfg.ttlHours, maxFileBytes: cfg.maxFileBytes }).replace(/</g, "\\u003c");
+    const boot = JSON.stringify({
+      appName,
+      ttlHours: cfg.ttlHours,
+      maxFileBytes: cfg.maxFileBytes,
+      pushEnabled: Boolean(pushService && pushService.enabled),
+      shortcutUrl: (shortcutService && shortcutService.shortcutUrl) || "",
+    }).replace(/</g, "\\u003c");
     return `<!DOCTYPE html>
 <html lang="${escHtml(deps.locale || "zh-CN")}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#faf8f4" />
+  <meta name="theme-color" content="#faf8f4" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)" />
+  <meta name="color-scheme" content="light dark" />
   <meta name="robots" content="noindex, nofollow" />
   <meta name="referrer" content="same-origin" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -1249,6 +1360,9 @@ function install(app, deps) {
       const d = getDb();
       fs.mkdirSync(cfg.dataDir, { recursive: true });
       initSchema(d);
+      pushService.initSchema(d);
+      shortcutService.initSchema(d);
+      pushService.start(path.dirname(deps.hubDbPath));
       started = true;
       sweepExpired();
       sweepOrphans();
@@ -1277,6 +1391,7 @@ function install(app, deps) {
     sweepExpired,
     sweepOrphans,
     sweepDevices,
+    push: pushService,
   };
 }
 

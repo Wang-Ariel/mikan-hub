@@ -20,6 +20,17 @@ const THUMB_PERSON_PATH_RE = /^\/api\/family\/photos\/people\/[0-9a-f]{8}-[0-9a-
 const THUMB_VIEW_PATH_RE = /^\/api\/family\/photos\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/view$/i;
 const AVATAR_PATH_RE = /^\/api\/avatars\/(?:me|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const SW_INSTANCE_ID = `sw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+// 小橘传书 /drop 用同一脚本、独立作用域（scope=/drop）注册，只为锁屏通知拥有自己的推送订阅：
+// 该实例不预缓存、不清理主应用缓存、不拦截任何请求，主应用的离线与缓存行为保持不变。
+const IS_DROP_SCOPE = (() => {
+  try {
+    return new URL(self.registration.scope).pathname.replace(/\/+$/, "") === "/drop";
+  } catch {
+    return false;
+  }
+})();
+const DROP_NOTIFY_KIND = "xiaoju-drop";
+const DROP_PATH = "/drop";
 
 let verifiedThumbUserId = "";
 let verifiedMediaRev = "";
@@ -1571,6 +1582,10 @@ const SHELL_ASSETS = [
 ];
 
 self.addEventListener("install", (event) => {
+  if (IS_DROP_SCOPE) {
+    self.skipWaiting();
+    return;
+  }
   event.waitUntil(
     caches
       .open(CACHE_NAME)
@@ -1594,6 +1609,10 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
+  if (IS_DROP_SCOPE) {
+    event.waitUntil(self.clients.claim());
+    return;
+  }
   event.waitUntil(
     caches
       .keys()
@@ -1609,6 +1628,7 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
+  if (IS_DROP_SCOPE) return;
   const url = new URL(event.request.url);
   if (url.origin === self.location.origin && isAuthStatePath(url.pathname)) invalidateSessionVerifyTtl();
   if (event.request.method !== "GET") return;
@@ -2152,11 +2172,54 @@ function openCanonicalTargetWindow(targetUrl) {
   return Promise.resolve(undefined);
 }
 
+// 小橘传书收件通知：标题与跳转固定（只打开 /drop），正文限长，按条目 tag 去重
+function showDropNotification(parsed) {
+  const body = typeof parsed.body === "string" ? parsed.body.slice(0, 200) : "";
+  const tag = typeof parsed.tag === "string" && /^xiaoju-drop-[a-f0-9]{32}$/.test(parsed.tag) ? parsed.tag : "xiaoju-drop";
+  return self.registration.showNotification("小橘传书", {
+    body,
+    icon: `/assets/family/icons/icon-192.png?v=${ASSET_VER}`,
+    badge: `/assets/family/icons/icon-192.png?v=${ASSET_VER}`,
+    tag,
+    renotify: true,
+    data: { drop: true, target: DROP_PATH, url: DROP_PATH },
+  });
+}
+
+function focusOrOpenDrop() {
+  const dropUrl = new URL(DROP_PATH, self.location.origin).href;
+  return self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (windowClients) => {
+    const dropClients = windowClients
+      .filter((c) => {
+        try {
+          const u = new URL(c.url);
+          return u.origin === self.location.origin && (u.pathname === DROP_PATH || u.pathname.startsWith(`${DROP_PATH}/`));
+        } catch {
+          return false;
+        }
+      })
+      .sort((a, b) => (b.focused ? 2 : 0) + (b.visibilityState === "visible" ? 1 : 0) - ((a.focused ? 2 : 0) + (a.visibilityState === "visible" ? 1 : 0)));
+    for (const c of dropClients) {
+      if (typeof c.focus === "function") {
+        try {
+          await c.focus();
+          return undefined;
+        } catch {}
+      }
+    }
+    return openCanonicalTargetWindow(dropUrl);
+  });
+}
+
 self.addEventListener("push", (event) => {
   let payload = { title: "Orange Hub 新分享", body: "点击查看详情", target: "", url: "", tag: "family-hub" };
   try {
     if (event.data) {
       const parsed = event.data.json();
+      if (parsed && typeof parsed === "object" && parsed.kind === DROP_NOTIFY_KIND) {
+        event.waitUntil(showDropNotification(parsed));
+        return;
+      }
       if (parsed && typeof parsed === "object") {
         payload = Object.assign(payload, parsed);
       }
@@ -2183,6 +2246,10 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const notifData = (event.notification && event.notification.data) || {};
+  if (notifData.drop === true) {
+    event.waitUntil(focusOrOpenDrop());
+    return;
+  }
   const safeTarget = sanitizeNotificationTarget(notifData.target || notifData.url || "/");
   const targetUrl = new URL(safeTarget, self.location.origin).href;
   const isArtifactTarget = safeTarget.startsWith("/a/");
