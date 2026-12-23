@@ -21,7 +21,8 @@ import android.widget.TextView
 
 /**
  * 瞬传原生底部半屏面板（纯 View，零新增依赖）：遮罩 + 圆角面板 + 拖动条 + 标题 / 摘要 + 可滚动内容区。
- * 内容状态：加载中、发送进度、分组目标列表（上次发送 / 我的设备 / 家人设备 / 家人）、未登录引导、出错重试。
+ * 内容状态：加载中、发送进度、分组目标列表（上次发送 / 我的设备 / 家人设备 / 家人）、未登录引导、出错重试；
+ * 剪贴板 / 选字入口另有发送确认预览（showClipPreview）与发送成功（showDone）。
  */
 class DropSheetView(
     context: Context,
@@ -39,6 +40,8 @@ class DropSheetView(
     private val line = if (night) Color.parseColor("#3A332B") else Color.parseColor("#EEE9E1")
     private val chip = if (night) Color.parseColor("#3B2412") else Color.parseColor("#FFF1E6")
     private val online = Color.parseColor("#16A34A")
+    private val warn = if (night) Color.parseColor("#FBBF24") else Color.parseColor("#B45309")
+    private val card = if (night) Color.parseColor("#2A251F") else Color.parseColor("#F6F3EE")
 
     private val sheet = LinearLayout(context)
     private val body = LinearLayout(context)
@@ -254,13 +257,89 @@ class DropSheetView(
         body.addView(box)
     }
 
-    fun showLoginRequired() =
+    fun showLoginRequired(retryHint: String = "从分享菜单选择「${DropBrand.NAME}」") =
         messageWithAction(
-            "请先在 ${context.getString(R.string.app_name)} App 里登录，登录后再从分享菜单选择「${DropBrand.NAME}」。",
+            "请先在 ${context.getString(R.string.app_name)} App 里登录，登录后再$retryHint。",
             "打开 ${context.getString(R.string.app_name)} 登录",
             true,
             onLogin
         )
 
     fun showError(message: String) = messageWithAction(message, "重试", false, onRetry)
+
+    /** 确定性失败（如 413 超过服务器上限）：说明原因，只给「关闭」，不诱导原样重试。 */
+    fun showFailure(message: String) = messageWithAction(message, "关闭", false, onDismiss)
+
+    /** 剪贴板 / 选字发送前的确认动作：主按钮（发送或直发上次目标）、可选的「选择其他设备」、取消。 */
+    data class ClipActions(
+        val primaryLabel: String,
+        val onPrimary: () -> Unit,
+        val secondaryLabel: String?,
+        val onSecondary: () -> Unit,
+        val onCancel: () -> Unit
+    )
+
+    /** 发送确认预览：类型与字数、截断后的内容预览、提醒（敏感 / 截断 / 跳过），以及取消 / 发送按钮。 */
+    fun showClipPreview(preview: DropClipPreview, actions: ClipActions) {
+        body.removeAllViews()
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(4f), dp(20f), dp(8f))
+        }
+        val cardView = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14f).toFloat()
+                setColor(card)
+            }
+        }
+        cardView.addView(text(12.5f, primary, bold = true).apply { text = preview.badge })
+        cardView.addView(text(15f, if (preview.sensitive) textSub else textMain).apply {
+            text = preview.previewText
+            maxLines = 6
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(3f).toFloat(), 1f)
+            setPadding(0, dp(8f), 0, 0)
+        })
+        box.addView(cardView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        for (n in preview.notices) {
+            box.addView(text(13f, warn).apply {
+                text = n
+                setLineSpacing(dp(2f).toFloat(), 1f)
+                setPadding(0, dp(10f), 0, 0)
+            })
+        }
+        val buttons = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        buttons.addView(actionButton("取消", false, actions.onCancel).apply { contentDescription = "取消，不发送" },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        buttons.addView(actionButton(actions.primaryLabel, true, actions.onPrimary).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            setPadding(dp(10f), 0, dp(10f), 0)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f).apply { leftMargin = dp(10f) })
+        box.addView(buttons, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(16f) })
+        actions.secondaryLabel?.let { label ->
+            box.addView(text(14f, primary, bold = true).apply {
+                text = label
+                gravity = Gravity.CENTER
+                minHeight = dp(44f)
+                isClickable = true
+                isFocusable = true
+                background = RippleDrawable(ColorStateList.valueOf(Color.parseColor(if (night) "#22FFFFFF" else "#14000000")), null, null)
+                setOnClickListener { actions.onSecondary() }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6f) })
+        }
+        body.addView(box)
+    }
+
+    /** 发送成功：短暂显示结果，随后由 Activity 关闭面板回到原应用。 */
+    fun showDone(message: String) {
+        body.removeAllViews()
+        body.addView(text(15.5f, online, bold = true).apply {
+            text = context.getString(R.string.drop_send_done, message)
+            gravity = Gravity.CENTER
+            setPadding(dp(20f), dp(22f), dp(20f), dp(22f))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
 }

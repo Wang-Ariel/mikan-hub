@@ -78,7 +78,9 @@ class DropContractTest {
         val long = share(texts = listOf("字".repeat(DropLimits.MAX_TEXT_CHARS + 1)))
         assertTrue(long.isEmpty)
         assertEquals("文字", long.rejected.single().name)
-        assertEquals(1, share(texts = listOf("字".repeat(DropLimits.MAX_TEXT_CHARS))).items.size)
+        assertEquals(1, share(texts = listOf("x".repeat(DropLimits.MAX_TEXT_CHARS))).items.size)
+        // 10 万个汉字 UTF-8 约 300 KB，会被服务端 256 KiB 的 JSON 上限 413：发之前就明确拒绝
+        assertTrue(share(texts = listOf("字".repeat(DropLimits.MAX_TEXT_CHARS))).isEmpty)
     }
 
     @Test

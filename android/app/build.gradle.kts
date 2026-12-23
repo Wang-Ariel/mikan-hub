@@ -51,7 +51,7 @@ val resolvedKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim()?.takeIf { it.i
 val resolvedKeyPass = System.getenv("ANDROID_KEY_PASS")?.takeIf { it.isNotEmpty() }
     ?: System.getenv("FAMILYHUB_KEY_PASS").orEmpty()
 
-val baseVersionCode = 3
+val baseVersionCode = 4
 val versionCodeOffsetRaw = cfg("ANDROID_VERSION_CODE_OFFSET", "orangehub.versionCodeOffset", "0")
 val versionCodeOffset = versionCodeOffsetRaw.takeIf { Regex("^[0-9]+$").matches(it) }?.toIntOrNull()
     ?: throw GradleException(
@@ -84,13 +84,15 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = effectiveVersionCode
-        versionName = "0.1.2"
+        versionName = "0.1.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // Single source of truth for app_name (duplicate removed from res/values/strings.xml)
         resValue("string", "app_name", appName)
         // 系统分享菜单入口统一叫「小橘传书」（主 App 名称仍由 app_name 决定）
         resValue("string", "drop_share_label", "小橘传书")
+        // 静态快捷方式 res/xml/shortcuts.xml 的 targetPackage 引用它，随 ANDROID_APPLICATION_ID 变化（res 资源文件里不能用 applicationId 占位符）
+        resValue("string", "drop_shortcut_target_package", appId)
         manifestPlaceholders["hubBaseHost"] = hubBaseHost
         manifestPlaceholders["mobileUrlScheme"] = mobileUrlScheme
         manifestPlaceholders["launcherActivityAlias"] = launcherActivityAlias

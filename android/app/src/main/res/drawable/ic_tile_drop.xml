@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 下拉快捷开关「小橘传书」图标：纸飞机（单色，由系统着色） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M2.5,11L21.5,2.5L10.4,12.7Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M11.9,14L21.5,2.5L15.4,21.5Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.6,14.4L12.4,16.6L10.6,20.2Z" />
+</vector>
