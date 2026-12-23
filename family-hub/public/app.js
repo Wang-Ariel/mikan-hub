@@ -556,6 +556,14 @@
     return rec;
   }
 
+  // Retry after a rejected OAuth state: keep the same target, but under a fresh attempt id
+  // (not started yet), so the next sign-in carries a new flow and still lands on the original page.
+  function rearmPendingDeepLinkForRetry() {
+    const rec = readPendingDeepLinkRecord();
+    if (!rec || typeof rec.target !== "string") return null;
+    return stashPendingDeepLink(rec.target);
+  }
+
   function markPendingDeepLinkLoginStarted(isAndroid) {
     const rec = readPendingDeepLinkRecord();
     if (!rec || typeof rec.attemptId !== "string" || !rec.attemptId) {
@@ -1544,6 +1552,9 @@
   const WEB_OAUTH_LOCK_MS = 8000;
   let webOAuthLockedUntil = 0;
   let webOAuthLockTimer = null;
+  // Set when the page was opened as /?auth_error=oauth_state: the anonymous bootstrap keeps this
+  // tab's pending deep link (e.g. /s/<id>) for the retry instead of clearing it.
+  let authStateRetryRearm = false;
 
   function isActionBusy(key) {
     return Boolean(state.busyActions && state.busyActions[key]);
@@ -6044,6 +6055,9 @@
           } else if (initialDeepLink.target) {
             stashPendingDeepLink(initialDeepLink.target);
           }
+        } else if (authStateRetryRearm) {
+          authStateRetryRearm = false;
+          rearmPendingDeepLinkForRetry();
         } else {
           clearPendingDeepLink();
         }
@@ -23403,6 +23417,7 @@
       if (Object.prototype.hasOwnProperty.call(AUTH_ERROR_NOTICES, code)) {
         state.authNotice = AUTH_ERROR_NOTICES[code];
       }
+      if (code === "oauth_state") authStateRetryRearm = true;
     } catch (_e) {}
   }
 

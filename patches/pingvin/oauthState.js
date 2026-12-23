@@ -8,12 +8,20 @@
 // Pingvin's own /error page.
 //
 // Here every issued state lives in its own cookie `oauth_<provider>_state_<state>`
-// (value `<state>.<issuedAtBase36>`), so concurrent starts never overwrite each
-// other. At most MAX_PENDING unconsumed states are kept per provider (oldest are
+// (value `<state>.<issuedAtBase36>.<seqBase36>`), so concurrent starts never
+// overwrite each other. `seq` is a per-process monotonic counter that orders
+// states issued within the same millisecond, so trimming never drops a newer one. At most MAX_PENDING unconsumed states are kept per provider (oldest are
 // expired on the next start), each lives STATE_TTL_MS, and a callback state is
 // accepted only when its own cookie is present, matches exactly and is fresh;
 // it is consumed (cleared) immediately, so a replay is rejected. CSRF binding is
 // unchanged: no cookie for that exact state -> 403.
+//
+// HTTP boundary: each start only sees the cookies its own request carried, and
+// distinct cookie names never overwrite each other. Starts that are in flight at
+// the same time therefore cannot evict each other's state; the browser may hold
+// a few more than MAX_PENDING for up to STATE_TTL_MS (maxAge) until the next
+// start trims them. That bound is soft by design: hard-enforcing it across
+// concurrent responses would mean dropping a state that is still in use.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.STATE_TTL_MS = exports.MAX_PENDING = void 0;
 exports.cookieOptions = cookieOptions;
@@ -27,6 +35,7 @@ const MAX_PENDING = 5;
 const STATE_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const PROVIDER_RE = /^[A-Za-z0-9_-]{1,40}$/;
 const REJECTED = Symbol.for("orangehub.oauthStateRejected");
+let issueSeq = 0;
 exports.STATE_TTL_MS = STATE_TTL_MS;
 exports.MAX_PENDING = MAX_PENDING;
 
@@ -56,16 +65,19 @@ function isHttps(req) {
 function parseValue(value, state) {
     if (typeof value !== "string")
         return null;
-    const dot = value.lastIndexOf(".");
-    if (dot <= 0)
+    const parts = value.split(".");
+    if (parts.length !== 2 && parts.length !== 3)
         return null;
-    const valueState = value.slice(0, dot);
-    const issuedAt = parseInt(value.slice(dot + 1), 36);
-    if (!Number.isFinite(issuedAt) || issuedAt <= 0)
+    const [valueState, issuedRaw, seqRaw = "0"] = parts;
+    if (!valueState || !/^[0-9a-z]+$/.test(issuedRaw) || !/^[0-9a-z]+$/.test(seqRaw))
+        return null;
+    const issuedAt = parseInt(issuedRaw, 36);
+    const seq = parseInt(seqRaw, 36);
+    if (!Number.isFinite(issuedAt) || issuedAt <= 0 || !Number.isSafeInteger(seq))
         return null;
     if (state !== undefined && valueState !== state)
         return null;
-    return { state: valueState, issuedAt };
+    return { state: valueState, issuedAt, seq };
 }
 function isFresh(entry, now) {
     return Boolean(entry) && entry.issuedAt <= now + 60 * 1000 && now - entry.issuedAt < STATE_TTL_MS;
@@ -81,7 +93,10 @@ function listPending(cookies, provider, now) {
         const entry = STATE_RE.test(state) ? parseValue(value, state) : null;
         out.push({ name, entry, live: isFresh(entry, now) });
     }
-    out.sort((a, b) => ((b.entry && b.entry.issuedAt) || 0) - ((a.entry && a.entry.issuedAt) || 0));
+    out.sort((a, b) => {
+        const byTime = ((b.entry && b.entry.issuedAt) || 0) - ((a.entry && a.entry.issuedAt) || 0);
+        return byTime || ((b.entry && b.entry.seq) || 0) - ((a.entry && a.entry.seq) || 0);
+    });
     return out;
 }
 // OAuthController.auth: set this attempt's state cookie, keep the pending set bounded.
@@ -99,7 +114,8 @@ function issue(response, provider, state, secure, now = Date.now()) {
         }
         response.clearCookie(item.name, clearOptions(secure));
     }
-    response.cookie(cookieName(provider, state), `${state}.${now.toString(36)}`, cookieOptions(secure));
+    issueSeq = issueSeq >= Number.MAX_SAFE_INTEGER ? 1 : issueSeq + 1;
+    response.cookie(cookieName(provider, state), `${state}.${now.toString(36)}.${issueSeq.toString(36)}`, cookieOptions(secure));
 }
 // OAuthGuard.canActivate: true only for a fresh, exactly matching, not yet consumed state.
 function verifyAndConsume(request, response, provider, now = Date.now()) {

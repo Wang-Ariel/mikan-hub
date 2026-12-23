@@ -233,7 +233,7 @@ try {
       const sets = res.ops.filter((o) => o.kind === "set");
       assert.equal(sets.length, 1);
       assert.equal(sets[0].name, `oauth_microsoft_state_${state}`);
-      assert.match(sets[0].value, new RegExp(`^${state}\\.[0-9a-z]+$`));
+      assert.match(sets[0].value, new RegExp(`^${state}\\.[0-9a-z]+\\.[0-9a-z]+$`), "value = <state>.<issuedAt36>.<seq36>");
       assert.deepEqual(sets[0].opts, { path: "/", httpOnly: true, secure, sameSite: "lax", maxAge: TTL_MS });
     }
   });
@@ -347,6 +347,43 @@ try {
     assert.equal(callback(jar, { state: legacy }).ok, false);
   });
 
+  await test("states issued within the SAME millisecond are ordered by a monotonic seq: trimming drops only the oldest", async () => {
+    const { oauthState } = mods();
+    // Whatever order the browser sends the cookies in, the newest must survive.
+    for (const reversed of [false, true]) {
+    const now = Date.now();
+    const jar = new Map();
+    const states = [];
+    for (let i = 0; i < MAX_PENDING + 3; i++) {
+      const state = `sameMs${reversed ? "R" : "F"}${String(i).padStart(9, "0")}`;
+      const req = { cookies: Object.fromEntries(reversed ? [...jar].reverse() : [...jar]), headers: {} };
+      const res = makeRes(req);
+      oauthState.issue(res, "microsoft", state, true, now);
+      applyToJar(jar, res);
+      states.push(state);
+    }
+    const kept = stateCookies(jar).map((n) => n.slice("oauth_microsoft_state_".length)).sort();
+    assert.deepEqual(kept, states.slice(-MAX_PENDING).sort(), `kept ${kept.join(",")}`);
+    const seqs = states.slice(-MAX_PENDING).map((s) => parseInt(jar.get(`oauth_microsoft_state_${s}`).split(".")[2], 36));
+    assert.ok(seqs.every((v, i) => i === 0 || v > seqs[i - 1]), `seq must increase monotonically: ${seqs}`);
+    assert.equal(callback(jar, { state: states[states.length - 1] }).ok, true, "newest same-ms state must pass");
+    assert.equal(callback(jar, { state: states[0] }).ok, false, "oldest same-ms state must be the one dropped");
+    }
+  });
+
+  await test("apply.py re-applied to an already patched oauthException.filter.js is a no-op (no duplicate const stateRedirect)", async () => {
+    mods();
+    const again = path.join(tmpRoot, "filter-again");
+    execFileSync(py, ["-B", path.join(ROOT, "patches/pingvin/apply.py"), "--input-dir", tmpOut, "--output-dir", again, "--only", FILTER_REL], {
+      stdio: "pipe",
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", MSYS_NO_PATHCONV: "1" },
+    });
+    const twice = fs.readFileSync(under(again, FILTER_REL), "utf8");
+    assert.equal(twice, fs.readFileSync(under(tmpOut, FILTER_REL), "utf8"), "second run must leave the filter unchanged");
+    assert.equal(twice.match(/const stateRedirect = /g).length, 1);
+    execFileSync(process.execPath, ["--check", under(again, FILTER_REL)], { stdio: "pipe" });
+  });
+
   // ---- avatars.js: no automatic second Microsoft OAuth hop after sign in ----
   await test("avatars.js afterLogin returns the app home for personal Microsoft accounts (no /api/avatars/connect/msa?auto=1 hop); manual connect still works", async () => {
     const sandbox = path.join(tmpRoot, "avatars");
@@ -432,6 +469,9 @@ try {
     assert.ok(app.includes('u.searchParams.delete("auth_error");'), "auth_error must be stripped from the URL");
     assert.ok(app.indexOf("consumeAuthErrorFromLocation();\n  applyInitialNavState();") > 0, "auth_error must be consumed before deep-link parsing");
     assert.ok(app.includes('<p class="gate-notice" role="status" aria-live="polite">${esc(state.authNotice)}</p>'));
+    // Retry after a rejected state keeps this tab's pending deep link (fresh attempt id) instead of clearing it.
+    assert.ok(app.includes('if (code === "oauth_state") authStateRetryRearm = true;'));
+    assert.match(app, /\} else if \(authStateRetryRearm\) \{\s*authStateRetryRearm = false;\s*rearmPendingDeepLinkForRetry\(\);\s*\} else \{\s*clearPendingDeepLink\(\);/);
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

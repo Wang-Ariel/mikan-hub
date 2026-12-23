@@ -96,7 +96,10 @@ def build_patches(app_name: str):
              "            response.set(\"Cache-Control\", \"no-store\");\n"
              "            return response.redirect(stateRedirect);\n"
              "        }\n"
-             "        const key = this.errorKeys[request.query.error] || \"default\";\n"),
+             "        const key = this.errorKeys[request.query.error] || \"default\";\n",
+             # The anchor line survives this patch: skip when already applied, so a second
+             # (unhashed) run never adds a duplicate `const stateRedirect`.
+             "const stateRedirect = require(\"../../oauthState\").stateFailureRedirect("),
         ]),
         # Unified canonical brand resolution across Pingvin edit page, /api/configs, and email sender/templates.
         (f"{BACKEND}/config/config.service.js", f"{BACKEND}/config/config.service.js", [
@@ -372,7 +375,11 @@ def apply_tree(
         # Normalize CRLF only for matching if running on Windows fixture files, keeping LF output.
         if "\r\n" in text:
             text = text.replace("\r\n", "\n")
-        for old, new in edits:
+        for edit in edits:
+            old, new = edit[0], edit[1]
+            # Optional third element: marker of an already applied edit -> skip it (idempotent).
+            if len(edit) > 2 and edit[2] in text:
+                continue
             count = text.count(old)
             if count != 1:
                 raise RuntimeError(f"anchor matched {count}x in {src}: {old[:60]!r}")

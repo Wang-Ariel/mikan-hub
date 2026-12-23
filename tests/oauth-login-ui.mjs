@@ -130,6 +130,56 @@ try {
     await context.close();
   });
 
+  await test("390px 分享页登录时 state 失效回首页：保留原分享目标，重试用新 attemptId，登录完成后仍回到原分享", async () => {
+    const PENDING_KEY = "family_hub_pending_deeplink_v1";
+    const { context, page, starts } = await newPage({ width: 390, height: 844 });
+    const readPending = () => page.evaluate((k) => JSON.parse(window.sessionStorage.getItem(k) || "null"), PENDING_KEY);
+    const flowOf = (url) => new URL(url).searchParams.get("flow");
+
+    // 1. Anonymous visit to a share stashes it as this tab's pending deep link; tapping sign-in starts attempt A.
+    await page.goto(`${base}/s/sample-pack`);
+    const btn = page.locator('.gate-card [data-action="web-oauth"]').first();
+    await btn.waitFor();
+    const recA = await readPending();
+    assert.equal(recA && recA.target, "/s/sample-pack");
+    await btn.click({ noWaitAfter: true });
+    await page.waitForTimeout(400);
+    assert.equal(starts.length, 1);
+    assert.equal(flowOf(starts[0]), recA.attemptId, "first sign-in must carry attempt A");
+    assert.equal((await readPending()).started, true);
+
+    // 2. Pingvin rejects the OAuth state and sends this tab to /?auth_error=oauth_state.
+    await page.goto(`${base}/?auth_error=oauth_state`);
+    await page.locator(".gate-card .gate-notice").waitFor();
+    const recB = await readPending();
+    assert.ok(recB, "pending deep link must survive the state-error return to the home page");
+    assert.equal(recB.target, "/s/sample-pack");
+    assert.notEqual(recB.attemptId, recA.attemptId, "retry must use a fresh attempt id");
+    assert.equal(recB.started, false);
+
+    // 3. Retry sign-in carries attempt B.
+    const retryBtn = page.locator('.gate-card [data-action="web-oauth"]').first();
+    await retryBtn.click({ noWaitAfter: true });
+    await page.waitForTimeout(400);
+    assert.equal(starts.length, 2);
+    assert.equal(flowOf(starts[1]), recB.attemptId, "retry sign-in must carry the new attempt id");
+    assert.equal((await readPending()).started, true);
+
+    // 4. Sign-in completes (Pingvin lands on "/" with the session + this tab's flow nonce): back to the share.
+    const [name, value] = ctx.ownerCookie.split("=");
+    const host = new URL(base).hostname;
+    await context.addCookies([
+      { name, value, domain: host, path: "/" },
+      { name: "family_auth_flow", value: recB.attemptId, domain: host, path: "/" },
+    ]);
+    await page.goto(`${base}/`);
+    // In the hub a resumed share target opens its detail modal.
+    await page.waitForSelector(".modal-card .detail-content", { timeout: 15000 });
+    assert.ok((await page.textContent(".modal-card")).includes("示例宠物包"), "sign-in must land back on the original share");
+    assert.equal(await readPending(), null, "pending deep link is consumed once the sign-in returns");
+    await context.close();
+  });
+
   console.log(`=== Sign-in gate UI: ${passed} passed ===`);
 } finally {
   if (browser) await browser.close();
