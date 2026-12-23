@@ -1518,7 +1518,7 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   const compose = read("docker-compose.yml");
   const readmeEn = read("README.md");
   const readmeZh = read("README.zh-CN.md");
-  for (const key of ["DROP_PUSH_ENABLED", "DROP_VAPID_SUBJECT", "DROP_VAPID_PUBLIC_KEY", "DROP_VAPID_PRIVATE_KEY", "DROP_PUBLIC_ORIGIN", "ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL"]) {
+  for (const key of ["DROP_PUSH_ENABLED", "DROP_VAPID_SUBJECT", "DROP_VAPID_PUBLIC_KEY", "DROP_VAPID_PRIVATE_KEY", "DROP_PUBLIC_ORIGIN", "DROP_SHORTCUT_ICLOUD_URL", "ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL"]) {
     assert.ok(readmeZh.includes(`\`${key}`) && readmeEn.includes(`\`${key}`), `${key} must be documented in both READMEs`);
     assert.ok(compose.includes(`- ${key}=\${${key}:-}`), `docker-compose.yml must pass ${key} through to family-hub`);
   }
@@ -1529,6 +1529,22 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   // Web Push 不借用 web-push 包：RFC 8291 / 8292 全部基于 node:crypto
   assert.ok(!/web-push/.test(dropPushSrc.replace(/\/\/.*$/gm, "")), "drop-push.js must not use the web-push package");
   assert.ok(/aes-128-gcm/.test(dropPushSrc) && /hkdfSync/.test(dropPushSrc) && /dsaEncoding: "ieee-p1363"/.test(dropPushSrc), "drop-push.js implements aes128gcm + ES256 VAPID with node:crypto");
+  // 一键添加：内置开源通用模板开箱即用，显式 off 才关闭，非法值不回落默认；.env.example 与两份 README 同步说明
+  assert.ok(/const DEFAULT_ICLOUD_URL = "https:\/\/www\.icloud\.com\/shortcuts\/[A-Za-z0-9]+";/.test(dropShortcutSrc), "drop-shortcut.js ships a built-in iCloud shortcut template");
+  assert.ok(/return \{ url: "", source: "invalid" \};/.test(dropShortcutSrc), "invalid shortcut URLs are rejected, never replaced by the default");
+  assert.ok(/^DROP_SHORTCUT_ICLOUD_URL=$/m.test(read(".env.example")), ".env.example documents DROP_SHORTCUT_ICLOUD_URL (empty = built-in template)");
+  for (const readme of [readmeEn, readmeZh]) {
+    assert.ok(readme.includes("https://www.icloud.com/shortcuts/2e0f98106369451ab1f65b9917c94e91") && /`off` \/ `none` \/ `disabled`/.test(readme), "READMEs document the built-in template and how to disable it");
+  }
+  // 快捷指令弹窗：首屏 3 步，一键添加只认 iCloud 链接、新标签页安全打开；手动步骤收进默认折叠的 <details>
+  {
+    const modalSrc = read("family-hub/public/drop.js");
+    const inner = modalSrc.slice(modalSrc.indexOf("function renderShortcutModalInner()"), modalSrc.indexOf("var shortcutReturnFocus = null;"));
+    assert.ok(inner.includes('var safeAdd = /^https:\\/\\/www\\.icloud\\.com\\/shortcuts\\//.test(addUrl) ? addUrl : "";'),"one-tap link only accepts https://www.icloud.com/shortcuts/");
+    assert.ok(inner.includes('target="_blank" rel="noopener noreferrer"'), "one-tap link opens in a new tab without opener/referrer");
+    assert.ok(/<details class="drop-sc-manual" id="drop-sc-manual"' \+ \(manualOpen \? " open" : ""\)/.test(inner), "manual steps live in a collapsible <details>");
+    assert.equal((inner.match(/step\(\s*\d,/g) || []).length, 3, "first screen has exactly three steps");
+  }
   // 快捷指令密钥只存哈希，Bearer 只在两个快捷指令端点生效
   assert.ok(/token_hash TEXT NOT NULL UNIQUE/.test(dropShortcutSrc) && !/token TEXT/.test(dropShortcutSrc), "shortcut tokens are stored hashed only");
   assert.equal((dropShortcutSrc.match(/const auth = requireShortcut\(req, res\);/g) || []).length, 2, "Bearer auth is used by exactly /targets and /send");

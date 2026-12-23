@@ -37,7 +37,8 @@
     bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
     share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
     close: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
-    plus: '<path d="M12 5v14"/><path d="M5 12h14"/>'
+    plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
+    chevronDown: '<path d="m6 9 6 6 6-6"/>'
   };
 
   function icon(name, size) {
@@ -153,7 +154,7 @@
     //   off | on | sync-failed（浏览器已订阅、服务端未确认） | off-pending（关闭未完成，可重试）
     notify: { mode: "hidden", busy: false, publicKey: "" },
     // iPhone 分享菜单设置弹窗；token 为刚生成的明文，只在弹窗打开期间保留
-    shortcut: { open: false, phase: "idle", meta: null, token: "", busy: false, confirmRevoke: false }
+    shortcut: { open: false, phase: "idle", meta: null, token: "", busy: false, confirmRevoke: false, manualOpen: null }
   };
 
   var toastTimer = null;
@@ -1089,6 +1090,7 @@
     sc.open = true;
     sc.token = "";
     sc.confirmRevoke = false;
+    sc.manualOpen = null;
     sc.phase = "loading";
     renderShortcutModal();
     loadShortcutMeta();
@@ -1119,22 +1121,73 @@
       .then(renderShortcutModal);
   }
 
+  // 剪贴板写入要在点击手势里发起（iOS Safari 只认手势内的写入）：先登记一个等密钥到手的 ClipboardItem，
+  // 不支持时退回到拿到密钥后再 writeText；无论成败都只返回 true / false，绝不抛出
+  function copyWhenReady(textPromise) {
+    function writeText(t) {
+      if (!t || !navigator.clipboard || !window.isSecureContext) return false;
+      return navigator.clipboard.writeText(t).then(
+        function () {
+          return true;
+        },
+        function () {
+          return false;
+        }
+      );
+    }
+    var clip = navigator.clipboard;
+    if (clip && window.isSecureContext && typeof clip.write === "function" && typeof window.ClipboardItem === "function") {
+      try {
+        var blob = textPromise.then(function (t) {
+          if (!t) throw new Error("empty");
+          return new Blob([t], { type: "text/plain" });
+        });
+        return clip
+          .write([new window.ClipboardItem({ "text/plain": blob })])
+          .then(
+            function () {
+              return true;
+            },
+            function () {
+              return textPromise.then(writeText);
+            }
+          )
+          .catch(function () {
+            return false;
+          });
+      } catch (_e) {}
+    }
+    return textPromise.then(writeText).catch(function () {
+      return false;
+    });
+  }
+
+  // 生成（或重新生成）密钥并顺手复制：明文只在这一次返回
   function createShortcutToken() {
     var sc = state.shortcut;
     if (sc.busy) return;
     sc.busy = true;
     sc.confirmRevoke = false;
     renderShortcutModal();
-    api("/api/drop/shortcut/token", jsonBody({ deviceId: state.deviceId }))
-      .then(function (res) {
-        if (!res.ok) return readError(res).then(function (msg) {
-          throw new Error(msg);
-        });
-        return res.json().then(function (data) {
-          sc.token = data.token || "";
-          sc.meta = data;
-          sc.phase = "ready";
-          toast(data.token ? "已生成新密钥，请马上复制" : "已生成");
+    var created = api("/api/drop/shortcut/token", jsonBody({ deviceId: state.deviceId })).then(function (res) {
+      if (!res.ok) return readError(res).then(function (msg) {
+        throw new Error(msg);
+      });
+      return res.json();
+    });
+    var copied = copyWhenReady(
+      created.then(function (data) {
+        return (data && data.token) || "";
+      })
+    );
+    created
+      .then(function (data) {
+        sc.token = data.token || "";
+        sc.meta = data;
+        sc.phase = "ready";
+        return copied.then(function (ok) {
+          if (!data.token) toast("已生成");
+          else toast(ok ? "已生成并复制密钥" : "已生成新密钥，请点「复制密钥」");
         });
       })
       .catch(function (err) {
@@ -1369,6 +1422,18 @@
     if (el) el.innerHTML = renderToolsInner();
   }
 
+  // 停用入口收成提示行右侧一个不抢戏的文字按钮：第一下只是「上膛」，再点一次才真正停用
+  function shortcutKeyFoot(hintHtml) {
+    var sc = state.shortcut;
+    var busy = sc.busy ? " disabled" : "";
+    return (
+      '<div class="drop-sc-keyfoot">' + hintHtml +
+      '<button type="button" class="btn btn-sm ' + (sc.confirmRevoke ? "btn-danger" : "btn-ghost") + ' drop-sc-revoke" data-op="sc-revoke"' + busy + "><span>" +
+      (sc.confirmRevoke ? "确认停用" : "停用密钥") +
+      "</span></button></div>"
+    );
+  }
+
   function shortcutKeySection() {
     var sc = state.shortcut;
     if (sc.phase === "loading") return '<div class="drop-sc-status" aria-busy="true"><div class="spinner"></div></div>';
@@ -1382,61 +1447,94 @@
     var busy = sc.busy ? " disabled" : "";
     if (sc.token) {
       return (
-        '<div class="drop-sc-field"><label class="drop-sr" for="drop-sc-token">专属密钥</label>' +
-        '<input id="drop-sc-token" class="form-input drop-sc-code" readonly value="' + esc(sc.token) + '" /></div>' +
-        '<div class="drop-tip drop-tip-warn">只显示这一次，请马上复制到快捷指令里</div>' +
-        '<div class="action-grid-2"><button type="button" class="btn btn-primary btn-sm" data-op="sc-copy-token">' + icon("copy", 14) + "<span>复制密钥</span></button>" +
-        '<button type="button" class="btn btn-sm ' + (sc.confirmRevoke ? "btn-danger" : "btn-secondary") + '" data-op="sc-revoke"' + busy + "><span>" + (sc.confirmRevoke ? "确认停用" : "停用") + "</span></button></div>"
+        '<input id="drop-sc-token" class="form-input drop-sc-code" readonly aria-labelledby="drop-sc-key-label" value="' + esc(sc.token) + '" />' +
+        shortcutKeyFoot('<p class="drop-sc-hint is-warn">只显示这一次，请马上粘贴到快捷指令里</p>') +
+        '<div class="action-grid-2"><button type="button" class="btn btn-secondary btn-sm" data-op="sc-copy-token">' + icon("copy", 14) + "<span>复制密钥</span></button>" +
+        '<button type="button" class="btn btn-secondary btn-sm" data-op="sc-create"' + busy + ">" + icon("refresh", 14) + "<span>重新生成</span></button></div>"
       );
     }
     if (m.hasToken) {
       var used = m.lastUsedAt ? "上次使用 " + formatAgo(m.lastUsedAt) : "还没有使用过";
       return (
-        '<div class="drop-sc-meta"><span>已生成，以 <code>' + esc(m.prefix || "") + "</code> 开头</span>" +
-        "<span>" + esc((m.deviceName ? "绑定「" + m.deviceName + "」 · " : "") + used) + "</span></div>" +
-        '<div class="action-grid-2"><button type="button" class="btn btn-secondary btn-sm" data-op="sc-create"' + busy + "><span>重新生成</span></button>" +
-        '<button type="button" class="btn btn-sm ' + (sc.confirmRevoke ? "btn-danger" : "btn-secondary") + '" data-op="sc-revoke"' + busy + "><span>" + (sc.confirmRevoke ? "确认停用" : "停用") + "</span></button></div>"
+        shortcutKeyFoot(
+          '<p class="drop-sc-hint">已生成（<code>' + esc(m.prefix || "") + "</code> 开头）· " + esc((m.deviceName ? "绑定「" + m.deviceName + "」 · " : "") + used) + "</p>"
+        ) +
+        '<button type="button" class="btn btn-secondary btn-sm drop-sc-wide" data-op="sc-create"' + busy + ">" + icon("refresh", 14) + "<span>重新生成并复制</span></button>"
       );
     }
     return (
-      '<div class="drop-sc-meta"><span>还没有专属密钥。它只能用来发送，随时可以停用。</span></div>' +
-      '<button type="button" class="btn btn-primary btn-sm drop-sc-wide" data-op="sc-create"' + busy + ">" + icon("plus", 14) + "<span>生成密钥</span></button>"
+      '<button type="button" class="btn btn-secondary btn-sm drop-sc-wide" data-op="sc-create"' + busy + ">" + icon("copy", 14) + "<span>生成并复制密钥</span></button>" +
+      '<p class="drop-sc-hint">只能用来发送，随时可以停用</p>'
     );
   }
 
+  // 首屏只有 3 步：准备两项信息 → 一键添加 → 导入时粘贴；原来的手动搭建收进底部默认折叠的「高级步骤」
   function renderShortcutModalInner() {
     var sc = state.shortcut;
     var origin = location.origin;
     var addUrl = (sc.meta && sc.meta.shortcutUrl) || BOOT.shortcutUrl || "";
     var safeAdd = /^https:\/\/www\.icloud\.com\/shortcuts\//.test(addUrl) ? addUrl : "";
     var copy = shortcutCopy();
+    var mac = devicePlatform() === "mac";
     var modalTitle = /分享菜单$/.test(copy.title) ? copy.title + "设置" : copy.title;
+    var manualOpen = sc.manualOpen == null ? !safeAdd : sc.manualOpen;
+    var macTip =
+      '<div class="drop-sc-mac' + (mac ? " is-current" : "") + '" aria-label="在 Mac 上">' +
+      '<span class="drop-sc-mac-title">' + icon("laptop", 14) + "<span>在 Mac 上</span></span>" +
+      "<p>把同一条快捷指令勾上「用作快速操作 → 访达与服务菜单」，就能在访达右键发送文件。</p>" +
+      "<p>也可以给它设一个全局快捷键，一键发送剪贴板里的内容。</p>" +
+      "</div>";
+    function step(n, title, body) {
+      return (
+        '<li class="drop-sc-step" data-step="' + n + '"><h3 class="drop-sc-step-title"><span class="drop-sc-num" aria-hidden="true">' + n + "</span><span>" + title + "</span></h3>" +
+        body +
+        "</li>"
+      );
+    }
     return (
       '<div class="modal-card narrow drop-sc-card" data-shortcut-platform="' + esc(devicePlatform()) + '">' +
       '<div class="modal-header"><h2 class="modal-title" id="drop-sc-title">' + esc(modalTitle) + "</h2>" +
       '<button type="button" class="btn btn-secondary btn-icon" data-op="sc-close" aria-label="关闭" title="关闭">' + icon("close", 16) + "</button></div>" +
       '<div class="modal-body drop-sc">' +
       '<p class="drop-sc-lead">' + esc(copy.lead) + "</p>" +
-      (safeAdd
-        ? '<a class="btn btn-primary drop-sc-wide" href="' + esc(safeAdd) + '" target="_blank" rel="noopener noreferrer">' + icon("plus", 16) + "<span>一键添加</span></a>"
-        : "") +
-      '<section class="drop-sc-block" aria-labelledby="drop-sc-key-title"><h3 class="drop-sc-label" id="drop-sc-key-title">专属密钥</h3>' + shortcutKeySection() + "</section>" +
-      '<section class="drop-sc-block" aria-labelledby="drop-sc-url-title"><h3 class="drop-sc-label" id="drop-sc-url-title">服务地址</h3>' +
-      '<div class="drop-sc-field"><label class="drop-sr" for="drop-sc-origin">服务地址</label><input id="drop-sc-origin" class="form-input drop-sc-code" readonly value="' + esc(origin) + '" /></div>' +
-      '<button type="button" class="btn btn-secondary btn-sm drop-sc-wide" data-op="sc-copy-url">' + icon("copy", 14) + "<span>复制地址</span></button></section>" +
-      '<section class="drop-sc-block" aria-labelledby="drop-sc-steps-title"><h3 class="drop-sc-label" id="drop-sc-steps-title">' + (safeAdd ? "也可以手动设置" : "5 步设置") + "</h3>" +
+      '<ol class="drop-sc-flow">' +
+      step(
+        1,
+        "准备两项信息",
+        '<div class="drop-sc-item"><label class="drop-sc-label" for="drop-sc-origin">服务地址</label>' +
+          '<div class="drop-sc-inline"><input id="drop-sc-origin" class="form-input drop-sc-code" readonly value="' + esc(origin) + '" />' +
+          '<button type="button" class="btn btn-secondary btn-sm" data-op="sc-copy-url">' + icon("copy", 14) + "<span>复制</span></button></div></div>" +
+          '<section class="drop-sc-item" aria-labelledby="drop-sc-key-label"><span class="drop-sc-label" id="drop-sc-key-label">专属密钥</span>' + shortcutKeySection() + "</section>"
+      ) +
+      step(
+        2,
+        safeAdd ? "一键导入" : "搭建快捷指令",
+        safeAdd
+          ? '<a class="btn btn-primary drop-sc-wide drop-sc-add" href="' + esc(safeAdd) + '" target="_blank" rel="noopener noreferrer">' + icon("plus", 16) + "<span>一键添加「小橘传书」快捷指令</span></a>"
+          : '<p class="drop-sc-note">这里没有提供一键模板，按下方「手动搭建」的 5 步完成，用到的就是上面两项。</p>'
+      ) +
+      step(
+        3,
+        safeAdd ? "粘贴即用" : "开始使用",
+        '<p class="drop-sc-note">' +
+          (safeAdd
+            ? "导入时按提示依次粘贴服务地址和专属密钥，点完成即可在系统「分享」菜单中使用（直接点快捷指令也可发送剪贴板）。"
+            : "搭好后在系统「分享」菜单点「小橘传书」即可发送（直接点快捷指令也可发送剪贴板）。") +
+          "</p>"
+      ) +
+      "</ol>" +
+      (mac ? macTip : "") +
+      '<details class="drop-sc-manual" id="drop-sc-manual"' + (manualOpen ? " open" : "") + ">" +
+      '<summary class="drop-sc-summary"><span>想自己手动搭建？展开高级步骤</span>' + icon("chevronDown", 16) + "</summary>" +
       '<ol class="drop-sc-steps">' +
-      "<li>打开「快捷指令」App 新建一个，命名「小橘传书」，在详细信息里打开「在共享表单中显示」，接收「文本、URL、图像、文件」。</li>" +
+      "<li>打开「快捷指令」App 点「+」新建，命名「小橘传书」；先收起底部的动作搜索抽屉，再点底部 ⓘ 打开「在共享表单中显示」，接收「文本、URL、图像、文件」。</li>" +
       "<li>添加「获取 URL 内容」：网址填「服务地址」后接 <code>/api/drop/shortcut/targets</code>，头部加 <code>Authorization</code>，值填 <code>Bearer 专属密钥</code>。</li>" +
       "<li>添加「从列表中选取」选结果里的 <code>labels</code>；再添加「获取词典值」，从结果的 <code>byLabel</code> 里取「选中的项目」的值——这是对方设备的固定编号，重名也不会发错。</li>" +
-      "<li>再添加「获取 URL 内容」：网址填「服务地址」后接 <code>/api/drop/shortcut/send</code>，方法 POST，头部同上，请求体选「表单」：<code>file</code> 选快捷指令输入，<code>target</code> 选上一步的词典值。</li>" +
+      "<li>再添加「获取 URL 内容」：网址填「服务地址」后接 <code>/api/drop/shortcut/send</code>，方法 POST，头部同上，请求体选「表单」：<code>file</code> 选「快捷指令输入」（新版 iOS 叫「输入快捷指令的信息」），<code>target</code> 选上一步的词典值。</li>" +
       "<li>最后添加「显示通知」，内容选结果里的 <code>message</code>。以后在任意 App 点「分享」→「小橘传书」即可。</li>" +
       "</ol>" +
-      '<div class="drop-sc-mac' + (devicePlatform() === "mac" ? " is-current" : "") + '" aria-label="在 Mac 上">' +
-      '<span class="drop-sc-mac-title">' + icon("laptop", 14) + "<span>在 Mac 上</span></span>" +
-      "<p>把同一条快捷指令勾上「用作快速操作 → 访达与服务菜单」，就能在访达右键发送文件。</p>" +
-      "<p>也可以给它设一个全局快捷键，一键发送剪贴板里的内容。</p>" +
-      "</div></section>" +
+      (mac ? "" : macTip) +
+      "</details>" +
       "</div></div>"
     );
   }
@@ -1782,6 +1880,15 @@
       copyText(location.origin);
     }
   });
+
+  // 记住「高级步骤」的展开状态：生成密钥等操作会重绘弹窗，不能把用户刚展开的步骤又收起来
+  document.addEventListener(
+    "toggle",
+    function (e) {
+      if (e.target && e.target.id === "drop-sc-manual") state.shortcut.manualOpen = e.target.open;
+    },
+    true
+  );
 
   // 点弹窗外的遮罩关闭
   document.addEventListener("click", function (e) {

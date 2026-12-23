@@ -196,11 +196,62 @@ try {
     await register(u, d, n);
   }
 
-  await test("一键添加链接只接受 https://www.icloud.com/shortcuts/…；请求头 UTF-8 / 百分号解码", async () => {
+  await test("一键添加：未配置即用内置通用模板；自定义合法链接优先（新旧变量名）；off / none / disabled 显式关闭；非法网址一律拒绝且不回落默认；请求头 UTF-8 / 百分号解码", async () => {
     const sc = require(path.join(REPO_ROOT, "family-hub", "drop-shortcut.js"));
-    assert.equal(sc.icloudShortcutUrl({ ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: "https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef" }), "https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef");
-    for (const bad of ["", "http://www.icloud.com/shortcuts/0123456789abcdef", "https://evil.example/shortcuts/0123456789abcdef", "https://www.icloud.com/shortcuts/../x", "javascript:alert(1)", "https://www.icloud.com.evil.example/shortcuts/0123456789abcdef"]) {
-      assert.equal(sc.icloudShortcutUrl({ ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: bad }), "", bad);
+    const DEFAULT = "https://www.icloud.com/shortcuts/2e0f98106369451ab1f65b9917c94e91";
+    const CUSTOM = "https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef";
+    assert.equal(sc.DEFAULT_ICLOUD_URL, DEFAULT);
+    // 开箱即用：未设置 / 留空（docker compose 的 ${VAR:-} 会传空串）/ 只有空白 → 内置通用模板
+    for (const env of [undefined, {}, { DROP_SHORTCUT_ICLOUD_URL: "" }, { ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: "" }, { DROP_SHORTCUT_ICLOUD_URL: "  ", ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: "" }]) {
+      assert.equal(sc.icloudShortcutUrl(env), DEFAULT, JSON.stringify(env));
+      assert.equal(sc.resolveShortcutUrl(env).source, "default");
+    }
+    // 自定义合法链接优先；新名 DROP_SHORTCUT_ICLOUD_URL 优先于旧名
+    assert.equal(sc.icloudShortcutUrl({ DROP_SHORTCUT_ICLOUD_URL: CUSTOM }), CUSTOM);
+    assert.equal(sc.icloudShortcutUrl({ ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: CUSTOM }), CUSTOM);
+    assert.equal(sc.icloudShortcutUrl({ DROP_SHORTCUT_ICLOUD_URL: ` ${CUSTOM}/ ` }), `${CUSTOM}/`);
+    assert.equal(sc.icloudShortcutUrl({ DROP_SHORTCUT_ICLOUD_URL: CUSTOM, ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: DEFAULT }), CUSTOM);
+    assert.equal(sc.resolveShortcutUrl({ DROP_SHORTCUT_ICLOUD_URL: CUSTOM }).source, "custom");
+    // 显式关闭：不显示一键添加
+    for (const off of ["off", "none", "disabled", "OFF", " Disabled ", "false", "0"]) {
+      assert.equal(sc.icloudShortcutUrl({ DROP_SHORTCUT_ICLOUD_URL: off }), "", off);
+      assert.equal(sc.icloudShortcutUrl({ ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: off }), "", off);
+      assert.equal(sc.resolveShortcutUrl({ DROP_SHORTCUT_ICLOUD_URL: off }).source, "disabled");
+    }
+    // 非法网址严格拒绝：既不放行，也不静默回落到默认模板
+    for (const bad of [
+      "http://www.icloud.com/shortcuts/0123456789abcdef",
+      "https://evil.example/shortcuts/0123456789abcdef",
+      "https://www.icloud.com/shortcuts/../x",
+      "javascript:alert(1)",
+      "https://www.icloud.com.evil.example/shortcuts/0123456789abcdef",
+      "https://www.icloud.com/shortcuts/0123456789abcdef?next=https://evil.example",
+      "https://www.icloud.com/shortcuts/short",
+      "https://icloud.com/shortcuts/0123456789abcdef",
+      "offline",
+    ]) {
+      for (const key of ["DROP_SHORTCUT_ICLOUD_URL", "ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL"]) {
+        assert.equal(sc.icloudShortcutUrl({ [key]: bad }), "", `${key}=${bad}`);
+        assert.equal(sc.resolveShortcutUrl({ [key]: bad }).source, "invalid", `${key}=${bad}`);
+      }
+    }
+    // 新名非法时也不偷偷改用旧名或默认值
+    assert.equal(sc.icloudShortcutUrl({ DROP_SHORTCUT_ICLOUD_URL: "https://evil.example/shortcuts/0123456789abcdef", ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: CUSTOM }), "");
+    // 安装后对外暴露的就是解析结果；非法配置只记一条不含取值的警告
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warns.push(a.join(" "));
+    try {
+      const fakeApp = { get() {}, post() {}, delete() {} };
+      assert.equal(sc.install(fakeApp, { wrap: (fn) => fn, env: {} }).shortcutUrl, DEFAULT);
+      assert.equal(sc.install(fakeApp, { wrap: (fn) => fn, env: { DROP_SHORTCUT_ICLOUD_URL: CUSTOM } }).shortcutUrl, CUSTOM);
+      assert.equal(sc.install(fakeApp, { wrap: (fn) => fn, env: { DROP_SHORTCUT_ICLOUD_URL: "none" } }).shortcutUrl, "");
+      assert.deepEqual(warns, []);
+      assert.equal(sc.install(fakeApp, { wrap: (fn) => fn, env: { DROP_SHORTCUT_ICLOUD_URL: "https://evil.example/x" } }).shortcutUrl, "");
+      assert.equal(warns.length, 1);
+      assert.ok(warns[0].includes("DROP_SHORTCUT_ICLOUD_URL") && !warns[0].includes("evil.example"), warns[0]);
+    } finally {
+      console.warn = origWarn;
     }
     assert.equal(sc.decodeHeaderText(encodeURIComponent("家用电脑")), "家用电脑");
     assert.equal(sc.decodeHeaderText(Buffer.from("三星手机", "utf8").toString("latin1")), "三星手机");

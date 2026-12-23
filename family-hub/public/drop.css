@@ -636,7 +636,7 @@
 .drop-sc {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
 .drop-sc-lead {
@@ -646,20 +646,83 @@
   color: var(--text-secondary);
 }
 
-.drop-sc-block {
+/* 首屏 3 步：圆形序号 + 标题，正文与按钮占满整行 */
+.drop-sc-flow {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.drop-sc-step {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+}
+
+.drop-sc-step + .drop-sc-step {
   padding-top: 12px;
   border-top: 1px solid var(--border);
+}
+
+.drop-sc-step-title {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.drop-sc-num {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--primary-hover);
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+}
+
+.drop-sc-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   min-width: 0;
 }
 
 .drop-sc-label {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+/* 服务地址：只读框 + 同高的「复制」 */
+.drop-sc-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.drop-sc-inline .drop-sc-code {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.drop-sc-inline > .btn {
+  flex-shrink: 0;
+  min-width: 72px;
 }
 
 .drop-sc-wide {
@@ -675,16 +738,24 @@
   text-overflow: ellipsis;
 }
 
-.drop-sc-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.drop-sc-hint,
+.drop-sc-note {
+  margin: 0;
   font-size: 12.5px;
-  line-height: 1.5;
+  line-height: 1.55;
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
-.drop-sc-meta code,
+.drop-sc-note {
+  font-size: 13px;
+}
+
+.drop-sc-hint.is-warn {
+  color: var(--danger);
+}
+
+.drop-sc-hint code,
 .drop-sc-steps code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
@@ -692,6 +763,42 @@
   border-radius: 6px;
   background: var(--surface-soft);
   border: 1px solid var(--border);
+}
+
+/* 一键添加：整行橙色主按钮 */
+.drop-sc-add {
+  min-height: 46px;
+  font-size: 15px;
+  border-radius: 14px;
+}
+
+.drop-sc-add > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 密钥提示行：左侧一句提示，右侧小号文字「停用密钥」，二次确认时才变红 */
+.drop-sc-keyfoot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.drop-sc-keyfoot > .drop-sc-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.drop-sc-keyfoot > .drop-sc-revoke {
+  flex-shrink: 0;
+  margin-right: -6px;
+}
+
+.drop-sc-revoke.btn-ghost {
+  font-weight: 500;
+  padding: 0 8px;
 }
 
 /* 路径与参数名整块换行：放不下就整体换到下一行，只有比整行还长时才在内部折断 */
@@ -724,6 +831,57 @@
   width: 22px;
   height: 22px;
   margin: 0 auto;
+}
+
+/* 底部默认折叠的「手动搭建」高级步骤 */
+.drop-sc-manual {
+  border-top: 1px solid var(--border);
+  padding-top: 4px;
+  min-width: 0;
+}
+
+.drop-sc-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  touch-action: manipulation;
+  border-radius: var(--radius-sm);
+}
+
+.drop-sc-summary::-webkit-details-marker {
+  display: none;
+}
+
+.drop-sc-summary:hover {
+  color: var(--text);
+}
+
+.drop-sc-summary:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.drop-sc-summary .ico {
+  flex-shrink: 0;
+}
+
+.drop-sc-manual[open] > .drop-sc-summary .ico {
+  transform: rotate(180deg);
+}
+
+.drop-sc-manual[open] > .drop-sc-summary {
+  margin-bottom: 6px;
+}
+
+.drop-sc-manual > .drop-sc-mac {
+  margin-top: 12px;
 }
 
 .drop-sc-steps {
