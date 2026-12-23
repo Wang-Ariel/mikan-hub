@@ -1483,6 +1483,15 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
   background: var(--primary-soft);
 }
 
+.oauth-btn[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.gate-card .gate-notice {
+  margin: 0;
+}
+
 .empty-state {
   background: var(--surface);
   border: 1px dashed var(--border-strong);

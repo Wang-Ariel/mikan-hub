@@ -31,6 +31,8 @@ EXPECTED_UPSTREAM_SHA256 = {
     f"{BACKEND}/main.js": "c522dfb3c673c6fd3c197aaeea3b12654777ea14cc5979705ad76adc47edf059",
     f"{BACKEND}/config/config.service.js": "2ac6ea7dac855c874507d428d58f357a7e0df24421c3ee7e9524e4c96e3e54ee",
     f"{BACKEND}/oauth/oauth.controller.js": "b8384b0bdbab97e80e1d82550d7717b5579178b80a050d3fd6bef7c8b54411ee",
+    f"{BACKEND}/oauth/guard/oauth.guard.js": "78d229d39df95f767cf9fc130054a3d427199e0ffe9222da227182bff435dc13",
+    f"{BACKEND}/oauth/filter/oauthException.filter.js": "dba2234722a214749f2cfe3fcf08ad9d8ccb50465d200a6e27ccc720e08eb3d7",
     f"{BACKEND}/oauth/provider/genericOidc.provider.js": "34de5f516a5f37d78a9515c3e09443b03b1ebd22e8ee7cc16ef4e4d5e2eb9167",
     f"{BACKEND}/share/share.controller.js": "235ed3f3c74d20cd06f6297be8abccb5297a81e0fb6a3cd76e5c47ff59fc7afa",
     f"{BACKEND}/share/share.service.js": "d56eec48d09beb2e3cc2e150c7136abb1d67c56384ea98fba061d302a014b649",
@@ -45,6 +47,7 @@ EXPECTED_UPSTREAM_SHA256 = {
 EXTRA_FILES = [
     ("avatars.js", f"{BACKEND}/avatars.js"),
     ("brand.js", f"{BACKEND}/brand.js"),
+    ("oauthState.js", f"{BACKEND}/oauthState.js"),
     ("uploadAttempt.js", f"{BACKEND}/uploadAttempt.js"),
 ]
 
@@ -71,11 +74,29 @@ def build_patches(app_name: str):
              "            idToken: `${this.name}:${token.idToken}`,\n"
              "            avatarHint: require(\"../../avatars\").hint(this.name, idTokenData),\n"),
         ]),
+        # Hardened OAuth state: one httpOnly/secure/10-min cookie per issued state (no single-slot
+        # overwrite on double starts), exact match + immediate consumption in OAuthGuard, and a
+        # rejected state returns to the Orange Hub home instead of Pingvin's /error page.
         (f"{BACKEND}/oauth/oauth.controller.js", f"{BACKEND}/oauth/oauth.controller.js", [
+            ("        response.cookie(`oauth_${provider}_state`, state, { sameSite: \"lax\" });\n",
+             "        require(\"../oauthState\").issue(response, provider, state, Boolean(this.config.get(\"general.secureCookies\")));\n"),
             ("                this.authService.addTokensToResponse(response, token.refreshToken, token.accessToken);\n"
              "                response.redirect(this.config.get(\"general.appUrl\"));\n",
              "                this.authService.addTokensToResponse(response, token.refreshToken, token.accessToken);\n"
              "                response.redirect(await require(\"../avatars\").afterLogin(this.oauthService.prisma, user, this.config.get(\"general.appUrl\")));\n"),
+        ]),
+        (f"{BACKEND}/oauth/guard/oauth.guard.js", f"{BACKEND}/oauth/guard/oauth.guard.js", [
+            ("        return request.query.state === request.cookies[`oauth_${provider}_state`];\n",
+             "        return require(\"../../oauthState\").verifyAndConsume(request, context.switchToHttp().getResponse(), provider);\n"),
+        ]),
+        (f"{BACKEND}/oauth/filter/oauthException.filter.js", f"{BACKEND}/oauth/filter/oauthException.filter.js", [
+            ("        const key = this.errorKeys[request.query.error] || \"default\";\n",
+             "        const stateRedirect = require(\"../../oauthState\").stateFailureRedirect(exception, request, this.config.get(\"general.appUrl\"));\n"
+             "        if (stateRedirect) {\n"
+             "            response.set(\"Cache-Control\", \"no-store\");\n"
+             "            return response.redirect(stateRedirect);\n"
+             "        }\n"
+             "        const key = this.errorKeys[request.query.error] || \"default\";\n"),
         ]),
         # Unified canonical brand resolution across Pingvin edit page, /api/configs, and email sender/templates.
         (f"{BACKEND}/config/config.service.js", f"{BACKEND}/config/config.service.js", [
@@ -380,7 +401,7 @@ def main(argv=None):
     parser.add_argument("--output-dir", default=None, help="Target root directory for patched files (defaults to --input-dir for in-place patching).")
     parser.add_argument("--app-name", default=os.environ.get("APP_NAME", "Orange Hub"), help="Canonical brand name for manifest.json.")
     parser.add_argument("--verify-hashes", action="store_true", help="Verify exact SHA-256 digests against pinned Pingvin Share 1.13.0 files.")
-    parser.add_argument("--copy-extras", action="store_true", help="Copy avatars.js, brand.js, and uploadAttempt.js into output backend dir.")
+    parser.add_argument("--copy-extras", action="store_true", help="Copy avatars.js, brand.js, oauthState.js, and uploadAttempt.js into output backend dir.")
     parser.add_argument("--only", default="", help="Optional comma-separated subset of container paths to patch (for isolated tests).")
     args = parser.parse_args(argv)
 

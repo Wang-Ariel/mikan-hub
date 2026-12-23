@@ -18,8 +18,6 @@ const AVATAR_DIR = path.resolve(constants_1.DATA_DIRECTORY, "avatars");
 const MSA_CONFIG_FILE = path.resolve(constants_1.DATA_DIRECTORY, "avatar-msa.json");
 const MSA_AUTHORITY = "https://login.microsoftonline.com/consumers/oauth2/v2.0";
 const DAY = 24 * 60 * 60 * 1000;
-const MSA_RECHECK_MS = 7 * DAY;
-const MSA_DECLINE_BACKOFF_MS = 30 * DAY;
 const TOKEN_GRACE_MS = 30 * DAY;
 const MAX_BYTES = 2 * 1024 * 1024;
 const USER_ID_RE = /^[0-9a-f-]{36}$/i;
@@ -105,8 +103,11 @@ async function saveGooglePicture(userId, picture) {
         saveImage(userId, image, "google");
 }
 // Called by the OAuth callback after a successful sign in; returns the URL to
-// redirect to, which is a one-off hop through the consumers endpoint when a
-// personal Microsoft account still needs its photo fetched.
+// redirect to. Always the app home: a personal Microsoft account photo is never
+// fetched with an automatic full-page hop to login.microsoftonline.com after
+// sign in (it bounced every fresh login through a second Microsoft OAuth). The
+// stored avatar keeps being served, and /api/avatars/connect/msa stays available
+// for an explicit, user-initiated refresh.
 async function afterLogin(prisma, user, appUrl) {
     try {
         const link = await prisma.oAuthUser.findFirst({
@@ -118,13 +119,6 @@ async function afterLogin(prisma, user, appUrl) {
             return appUrl;
         if (avatarHint.picture) {
             await saveGooglePicture(userId, avatarHint.picture).catch((e) => logger.warn(`Google avatar for ${userId}: ${e.message}`));
-        }
-        if (avatarHint.msa && loadMsaConfig()) {
-            const meta = readMeta(userId);
-            const recent = meta.msaCheckedAt && Date.now() - meta.msaCheckedAt < MSA_RECHECK_MS;
-            const declined = meta.msaDeclinedAt && Date.now() - meta.msaDeclinedAt < MSA_DECLINE_BACKOFF_MS;
-            if (!recent && !declined)
-                return `${appUrl}/api/avatars/connect/msa?auto=1`;
         }
     }
     catch (e) {
