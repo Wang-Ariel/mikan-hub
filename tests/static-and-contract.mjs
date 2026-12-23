@@ -28,11 +28,12 @@ function step(name, fn) {
 
 console.log("=== Gate 1 & 2: Static Checks, Security & Web<->Native Channel Contract ===");
 
-step("JS syntax check (server.js, public/app.js, public/family-sw.js & patches/pingvin/avatars.js)", () => {
+step("JS syntax check (server.js, public/app.js, public/family-sw.js & patches/pingvin/avatars.js, oauthState.js)", () => {
   execFileSync(process.execPath, ["--check", path.join(ROOT, "family-hub/server.js")], { stdio: "pipe" });
   execFileSync(process.execPath, ["--check", path.join(ROOT, "family-hub/public/app.js")], { stdio: "pipe" });
   execFileSync(process.execPath, ["--check", path.join(ROOT, "family-hub/public/family-sw.js")], { stdio: "pipe" });
   execFileSync(process.execPath, ["--check", path.join(ROOT, "patches/pingvin/avatars.js")], { stdio: "pipe" });
+  execFileSync(process.execPath, ["--check", path.join(ROOT, "patches/pingvin/oauthState.js")], { stdio: "pipe" });
 });
 
 step("UI static semantic guard (undefined symbols + bidirectional data-action closed loop, <5s)", () => {
@@ -684,7 +685,7 @@ step("Three-layer Caddyfile & templates route core hub, optional modules, fail-c
   assert.ok(caddy.includes("@artifact_disabled_pages") && caddy.includes('respond "Hosted artifacts module is disabled" 404'), "Caddyfile must explicitly close /a/* with 404 when artifact-host addon is not loaded");
   assert.ok(caddy.includes("@artifact_disabled_api"), "Caddyfile must explicitly close /api/artifact-host/* when artifact-host addon is not loaded");
   assert.ok(/path_regexp\s+\(\?i\)\^\/\+api\/\+shares\(\/\|\$\)/.test(caddy), "Caddyfile @guarded_share_api must use case-insensitive path_regexp");
-  assert.ok(/path_regexp\s+\(\?i\)\^\/\+api\/\+auth\(\/\|\$\)/.test(caddy), "Caddyfile @pingvin_auth_api must route /api/auth/* with case-insensitive path_regexp");
+  assert.ok(/path_regexp\s+\(\?i\)\^\/\+api\/\+\(\?:auth\|oauth\)\(\/\|\$\)/.test(caddy), "Caddyfile @pingvin_auth_api must route /api/auth/* and /api/oauth/* (no-store) with case-insensitive path_regexp");
   assert.match(
     caddy,
     /handle\s+@pingvin_auth_api\s*\{[\s\S]*?reverse_proxy\s+pingvin-share:3000\s*\{[\s\S]*?header_down\s+Cache-Control\s+"no-store"[\s\S]*?\}[\s\S]*?\}/,

@@ -123,6 +123,7 @@ node drop-relay.mjs
 node drop-push.mjs
 node drop-shortcut.mjs
 node desktop-auth.mjs
+node pingvin-oauth-state.mjs
 node duplicate-review.mjs
 node vision-picker.mjs
 node album-meta.mjs
@@ -164,6 +165,7 @@ if [ -d "${REPO_ROOT}/tests/node_modules/playwright" ]; then
   node album-review-ui.mjs
   node drop-ui.mjs
   node desktop-auth-ui.mjs
+  node oauth-login-ui.mjs
   echo "=== Local CI Summary: Gates 1-4 ALL PASSED ==="
 else
   echo "ERROR: Gate 4 Playwright E2E was selected (${GATE4_REASON}) but playwright is not installed in tests/node_modules." >&2

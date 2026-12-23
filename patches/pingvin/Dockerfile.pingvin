@@ -9,6 +9,7 @@ ENV APP_NAME=${APP_NAME}
 COPY apply.py /tmp/pingvin-patch/apply.py
 COPY avatars.js /tmp/pingvin-patch/avatars.js
 COPY brand.js /tmp/pingvin-patch/brand.js
+COPY oauthState.js /tmp/pingvin-patch/oauthState.js
 COPY uploadAttempt.js /tmp/pingvin-patch/uploadAttempt.js
 
 RUN set -eu; \

@@ -48,7 +48,7 @@
     }
 
     @pingvin_auth_api {
-        path_regexp (?i)^/+api/+auth(/|$)
+        path_regexp (?i)^/+api/+(?:auth|oauth)(/|$)
     }
     handle @pingvin_auth_api {
         reverse_proxy pingvin-share:3000 {

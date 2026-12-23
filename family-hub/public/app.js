@@ -556,6 +556,14 @@
     return rec;
   }
 
+  // Retry after a rejected OAuth state: keep the same target, but under a fresh attempt id
+  // (not started yet), so the next sign-in carries a new flow and still lands on the original page.
+  function rearmPendingDeepLinkForRetry() {
+    const rec = readPendingDeepLinkRecord();
+    if (!rec || typeof rec.target !== "string") return null;
+    return stashPendingDeepLink(rec.target);
+  }
+
   function markPendingDeepLinkLoginStarted(isAndroid) {
     const rec = readPendingDeepLinkRecord();
     if (!rec || typeof rec.attemptId !== "string" || !rec.attemptId) {
@@ -1354,6 +1362,7 @@
     booted: false,
     bootError: "",
     bootReloadCooldown: false,
+    authNotice: "",
     me: null,
     tab: "store",
     storeItems: [],
@@ -1538,6 +1547,14 @@
     authRecovering: false,
     busyActions: {},
   };
+
+  // Short re-entry lock for the web sign-in buttons (see the "web-oauth" click handler).
+  const WEB_OAUTH_LOCK_MS = 8000;
+  let webOAuthLockedUntil = 0;
+  let webOAuthLockTimer = null;
+  // Set when the page was opened as /?auth_error=oauth_state: the anonymous bootstrap keeps this
+  // tab's pending deep link (e.g. /s/<id>) for the retry instead of clearing it.
+  let authStateRetryRearm = false;
 
   function isActionBusy(key) {
     return Boolean(state.busyActions && state.busyActions[key]);
@@ -6038,6 +6055,9 @@
           } else if (initialDeepLink.target) {
             stashPendingDeepLink(initialDeepLink.target);
           }
+        } else if (authStateRetryRearm) {
+          authStateRetryRearm = false;
+          rearmPendingDeepLinkForRetry();
         } else {
           clearPendingDeepLink();
         }
@@ -18801,6 +18821,7 @@
     const flowQuery = pendingRec && pendingRec.attemptId
       ? `&flow=${encodeURIComponent(pendingRec.attemptId)}`
       : "";
+    const busyAttrs = isWebOAuthLocked() ? ' aria-disabled="true" aria-busy="true"' : "";
     const buttonsHtml =
       providers.length > 0
         ? providers
@@ -18809,16 +18830,20 @@
               if (IS_ANDROID_APP && hasNativeMethod("startOAuth")) {
                 return `<button type="button" class="oauth-btn" data-action="android-oauth" data-provider="${esc(p)}"><span>${info.icon}</span><span>${esc(info.name)}</span></button>`;
               }
-              return `<a class="oauth-btn" data-action="web-oauth" data-provider="${esc(p)}" href="/api/family/auth/start?provider=${encodeURIComponent(p)}${flowQuery}"><span>${info.icon}</span><span>${esc(info.name)}</span></a>`;
+              return `<a class="oauth-btn" data-action="web-oauth" data-provider="${esc(p)}" href="/api/family/auth/start?provider=${encodeURIComponent(p)}${flowQuery}"${busyAttrs}><span>${info.icon}</span><span>${esc(info.name)}</span></a>`;
             })
             .join("")
-        : `<a class="oauth-btn" data-action="web-oauth" data-mode="local" href="/api/family/auth/start?mode=local${flowQuery}"><span>${icon("lock", 16)}</span><span>前往登录页面</span></a>`;
+        : `<a class="oauth-btn" data-action="web-oauth" data-mode="local" href="/api/family/auth/start?mode=local${flowQuery}"${busyAttrs}><span>${icon("lock", 16)}</span><span>前往登录页面</span></a>`;
+    const noticeHtml = state.authNotice
+      ? `<p class="gate-notice" role="status" aria-live="polite">${esc(state.authNotice)}</p>`
+      : "";
 
     return `
       <div class="center-card-wrap">
         <div class="gate-card">
           <div class="gate-icon"><img src="${esc(BRAND_ICON_SRC)}" alt="${esc(APP_NAME)}" width="72" height="72" decoding="sync" draggable="false" /></div>
           <h2>${isShare ? "请先登录" : esc(APP_NAME)}</h2>
+          ${noticeHtml}
           <div class="oauth-stack" style="margin-top:16px">${buttonsHtml}</div>
         </div>
       </div>
@@ -21375,6 +21400,13 @@
     const id = el.getAttribute("data-id");
 
     if (action === "web-oauth") {
+      // A second tap while the first sign-in is still on its way (slow OIDC discovery) would
+      // start another OAuth attempt; ignore it until the page navigates or the lock expires.
+      if (isWebOAuthLocked()) {
+        e.preventDefault();
+        return;
+      }
+      lockWebOAuth();
       const flowId = markPendingDeepLinkLoginStarted(false);
       const mode = el.getAttribute("data-mode");
       const provider = el.getAttribute("data-provider") || "microsoft";
@@ -23369,6 +23401,62 @@
     }
   });
 
+  // Pingvin sends a rejected OAuth `state` (expired or replaced sign-in attempt) back here as
+  // ?auth_error=oauth_state: show one short hint on the sign-in gate and drop the query at once,
+  // so a reload does not show it again and deep-link parsing never sees it.
+  const AUTH_ERROR_NOTICES = { oauth_state: "登录状态已过期，请再点一次登录" };
+  function consumeAuthErrorFromLocation() {
+    try {
+      const u = new URL(window.location.href);
+      if (!u.searchParams.has("auth_error")) return;
+      const code = u.searchParams.get("auth_error") || "";
+      u.searchParams.delete("auth_error");
+      if (window.history && typeof window.history.replaceState === "function") {
+        window.history.replaceState(window.history.state, "", `${u.pathname}${u.search}${u.hash}`);
+      }
+      if (Object.prototype.hasOwnProperty.call(AUTH_ERROR_NOTICES, code)) {
+        state.authNotice = AUTH_ERROR_NOTICES[code];
+      }
+      if (code === "oauth_state") authStateRetryRearm = true;
+    } catch (_e) {}
+  }
+
+  function isWebOAuthLocked() {
+    return Date.now() < webOAuthLockedUntil;
+  }
+
+  function setWebOAuthButtonsBusy(busy) {
+    for (const btn of document.querySelectorAll('[data-action="web-oauth"]')) {
+      if (busy) {
+        btn.setAttribute("aria-disabled", "true");
+        btn.setAttribute("aria-busy", "true");
+      } else {
+        btn.removeAttribute("aria-disabled");
+        btn.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  function releaseWebOAuthLock() {
+    webOAuthLockedUntil = 0;
+    clearTimeout(webOAuthLockTimer);
+    webOAuthLockTimer = null;
+    setWebOAuthButtonsBusy(false);
+  }
+
+  function lockWebOAuth() {
+    webOAuthLockedUntil = Date.now() + WEB_OAUTH_LOCK_MS;
+    clearTimeout(webOAuthLockTimer);
+    webOAuthLockTimer = setTimeout(releaseWebOAuthLock, WEB_OAUTH_LOCK_MS);
+    setWebOAuthButtonsBusy(true);
+  }
+
+  // Back/forward cache (iOS Safari swipe back from the IdP page) restores the page with the
+  // buttons still locked and timers paused: always unlock on pageshow so sign-in never sticks.
+  window.addEventListener("pageshow", () => {
+    releaseWebOAuthLock();
+  });
+
   function applyInitialNavState() {
     initialLocationDeepLink = extractExplicitDeepLinkFromLocation();
     const nav = readPreferredNavState();
@@ -23383,6 +23471,7 @@
       persistNavState();
     }
   }
+  consumeAuthErrorFromLocation();
   applyInitialNavState();
   ensureBaseHistoryState();
 

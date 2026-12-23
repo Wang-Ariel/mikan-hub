@@ -317,7 +317,17 @@ class DeployHelpersTest(unittest.TestCase):
             self.assertTrue(res_auth["needRecreate"])
 
     def test_pingvin_expected_upstream_sha256_manifest_format_and_rejection(self):
-        self.assertEqual(len(self.apply_mod.EXPECTED_UPSTREAM_SHA256), 12)
+        self.assertEqual(len(self.apply_mod.EXPECTED_UPSTREAM_SHA256), 14)
+        backend = self.apply_mod.BACKEND
+        # Hardened OAuth state cookies patch these two upstream files (Pingvin Share 1.13.0 digests).
+        self.assertEqual(
+            self.apply_mod.EXPECTED_UPSTREAM_SHA256[f"{backend}/oauth/guard/oauth.guard.js"],
+            "78d229d39df95f767cf9fc130054a3d427199e0ffe9222da227182bff435dc13",
+        )
+        self.assertEqual(
+            self.apply_mod.EXPECTED_UPSTREAM_SHA256[f"{backend}/oauth/filter/oauthException.filter.js"],
+            "dba2234722a214749f2cfe3fcf08ad9d8ccb50465d200a6e27ccc720e08eb3d7",
+        )
         for p, digest in self.apply_mod.EXPECTED_UPSTREAM_SHA256.items():
             self.assertRegex(digest, r"^[0-9a-f]{64}$", f"Invalid SHA-256 length/format for {p}")
 

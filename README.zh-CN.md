@@ -208,7 +208,7 @@ flowchart LR
   H -.->|相册代理| I
 ```
 
-[Caddyfile](Caddyfile) 分流门户、分享页和 SSE，分享 API 先交给门户鉴权，登录与兜底路由进入 Pingvin。`caddy-site-addons/*.caddy` 扩展主站，`caddy-conf.d/*.caddy` 添加独立站点。[Pingvin 构建](patches/pingvin/Dockerfile.pingvin)固定上游镜像，构建时应用 OIDC、头像、品牌和上传尝试补丁。[门户](family-hub/)以只读挂载访问 Pingvin 数据。
+[Caddyfile](Caddyfile) 分流门户、分享页和 SSE，分享 API 先交给门户鉴权，登录与兜底路由进入 Pingvin。`caddy-site-addons/*.caddy` 扩展主站，`caddy-conf.d/*.caddy` 添加独立站点。[Pingvin 构建](patches/pingvin/Dockerfile.pingvin)固定上游镜像，构建时应用 OIDC、OAuth state Cookie、头像、品牌和上传尝试补丁。[门户](family-hub/)以只读挂载访问 Pingvin 数据。
 
 ## 备份与隐私
 

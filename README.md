@@ -229,7 +229,7 @@ flowchart LR
   H -.->|Photo proxy| I
 ```
 
-[Caddyfile](Caddyfile) routes the Portal, share pages and SSE separately, checks share API access with the Portal, and sends authentication and fallback routes to Pingvin. `caddy-site-addons/*.caddy` extends the core site; `caddy-conf.d/*.caddy` adds separate hosts. The [pinned Pingvin build](patches/pingvin/Dockerfile.pingvin) patches OIDC, avatars, branding and upload attempts at build time. The [Portal](family-hub/) reads Pingvin data through a read-only mount.
+[Caddyfile](Caddyfile) routes the Portal, share pages and SSE separately, checks share API access with the Portal, and sends authentication and fallback routes to Pingvin. `caddy-site-addons/*.caddy` extends the core site; `caddy-conf.d/*.caddy` adds separate hosts. The [pinned Pingvin build](patches/pingvin/Dockerfile.pingvin) patches OIDC, OAuth state cookies, avatars, branding and upload attempts at build time. The [Portal](family-hub/) reads Pingvin data through a read-only mount.
 
 ## Backups
 

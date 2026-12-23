@@ -221,6 +221,7 @@ jobs:
             node drop-push.mjs
             node drop-shortcut.mjs
             node desktop-auth.mjs
+            node pingvin-oauth-state.mjs
             node album-meta.mjs
             node duplicate-review.mjs
             node vision-picker.mjs
@@ -279,6 +280,7 @@ jobs:
             node album-review-ui.mjs
             node drop-ui.mjs
             node desktop-auth-ui.mjs
+            node oauth-login-ui.mjs
           ) > "$FEATURE_UI_LOG" 2>&1 &
           FEATURE_PID=$!
 
