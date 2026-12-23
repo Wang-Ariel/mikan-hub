@@ -229,26 +229,32 @@ object DropClipParser {
             .takeIf { snapshot.items.size == 1 && it.isNotEmpty() && it.all { m -> m.lowercase(Locale.ROOT).startsWith("image/") } }
             ?.first()
         for ((idx, item) in snapshot.items.withIndex()) {
-            // 有的应用把 URI 字符串本身也放进 text，此时只发文件，不重复发一段链接
-            val plain = item.text?.let(::normalize).orEmpty().takeIf { it != item.uri }.orEmpty()
-            val fromHtml = if (plain.isEmpty()) item.html?.let(::htmlToText).orEmpty() else ""
+            val name = displayName(item, idx, snapshot.sensitive)
+            val verdict = when {
+                item.uri == null -> null
+                ++uriCount > MAX_CLIP_URIS -> UriVerdict.Reject(DropShareRejection(name, "剪贴板一次最多处理 $MAX_CLIP_URIS 个文件"))
+                else -> classifyUri(item, name, soleImageMime, ownProviderAuthority, seenUris)
+            }
+            val rawText = item.text?.let(::normalize).orEmpty()
+            val sameAsUri = rawText.isNotEmpty() && rawText == item.uri
+            // 有的应用把 URI 字符串本身也放进 text：只有这个 URI 确认能作为 content:// 图片发送时才去掉同值文字；
+            // 否则文字照常发送（例如 text 与 uri 都是 https 链接，链接本身就是要发的内容）
+            val plain = if (sameAsUri && verdict is UriVerdict.Accept) "" else rawText
+            val fromHtml = if (plain.isEmpty() && !sameAsUri) item.html?.let(::htmlToText).orEmpty() else ""
             when {
                 plain.isNotEmpty() -> texts.add(TextPart(plain, ClipKind.TEXT))
                 fromHtml.isNotEmpty() -> texts.add(TextPart(fromHtml, ClipKind.HTML_TEXT))
             }
-            val name = displayName(item, idx, snapshot.sensitive)
-            when {
-                item.uri != null && ++uriCount > MAX_CLIP_URIS ->
-                    rejected.add(DropShareRejection(name, "剪贴板一次最多处理 $MAX_CLIP_URIS 个文件"))
-                item.uri != null -> when (val v = classifyUri(item, name, soleImageMime, ownProviderAuthority, seenUris)) {
-                    is UriVerdict.Accept -> images.add(v.stream)
-                    is UriVerdict.Reject -> rejected.add(v.rejection)
-                    null -> Unit
+            when (verdict) {
+                is UriVerdict.Accept -> images.add(verdict.stream)
+                // 同值的网页链接已经作为文字发送，不再另报「不受支持的位置」
+                is UriVerdict.Reject -> if (!(sameAsUri && isWebLink(item.uri))) rejected.add(verdict.rejection)
+                null -> when {
+                    item.uri != null || plain.isNotEmpty() || fromHtml.isNotEmpty() -> Unit
+                    item.hasIntent -> rejected.add(DropShareRejection(HIDDEN_NAME, "是应用内跳转，不是文字或图片"))
+                    item.text != null || item.html != null -> sawBlank = true
+                    else -> rejected.add(DropShareRejection(HIDDEN_NAME, "类型不支持（${describeMimes(snapshot.mimeTypes)}）"))
                 }
-                plain.isNotEmpty() || fromHtml.isNotEmpty() -> Unit
-                item.hasIntent -> rejected.add(DropShareRejection(HIDDEN_NAME, "是应用内跳转，不是文字或图片"))
-                item.text != null || item.html != null -> sawBlank = true
-                else -> rejected.add(DropShareRejection(HIDDEN_NAME, "类型不支持（${describeMimes(snapshot.mimeTypes)}）"))
             }
         }
         if (texts.isEmpty() && images.isEmpty()) {
@@ -263,6 +269,11 @@ object DropClipParser {
     }
 
     private data class TextPart(val text: String, val kind: ClipKind)
+
+    private fun isWebLink(uri: String?): Boolean {
+        val scheme = uri?.substringBefore(':', "")?.lowercase(Locale.ROOT)
+        return scheme == "http" || scheme == "https"
+    }
 
     private fun describeMimes(mimes: List<String>): String =
         mimes.filter { it.isNotBlank() }.distinct().take(3).joinToString("、").ifEmpty { "未知类型" }

@@ -44,10 +44,16 @@ class DropSendFlowTest {
             )
         }
 
+        var savedOwner: String? = null
+        var userId: String = "u1"
+
         override fun lastTargetKey(): String? = savedLast
-        override fun saveLastTarget(key: String) {
+        override fun lastTargetOwner(): String? = savedOwner
+        override fun currentUserId(): String = userId
+        override fun saveLastTarget(key: String, ownerId: String) {
             calls.add("saveLastTarget($key)")
             savedLast = key
+            savedOwner = ownerId
         }
 
         override fun sendText(fromDeviceId: String, target: DropTarget, text: String) {
@@ -109,6 +115,78 @@ class DropSendFlowTest {
         assertTrue(gw.calls.none { it.startsWith("send") || it.startsWith("saveLastTarget") })
         val auth = DropSendFlow.send(FakeGateway(registerError = DropHttpException(401, "auth", "x")), row, listOf(DropShareItem.Text("a"), DropShareItem.Text("b")))
         assertEquals(2, auth.notSentAfterAuthLoss)
+    }
+
+    // ---------- 二轮 P2-4：登记阶段失败要能区分（登录引导 / 重试 / 关闭） ----------
+
+    @Test
+    fun registrationFailuresAreFlaggedWithTheRightRecovery() {
+        val items = listOf(DropShareItem.Text("a"), DropShareItem.Text("b"))
+        val auth = DropSendFlow.send(FakeGateway(registerError = DropHttpException(401, "auth", "x")), row, items)
+        assertTrue(auth.registrationFailed)
+        assertEquals(2, auth.notSentAfterAuthLoss)
+        val busy = DropSendFlow.send(FakeGateway(registerError = DropHttpException(503, "busy", "服务暂不可用")), row, items)
+        assertTrue(busy.registrationFailed)
+        assertEquals(items, busy.retryItems)
+        val offline = DropSendFlow.send(FakeGateway(registerError = java.io.IOException("unreachable")), row, items)
+        assertEquals(items, offline.retryItems)
+        val bad = DropSendFlow.send(FakeGateway(registerError = DropHttpException(400, "bad", "设备名不合法")), row, items)
+        assertTrue(bad.registrationFailed)
+        assertFalse(bad.retryable)
+        assertFalse(DropSendFlow.send(FakeGateway(), row, items).registrationFailed)
+    }
+
+    // ---------- 二轮 P2-1：混合失败只重发暂时性失败项 ----------
+
+    @Test
+    fun mixedFailuresRetryOnlyTheTransientItems() {
+        val big = DropShareItem.Text("太长")
+        val flaky = DropShareItem.Text("网络抖动")
+        val fine = DropShareItem.Text("正常")
+        val gw = FakeGateway(failText = {
+            when (it) {
+                "太长" -> DropHttpException(413, "too_large", "x")
+                "网络抖动" -> java.net.SocketTimeoutException("timeout")
+                else -> null
+            }
+        })
+        val o = DropSendFlow.send(gw, row, listOf(big, flaky, fine))
+        assertEquals(1, o.sent)
+        assertEquals(2, o.failures.size)
+        assertEquals(listOf(flaky), o.retryItems)
+        val unreadable = object : DropGateway by FakeGateway() {
+            override fun sendFile(fromDeviceId: String, target: DropTarget, stream: SharedStream, onProgress: (Long) -> Unit) = throw DropReadException()
+        }
+        val r = DropSendFlow.send(unreadable, row, listOf(DropShareItem.File(SharedStream("content://x/1", "a.png", "image/png", 1))))
+        assertFalse("an unreadable file will not become readable by resending", r.retryable)
+    }
+
+    // ---------- 二轮 P2-3：上次目标按账号校验 ----------
+
+    @Test
+    fun lastTargetFromAnotherAccountIsNotOffered() {
+        val key = DropTarget.Device("u1", "pc").key
+        val stale = FakeGateway().apply {
+            savedLast = key
+            savedOwner = "u-previous-account"
+        }
+        val r1 = DropSendFlow.loadTargets(stale) as DropLoadResult.Ready
+        assertTrue(r1.sections.none { it.title == DropTargetGrouping.SECTION_LAST })
+        val same = FakeGateway().apply {
+            savedLast = key
+            savedOwner = "u1"
+        }
+        val r2 = DropSendFlow.loadTargets(same) as DropLoadResult.Ready
+        assertEquals(DropTargetGrouping.SECTION_LAST, r2.sections.first().title)
+        val noOwner = FakeGateway().apply { savedLast = key }
+        assertTrue((DropSendFlow.loadTargets(noOwner) as DropLoadResult.Ready).sections.none { it.title == DropTargetGrouping.SECTION_LAST })
+    }
+
+    @Test
+    fun savedLastTargetRecordsTheSendingAccount() {
+        val gw = FakeGateway().apply { userId = "u-current" }
+        DropSendFlow.send(gw, row, listOf(DropShareItem.Text("hi")))
+        assertEquals("u-current", gw.savedOwner)
     }
 
     // ---------- P2-8：上次目标只在送达后保存 ----------

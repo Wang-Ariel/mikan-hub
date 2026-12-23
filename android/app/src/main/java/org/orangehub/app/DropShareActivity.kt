@@ -27,6 +27,10 @@ open class DropShareActivity : Activity() {
     protected var batch: DropShareBatch = DropShareBatch(emptyList(), emptyList())
     protected var sending = false
 
+    /** 上一次发送里可重试的部分（只含暂时性失败的条目），「重试」只重发这些。 */
+    private var retryRow: DropTargetRow? = null
+    private var retryItems: List<DropShareItem> = emptyList()
+
     /** 敏感剪贴板：进度与失败提示不写文件名。 */
     protected open val maskItemLabels: Boolean get() = false
 
@@ -38,13 +42,20 @@ open class DropShareActivity : Activity() {
         override fun ensureRegistered(force: Boolean) = DropDeviceRegistrar.ensureRegistered(this@DropShareActivity, force)
         override fun directory(deviceId: String) = DropApi.devices(deviceId)
         override fun lastTargetKey() = DropPrefs.lastTarget(this@DropShareActivity)
-        override fun saveLastTarget(key: String) = DropPrefs.setLastTarget(this@DropShareActivity, key)
+        override fun lastTargetOwner() = DropPrefs.lastTargetOwner(this@DropShareActivity)
+        override fun currentUserId() = DropPrefs.userId(this@DropShareActivity)
+        override fun saveLastTarget(key: String, ownerId: String) = DropPrefs.setLastTarget(this@DropShareActivity, key, ownerId)
         override fun sendText(fromDeviceId: String, target: DropTarget, text: String) {
             DropApi.sendText(fromDeviceId, target, text)
         }
 
         override fun sendFile(fromDeviceId: String, target: DropTarget, stream: SharedStream, onProgress: (Long) -> Unit) {
-            val input = contentResolver.openInputStream(Uri.parse(stream.uri)) ?: throw IllegalStateException("无法读取文件")
+            // 打开失败的异常消息里可能带路径 / URI：统一换成不含细节的 DropReadException
+            val input = try {
+                contentResolver.openInputStream(Uri.parse(stream.uri))
+            } catch (e: Exception) {
+                throw DropReadException(e)
+            } ?: throw DropReadException()
             input.use { DropApi.sendFile(fromDeviceId, target, it, stream.displayName, stream.mimeType, stream.size, onProgress) }
         }
     }
@@ -87,10 +98,46 @@ open class DropShareActivity : Activity() {
         loadTargets()
     }
 
-    /** 出错面板上的「重试」：默认重新拉设备列表。 */
+    /** 出错面板上的「重试」：有可重试的发送就只重发那几项，否则重新拉设备列表。 */
     protected open fun onRetryRequested() {
+        val row = retryRow
+        val items = retryItems
+        retryRow = null
+        retryItems = emptyList()
+        if (row != null && items.isNotEmpty()) {
+            send(row, items)
+            return
+        }
+        reloadTargets()
+    }
+
+    protected open fun reloadTargets() {
         sheet.showLoading("正在获取设备…")
         loadTargets()
+    }
+
+    protected open fun showLoginPrompt() = sheet.showLoginRequired()
+
+    /**
+     * 一项都没发出去时留在面板里：登录失效给登录引导；有暂时性失败给「重试」（只重发那几项）；
+     * 全是确定性失败（如 413）只给「关闭」。
+     */
+    protected fun showSendFailure(row: DropTargetRow, outcome: DropSendOutcome) {
+        val msg = DropSendSummary.message(row.title, outcome.sent, outcome.failures, outcome.notSentAfterAuthLoss, getString(R.string.app_name))
+        when {
+            outcome.notSentAfterAuthLoss > 0 -> {
+                if (outcome.sent > 0) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                showLoginPrompt()
+            }
+            outcome.retryable -> {
+                retryRow = row
+                retryItems = outcome.retryItems
+                val partial = outcome.retryItems.size < outcome.failures.size
+                val hint = if (partial) "点「重试」只重发其中 ${outcome.retryItems.size} 项暂时失败的内容，其余重发也不会成功。" else "内容还在，点「重试」再发一次。"
+                sheet.showError("$msg\n$hint")
+            }
+            else -> sheet.showFailure(msg)
+        }
     }
 
     protected open fun onTargetsLoaded(sections: List<DropSection>) = sheet.showTargets(sections)
@@ -101,6 +148,11 @@ open class DropShareActivity : Activity() {
 
     /** 一批发送结束：默认 Toast 汇总后关闭面板回到原应用。 */
     protected open fun onSendFinished(row: DropTargetRow, outcome: DropSendOutcome) {
+        // 登记本机就失败了（登录失效 / 服务暂不可用 / 网络）：留在面板里给登录引导或重试，不直接 Toast 关闭
+        if (outcome.registrationFailed) {
+            showSendFailure(row, outcome)
+            return
+        }
         val msg = DropSendSummary.message(row.title, outcome.sent, outcome.failures, outcome.notSentAfterAuthLoss, getString(R.string.app_name))
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         finish()
@@ -193,9 +245,8 @@ open class DropShareActivity : Activity() {
         }
     }
 
-    protected fun send(row: DropTargetRow) {
+    protected fun send(row: DropTargetRow, items: List<DropShareItem> = batch.items) {
         if (sending) return
-        val items = batch.items
         val total = items.size
         sending = true
         sheet.busy = true

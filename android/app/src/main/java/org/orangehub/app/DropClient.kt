@@ -23,6 +23,7 @@ object DropPrefs {
     private const val PREFS_NAME = "orange_drop"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_LAST_TARGET = "last_target"
+    private const val KEY_LAST_TARGET_OWNER = "last_target_owner"
     private const val KEY_USER_ID = "user_id"
     private const val KEY_LAST_REGISTER_AT = "last_register_at"
     private const val KEY_REMOVED_REMOTELY = "removed_remotely"
@@ -47,7 +48,18 @@ object DropPrefs {
     }
 
     fun lastTarget(ctx: Context): String? = prefs(ctx).getString(KEY_LAST_TARGET, null)
-    fun setLastTarget(ctx: Context, key: String) = prefs(ctx).edit().putString(KEY_LAST_TARGET, key).apply()
+
+    /** 上次目标所属账号；旧版本只记了目标时，回退为本机登记的账号（换号登记时两者会一起被清掉）。 */
+    fun lastTargetOwner(ctx: Context): String? {
+        val sp = prefs(ctx)
+        return sp.getString(KEY_LAST_TARGET_OWNER, null) ?: sp.getString(KEY_USER_ID, null)
+    }
+
+    fun setLastTarget(ctx: Context, key: String, ownerId: String) =
+        prefs(ctx).edit().putString(KEY_LAST_TARGET, key).putString(KEY_LAST_TARGET_OWNER, ownerId).apply()
+
+    /** 本机最近一次登记成功时的账号 id。 */
+    fun userId(ctx: Context): String = prefs(ctx).getString(KEY_USER_ID, "").orEmpty()
 
     fun lastRegisterAt(ctx: Context): Long = prefs(ctx).getLong(KEY_LAST_REGISTER_AT, 0L)
     fun isRemovedRemotely(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_REMOVED_REMOTELY, false)
@@ -65,7 +77,7 @@ object DropPrefs {
             .putBoolean(KEY_REMOVED_REMOTELY, false)
             .putString(KEY_SESSION_FP, sessionFp)
         if (userId.isNotEmpty() && sp.getString(KEY_USER_ID, "") != userId) {
-            ed.remove(KEY_LAST_TARGET).remove(KEY_NOTIFIED)
+            ed.remove(KEY_LAST_TARGET).remove(KEY_LAST_TARGET_OWNER).remove(KEY_NOTIFIED)
             for (k in sp.all.keys) if (k.startsWith(TEXT_PREFIX)) ed.remove(k)
             ed.putString(KEY_USER_ID, userId)
         }

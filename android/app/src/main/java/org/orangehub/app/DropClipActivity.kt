@@ -32,7 +32,6 @@ class DropClipActivity : DropShareActivity() {
     private var phase = Phase.READING
     private var targets: Targets = Targets.Loading
     private var preview: DropClipPreview? = null
-    private var failedRow: DropTargetRow? = null
 
     private val viewScheduler = object : DropScheduler {
         override fun post(task: Runnable, delayMs: Long) {
@@ -231,38 +230,24 @@ class DropClipActivity : DropShareActivity() {
         if (phase == Phase.TARGETS) sheet.showError(message)
     }
 
-    override fun onRetryRequested() {
-        val row = failedRow
-        if (row != null) {
-            failedRow = null
-            send(row)
-            return
-        }
+    override fun reloadTargets() {
         targets = Targets.Loading
         phase = Phase.TARGETS
-        sheet.showLoading("正在获取设备…")
-        loadTargets()
+        super.reloadTargets()
+    }
+
+    override fun showLoginPrompt() {
+        targets = Targets.LoginRequired
+        showLogin()
     }
 
     override fun onSendFinished(row: DropTargetRow, outcome: DropSendOutcome) {
         val msg = DropSendSummary.message(row.title, outcome.sent, outcome.failures, outcome.notSentAfterAuthLoss, getString(R.string.app_name))
         when {
-            outcome.notSentAfterAuthLoss > 0 -> {
+            outcome.notSentAfterAuthLoss > 0 || outcome.registrationFailed || (outcome.sent == 0 && outcome.failures.isNotEmpty()) -> {
+                // 一项都没送达 / 登录失效：面板留着、内容不丢；暂时性失败可「重试」（只重发那几项），确定性失败（如 413）只给「关闭」
                 phase = Phase.TARGETS
-                targets = Targets.LoginRequired
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                showLogin()
-            }
-            outcome.sent == 0 && outcome.failures.isNotEmpty() && outcome.retryable -> {
-                // 暂时性失败（网络 / 超时 / 5xx）：面板留着，内容不丢，点「重试」原样再发到同一目标
-                phase = Phase.TARGETS
-                failedRow = row
-                sheet.showError("$msg\n内容还在，点「重试」再发一次。")
-            }
-            outcome.sent == 0 && outcome.failures.isNotEmpty() -> {
-                // 确定性失败（如 413 超过服务器上限）：原样重试没有意义，只给「关闭」
-                phase = Phase.TARGETS
-                sheet.showFailure(msg)
+                showSendFailure(row, outcome)
             }
             outcome.failures.isNotEmpty() -> {
                 // 部分成功：与分享入口一致，如实列出失败项后关闭

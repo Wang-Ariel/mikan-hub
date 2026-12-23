@@ -222,18 +222,18 @@ class DropClipReviewFixesTest {
         assertFalse(load.contains("ensureRegistered"))
         assertFalse(load.contains("register("))
         assertTrue(load.contains("DropSendFlow.loadTargets("))
-        assertTrue(body(share, "protected fun send(row: DropTargetRow)").contains("DropSendFlow.send("))
+        assertTrue(body(share, "protected fun send(row: DropTargetRow").contains("DropSendFlow.send("))
     }
 
     @Test
     fun p28_lastTargetIsNotSavedBeforeDelivery() {
-        val send = body(src("DropShareActivity.kt"), "protected fun send(row: DropTargetRow)")
+        val send = body(src("DropShareActivity.kt"), "protected fun send(row: DropTargetRow")
         assertFalse("send() must not remember the target before anything is delivered", send.contains("setLastTarget"))
         val flowSrc = src("DropSendFlow.kt")
         val flow = flowSrc.substring(flowSrc.indexOf("    fun send("))
         val save = flow.indexOf("gw.saveLastTarget(")
         assertTrue(save > flow.indexOf("for ((idx, item) in items.withIndex())"))
-        assertTrue(flow.contains("if (ok > 0) gw.saveLastTarget(row.target.key)"))
+        assertTrue(flow.contains("if (ok > 0) gw.saveLastTarget(row.target.key, gw.currentUserId())"))
     }
 
     @Test
