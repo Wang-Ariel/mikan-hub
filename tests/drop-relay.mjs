@@ -830,12 +830,12 @@ try {
     db.close();
   });
 
-  await test("Android 版本号：0.1.2 / baseVersionCode 相对 4031e6b（0.1.1 / 2）精确 +1，加 CI 的 ANDROID_VERSION_CODE_OFFSET=13 后为 16", async () => {
+  await test("Android 版本号：0.1.3 / baseVersionCode 相对 f592328（0.1.2 / 3）精确 +1，加 CI 的 ANDROID_VERSION_CODE_OFFSET=13 后为 17", async () => {
     const gradle = fs.readFileSync(path.join(REPO_ROOT, "android", "app", "build.gradle.kts"), "utf8");
     const baseCode = Number((gradle.match(/val baseVersionCode = (\d+)/) || [])[1]);
-    assert.equal(baseCode, 2 + 1, "baseVersionCode 必须比 4031e6b 的 2 精确 +1");
-    assert.match(gradle, /versionName = "0\.1\.2"/);
-    assert.equal(baseCode + 13, 16, "CI 偏移量 13 下 versionCode 严格单调递增到 16");
+    assert.equal(baseCode, 3 + 1, "baseVersionCode 必须比 f592328 的 3 精确 +1");
+    assert.match(gradle, /versionName = "0\.1\.3"/);
+    assert.equal(baseCode + 13, 17, "CI 偏移量 13 下 versionCode 严格单调递增到 17（上一版 16）");
     assert.match(gradle, /resValue\("string", "drop_share_label", "小橘传书"\)/, "系统分享菜单名统一为「小橘传书」");
     assert.match(gradle, /resValue\("string", "app_name", appName\)/, "主 App 名称仍由 APP_NAME 决定");
   });

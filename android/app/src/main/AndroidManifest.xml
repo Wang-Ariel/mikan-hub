@@ -84,6 +84,10 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- 长按图标的静态快捷方式「传剪贴板」，可固定到桌面 / 三星侧屏 -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity-alias>
 
         <!--
@@ -114,6 +118,43 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+
+        <!--
+            「小橘传书」剪贴板与选字入口：下拉快捷开关、桌面 / 侧屏快捷方式（显式启动，动作 DROP_CLIPBOARD）
+            与系统选字浮窗（PROCESS_TEXT，只读选中文字、不回写原应用）共用的透明轻量 Activity。
+            发送前一律展示预览并等用户确认，复用分享入口的发送通道与登录态。
+        -->
+        <activity
+            android:name=".DropClipActivity"
+            android:exported="true"
+            android:label="@string/drop_share_label"
+            android:icon="@mipmap/ic_launcher"
+            android:theme="@style/Theme.OrangeHub.DropSheet"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="standard"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode">
+            <intent-filter android:label="@string/drop_share_label">
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <!-- 下拉快捷开关「小橘传书」：只有系统 SystemUI（持 BIND_QUICK_SETTINGS_TILE）能绑定 -->
+        <service
+            android:name=".DropClipTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_drop"
+            android:label="@string/drop_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="false" />
+        </service>
 
         <!-- 瞬传收件通知按钮（复制 / 保存），仅接收本应用 PendingIntent -->
         <receiver

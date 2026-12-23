@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    静态快捷方式「传剪贴板」：长按 App 图标可见，可拖到桌面或三星侧屏（Edge 面板）。
+    指向与下拉快捷开关相同的 DropClipActivity；targetPackage 引用构建时按 ANDROID_APPLICATION_ID 生成的字符串，
+    私有部署改包名后同样指向自身，targetClass 是固定的 Kotlin 命名空间。
+-->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="drop_clipboard"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_clip"
+        android:shortcutShortLabel="@string/drop_shortcut_clip_short"
+        android:shortcutLongLabel="@string/drop_shortcut_clip_long"
+        android:shortcutDisabledMessage="@string/drop_shortcut_clip_disabled">
+        <intent
+            android:action="org.orangehub.app.action.DROP_CLIPBOARD"
+            android:targetPackage="@string/drop_shortcut_target_package"
+            android:targetClass="org.orangehub.app.DropClipActivity" />
+    </shortcut>
+</shortcuts>

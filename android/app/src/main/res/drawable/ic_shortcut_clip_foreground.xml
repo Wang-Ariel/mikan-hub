@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 「传剪贴板」快捷方式前景：剪贴板 + 纸飞机，主体落在自适应图标 66dp 安全区内 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#EA580C"
+        android:pathData="M38,34h32a4,4 0,0 1,4 4v34a4,4 0,0 1,-4 4h-32a4,4 0,0 1,-4 -4v-34a4,4 0,0 1,4 -4z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M40,40h28v30h-28z" />
+    <path
+        android:fillColor="#9A3412"
+        android:pathData="M46,30h16a2,2 0,0 1,2 2v6a2,2 0,0 1,-2 2h-16a2,2 0,0 1,-2 -2v-6a2,2 0,0 1,2 -2z" />
+    <path
+        android:fillColor="#FDBA74"
+        android:pathData="M44,46h20v3h-20zM44,53h14v3h-14z" />
+    <path
+        android:fillColor="#EA580C"
+        android:pathData="M45,63.5L66,56L56.5,66.5ZM57.5,67.2L66,56L61.5,72.5Z" />
+</vector>

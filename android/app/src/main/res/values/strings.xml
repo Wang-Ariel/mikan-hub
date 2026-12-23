@@ -1,4 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- app_name is generated via resValue("string", "app_name", appName) in app/build.gradle.kts -->
+
+    <!-- 「小橘传书」剪贴板入口：下拉快捷开关与桌面 / 侧屏快捷方式 -->
+    <string name="drop_tile_label">小橘传书</string>
+    <string name="drop_tile_subtitle">传剪贴板</string>
+    <string name="drop_tile_description">小橘传书：把剪贴板发到家里的设备</string>
+    <string name="drop_shortcut_clip_short">传剪贴板</string>
+    <string name="drop_shortcut_clip_long">小橘传书 · 传剪贴板</string>
+    <string name="drop_send_done">✓ %1$s</string>
+    <string name="drop_shortcut_clip_disabled">「传剪贴板」暂不可用，请打开 App 后再试</string>
 </resources>

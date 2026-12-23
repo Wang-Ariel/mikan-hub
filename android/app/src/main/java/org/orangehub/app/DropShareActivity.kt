@@ -16,13 +16,16 @@ import java.util.concurrent.Executors
  * 系统分享 →「Orange Hub 瞬传」：不启动 WebView 主界面，直接弹原生底部半屏选设备面板（DropSheetView）。
  * 分组展示「上次发送 / 我的设备 / 家人设备 / 家人」，点一下即直传 /api/drop/items，Toast 反馈进度与结果；
  * 未登录时引导打开 App 登录。
+ *
+ * 也是剪贴板 / 选字入口（DropClipActivity）的基类：两者共用同一套登录态检查、设备列表、发送循环与提示，
+ * 子类只替换「读取内容」与「发送前后」的几个钩子。
  */
-class DropShareActivity : Activity() {
+open class DropShareActivity : Activity() {
 
-    private val io = Executors.newSingleThreadExecutor()
-    private lateinit var sheet: DropSheetView
-    private var batch: DropShareBatch = DropShareBatch(emptyList(), emptyList())
-    private var sending = false
+    protected val io = Executors.newSingleThreadExecutor()
+    protected lateinit var sheet: DropSheetView
+    protected var batch: DropShareBatch = DropShareBatch(emptyList(), emptyList())
+    protected var sending = false
     private var fromDeviceId = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -35,10 +38,7 @@ class DropShareActivity : Activity() {
                 startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 finish()
             },
-            onRetry = {
-                sheet.showLoading("正在获取设备…")
-                loadTargets()
-            }
+            onRetry = { onRetryRequested() }
         )
         window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
@@ -46,6 +46,11 @@ class DropShareActivity : Activity() {
         window.navigationBarColor = sheet.sheetColor
         setContentView(sheet)
         sheet.animateIn()
+        onSheetReady()
+    }
+
+    /** 面板已显示：分享入口直接解析 Intent 并拉设备列表。 */
+    protected open fun onSheetReady() {
         batch = DropShareParser.parse(readShareInput(intent))
         if (batch.isEmpty) {
             val why = batch.rejected.firstOrNull()?.let { "「${it.name}」${it.reason}" } ?: "没有可发送的内容"
@@ -59,6 +64,25 @@ class DropShareActivity : Activity() {
         }
         sheet.showLoading("正在获取设备…")
         loadTargets()
+    }
+
+    /** 出错面板上的「重试」：默认重新拉设备列表。 */
+    protected open fun onRetryRequested() {
+        sheet.showLoading("正在获取设备…")
+        loadTargets()
+    }
+
+    protected open fun onTargetsLoaded(sections: List<DropSection>) = sheet.showTargets(sections)
+
+    protected open fun onLoginRequired() = sheet.showLoginRequired()
+
+    protected open fun onTargetsError(message: String) = sheet.showError(message)
+
+    /** 一批发送结束：默认 Toast 汇总后关闭面板回到原应用。 */
+    protected open fun onSendFinished(row: DropTargetRow, sent: Int, failures: List<String>, notSentAfterAuthLoss: Int) {
+        val msg = DropSendSummary.message(row.title, sent, failures, notSentAfterAuthLoss, getString(R.string.app_name))
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        finish()
     }
 
     override fun onDestroy() {
@@ -126,11 +150,11 @@ class DropShareActivity : Activity() {
     }
 
     // ---------- 网络 ----------
-    private fun loadTargets() {
+    protected fun loadTargets() {
         io.execute {
             try {
                 if (!DropApi.hasSession()) {
-                    runOnUiThread { sheet.showLoginRequired() }
+                    runOnUiThread { if (!isFinishing) onLoginRequired() }
                     return@execute
                 }
                 // 用户主动发送：即使之前在别处被移除，也重新登记本机
@@ -139,17 +163,21 @@ class DropShareActivity : Activity() {
                 val sections = DropTargetGrouping.build(dir, deviceId, DropPrefs.lastTarget(this))
                 runOnUiThread {
                     fromDeviceId = deviceId
-                    sheet.showTargets(sections)
+                    if (!isFinishing) onTargetsLoaded(sections)
                 }
             } catch (e: DropHttpException) {
-                runOnUiThread { if (e.status == 401) sheet.showLoginRequired() else sheet.showError(e.message ?: "加载失败") }
+                runOnUiThread {
+                    if (!isFinishing) {
+                        if (e.status == 401) onLoginRequired() else onTargetsError(e.message ?: "加载失败")
+                    }
+                }
             } catch (e: Exception) {
-                runOnUiThread { sheet.showError("网络不可用，请稍后重试") }
+                runOnUiThread { if (!isFinishing) onTargetsError("网络不可用，请稍后重试") }
             }
         }
     }
 
-    private fun send(row: DropTargetRow) {
+    protected fun send(row: DropTargetRow) {
         if (sending || fromDeviceId.isEmpty()) return
         sending = true
         sheet.busy = true
@@ -202,9 +230,7 @@ class DropShareActivity : Activity() {
             runOnUiThread {
                 sending = false
                 sheet.busy = false
-                val msg = DropSendSummary.message(row.title, ok, failures, notSentAfterAuthLoss, getString(R.string.app_name))
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                finish()
+                onSendFinished(row, ok, failures, notSentAfterAuthLoss)
             }
         }
     }
