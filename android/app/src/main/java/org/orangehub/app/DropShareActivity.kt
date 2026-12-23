@@ -26,7 +26,28 @@ open class DropShareActivity : Activity() {
     protected lateinit var sheet: DropSheetView
     protected var batch: DropShareBatch = DropShareBatch(emptyList(), emptyList())
     protected var sending = false
-    private var fromDeviceId = ""
+
+    /** 敏感剪贴板：进度与失败提示不写文件名。 */
+    protected open val maskItemLabels: Boolean get() = false
+
+    /** 真实网络与本地状态；DropSendFlow 只依赖这个接口，便于单测。 */
+    private val gateway = object : DropGateway {
+        override fun hasSession() = DropApi.hasSession()
+        override fun localDeviceId() = DropPrefs.deviceId(this@DropShareActivity)
+        override fun isRemovedRemotely() = DropPrefs.isRemovedRemotely(this@DropShareActivity)
+        override fun ensureRegistered(force: Boolean) = DropDeviceRegistrar.ensureRegistered(this@DropShareActivity, force)
+        override fun directory(deviceId: String) = DropApi.devices(deviceId)
+        override fun lastTargetKey() = DropPrefs.lastTarget(this@DropShareActivity)
+        override fun saveLastTarget(key: String) = DropPrefs.setLastTarget(this@DropShareActivity, key)
+        override fun sendText(fromDeviceId: String, target: DropTarget, text: String) {
+            DropApi.sendText(fromDeviceId, target, text)
+        }
+
+        override fun sendFile(fromDeviceId: String, target: DropTarget, stream: SharedStream, onProgress: (Long) -> Unit) {
+            val input = contentResolver.openInputStream(Uri.parse(stream.uri)) ?: throw IllegalStateException("无法读取文件")
+            input.use { DropApi.sendFile(fromDeviceId, target, it, stream.displayName, stream.mimeType, stream.size, onProgress) }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,8 +100,8 @@ open class DropShareActivity : Activity() {
     protected open fun onTargetsError(message: String) = sheet.showError(message)
 
     /** 一批发送结束：默认 Toast 汇总后关闭面板回到原应用。 */
-    protected open fun onSendFinished(row: DropTargetRow, sent: Int, failures: List<String>, notSentAfterAuthLoss: Int) {
-        val msg = DropSendSummary.message(row.title, sent, failures, notSentAfterAuthLoss, getString(R.string.app_name))
+    protected open fun onSendFinished(row: DropTargetRow, outcome: DropSendOutcome) {
+        val msg = DropSendSummary.message(row.title, outcome.sent, outcome.failures, outcome.notSentAfterAuthLoss, getString(R.string.app_name))
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         finish()
     }
@@ -89,6 +110,17 @@ open class DropShareActivity : Activity() {
         io.shutdownNow()
         super.onDestroy()
     }
+
+    protected val isGone: Boolean get() = isFinishing || isDestroyed
+
+    /** 后台任务统一入口：Activity 已结束或线程池已关闭时不提交（RejectedExecutionException 不外抛）。 */
+    protected fun submitIo(task: () -> Unit): Boolean {
+        if (isDestroyed) return false
+        return DropIo.submit(io, task)
+    }
+
+    /** 回到主线程执行；面板已关闭则丢弃，避免对已销毁的 Activity 改界面。 */
+    protected fun onUi(block: () -> Unit) = runOnUiThread { if (!isGone) block() }
 
     @Deprecated("Back closes the sheet unless an upload is in progress")
     override fun onBackPressed() {
@@ -150,88 +182,40 @@ open class DropShareActivity : Activity() {
     }
 
     // ---------- 网络 ----------
+    /** 只读加载设备列表（GET），不登记本机；登记推迟到用户点了发送目标之后。 */
     protected fun loadTargets() {
-        io.execute {
-            try {
-                if (!DropApi.hasSession()) {
-                    runOnUiThread { if (!isFinishing) onLoginRequired() }
-                    return@execute
-                }
-                // 用户主动发送：即使之前在别处被移除，也重新登记本机
-                val deviceId = DropDeviceRegistrar.ensureRegistered(this, force = DropPrefs.isRemovedRemotely(this))
-                val dir = DropApi.devices(deviceId)
-                val sections = DropTargetGrouping.build(dir, deviceId, DropPrefs.lastTarget(this))
-                runOnUiThread {
-                    fromDeviceId = deviceId
-                    if (!isFinishing) onTargetsLoaded(sections)
-                }
-            } catch (e: DropHttpException) {
-                runOnUiThread {
-                    if (!isFinishing) {
-                        if (e.status == 401) onLoginRequired() else onTargetsError(e.message ?: "加载失败")
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread { if (!isFinishing) onTargetsError("网络不可用，请稍后重试") }
+        submitIo {
+            when (val r = DropSendFlow.loadTargets(gateway)) {
+                is DropLoadResult.Ready -> onUi { onTargetsLoaded(r.sections) }
+                DropLoadResult.LoginRequired -> onUi { onLoginRequired() }
+                is DropLoadResult.Failed -> onUi { onTargetsError(r.message) }
             }
         }
     }
 
     protected fun send(row: DropTargetRow) {
-        if (sending || fromDeviceId.isEmpty()) return
+        if (sending) return
+        val items = batch.items
+        val total = items.size
         sending = true
         sheet.busy = true
-        val fromDeviceId = fromDeviceId
-        DropPrefs.setLastTarget(this, row.target.key)
-        val total = batch.items.size
         sheet.showLoading("正在发送到「${row.title}」…", progress = true)
         Toast.makeText(this, "开始发送 $total 项到「${row.title}」", Toast.LENGTH_SHORT).show()
-        io.execute {
-            var ok = 0
-            var notSentAfterAuthLoss = 0
-            val failures = ArrayList<String>()
-            for ((idx, item) in batch.items.withIndex()) {
-                val label = when (item) {
-                    is DropShareItem.Text -> "文字"
-                    is DropShareItem.File -> item.stream.displayName
-                }
-                runOnUiThread { sheet.updateProgress("正在发送 ${idx + 1}/$total：$label", idx, total, 0f) }
-                try {
-                    when (item) {
-                        is DropShareItem.Text -> DropApi.sendText(fromDeviceId, row.target, item.text)
-                        is DropShareItem.File -> {
-                            val s = item.stream
-                            val input = contentResolver.openInputStream(Uri.parse(s.uri)) ?: throw IllegalStateException("无法读取文件")
-                            var lastPct = -1
-                            input.use {
-                                DropApi.sendFile(fromDeviceId, row.target, it, s.displayName, s.mimeType, s.size) { sent ->
-                                    val frac = if (s.size != null && s.size > 0) (sent.toFloat() / s.size).coerceIn(0f, 1f) else 0f
-                                    val pct = (frac * 100).toInt()
-                                    if (pct != lastPct) {
-                                        lastPct = pct
-                                        runOnUiThread { sheet.updateProgress("正在发送 ${idx + 1}/$total：$label · $pct%", idx, total, frac) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ok++
-                } catch (e: DropHttpException) {
-                    if (e.status == 401) {
-                        // 登录失效：本项与其余条目不再尝试，如实计入「因登录失效未发」（不混入先前的其他失败）
-                        notSentAfterAuthLoss = total - idx
-                        break
-                    }
-                    failures.add("$label（${e.message}）")
-                } catch (e: Exception) {
-                    failures.add("$label（${e.message ?: "发送失败"}）")
-                }
-            }
-            runOnUiThread {
+        val submitted = submitIo {
+            val outcome = DropSendFlow.send(
+                gateway, row, items, maskItemLabels,
+                onItem = { idx, label -> onUi { sheet.updateProgress("正在发送 ${idx + 1}/$total：$label", idx, total, 0f) } },
+                onProgress = { idx, label, frac, pct -> onUi { sheet.updateProgress("正在发送 ${idx + 1}/$total：$label · $pct%", idx, total, frac) } }
+            )
+            onUi {
                 sending = false
                 sheet.busy = false
-                onSendFinished(row, ok, failures, notSentAfterAuthLoss)
+                onSendFinished(row, outcome)
             }
+        }
+        if (!submitted) {
+            sending = false
+            sheet.busy = false
         }
     }
 }

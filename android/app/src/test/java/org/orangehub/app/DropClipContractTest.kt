@@ -132,7 +132,7 @@ class DropClipContractTest {
 
     @Test
     fun overlongTextIsTruncatedToServerLimitWithNotice() {
-        val big = "橙".repeat(DropLimits.MAX_TEXT_CHARS + 25)
+        val big = "o".repeat(DropLimits.MAX_TEXT_CHARS + 25)
         val p = ready(clip(ClipRawItem(text = big)))
         assertEquals(DropLimits.MAX_TEXT_CHARS, onlyText(p).length)
         assertEquals(1, p.notices.size)

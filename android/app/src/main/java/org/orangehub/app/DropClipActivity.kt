@@ -12,8 +12,10 @@ import android.widget.Toast
  * 「小橘传书」剪贴板与选字入口：下拉磁贴、桌面 / 三星侧屏快捷方式（ACTION_DROP_CLIPBOARD）与系统选字浮窗
  * （ACTION_PROCESS_TEXT）共用这一个透明轻量 Activity，发送通道、登录态、设备列表与提示全部沿用 DropShareActivity。
  *
- * Android 10+ 只允许拥有输入焦点的前台应用读剪贴板，所以必须等 onWindowFocusChanged(true) 之后再读 primaryClip。
+ * Android 10+ 只允许拥有输入焦点的前台应用读剪贴板，所以必须等 onWindowFocusChanged(true) 之后再读 primaryClip；
+ * 延迟重试与自动关闭都绑定焦点与生命周期，失焦 / 销毁后绝不再读剪贴板或向已关闭的线程池提交任务。
  * 发送前一律先展示预览并等用户点「发送」，防止把刚复制的密码 / 验证码误发出去；选字入口只读不回写原应用文字。
+ * 预览阶段只读加载设备列表，点「取消」不会留下重新登记本机等任何副作用。
  */
 class DropClipActivity : DropShareActivity() {
 
@@ -30,8 +32,27 @@ class DropClipActivity : DropShareActivity() {
     private var phase = Phase.READING
     private var targets: Targets = Targets.Loading
     private var preview: DropClipPreview? = null
-    private var clipRead = false
     private var failedRow: DropTargetRow? = null
+
+    private val viewScheduler = object : DropScheduler {
+        override fun post(task: Runnable, delayMs: Long) {
+            sheet.postDelayed(task, delayMs)
+        }
+
+        override fun cancel(task: Runnable) {
+            sheet.removeCallbacks(task)
+        }
+    }
+
+    /** 焦点驱动的剪贴板读取（含一次 250 ms 重试）；失焦撤销重试、回焦续读，销毁时撤销。 */
+    private val clipRead = DropFocusRetry(viewScheduler, canRead = { canTouchClipboard() }, read = { attempt -> readClipboard(attempt) })
+
+    /** 发送成功后 900 ms 自动关闭；销毁时撤销。 */
+    private val closeRunnable = Runnable { if (!isGone) finish() }
+
+    override val maskItemLabels: Boolean get() = preview?.sensitive == true
+
+    private fun canTouchClipboard(): Boolean = hasWindowFocus() && !isFinishing && !isDestroyed
 
     override fun onSheetReady() {
         entry = DropClipEntries.entryFor(intent?.action)
@@ -52,72 +73,83 @@ class DropClipActivity : DropShareActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && entry == DropClipEntry.CLIPBOARD && !clipRead) {
-            clipRead = true
-            readClipboard(attempt = 0)
-        }
+        if (entry == DropClipEntry.CLIPBOARD) clipRead.onFocusChanged(hasFocus)
     }
 
-    private fun readClipboard(attempt: Int) {
-        if (isFinishing) return
+    override fun onDestroy() {
+        clipRead.cancel()
+        sheet.removeCallbacks(closeRunnable)
+        super.onDestroy()
+    }
+
+    /** 主线程上读 ClipData（必须有焦点）；返回 false 表示剪贴板非空却读到 null，需要稍后重试。 */
+    private fun readClipboard(attempt: Int): Boolean {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val clip = try {
             cm?.primaryClip
         } catch (_: SecurityException) {
             show(DropClipResult.Unsupported("系统没有允许读取剪贴板。请回到前台后再点一次「${DropBrand.NAME}」。"))
-            return
+            return true
         }
         // 个别机型（含部分 One UI）焦点到达与剪贴板授权有几十毫秒错位：剪贴板非空却读到 null 时稍等再读一次
-        if (clip == null && attempt == 0 && cm?.hasPrimaryClip() == true) {
-            sheet.postDelayed({ readClipboard(attempt = 1) }, 250)
-            return
+        if (clip == null && attempt < DropFocusRetry.RETRIES && cm?.hasPrimaryClip() == true) return false
+        if (clip == null) {
+            show(DropClipParser.fromClipboard(null, ownProvider()))
+            return true
         }
-        show(DropClipParser.fromClipboard(clip?.let(::snapshot), "$packageName.fileprovider"))
+        val raw = rawSnapshot(clip)
+        // ContentResolver 查询可能很慢（第三方 Provider），放到后台线程，且最多查 MAX_CLIP_URIS 项
+        submitIo {
+            val described = describeUris(raw)
+            val result = DropClipParser.fromClipboard(described, ownProvider())
+            onUi { show(result) }
+        }
+        return true
     }
 
-    private fun snapshot(clip: ClipData): ClipSnapshot {
+    private fun ownProvider() = "$packageName.fileprovider"
+
+    /** 只取 ClipData 里现成的字段（不做任何 IO），URI 的名字 / 大小 / 类型留给 describeUris 在后台补齐。 */
+    private fun rawSnapshot(clip: ClipData): ClipSnapshot {
         val desc = clip.description
         val mimes = (0 until desc.mimeTypeCount).map { desc.getMimeType(it) }
         val sensitive = desc.extras?.getBoolean(EXTRA_IS_SENSITIVE, false) == true
         val items = (0 until clip.itemCount).map { i ->
             val item = clip.getItemAt(i)
-            val uri = item.uri
-            var name: String? = null
-            var size: Long? = null
-            var mime: String? = null
-            if (uri != null && uri.scheme == "content" && uri.authority != "$packageName.fileprovider") {
-                describeUri(uri)?.let { (n, s) ->
-                    name = n
-                    size = s
-                }
-                mime = try {
-                    contentResolver.getType(uri)
-                } catch (_: Exception) {
-                    null
-                }
-            }
-            ClipRawItem(
-                text = item.text?.toString(),
-                html = item.htmlText,
-                uri = uri?.toString(),
-                uriMime = mime,
-                uriName = name,
-                uriSize = size,
-                hasIntent = item.intent != null
-            )
+            ClipRawItem(text = item.text?.toString(), html = item.htmlText, uri = item.uri?.toString(), hasIntent = item.intent != null)
         }
         return ClipSnapshot(mimes, items, sensitive)
     }
 
-    private fun describeUri(uri: Uri): Pair<String?, Long?>? = try {
+    /** 后台线程：为前 MAX_CLIP_URIS 个他方 content:// 条目查名字、大小与类型；其余交给解析器明确提示。 */
+    private fun describeUris(raw: ClipSnapshot): ClipSnapshot {
+        var queried = 0
+        val items = raw.items.map { item ->
+            val uri = item.uri?.let(Uri::parse)
+            if (uri == null || uri.scheme != "content" || uri.authority == ownProvider() || queried >= DropClipParser.MAX_CLIP_URIS) {
+                return@map item
+            }
+            queried++
+            val (name, size) = queryNameAndSize(uri)
+            val mime = try {
+                contentResolver.getType(uri)
+            } catch (_: Exception) {
+                null
+            }
+            item.copy(uriName = name, uriSize = size, uriMime = mime)
+        }
+        return raw.copy(items = items)
+    }
+
+    private fun queryNameAndSize(uri: Uri): Pair<String?, Long?> = try {
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
             if (!c.moveToFirst()) return@use null
             val n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             val s = c.getColumnIndex(OpenableColumns.SIZE)
             (if (n >= 0 && !c.isNull(n)) c.getString(n) else null) to (if (s >= 0 && !c.isNull(s)) c.getLong(s) else null)
-        }
+        } ?: (null to null)
     } catch (_: Exception) {
-        null
+        null to null
     }
 
     private fun show(result: DropClipResult) {
@@ -130,7 +162,7 @@ class DropClipActivity : DropShareActivity() {
                 phase = Phase.PREVIEW
                 sheet.setSummary(result.preview.badge)
                 renderPreview()
-                // 用户看预览的同时预取设备列表，上次目标仍有效时可一键直发
+                // 用户看预览的同时只读预取设备列表（GET，不登记本机），上次目标仍有效时可一键直发
                 targets = Targets.Loading
                 loadTargets()
             }
@@ -212,22 +244,27 @@ class DropClipActivity : DropShareActivity() {
         loadTargets()
     }
 
-    override fun onSendFinished(row: DropTargetRow, sent: Int, failures: List<String>, notSentAfterAuthLoss: Int) {
-        val msg = DropSendSummary.message(row.title, sent, failures, notSentAfterAuthLoss, getString(R.string.app_name))
+    override fun onSendFinished(row: DropTargetRow, outcome: DropSendOutcome) {
+        val msg = DropSendSummary.message(row.title, outcome.sent, outcome.failures, outcome.notSentAfterAuthLoss, getString(R.string.app_name))
         when {
-            notSentAfterAuthLoss > 0 -> {
+            outcome.notSentAfterAuthLoss > 0 -> {
                 phase = Phase.TARGETS
                 targets = Targets.LoginRequired
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 showLogin()
             }
-            sent == 0 && failures.isNotEmpty() -> {
-                // 网络失败：面板留着，内容不丢，点「重试」原样再发到同一目标
+            outcome.sent == 0 && outcome.failures.isNotEmpty() && outcome.retryable -> {
+                // 暂时性失败（网络 / 超时 / 5xx）：面板留着，内容不丢，点「重试」原样再发到同一目标
                 phase = Phase.TARGETS
                 failedRow = row
                 sheet.showError("$msg\n内容还在，点「重试」再发一次。")
             }
-            failures.isNotEmpty() -> {
+            outcome.sent == 0 && outcome.failures.isNotEmpty() -> {
+                // 确定性失败（如 413 超过服务器上限）：原样重试没有意义，只给「关闭」
+                phase = Phase.TARGETS
+                sheet.showFailure(msg)
+            }
+            outcome.failures.isNotEmpty() -> {
                 // 部分成功：与分享入口一致，如实列出失败项后关闭
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 finish()
@@ -236,7 +273,7 @@ class DropClipActivity : DropShareActivity() {
                 phase = Phase.DONE
                 sheet.showDone("已发送到「${row.title}」")
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                sheet.postDelayed({ if (!isFinishing) finish() }, DONE_CLOSE_DELAY_MS)
+                sheet.postDelayed(closeRunnable, DONE_CLOSE_DELAY_MS)
             }
         }
     }

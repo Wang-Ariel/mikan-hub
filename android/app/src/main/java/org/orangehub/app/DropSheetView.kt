@@ -267,6 +267,9 @@ class DropSheetView(
 
     fun showError(message: String) = messageWithAction(message, "重试", false, onRetry)
 
+    /** 确定性失败（如 413 超过服务器上限）：说明原因，只给「关闭」，不诱导原样重试。 */
+    fun showFailure(message: String) = messageWithAction(message, "关闭", false, onDismiss)
+
     /** 剪贴板 / 选字发送前的确认动作：主按钮（发送或直发上次目标）、可选的「选择其他设备」、取消。 */
     data class ClipActions(
         val primaryLabel: String,

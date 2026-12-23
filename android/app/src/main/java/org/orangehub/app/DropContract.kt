@@ -17,7 +17,64 @@ object DropBrand {
 object DropLimits {
     const val MAX_FILE_BYTES = 50L * 1024 * 1024
     const val MAX_TEXT_CHARS = 100_000
+
+    /** 文字请求体的 JSON 转义后 UTF-8 字节预算：服务端 express.json 上限 256 KiB，留足信封余量。 */
+    const val MAX_TEXT_JSON_BYTES = 200 * 1024
     const val MAX_ITEMS_PER_SHARE = 50
+}
+
+/**
+ * 文字请求体的字节预算：服务端按 text.length 限 10 万个 UTF-16 单元，但 express.json 整个请求体只收 256 KiB；
+ * 10 万个汉字 UTF-8 就有 300 KB，会被直接 413。这里按 org.json 实际转义规则估算字节，截断时不劈开代理对。
+ */
+object DropTextBudget {
+    data class Fit(val text: String, val cutByChars: Boolean, val cutByBytes: Boolean) {
+        val cut: Boolean get() = cutByChars || cutByBytes
+    }
+
+    /** 单个码点在 JSONObject.quote 之后的 UTF-8 字节数（与 org.json 的转义规则一致，'/' 按可能转义的 2 字节算）。 */
+    private fun escapedBytes(cp: Int): Int = when {
+        cp == 0x22 || cp == 0x5C || cp == 0x2F -> 2 // 双引号、反斜杠、斜杠
+        cp == 0x08 || cp == 0x09 || cp == 0x0A || cp == 0x0C || cp == 0x0D -> 2 // b t n f r 的短转义
+        cp < 0x20 -> 6
+        cp < 0x80 -> 1
+        cp in 0x80..0x9F || cp in 0x2000..0x20FF -> 6
+        cp < 0x800 -> 2
+        cp < 0x10000 -> 3
+        else -> 4
+    }
+
+    fun jsonBytes(s: String): Int {
+        var n = 0
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            n += escapedBytes(cp)
+            i += Character.charCount(cp)
+        }
+        return n
+    }
+
+    /** 同时满足字符上限与字节预算的最长前缀（按码点前进，绝不留下半个代理对）。 */
+    fun fit(s: String, maxChars: Int = DropLimits.MAX_TEXT_CHARS, maxBytes: Int = DropLimits.MAX_TEXT_JSON_BYTES): Fit {
+        var bytes = 0
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            val w = Character.charCount(cp)
+            if (i + w > maxChars) return Fit(s.substring(0, i), cutByChars = true, cutByBytes = false)
+            val b = escapedBytes(cp)
+            if (bytes + b > maxBytes) return Fit(s.substring(0, i), cutByChars = false, cutByBytes = true)
+            bytes += b
+            i += w
+        }
+        return Fit(s, cutByChars = false, cutByBytes = false)
+    }
+
+    fun overBudget(s: String): Boolean = jsonBytes(s) > DropLimits.MAX_TEXT_JSON_BYTES
+
+    /** 「200 KB」这类给人看的上限说明。 */
+    val BYTES_LABEL: String get() = "${DropLimits.MAX_TEXT_JSON_BYTES / 1024} KB"
 }
 
 data class DropDevice(
@@ -242,6 +299,7 @@ object DropShareParser {
         for (t in merged) {
             when {
                 t.length > DropLimits.MAX_TEXT_CHARS -> rejected.add(DropShareRejection("文字", "超过 ${DropLimits.MAX_TEXT_CHARS} 字"))
+                DropTextBudget.overBudget(t) -> rejected.add(DropShareRejection("文字", "超过 ${DropTextBudget.BYTES_LABEL}（服务器单次上限，约 6.8 万个汉字）"))
                 items.size >= DropLimits.MAX_ITEMS_PER_SHARE -> rejected.add(DropShareRejection("文字", "一次最多发送 ${DropLimits.MAX_ITEMS_PER_SHARE} 项"))
                 else -> items.add(DropShareItem.Text(t))
             }
