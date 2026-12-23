@@ -155,7 +155,7 @@
     //   off | on | sync-failed（浏览器已订阅、服务端未确认） | off-pending（关闭未完成，可重试）
     notify: { mode: "hidden", busy: false, publicKey: "" },
     // iPhone 分享菜单设置弹窗；token 为刚生成的明文，只在弹窗打开期间保留
-    shortcut: { open: false, phase: "idle", meta: null, token: "", busy: false, confirmRevoke: false, manualOpen: null, epoch: 0 }
+    shortcut: { open: false, phase: "idle", meta: null, token: "", busy: false, confirmRevoke: false, manualOpen: null, epoch: 0, copyOp: 0 }
   };
 
   var toastTimer = null;
@@ -1090,6 +1090,7 @@
   function openShortcut() {
     var sc = state.shortcut;
     sc.epoch++;
+    sc.copyOp++;
     sc.open = true;
     sc.token = "";
     sc.busy = false;
@@ -1103,6 +1104,7 @@
   function closeShortcut() {
     var sc = state.shortcut;
     sc.epoch++;
+    sc.copyOp++;
     sc.open = false;
     sc.token = "";
     sc.busy = false;
@@ -1139,10 +1141,11 @@
   }
 
   // 剪贴板写入要在点击手势里发起（iOS Safari 只认手势内的写入）：先登记一个等密钥到手的 ClipboardItem，
-  // 不支持时退回到拿到密钥后再 writeText；无论成败都只返回 true / false，绝不抛出
-  function copyWhenReady(textPromise) {
-    function writeText(t) {
-      if (!t || !navigator.clipboard || !window.isSecureContext) return false;
+  // 不支持时退回到拿到密钥后再 writeText；无论成败都只返回 true / false，绝不抛出。
+  // isCurrent() 为假（弹窗已关 / 重开，或之后又有生成、复制）时静默放弃，旧回调绝不覆盖更新的剪贴板内容
+  function copyWhenReady(textPromise, isCurrent) {
+    function writeCurrent(t) {
+      if (!t || !isCurrent() || !navigator.clipboard || !window.isSecureContext) return false;
       return navigator.clipboard.writeText(t).then(
         function () {
           return true;
@@ -1156,7 +1159,7 @@
     if (clip && window.isSecureContext && typeof clip.write === "function" && typeof window.ClipboardItem === "function") {
       try {
         var blob = textPromise.then(function (t) {
-          if (!t) throw new Error("empty");
+          if (!t || !isCurrent()) throw new Error("stale");
           return new Blob([t], { type: "text/plain" });
         });
         return clip
@@ -1166,7 +1169,7 @@
               return true;
             },
             function () {
-              return textPromise.then(writeText);
+              return isCurrent() ? textPromise.then(writeCurrent) : false;
             }
           )
           .catch(function () {
@@ -1174,7 +1177,7 @@
           });
       } catch (_e) {}
     }
-    return textPromise.then(writeText).catch(function () {
+    return textPromise.then(writeCurrent).catch(function () {
       return false;
     });
   }
@@ -1185,6 +1188,10 @@
     var sc = state.shortcut;
     if (sc.busy) return;
     var epoch = sc.epoch;
+    var copyOp = ++sc.copyOp;
+    function isCurrent() {
+      return epoch === sc.epoch && copyOp === sc.copyOp;
+    }
     sc.busy = true;
     sc.confirmRevoke = false;
     renderShortcutModal();
@@ -1196,26 +1203,21 @@
     });
     var copied = copyWhenReady(
       created.then(function (data) {
-        return epoch === sc.epoch ? (data && data.token) || "" : "";
-      })
+        return isCurrent() ? (data && data.token) || "" : "";
+      }),
+      isCurrent
     );
     created
       .then(function (data) {
-        if (epoch !== sc.epoch) {
-          // 服务端已换钥：当前打开的弹窗只更新非敏感元数据
-          if (sc.open && sc.phase === "ready") {
-            sc.meta = shortcutMetaOnly(data);
-            renderShortcutModal();
-          }
-          return;
-        }
+        // 弹窗已关 / 重开：迟到的响应一概不碰新弹窗（元数据由新弹窗自己的 GET 决定）
+        if (epoch !== sc.epoch) return;
         sc.token = (data && data.token) || "";
         sc.meta = shortcutMetaOnly(data);
         sc.phase = "ready";
         sc.busy = false;
         renderShortcutModal();
         copied.then(function (ok) {
-          if (epoch !== sc.epoch) return;
+          if (!isCurrent()) return;
           if (!sc.token) toast("已生成");
           else toast(ok ? "已生成并复制密钥" : "已生成新密钥，请点「复制密钥」");
         });
@@ -1244,9 +1246,12 @@
         if (!res.ok) return readError(res).then(function (msg) {
           throw new Error(msg);
         });
+        // 迟到的旧停用响应不清新弹窗里刚生成的明文
+        if (epoch !== sc.epoch) return;
         sc.token = "";
+        sc.copyOp++;
         sc.meta = Object.assign(shortcutMetaOnly(sc.meta), { hasToken: false, prefix: null, createdAt: null, lastUsedAt: null });
-        if (epoch === sc.epoch) toast("已停用，旧的快捷指令不能再发送");
+        toast("已停用，旧的快捷指令不能再发送");
       })
       .catch(function (err) {
         if (epoch === sc.epoch) toast((err && err.message) || "停用失败，请稍后重试");
@@ -1907,8 +1912,10 @@
     } else if (op === "sc-revoke") {
       revokeShortcutToken();
     } else if (op === "sc-copy-token") {
+      state.shortcut.copyOp++;
       copyText(state.shortcut.token);
     } else if (op === "sc-copy-url") {
+      state.shortcut.copyOp++;
       copyText(location.origin);
     }
   });

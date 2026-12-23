@@ -1181,7 +1181,7 @@ try {
     }
   });
 
-  await test("快捷指令弹窗生命周期：剪贴板授权挂起时密钥照样立即显示；生成中关窗重开，迟到的响应绝不把明文带进新弹窗或剪贴板", async () => {
+  await test("快捷指令弹窗生命周期：剪贴板授权挂起时密钥照样立即显示；生成中关窗重开，迟到的响应绝不把明文带进新弹窗或剪贴板、也不覆盖新弹窗的元数据；迟到的旧停用不清掉新密钥；被拒后的回退复制不覆盖之后的复制", async () => {
     await fetch(`${base}/api/drop/shortcut/token`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
     const pg = await openDrop({ width: 390, height: 844 }, ctx.ownerCookie, UA.iphone);
     const modal = pg.locator("#drop-sc-modal");
@@ -1200,10 +1200,16 @@ try {
     await modal.waitFor({ state: "detached" });
     await pg.reload();
     await waitLive(pg);
-    // 2) 生成请求在途时关窗再重开：旧响应只更新非敏感元数据
+    // 2) 生成请求在途时关窗再重开（新弹窗的元数据说一键模板已关闭）：旧响应既不带明文，也不覆盖新弹窗的元数据
+    const tokenUrl = `${base}/api/drop/shortcut/token`;
     await pg.evaluate(() => navigator.clipboard.writeText("sentinel"));
-    await pg.route(`${base}/api/drop/shortcut/token`, async (route) => {
-      if (route.request().method() !== "POST") return route.continue();
+    await pg.route(tokenUrl, async (route) => {
+      const method = route.request().method();
+      if (method === "GET") {
+        const res = await route.fetch();
+        return route.fulfill({ response: res, json: Object.assign(await res.json(), { shortcutUrl: null }) });
+      }
+      if (method !== "POST") return route.continue();
       const res = await route.fetch();
       await new Promise((r) => setTimeout(r, 900));
       await route.fulfill({ response: res });
@@ -1216,15 +1222,62 @@ try {
     await modal.waitFor({ state: "detached" });
     await pg.locator('[data-op="sc-open"]').click();
     await modal.locator('[data-op="sc-create"]').waitFor();
+    assert.equal(await modal.locator("a.drop-sc-add").count(), 0, "新弹窗：一键模板已关闭");
     const late = await (await posted).json();
     assert.match(late.token, /^ohs_[A-Za-z0-9_-]{43}$/);
-    await modal.locator(".drop-sc-hint code", { hasText: late.token.slice(0, 8) }).waitFor();
     await pg.waitForTimeout(300);
     assert.equal(await pg.locator("#drop-sc-token").count(), 0, "旧响应不把明文注入新弹窗");
     assert.ok(!(await modal.textContent()).includes(late.token.slice(8)));
+    assert.equal(await modal.locator("a.drop-sc-add").count(), 0, "迟到的旧 POST 不覆盖新弹窗的 shortcutUrl: null");
+    assert.equal(await modal.locator("details#drop-sc-manual").evaluate((el) => el.open), true);
     assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), "sentinel", "旧响应不写剪贴板");
+    await pg.unroute(tokenUrl);
+    await pg.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+
+    // 3) 停用请求在途时关窗重开并生成新密钥：迟到的旧停用响应不清掉新明文与复制源
+    await pg.route(tokenUrl, async (route) => {
+      if (route.request().method() !== "DELETE") return route.continue();
+      const res = await route.fetch();
+      await new Promise((r) => setTimeout(r, 900));
+      await route.fulfill({ response: res });
+    });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-revoke"]').waitFor();
+    const deleted = pg.waitForResponse((r) => r.url() === tokenUrl && r.request().method() === "DELETE");
+    await modal.locator('[data-op="sc-revoke"]').click();
+    await modal.locator('[data-op="sc-revoke"].btn-danger').click();
+    await pg.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    await pg.waitForTimeout(100);
+    await modal.locator('[data-op="sc-create"]').click();
+    await pg.locator("#drop-sc-token").waitFor();
+    const fresh = await pg.inputValue("#drop-sc-token");
+    assert.equal((await deleted).status(), 200);
+    await pg.waitForTimeout(300);
+    assert.equal(await pg.inputValue("#drop-sc-token"), fresh, "迟到的旧停用不清掉新密钥");
+    assert.equal((await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${fresh}` } })).status, 200);
+    await modal.locator('[data-op="sc-copy-token"]').click();
+    await pg.waitForTimeout(150);
+    assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), fresh);
+    await pg.unroute(tokenUrl);
+    await pg.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+
+    // 4) 生成时的剪贴板写入稍后被拒，回退重试前用户已点「复制」服务地址：旧回调静默放弃，不覆盖
+    await pg.evaluate(() => {
+      navigator.clipboard.write = () => new Promise((_, reject) => setTimeout(() => reject(new Error("denied")), 700));
+    });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    await modal.locator('[data-op="sc-create"]').click();
+    await pg.locator("#drop-sc-token").waitFor();
+    await modal.locator('[data-op="sc-copy-url"]').click();
+    await pg.waitForTimeout(1200);
+    assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), base, "旧的回退复制不覆盖之后的复制");
     assert.deepEqual(pg.errors, []);
-    await pg.unroute(`${base}/api/drop/shortcut/token`);
     await fetch(`${base}/api/drop/shortcut/token`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
     await pg.context().close();
     await fetch(`${base}/api/drop/devices/${pg.deviceId}`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });

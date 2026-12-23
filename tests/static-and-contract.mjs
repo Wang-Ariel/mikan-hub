@@ -1548,6 +1548,8 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
     assert.ok(/hasOwnProperty\.call\(sc\.meta, "shortcutUrl"\) \? sc\.meta\.shortcutUrl : BOOT\.shortcutUrl/.test(inner), "explicit null in fresh metadata wins over BOOT");
     // 密钥明文与弹窗生命周期隔离：按打开代数丢弃迟到响应，缓存的元数据剥离 token
     assert.ok(/epoch !== sc\.epoch/.test(modalSrc) && /delete m\.token;/.test(modalSrc), "shortcut token is bound to the modal session and never cached in meta");
+    // 迟到的旧响应 / 剪贴板回调：按弹窗代数 + 复制操作号双重核对，不一致静默放弃
+    assert.ok(/return epoch === sc\.epoch && copyOp === sc\.copyOp;/.test(modalSrc) && /if \(!t \|\| !isCurrent\(\) \|\|/.test(modalSrc), "clipboard fallbacks re-check the modal epoch and copy op");
     assert.ok(inner.includes('target="_blank" rel="noopener noreferrer"'), "one-tap link opens in a new tab without opener/referrer");
     assert.ok(/<details class="drop-sc-manual" id="drop-sc-manual"' \+ \(manualOpen \? " open" : ""\)/.test(inner), "manual steps live in a collapsible <details>");
     assert.equal((inner.match(/step\(\s*\d,/g) || []).length, 3, "first screen has exactly three steps");
