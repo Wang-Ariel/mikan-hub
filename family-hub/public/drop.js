@@ -14,6 +14,7 @@
   var MAX_FILE_BYTES = Number(BOOT.maxFileBytes) || 50 * 1024 * 1024;
   var DEVICE_KEY = "orangeDrop.deviceId";
   var TARGET_KEY = "orangeDrop.target";
+  var ICLOUD_SHORTCUT_RE = /^https:\/\/www\.icloud\.com\/shortcuts\/[A-Za-z0-9]{16,64}\/?$/;
   var root = document.getElementById("drop-app");
   var toastEl = document.getElementById("drop-toast");
 
@@ -154,7 +155,7 @@
     //   off | on | sync-failed（浏览器已订阅、服务端未确认） | off-pending（关闭未完成，可重试）
     notify: { mode: "hidden", busy: false, publicKey: "" },
     // iPhone 分享菜单设置弹窗；token 为刚生成的明文，只在弹窗打开期间保留
-    shortcut: { open: false, phase: "idle", meta: null, token: "", busy: false, confirmRevoke: false, manualOpen: null }
+    shortcut: { open: false, phase: "idle", meta: null, token: "", busy: false, confirmRevoke: false, manualOpen: null, epoch: 0 }
   };
 
   var toastTimer = null;
@@ -1085,10 +1086,13 @@
   }
 
   // ---------- iPhone 分享菜单（快捷指令专属密钥） ----------
+  // 每次打开 / 关闭弹窗都换一代：迟到的响应只要不属于当前这一次打开，就绝不把明文或状态带进来
   function openShortcut() {
     var sc = state.shortcut;
+    sc.epoch++;
     sc.open = true;
     sc.token = "";
+    sc.busy = false;
     sc.confirmRevoke = false;
     sc.manualOpen = null;
     sc.phase = "loading";
@@ -1098,27 +1102,40 @@
 
   function closeShortcut() {
     var sc = state.shortcut;
+    sc.epoch++;
     sc.open = false;
     sc.token = "";
+    sc.busy = false;
     sc.confirmRevoke = false;
     renderShortcutModal();
   }
 
+  // 缓存的元数据不留明文：token 只放在 sc.token 里，关窗 / 停用即清空
+  function shortcutMetaOnly(data) {
+    var m = Object.assign({}, data || {});
+    delete m.token;
+    return m;
+  }
+
   function loadShortcutMeta() {
     var sc = state.shortcut;
+    var epoch = sc.epoch;
     return api("/api/drop/shortcut/token")
       .then(function (res) {
         if (!res.ok) throw new Error("HTTP " + res.status);
         return res.json();
       })
       .then(function (meta) {
-        sc.meta = meta;
+        if (epoch !== sc.epoch) return;
+        sc.meta = shortcutMetaOnly(meta);
         sc.phase = "ready";
       })
       .catch(function () {
-        sc.phase = "error";
+        if (epoch === sc.epoch) sc.phase = "error";
       })
-      .then(renderShortcutModal);
+      .then(function () {
+        if (epoch === sc.epoch) renderShortcutModal();
+      });
   }
 
   // 剪贴板写入要在点击手势里发起（iOS Safari 只认手势内的写入）：先登记一个等密钥到手的 ClipboardItem，
@@ -1162,10 +1179,12 @@
     });
   }
 
-  // 生成（或重新生成）密钥并顺手复制：明文只在这一次返回
+  // 生成（或重新生成）密钥并顺手复制：明文只在这一次返回。先立即显示，剪贴板随后异步写入，
+  // 浏览器的剪贴板授权挂起也不会卡住界面；返回时弹窗已关闭或重开过，明文既不显示也不写剪贴板
   function createShortcutToken() {
     var sc = state.shortcut;
     if (sc.busy) return;
+    var epoch = sc.epoch;
     sc.busy = true;
     sc.confirmRevoke = false;
     renderShortcutModal();
@@ -1177,23 +1196,33 @@
     });
     var copied = copyWhenReady(
       created.then(function (data) {
-        return (data && data.token) || "";
+        return epoch === sc.epoch ? (data && data.token) || "" : "";
       })
     );
     created
       .then(function (data) {
-        sc.token = data.token || "";
-        sc.meta = data;
+        if (epoch !== sc.epoch) {
+          // 服务端已换钥：当前打开的弹窗只更新非敏感元数据
+          if (sc.open && sc.phase === "ready") {
+            sc.meta = shortcutMetaOnly(data);
+            renderShortcutModal();
+          }
+          return;
+        }
+        sc.token = (data && data.token) || "";
+        sc.meta = shortcutMetaOnly(data);
         sc.phase = "ready";
-        return copied.then(function (ok) {
-          if (!data.token) toast("已生成");
+        sc.busy = false;
+        renderShortcutModal();
+        copied.then(function (ok) {
+          if (epoch !== sc.epoch) return;
+          if (!sc.token) toast("已生成");
           else toast(ok ? "已生成并复制密钥" : "已生成新密钥，请点「复制密钥」");
         });
       })
       .catch(function (err) {
+        if (epoch !== sc.epoch) return;
         toast((err && err.message) || "生成失败，请稍后重试");
-      })
-      .then(function () {
         sc.busy = false;
         renderShortcutModal();
       });
@@ -1207,6 +1236,7 @@
       renderShortcutModal();
       return;
     }
+    var epoch = sc.epoch;
     sc.busy = true;
     renderShortcutModal();
     api("/api/drop/shortcut/token", { method: "DELETE" })
@@ -1215,13 +1245,14 @@
           throw new Error(msg);
         });
         sc.token = "";
-        sc.meta = Object.assign({}, sc.meta || {}, { hasToken: false, prefix: null, createdAt: null, lastUsedAt: null });
-        toast("已停用，旧的快捷指令不能再发送");
+        sc.meta = Object.assign(shortcutMetaOnly(sc.meta), { hasToken: false, prefix: null, createdAt: null, lastUsedAt: null });
+        if (epoch === sc.epoch) toast("已停用，旧的快捷指令不能再发送");
       })
       .catch(function (err) {
-        toast((err && err.message) || "停用失败，请稍后重试");
+        if (epoch === sc.epoch) toast((err && err.message) || "停用失败，请稍后重试");
       })
       .then(function () {
+        if (epoch !== sc.epoch) return;
         sc.busy = false;
         sc.confirmRevoke = false;
         renderShortcutModal();
@@ -1472,8 +1503,9 @@
   function renderShortcutModalInner() {
     var sc = state.shortcut;
     var origin = location.origin;
-    var addUrl = (sc.meta && sc.meta.shortcutUrl) || BOOT.shortcutUrl || "";
-    var safeAdd = /^https:\/\/www\.icloud\.com\/shortcuts\//.test(addUrl) ? addUrl : "";
+    // 最新元数据里带了 shortcutUrl（含显式 null = 已关闭）就以它为准，只有还没拿到元数据时才用页面启动时的值
+    var addUrl = sc.meta && Object.prototype.hasOwnProperty.call(sc.meta, "shortcutUrl") ? sc.meta.shortcutUrl : BOOT.shortcutUrl;
+    var safeAdd = typeof addUrl === "string" && ICLOUD_SHORTCUT_RE.test(addUrl) ? addUrl : "";
     var copy = shortcutCopy();
     var mac = devicePlatform() === "mac";
     var modalTitle = /分享菜单$/.test(copy.title) ? copy.title + "设置" : copy.title;
@@ -1518,7 +1550,7 @@
         safeAdd ? "粘贴即用" : "开始使用",
         '<p class="drop-sc-note">' +
           (safeAdd
-            ? "导入时按提示依次粘贴服务地址和专属密钥，点完成即可在系统「分享」菜单中使用（直接点快捷指令也可发送剪贴板）。"
+            ? "导入时按提示依次粘贴服务地址和专属密钥，可随时切回本页分别点复制，完成后即可在系统「分享」菜单中使用（直接点快捷指令也可发送剪贴板）。"
             : "搭好后在系统「分享」菜单点「小橘传书」即可发送（直接点快捷指令也可发送剪贴板）。") +
           "</p>"
       ) +

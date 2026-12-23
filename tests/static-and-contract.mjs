@@ -1540,7 +1540,14 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   {
     const modalSrc = read("family-hub/public/drop.js");
     const inner = modalSrc.slice(modalSrc.indexOf("function renderShortcutModalInner()"), modalSrc.indexOf("var shortcutReturnFocus = null;"));
-    assert.ok(inner.includes('var safeAdd = /^https:\\/\\/www\\.icloud\\.com\\/shortcuts\\//.test(addUrl) ? addUrl : "";'),"one-tap link only accepts https://www.icloud.com/shortcuts/");
+    // 前端一键添加链接校验与后端 ICLOUD_RE 逐字一致，最新元数据显式 null 不回退页面启动值
+    const backRe = dropShortcutSrc.match(/const ICLOUD_RE = (\/.+\/);/);
+    const frontRe = modalSrc.match(/var ICLOUD_SHORTCUT_RE = (\/.+\/);/);
+    assert.ok(backRe && frontRe && backRe[1] === frontRe[1], "front-end iCloud link rule must match drop-shortcut.js ICLOUD_RE exactly");
+    assert.ok(inner.includes('var safeAdd = typeof addUrl === "string" && ICLOUD_SHORTCUT_RE.test(addUrl) ? addUrl : "";'), "one-tap link uses the shared iCloud rule");
+    assert.ok(/hasOwnProperty\.call\(sc\.meta, "shortcutUrl"\) \? sc\.meta\.shortcutUrl : BOOT\.shortcutUrl/.test(inner), "explicit null in fresh metadata wins over BOOT");
+    // 密钥明文与弹窗生命周期隔离：按打开代数丢弃迟到响应，缓存的元数据剥离 token
+    assert.ok(/epoch !== sc\.epoch/.test(modalSrc) && /delete m\.token;/.test(modalSrc), "shortcut token is bound to the modal session and never cached in meta");
     assert.ok(inner.includes('target="_blank" rel="noopener noreferrer"'), "one-tap link opens in a new tab without opener/referrer");
     assert.ok(/<details class="drop-sc-manual" id="drop-sc-manual"' \+ \(manualOpen \? " open" : ""\)/.test(inner), "manual steps live in a collapsible <details>");
     assert.equal((inner.match(/step\(\s*\d,/g) || []).length, 3, "first screen has exactly three steps");

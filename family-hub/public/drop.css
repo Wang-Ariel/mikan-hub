@@ -633,6 +633,13 @@
   background: var(--surface);
 }
 
+/* 桌面居中弹窗略高一些：Mac 上 3 步 + 访达提示一屏放下 */
+@media (min-width: 761px) {
+  .drop-sc-card {
+    max-height: 94vh;
+  }
+}
+
 .drop-sc {
   display: flex;
   flex-direction: column;

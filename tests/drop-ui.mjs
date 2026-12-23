@@ -68,6 +68,8 @@ const ctx = await startFixtureServer({
   env: {
     NODE_EXTRA_CA_CERTS: mockPush.certPath,
     DROP_PUSH_TEST_ENDPOINT_ORIGINS: mockPush.origin,
+    // 走旧变量名：新变量显式置空，宿主环境里的 DROP_SHORTCUT_ICLOUD_URL 不会干扰
+    DROP_SHORTCUT_ICLOUD_URL: "",
     ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: ICLOUD_SHORTCUT,
   },
 });
@@ -1025,7 +1027,7 @@ try {
     // 第 3 步：一句话
     assert.equal(
       (await steps.nth(2).locator(".drop-sc-note").textContent()).trim(),
-      "导入时按提示依次粘贴服务地址和专属密钥，点完成即可在系统「分享」菜单中使用（直接点快捷指令也可发送剪贴板）。"
+      "导入时按提示依次粘贴服务地址和专属密钥，可随时切回本页分别点复制，完成后即可在系统「分享」菜单中使用（直接点快捷指令也可发送剪贴板）。"
     );
     // 首屏不露技术字符串；手动步骤默认折叠
     const firstScreen = await visibleModalText(phone);
@@ -1138,22 +1140,26 @@ try {
     assert.deepEqual(phone.errors, []);
   });
 
-  await test("快捷指令弹窗兜底：没有一键模板（管理员显式关闭）时第 2 步改指向手动步骤且高级步骤默认展开；前端只认 https://www.icloud.com/shortcuts/ 链接", async () => {
-    for (const [label, url] of [
-      ["disabled", ""],
-      ["hostile", "javascript:alert(1)//https://www.icloud.com/shortcuts/0123456789abcdef"],
+  await test("快捷指令弹窗兜底：没有一键模板（管理员显式关闭）时第 2 步改指向手动步骤且高级步骤默认展开；最新元数据显式 null 不回退页面启动值；前端与后端同一条 iCloud 链接规则", async () => {
+    // [用例, 页面启动时的 BOOT.shortcutUrl, 最新元数据里的 shortcutUrl]
+    for (const [label, bootUrl, metaUrl] of [
+      ["disabled", "", null],
+      ["hostile", "javascript:alert(1)//https://www.icloud.com/shortcuts/0123456789abcdef", "javascript:alert(1)//https://www.icloud.com/shortcuts/0123456789abcdef"],
+      ["meta-null-overrides-boot", ICLOUD_SHORTCUT, null],
+      ["prefix-only", ICLOUD_SHORTCUT, "https://www.icloud.com/shortcuts/../x"],
+      ["query-suffix", ICLOUD_SHORTCUT, `${ICLOUD_SHORTCUT}?next=https://evil.example`],
     ]) {
       const pg = await newPage({ width: 390, height: 844 }, ctx.ownerCookie, { userAgent: UA.iphone });
       await pg.route(`${base}/drop`, async (route) => {
         const res = await route.fetch();
-        const html = (await res.text()).replace(`"shortcutUrl":"${ICLOUD_SHORTCUT}"`, `"shortcutUrl":${JSON.stringify(url)}`);
+        const html = (await res.text()).replace(`"shortcutUrl":"${ICLOUD_SHORTCUT}"`, `"shortcutUrl":${JSON.stringify(bootUrl)}`);
         await route.fulfill({ response: res, body: html });
       });
       await pg.route(`${base}/api/drop/shortcut/token`, async (route) => {
         if (route.request().method() !== "GET") return route.continue();
         const res = await route.fetch();
         const body = await res.json();
-        await route.fulfill({ response: res, json: Object.assign(body, { shortcutUrl: url || null }) });
+        await route.fulfill({ response: res, json: Object.assign(body, { shortcutUrl: metaUrl }) });
       });
       await pg.goto(`${base}/drop`);
       await waitLive(pg);
@@ -1173,6 +1179,55 @@ try {
       await pg.context().close();
       await fetch(`${base}/api/drop/devices/${devId}`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
     }
+  });
+
+  await test("快捷指令弹窗生命周期：剪贴板授权挂起时密钥照样立即显示；生成中关窗重开，迟到的响应绝不把明文带进新弹窗或剪贴板", async () => {
+    await fetch(`${base}/api/drop/shortcut/token`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
+    const pg = await openDrop({ width: 390, height: 844 }, ctx.ownerCookie, UA.iphone);
+    const modal = pg.locator("#drop-sc-modal");
+    // 1) 剪贴板一直不答复（例如系统授权弹窗挂着）：明文先显示，按钮恢复可用
+    await pg.evaluate(() => {
+      const hang = () => new Promise(() => {});
+      navigator.clipboard.write = hang;
+      navigator.clipboard.writeText = hang;
+    });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-create"]').click();
+    await pg.locator("#drop-sc-token").waitFor({ timeout: 3000 });
+    assert.match(await pg.inputValue("#drop-sc-token"), /^ohs_[A-Za-z0-9_-]{43}$/);
+    assert.equal(await modal.locator('[data-op="sc-create"]:disabled').count(), 0, "busy 已解除");
+    await pg.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    await pg.reload();
+    await waitLive(pg);
+    // 2) 生成请求在途时关窗再重开：旧响应只更新非敏感元数据
+    await pg.evaluate(() => navigator.clipboard.writeText("sentinel"));
+    await pg.route(`${base}/api/drop/shortcut/token`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const res = await route.fetch();
+      await new Promise((r) => setTimeout(r, 900));
+      await route.fulfill({ response: res });
+    });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    const posted = pg.waitForResponse((r) => r.url().endsWith("/api/drop/shortcut/token") && r.request().method() === "POST");
+    await modal.locator('[data-op="sc-create"]').click();
+    await pg.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    const late = await (await posted).json();
+    assert.match(late.token, /^ohs_[A-Za-z0-9_-]{43}$/);
+    await modal.locator(".drop-sc-hint code", { hasText: late.token.slice(0, 8) }).waitFor();
+    await pg.waitForTimeout(300);
+    assert.equal(await pg.locator("#drop-sc-token").count(), 0, "旧响应不把明文注入新弹窗");
+    assert.ok(!(await modal.textContent()).includes(late.token.slice(8)));
+    assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), "sentinel", "旧响应不写剪贴板");
+    assert.deepEqual(pg.errors, []);
+    await pg.unroute(`${base}/api/drop/shortcut/token`);
+    await fetch(`${base}/api/drop/shortcut/token`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
+    await pg.context().close();
+    await fetch(`${base}/api/drop/devices/${pg.deviceId}`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
   });
 
   await test("「iPhone 分享菜单设置」暗色模式：跟随系统外观，对比清晰、无溢出；桌面 1280 居中弹窗", async () => {

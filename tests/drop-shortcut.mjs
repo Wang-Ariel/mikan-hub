@@ -43,6 +43,8 @@ const ctx = await startFixtureServer({
     NODE_EXTRA_CA_CERTS: mock.certPath,
     DROP_PUSH_TEST_ENDPOINT_ORIGINS: mock.origin,
     DROP_SSE_HEARTBEAT_MS: "800",
+    // 走旧变量名：新变量显式置空，宿主环境里的 DROP_SHORTCUT_ICLOUD_URL 不会干扰
+    DROP_SHORTCUT_ICLOUD_URL: "",
     ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: "https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef",
   },
 });
