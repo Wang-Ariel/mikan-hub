@@ -16,8 +16,11 @@ const SW_SRC = fs.readFileSync(path.join(__dirname, "../family-hub/public/family
 const ORIGIN = "https://hub.example.test";
 const OWNER = "user-A";
 const MEDIA_REV = "inc1:revA-1";
-// 假图片字节的填充值：0x07 不会出现在任何 JSON 文本里，可用来识别响应体中的图片泄漏。
+// 假图片字节的填充值：0x07 / 0x08 不会出现在任何 JSON 文本里，可用来识别响应体中的图片泄漏。
+// 预置进缓存的图片默认用 0x07；用例可把上游网络改成 0x08，以区分「缓存命中」与「网络回源」的字节。
 const FAKE_IMAGE_BYTE = 7;
+const NETWORK_IMAGE_BYTE = 8;
+const IMAGE_FILL_BYTES = [FAKE_IMAGE_BYTE, NETWORK_IMAGE_BYTE];
 
 console.log("=== SW thumbnail cache: session TTL, zero-rewrite hits, in-memory LRU & precise eviction ===");
 
@@ -37,6 +40,8 @@ function viewUrl(n) {
 function makeCaches() {
   const store = new Map();
   let failDelete = null;
+  let keysHold = null;
+  let keysFailure = null;
   const stats = { open: 0, keys: 0, match: 0, put: 0, delete: 0 };
   const bucket = (name) => {
     if (!store.has(name)) store.set(name, new Map());
@@ -74,8 +79,28 @@ function makeCaches() {
     setFailDelete(fn) {
       failDelete = fn;
     },
+    // 暂停下一次 caches.keys()，模拟异步清理被挂起；release() 后继续。
+    holdNextKeys() {
+      let reached;
+      let release;
+      const arrived = new Promise((r) => { reached = r; });
+      const gate = new Promise((r) => { release = r; });
+      keysHold = { reached, gate };
+      return { arrived, release: () => release() };
+    },
+    setKeysFailure(fn) {
+      keysFailure = fn;
+    },
     api: {
       async keys() {
+        if (keysHold) {
+          const hold = keysHold;
+          keysHold = null;
+          hold.reached();
+          await hold.gate;
+        }
+        const err = keysFailure ? keysFailure() : null;
+        if (err) throw err;
         return Array.from(store.keys());
       },
       async has(name) {
@@ -97,7 +122,7 @@ function bootSw({ caches, clock, meUser = OWNER, thumbStatus = () => 200, bytesF
   const channels = [];
   const counters = { me: 0, thumbs: 0 };
   const warnings = [];
-  const state = { meUser, thumbStatus, bytesFor, thumbGate: null, meGate: null };
+  const state = { meUser, thumbStatus, bytesFor, thumbGate: null, meGate: null, imageByte: FAKE_IMAGE_BYTE };
   class FakeDate extends Date {
     static now() {
       return clock.now;
@@ -130,7 +155,7 @@ function bootSw({ caches, clock, meUser = OWNER, thumbStatus = () => 200, bytesF
       Object.defineProperty(r, "type", { value: "basic" });
       return r;
     }
-    const r = new Response(new Uint8Array(state.bytesFor(u)).fill(FAKE_IMAGE_BYTE), {
+    const r = new Response(new Uint8Array(state.bytesFor(u)).fill(state.imageByte), {
       status: 200,
       headers: {
         "Content-Type": "image/jpeg",
@@ -579,6 +604,7 @@ async function settleMedia(pending) {
       status: resp.status,
       staleAuth: resp.headers.get("X-FH-SW-Stale-Auth") === "1",
       contentType: resp.headers.get("content-type") || "",
+      cacheControl: resp.headers.get("cache-control") || "",
       owner: resp.headers.get("x-fh-thumb-owner") || "",
       bytes: body.byteLength,
       body,
@@ -590,13 +616,17 @@ async function settleMedia(pending) {
 const settleThumbs = settleMedia;
 
 // fail closed 的响应体必须恰好是 SW 的 JSON 错误载荷 {statusCode:401,error}：不得混入任何图片字节或额外字节。
-function assertAllFailClosed(results, label) {
+// 契约：MIME 恰为 application/json、Cache-Control 含 private 与 no-store、error 为预期的非空原因码。
+function assertAllFailClosed(results, label, expectedReason = "superseded_verification") {
   for (const [i, r] of results.entries()) {
     const tag = `${label}: media #${i + 1}`;
     assert.equal(r.status, 401, `${tag} must fail closed with 401`);
     assert.equal(r.staleAuth, true, `${tag} must be the SW stale-auth response`);
-    assert.ok(r.contentType.startsWith("application/json"), `${tag} must not carry an image content type (got ${r.contentType})`);
-    assert.ok(!r.body.includes(FAKE_IMAGE_BYTE), `${tag} must not leak any image bytes`);
+    const mime = r.contentType.split(";")[0].trim().toLowerCase();
+    assert.equal(mime, "application/json", `${tag} must be exactly application/json (got ${r.contentType})`);
+    const ccTokens = r.cacheControl.toLowerCase().split(",").map((t) => t.trim());
+    assert.ok(ccTokens.includes("private") && ccTokens.includes("no-store"), `${tag} must be private, no-store (got ${r.cacheControl})`);
+    for (const b of IMAGE_FILL_BYTES) assert.ok(!r.body.includes(b), `${tag} must not leak any image bytes`);
     let payload = null;
     try {
       payload = JSON.parse(new TextDecoder().decode(r.body));
@@ -604,7 +634,8 @@ function assertAllFailClosed(results, label) {
     assert.ok(payload && typeof payload === "object", `${tag} body must be the JSON stale-auth payload`);
     assert.deepEqual(Object.keys(payload).sort(), ["error", "statusCode"], `${tag} payload must only carry statusCode/error`);
     assert.equal(payload.statusCode, 401);
-    assert.equal(typeof payload.error, "string");
+    assert.ok(typeof payload.error === "string" && payload.error.length > 0, `${tag} must carry a reason code`);
+    assert.equal(payload.error, expectedReason, `${tag} reason code`);
     assert.equal(r.bytes, new TextEncoder().encode(JSON.stringify(payload)).byteLength, `${tag} body must be exactly the JSON payload (${r.bytes} bytes measured)`);
   }
 }
@@ -834,13 +865,15 @@ async function seedPersistedOwnerAvatars(caches, clock, uid = OWNER) {
   assert.equal(avatarKeys(caches, uid).length, AVATARS.length);
 }
 
-function assertAllAvatarsServed(results, label) {
+// expectedByte 区分来源：FAKE_IMAGE_BYTE = 预置缓存命中，NETWORK_IMAGE_BYTE = 上游网络回源。
+function assertAllAvatarsServed(results, label, expectedByte = FAKE_IMAGE_BYTE) {
   for (const [i, r] of results.entries()) {
     assert.equal(r.status, 200, `${label}: avatar #${i + 1} must not be a stale-auth 401 (got ${r.status})`);
     assert.equal(r.staleAuth, false);
     assert.ok(r.contentType.startsWith("image/"), `${label}: avatar #${i + 1} must be an image`);
     assert.equal(r.bytes, 64, `${label}: avatar #${i + 1} must carry the full image body`);
-    assert.ok(r.body.every((b) => b === FAKE_IMAGE_BYTE));
+    const source = expectedByte === FAKE_IMAGE_BYTE ? "the persisted cache" : "the network";
+    assert.ok(r.body.every((b) => b === expectedByte), `${label}: avatar #${i + 1} bytes must come from ${source}`);
   }
 }
 
@@ -853,6 +886,7 @@ for (const order of [
     const clock = { now: 20_000_000 };
     await seedPersistedOwnerAvatars(caches, clock);
     const cold = bootSw({ caches, clock });
+    cold.state.imageByte = NETWORK_IMAGE_BYTE;
     const gate = holdSessionVerifications(cold);
     const pending = AVATARS.map((n) => cold.getDeferred(avatarUrl(n)));
     await gate.waitFor(1);
@@ -940,5 +974,148 @@ await step("[cold-start 401][avatar][fail-closed] Logout then same-account re-lo
   const after = await settleMedia([sw.getDeferred(avatarUrl(0))]);
   assert.equal(after[0].status, 200, "Avatar requests issued after the re-login are served normally");
 });
+
+await step("[cold-start 401][avatar] Versioned avatar (?v=) after a cold-start AUTH_SYNC race is a fresh cache hit: 200, cached bytes, 0 upstream fetches", async () => {
+  const caches = makeCaches();
+  const clock = { now: 24_000_000 };
+  const versioned = `${avatarUrl(0)}?v=rev-7`;
+  const warm = bootSw({ caches, clock });
+  await warm.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  assert.equal((await warm.get(versioned)).status, 200);
+  assert.deepEqual(avatarKeys(caches), [versioned]);
+  const cold = bootSw({ caches, clock });
+  cold.state.imageByte = NETWORK_IMAGE_BYTE;
+  const gate = holdSessionVerifications(cold);
+  const pending = [cold.getDeferred(versioned)];
+  await gate.waitFor(1);
+  const sync = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  await gate.waitFor(2);
+  caches.reset();
+  await gate.release(1);
+  await gate.release(2);
+  assertAllAvatarsServed(await settleMedia(pending), "versioned avatar", FAKE_IMAGE_BYTE);
+  assert.ok(caches.stats.match >= 1, "Versioned avatar must be read from CacheStorage");
+  assert.equal(cold.counters.thumbs, 0, "A fresh versioned cache hit must not refetch upstream (not even in the background)");
+  assert.equal((await sync).ok, true);
+});
+
+// [P1] 被取代的校验在异步清理恢复后不得写 TTL / 返回 ok：
+// #1（首批）被 #2 AUTH_SYNC 取代 -> #2 冷启动建立身份后挂起在 caches.keys() 清理 -> #3 AUTH_SYNC 开始 -> #2 恢复。
+// 首批媒体必须等待 #3 的结果，而不是沿用 #2 提前返回 200。
+const MEDIA_KINDS = [
+  {
+    kind: "thumbnail",
+    urls: [1, 2, 3, 4, 5].map((i) => thumbUrl(i)),
+    seed: (caches, clock) => seedPersistedOwnerBucket(caches, clock),
+    keys: (caches) => bucketKeys(caches),
+    serve: (results, label) => {
+      for (const [i, r] of results.entries()) {
+        assert.equal(r.status, 200, `${label}: thumbnail #${i + 1} (got ${r.status})`);
+        assert.equal(r.owner, OWNER);
+        assert.ok(r.body.every((b) => b === FAKE_IMAGE_BYTE), `${label}: thumbnail #${i + 1} must come from the persisted cache`);
+      }
+    },
+  },
+  {
+    kind: "avatar",
+    urls: AVATARS.map((n) => avatarUrl(n)),
+    seed: (caches, clock) => seedPersistedOwnerAvatars(caches, clock),
+    keys: (caches) => avatarKeys(caches),
+    serve: (results, label) => assertAllAvatarsServed(results, label, FAKE_IMAGE_BYTE),
+  },
+];
+
+for (const media of MEDIA_KINDS) {
+  for (const outcome of ["unauthenticated", "network error", "same-account ok"]) {
+    await step(`[P1 superseded-after-cleanup][${media.kind}] #2 resumes after #3 AUTH_SYNC started; #3 ${outcome} decides the first wave`, async () => {
+      const caches = makeCaches();
+      const clock = { now: 25_000_000 };
+      await media.seed(caches, clock);
+      const cold = bootSw({ caches, clock });
+      cold.state.imageByte = NETWORK_IMAGE_BYTE;
+      const gate = holdSessionVerifications(cold);
+      const pending = media.urls.map((u) => cold.getDeferred(u));
+      let settledCount = 0;
+      for (const p of pending) p.response().then(() => { settledCount += 1; });
+      await gate.waitFor(1);
+      const syncA = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+      await gate.waitFor(2);
+      await gate.release(1);
+      const cleanup = caches.holdNextKeys();
+      await gate.release(2);
+      await cleanup.arrived;
+      const syncB = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+      await gate.waitFor(3);
+      cleanup.release();
+      for (let i = 0; i < 30; i++) await new Promise((r) => setTimeout(r, 0));
+      assert.equal(settledCount, 0, "First-wave media must not be answered from the superseded #2 verification");
+      if (outcome === "unauthenticated") {
+        cold.state.meUser = "";
+        await gate.release(3);
+      } else if (outcome === "network error") {
+        await gate.fail(3);
+      } else {
+        await gate.release(3);
+      }
+      const results = await settleMedia(pending);
+      await Promise.all([syncA, syncB]);
+      if (outcome === "same-account ok") {
+        media.serve(results, `${media.kind} after #3 ok`);
+        assert.equal(media.keys(caches).length, media.urls.length, "Same-account verification keeps the bucket");
+      } else {
+        assertAllFailClosed(results, `${media.kind} after #3 ${outcome}`);
+        assert.equal(media.keys(caches).length, 0, `#3 ${outcome} must purge the bucket`);
+      }
+      const ttlProbe = cold.counters.me;
+      cold.state.meGate = null;
+      await cold.get(media.urls[0]);
+      if (outcome === "same-account ok") {
+        assert.equal(cold.counters.me, ttlProbe, "Only the winning #3 verification may establish the session TTL");
+      } else {
+        assert.equal(cold.counters.me, ttlProbe + 1, "No TTL may survive a failed #3 verification");
+      }
+    });
+  }
+}
+
+// [P2] 校验/跟随期间异步缓存清理（caches.keys()）reject：受控 401 + 诊断日志，不得让 respondWith 拿到 rejected Promise。
+for (const media of MEDIA_KINDS) {
+  for (const phase of ["first verification", "followed AUTH_SYNC verification"]) {
+    await step(`[P2 cleanup reject][${media.kind}] caches.keys() rejects during the ${phase} -> controlled 401 verification_error + diagnostic, then recovers`, async () => {
+      const caches = makeCaches();
+      const clock = { now: 26_000_000 };
+      await media.seed(caches, clock);
+      const cold = bootSw({ caches, clock });
+      cold.state.imageByte = NETWORK_IMAGE_BYTE;
+      let pending;
+      let sync = null;
+      if (phase === "first verification") {
+        caches.setKeysFailure(() => new Error("simulated caches.keys() failure"));
+        pending = media.urls.map((u) => cold.getDeferred(u));
+      } else {
+        const gate = holdSessionVerifications(cold);
+        pending = media.urls.map((u) => cold.getDeferred(u));
+        await gate.waitFor(1);
+        sync = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+        await gate.waitFor(2);
+        await gate.release(1);
+        caches.setKeysFailure(() => new Error("simulated caches.keys() failure"));
+        await gate.release(2);
+        gate.stop();
+      }
+      const outcomes = await Promise.allSettled(pending.map((p) => p.response()));
+      const rejected = outcomes.filter((o) => o.status === "rejected").length;
+      assert.equal(rejected, 0, `${media.kind}: respondWith must never receive a rejected promise (${rejected} rejected)`);
+      const results = await settleMedia(pending);
+      assertAllFailClosed(results, `${media.kind} cleanup reject`, "verification_error");
+      assert.ok(cold.warnings.some((w) => w.includes("会话校验失败") && w.includes("simulated caches.keys() failure")), "The failure must be logged with its cause");
+      assert.equal(cold.counters.thumbs, 0, "No protected media may be fetched when verification failed");
+      if (sync) await sync;
+      caches.setKeysFailure(null);
+      const recovered = await settleMedia([cold.getDeferred(media.urls[0])]);
+      assert.equal(recovered[0].status, 200, `${media.kind}: the next request after the storage error recovers`);
+    });
+  }
+}
 
 console.log("SW thumbnail cache tests passed!\n");

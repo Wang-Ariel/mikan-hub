@@ -538,6 +538,9 @@ function ensureVerifiedSession(opts) {
     return { status: "ok", uid: verifiedThumbUserId, epoch: thumbAuthEpoch, mediaRev: verifiedMediaRev };
   })()
     .then((res) => {
+      // 身份建立/切号/媒体版本分支会等待异步清理；期间若已有更新一轮校验（如另一条 AUTH_SYNC）开始，
+      // 本轮结果即被取代：不得写 TTL、不得向等待者返回 ok，交由最新一轮校验决定。
+      if (res && res.status === "ok" && mySeq !== sessionVerifySeq) return { status: "superseded" };
       if (
         res &&
         res.status === "ok" &&
@@ -564,18 +567,24 @@ function ensureVerifiedSession(opts) {
 // 冷启动时 clients.claim() 触发的 FAMILY_HUB_AUTH_SYNC（以及其它标签页的同步）会强制发起新一轮校验，
 // 令首批媒体请求所等待的校验变为 superseded。若期间未跨越任何破坏性认证边界，则有界地跟随最新一轮校验，
 // 而不是把首批缩略图误判为 401；一旦跨越边界、跟随次数耗尽或最新一轮校验未通过，一律 fail closed。
+// 校验或其异步缓存清理（如 caches.keys()）抛错时记录诊断并返回 status: "error"，由调用方受控地 fail closed。
 async function verifySessionForMediaFetch() {
   const startBoundary = authBoundarySeq;
-  let result = await ensureVerifiedSession({ detailed: true });
-  let followed = false;
-  for (let i = 0; i < SESSION_VERIFY_FOLLOW_MAX && result && result.status === "superseded"; i++) {
-    if (authBoundarySeq !== startBoundary) return { status: "superseded" };
-    followed = true;
-    result = await (sessionVerifyInFlight || ensureVerifiedSession({ detailed: true }));
+  try {
+    let result = await ensureVerifiedSession({ detailed: true });
+    let followed = false;
+    for (let i = 0; i < SESSION_VERIFY_FOLLOW_MAX && result && result.status === "superseded"; i++) {
+      if (authBoundarySeq !== startBoundary) return { status: "superseded" };
+      followed = true;
+      result = await (sessionVerifyInFlight || ensureVerifiedSession({ detailed: true }));
+    }
+    if (!result || result.status === "superseded") return { status: "superseded" };
+    if (followed && (authBoundarySeq !== startBoundary || result.status !== "ok")) return { status: "superseded" };
+    return result;
+  } catch (err) {
+    console.warn("[family-sw] 媒体请求的会话校验失败，按未授权处理", (err && err.message) || String(err));
+    return { status: "error", reason: "verification_error" };
   }
-  if (!result || result.status === "superseded") return { status: "superseded" };
-  if (followed && (authBoundarySeq !== startBoundary || result.status !== "ok")) return { status: "superseded" };
-  return result;
 }
 
 function isStrictlyNetworkOnlyRequest(request, url) {
@@ -1090,6 +1099,9 @@ async function handleThumbFetch(event, request, url) {
   if (!verifyResult || verifyResult.status === "superseded") {
     return buildStaleAuthThumbResponse("superseded_verification");
   }
+  if (verifyResult.status === "error") {
+    return buildStaleAuthThumbResponse(verifyResult.reason);
+  }
   if (verifyResult.status !== "ok") {
     // Only allow unauthenticated pass-through when the request started unauthenticated AND no newer auth epoch took over.
     if (startUserId || verifyResult.epoch !== thumbAuthEpoch || verifiedThumbUserId) {
@@ -1482,6 +1494,9 @@ async function handleAvatarFetch(event, request, url) {
   const verifyResult = await verifySessionForMediaFetch();
   if (!verifyResult || verifyResult.status === "superseded") {
     return buildStaleAuthThumbResponse("superseded_verification");
+  }
+  if (verifyResult.status === "error") {
+    return buildStaleAuthThumbResponse(verifyResult.reason);
   }
   if (verifyResult.status !== "ok") {
     if (startUserId || verifyResult.epoch !== thumbAuthEpoch || verifiedThumbUserId) {
