@@ -659,6 +659,7 @@
         window.history.replaceState(window.history.state, "", `${u.pathname}${u.search}${u.hash}`);
       }
     } catch (_e) {}
+    syncedNavHashAfterWrite();
   }
 
   function getShareTerminalFallbackMessage(statusCode, fallbackMessage) {
@@ -691,6 +692,7 @@
         window.history.replaceState(window.history.state, "", "/#tab=store");
       }
     } catch (_e) {}
+    syncedNavHashAfterWrite();
     try {
       await Promise.all([loadHubLists(), loadPhotosConfig(), loadLatestAppVersion(false), loadNotificationState()]);
     } catch (_e) {}
@@ -1279,6 +1281,15 @@
     };
   }
 
+  // location.hash the app last wrote (or adopted) as its own nav URL. When the live hash differs, a
+  // fragment navigation (location.hash = …, link, address bar, Back across base entries) has committed
+  // but its queued hashchange has not been routed yet.
+  let lastSyncedNavHash = String(window.location.hash || "");
+
+  function syncedNavHashAfterWrite() {
+    lastSyncedNavHash = String(window.location.hash || "");
+  }
+
   function persistNavState() {
     const valid = normalizeTab(state.tab) || "store";
     const navSnap = snapshotNavState();
@@ -1294,6 +1305,13 @@
         const u = new URL(window.location.href);
         u.searchParams.delete("tab");
         u.hash = desiredHash;
+        // Never let a passive re-persist of an UNCHANGED nav state (e.g. an async render from a superseded
+        // search/list load) clobber a committed-but-unrouted fragment navigation back to the old hash; the
+        // pending hashchange must still see its target. A changed nav state (a newer explicit tab switch or
+        // deep link) still writes, so the router then reads that newer hash instead of the stale fragment.
+        if (String(window.location.hash || "") !== lastSyncedNavHash && u.hash === lastSyncedNavHash) {
+          return;
+        }
         const nextUrl = `${u.pathname}${u.search}${u.hash}`;
         const curUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
         if (nextUrl === curUrl) {
@@ -1311,6 +1329,7 @@
       } catch (_e) {
         updatedUrl = false;
       }
+      syncedNavHashAfterWrite();
       try {
         if (updatedUrl) {
           window.sessionStorage.removeItem(TAB_FALLBACK_KEY);
@@ -23484,6 +23503,11 @@
     if (IS_ANDROID_APP) return;
     const st = event && event.state && typeof event.state === "object" && !Array.isArray(event.state) ? event.state : null;
     const landing = classifyOverlayHistoryLanding(st);
+    if (pendingHistoryUnwind || overlayHistoryStack.length > 0 || landing.kind === "forward_closed") {
+      // Overlay history traversal: the app reconciles to its own nav state (and re-persists it) instead of
+      // routing the landed entry's hash, so adopt the landed URL rather than shielding it from that re-persist.
+      lastSyncedNavHash = String(window.location.hash || "");
+    }
 
     if (pendingHistoryUnwind) {
       const u = pendingHistoryUnwind;
@@ -23671,23 +23695,9 @@
     }
   });
 
-  // Route by the fragment this hashchange actually navigated to (event.newURL), not the live
-  // location.hash: an async completion (e.g. a superseded Explore search or list load calling
-  // persistNavState()) can replaceState() the URL back to the old nav hash after the fragment
-  // navigation commits but before this queued event runs, which would silently drop the new target.
-  function getHashChangeTargetHash(event) {
-    const newUrl = event && typeof event.newURL === "string" ? event.newURL : "";
-    if (newUrl) {
-      try {
-        return new URL(newUrl).hash;
-      } catch (_e) {}
-    }
-    return window.location.hash;
-  }
-
-  window.addEventListener("hashchange", (event) => {
+  window.addEventListener("hashchange", () => {
     if (BOOT.mode === "share" || pendingHistoryUnwind) return;
-    const rawHash = String(getHashChangeTargetHash(event) || "").replace(/^#/, "");
+    const rawHash = String(window.location.hash || "").replace(/^#/, "");
     if (!rawHash) {
       navigateToDeepLink("/#tab=store", { source: "hashchange" });
       return;

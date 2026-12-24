@@ -8206,41 +8206,113 @@ try {
           if (body.query) searchQueriesSeen.push(body.query);
           await route.continue();
         });
+        // Register BEFORE triggering: the "AI 搜图「…」" title renders before the request is sent, so the title alone
+        // does not prove the search request was dispatched.
+        const waitForSearchQuery = (q) =>
+          page.waitForRequest((req) => {
+            if (req.method() !== "POST" || !req.url().endsWith("/api/family/photos/search")) return false;
+            try { return JSON.parse(req.postData() || "{}").query === q; } catch { return false; }
+          });
+        const readNavHash = () =>
+          page.evaluate(() => {
+            const p = new URLSearchParams(String(window.location.hash || "").replace(/^#/, ""));
+            return { tab: p.get("tab"), sub: p.get("sub"), q: p.get("q") };
+          });
+        // __e2eAfterHashchange() resolves after the NEXT hashchange is dispatched (registered after boot, so after the app router);
+        // __e2eRerenderUnchangedNav() runs a real render() pass without changing nav state (enters photo select mode).
+        await page.evaluate(() => {
+          window.__e2eAfterHashchange = () =>
+            new Promise((resolve) => window.addEventListener("hashchange", () => setTimeout(resolve, 0), { once: true }));
+          window.__e2eRerenderUnchangedNav = () => {
+            document.querySelector('[data-action="photo-toggle-select"]').click();
+          };
+        });
+
+        const seaReq = waitForSearchQuery("海边");
         await page.evaluate(() => { window.location.hash = "#tab=photos&sub=explore&q=海边"; });
+        await seaReq;
         await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「海边」"));
         // Change Explore search fragment to ANOTHER query while ALREADY on Explore!
+        const catReq = waitForSearchQuery("小猫");
         await page.evaluate(() => { window.location.hash = "#tab=photos&sub=explore&q=小猫"; });
+        await catReq;
         await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「小猫」"));
         assert.ok(searchQueriesSeen.includes("海边") && searchQueriesSeen.includes("小猫"), `Live Explore hashchange must dispatch both queries, saw: ${JSON.stringify(searchQueriesSeen)}`);
+        assert.deepEqual(await readNavHash(), { tab: "photos", sub: "explore", q: "小猫" }, "Live Explore hashchange must leave the address bar on the new query");
 
-        // Deterministic replay of the async-render race: a still-running Explore load/search that
-        // re-renders (render() -> persistNavState() -> history.replaceState) between the fragment
-        // navigation commit and the queued hashchange task rewrites location.hash back to the OLD nav
-        // hash. The router MUST route by the hashchange's own newURL, not the clobbered live hash.
-        const setHashThenStaleReplace = (nextHash, staleHash) =>
-          page.evaluate(({ nextHash, staleHash }) => {
-            window.location.hash = nextHash;
-            window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}${staleHash}`);
-          }, { nextHash, staleHash });
-        await setHashThenStaleReplace("#tab=photos&sub=explore&q=日落", "#tab=photos&sub=explore&q=小猫");
+        // Deterministic replay of the async-render race: a render() of the UNCHANGED nav state (an in-flight Explore search,
+        // subject feed or list load completing; replayed here by a same-task re-render) that lands between the fragment
+        // navigation commit and the queued hashchange runs persistNavState(); it must NOT rewrite the URL back to the old
+        // nav hash, or the router would route the stale hash instead of the new target.
+        await page.waitForSelector('[data-action="photo-toggle-select"]');
+        const sunsetReq = waitForSearchQuery("日落");
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=photos&sub=explore&q=日落";
+          window.__e2eRerenderUnchangedNav();
+          return afterHashchange;
+        });
+        await sunsetReq;
         await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「日落」"));
-        assert.ok(searchQueriesSeen.includes("日落"), `Explore hashchange clobbered by a stale nav replaceState must still dispatch the new query, saw: ${JSON.stringify(searchQueriesSeen)}`);
+        assert.ok(searchQueriesSeen.includes("日落"), `Explore hashchange racing an unchanged-nav re-render must still dispatch the new query, saw: ${JSON.stringify(searchQueriesSeen)}`);
+        assert.deepEqual(await readNavHash(), { tab: "photos", sub: "explore", q: "日落" }, "Unchanged-nav re-render must not rewrite a pending fragment navigation back to the old query");
 
         // Invalid module fragment MUST trigger unified router's invalid-link notice and fall back to store!
         await page.evaluate(() => { window.location.hash = "#tab=invalid_module_xyz"; });
         await page.waitForSelector("#store-results");
         const badHashToast = await page.textContent(".toast");
         assert.ok(badHashToast && badHashToast.includes("无效的跳转链接"), `Invalid live hash fragment must show router notice, got: ${badHashToast}`);
+        assert.equal((await readNavHash()).tab, "store", "Invalid live hash fragment must fall back to #tab=store in the address bar");
 
-        // Same race on the invalid-module fallback (the flaky CI symptom): the in-flight Explore search re-render
-        // restores "#tab=photos&sub=explore&q=…" before hashchange runs; the router MUST still reject the target and fall back to store.
+        // Same race on the invalid-module fallback (the flaky CI symptom): the Explore re-render lands before hashchange runs;
+        // the router MUST still reject the target and fall back to store.
+        const seaReq2 = waitForSearchQuery("海边");
         await page.evaluate(() => { window.location.hash = "#tab=photos&sub=explore&q=海边"; });
+        await seaReq2;
         await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「海边」"));
         await page.evaluate(() => document.querySelector(".toast")?.remove());
-        await setHashThenStaleReplace("#tab=invalid_module_xyz", "#tab=photos&sub=explore&q=海边");
+        await page.waitForSelector('[data-action="photo-toggle-select"]');
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=invalid_module_xyz";
+          window.__e2eRerenderUnchangedNav();
+          return afterHashchange;
+        });
         await page.waitForSelector("#store-results");
-        const clobberedBadHashToast = await page.textContent(".toast");
-        assert.ok(clobberedBadHashToast && clobberedBadHashToast.includes("无效的跳转链接"), `Invalid hash clobbered by a stale nav replaceState must still show router notice, got: ${clobberedBadHashToast}`);
+        const racedBadHashToast = await page.textContent(".toast");
+        assert.ok(racedBadHashToast && racedBadHashToast.includes("无效的跳转链接"), `Invalid hash racing an unchanged-nav re-render must still show router notice, got: ${racedBadHashToast}`);
+        assert.equal((await readNavHash()).tab, "store", "Invalid hash racing an unchanged-nav re-render must end on #tab=store");
+
+        // A NEWER explicit navigation issued after the fragment commit but before its hashchange runs MUST win:
+        // the stale hashchange (#tab=photos) must never drag the page or the address bar back.
+        const assertStaysOnMine = async (label) => {
+          await page.waitForSelector('.nav-tab.active[data-tab="mine"]');
+          await page.waitForTimeout(300);
+          const st = await page.evaluate(() => ({
+            active: Array.from(document.querySelectorAll(".nav-tab.active")).map((el) => el.getAttribute("data-tab")),
+            photosUi: Boolean(document.querySelector(".photos-subnav-btn")),
+          }));
+          assert.deepEqual(st.active, ["mine"], `[${label}] stale hashchange must not switch away from the newer Mine navigation, active tabs: ${JSON.stringify(st.active)}`);
+          assert.equal(st.photosUi, false, `[${label}] stale #tab=photos hashchange must not render Photos`);
+          assert.equal((await readNavHash()).tab, "mine", `[${label}] address bar must stay on #tab=mine`);
+        };
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=photos";
+          document.querySelector('.nav-tab[data-tab="mine"]').click();
+          return afterHashchange;
+        });
+        await assertStaysOnMine("explicit Mine tab click");
+
+        await page.click('.nav-tab[data-tab="store"]');
+        await page.waitForSelector("#store-results");
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=photos";
+          window.__onNotificationDeepLink__("/#tab=mine");
+          return afterHashchange;
+        });
+        await assertStaysOnMine("notification deep link /#tab=mine");
         await page.unroute("**/api/family/photos/search");
       }
 
