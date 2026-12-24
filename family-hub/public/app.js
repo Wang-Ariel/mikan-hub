@@ -13396,6 +13396,8 @@
       if (!RULE_TYPES.some(([v]) => v === mode) || mode === f.matchMode) return;
       f.matchMode = mode;
       f.multiMatch = "any";
+      // 「识别后自动加入」不跨类型继承：每次切换都回到默认的待确认。
+      f.autoJoin = false;
       render();
       ensureRuleFormSubjects(f);
     } else if (action === "rule-pick") {
@@ -15317,6 +15319,17 @@
       </article>`;
     }
     const batch = resolveActiveSubjectBatch(s);
+    // 识别后自动加入的结果（含部分失败）要明确告知，不能静默吞掉。
+    const auto = lane.view === "add" && s.state === "ready" && s.auto && typeof s.auto === "object" ? s.auto : null;
+    const autoAdded = auto ? Number(auto.added) || 0 : 0;
+    const autoNote = auto && autoAdded ? `<div role="status" class="subject-success">已自动加入 ${autoAdded} 张</div>` : "";
+    const autoWarn = auto && auto.message ? `<div role="alert" class="subject-warning">${esc(String(auto.message))}</div>` : "";
+    if (s.state === "ready" && !batch && (autoNote || autoWarn)) {
+      return `<article class="photo-rec-card subject-scan-card" data-subject-lane="${k}">
+        <div class="photo-rec-card-title"><span>${esc(label)} · 识别后自动加入</span></div>
+        ${autoNote}${autoWarn}
+      </article>`;
+    }
     if (s.state !== "ready" || !batch) return "";
     const disabled = lane.busy || lane.loading ? "disabled" : "";
     const items = batch.items || [];
@@ -15356,6 +15369,7 @@
       <div class="subject-batch-meta">${esc(statusParts.join(" · "))}</div>
       ${lane.notice ? `<div role="status" class="subject-success">${esc(lane.notice)}</div>` : ""}
       ${lane.warning || lane.error ? `<div role="alert" class="subject-warning">${esc(lane.warning || lane.error)}</div>` : ""}
+      ${autoNote}${autoWarn}
       ${skipped && lane.kind === "people" ? `<div class="subject-note">${skipped} 张缺少人脸位置，未参与推荐。</div>` : ""}
       <div class="subject-batch-grid" role="list" aria-label="本批候选照片">
         ${items

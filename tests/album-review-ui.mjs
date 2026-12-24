@@ -74,6 +74,7 @@ try {
   let failNextTicketOnce = null;
   let dropResponseOnce = false;
   let failNextStatusOnce = false;
+  let autoInfo = null;
   const batchCalls = [];
 
   function batchMapFor(view, batchSize) {
@@ -112,6 +113,7 @@ try {
       activeBatch,
       items: list.slice(0, 48),
       more: list.length > 48,
+      ...(autoInfo ? { auto: autoInfo } : {}),
     };
   }
 
@@ -496,6 +498,18 @@ try {
   await openSettings();
   await checkLayout('settings-desktop-1280');
   await closeSettings();
+
+  // 识别后自动加入的部分失败必须明确展示，不能静默吞掉。
+  autoInfo = { added: 3, failed: 1, message: '1 张未能自动加入，已保留为待确认建议。' };
+  await page.locator('[data-action="photo-recs-refresh"]').first().click();
+  await addCard.locator('.subject-warning', { hasText: '1 张未能自动加入' }).waitFor();
+  assert.match(await addCard.innerText(), /已自动加入 3 张/);
+  allItems = allItems.filter((x) => x.from);
+  await page.locator('[data-action="photo-recs-refresh"]').first().click();
+  const autoOnly = page.locator('.subject-scan-card[data-subject-lane="pets:add"]');
+  await autoOnly.locator('.subject-warning', { hasText: '1 张未能自动加入' }).waitFor();
+  assert.match(await autoOnly.innerText(), /已自动加入 3 张/);
+  autoInfo = null;
 
   assert.deepEqual(errors, []);
   console.log('PASS 390px/1280px 首屏无独立入口/宠物识别维护与重扫/批次卡并入智能整理建议/勾选纠错/预览标都不是/刷新保态/换一批/防重提交/长名称/返回栈');

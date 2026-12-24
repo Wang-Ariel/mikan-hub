@@ -115,6 +115,47 @@ class MultiPetTests(unittest.TestCase):
         hits = co_occurrence(data, np.flatnonzero(y >= 0), query, 2, screen)
         self.assertEqual(hits.tolist(), [[True, True], [False, False]])
 
+    def test_confirmed_third_pet_is_never_overridden(self):
+        self.references(3)
+        # 第 3 只宠物的人工确认：即使特征更像第 1 只，也必须保留人工判定。
+        self.sample('confirmed', 0, 2, noise=0)
+        self.rows[-1]['confirmed'] = True
+        self.assertEqual(dict(classify(self.rows, self.features, classes=3))['confirmed'], 2)
+
+    def test_group_reference_photo_stays_group(self):
+        self.references(3)
+        # 放在宠物 0 参考相册里的多猫照片：折外判定为同框，不当作宠物 0 单独照片。
+        self.sample('ref-group', 0, 0, multiple=True, mix=1)
+        self.assertEqual(dict(classify(self.rows, self.features, classes=3))['ref-group'], [0, 1])
+
+    def scan_dir(self, root):
+        for model in MODELS:
+            (root / model).parent.mkdir(parents=True, exist_ok=True)
+            (root / model).write_bytes(b'model')
+        return Encoder(root, root)
+
+    def test_neither_change_forces_full_recompare(self):
+        from worker import asset_index
+        self.references(2)
+        self.sample('cand', 0, -1)
+        self.sample('later', 1, -1)
+        rows = [dict(row, stamp='v1') for row in self.rows]
+        with TemporaryDirectory() as root:
+            encoder = self.scan_dir(Path(root))
+            cold = Scan(encoder, rows, 'pets')
+            for i in cold.work:
+                cold.features[i] = self.features[i]
+                cold.digests[i] = f'{i:064x}'
+                (encoder.cache / f'{i:064x}.npz').touch()
+                (encoder.cache / asset_index(rows[i])).touch()
+            cold.finish()
+            self.assertTrue(Scan(encoder, rows, 'pets').incremental)
+            marked = rows.copy()
+            marked[-2] = dict(rows[-2], label=NEITHER)
+            again = Scan(encoder, marked, 'pets')
+            self.assertFalse(again.incremental, '新增「都不是」必须让增量基线失效')
+            self.assertIn(len(rows) - 2, again.work, '负样本必须进入训练范围')
+
     def test_scan_caches_group_decisions(self):
         self.references(3)
         self.sample('pair', 0, -1, multiple=True, mix=1)

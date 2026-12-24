@@ -11639,14 +11639,6 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         });
         assert.equal(dismExisting.status, 200);
 
-        // Turn off smart rule on albOther so it only contributes to allAlbumedIds
-        const offOther = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albOther}/smart-rule`, {
-          method: "PUT",
-          headers: ownerJsonHeaders,
-          body: JSON.stringify({ matchMode: "off", autoAdd: false }),
-        });
-        assert.equal(offOther.status, 200);
-
         let smartMode = "recall-with-sibling-contrast";
         const pagesBySeed = new Map();
 
@@ -11790,7 +11782,15 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         // C1: Page 1 exhausted by albumed + dismissed -> paginates to page 2 -> recovers pureSampleIds while sibling contrast filters ambiguousPetId!
         smartMode = "recall-with-sibling-contrast";
         setupSmartHandler();
-        const rc1 = await fetch(`${recCtx.baseUrl}/api/family/photos/recommendations?refresh=1`, { headers: ownerHeaders });
+        // Turn off smart rule on albOther so it only contributes to allAlbumedIds.
+        // Rule writes verify live album ownership, so the album must already be listed by the mock.
+        const offOther = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albOther}/smart-rule`, {
+          method: "PUT",
+          headers: ownerJsonHeaders,
+          body: JSON.stringify({ matchMode: "off", autoAdd: false }),
+        });
+        assert.equal(offOther.status, 200);
+        const rc1 =await fetch(`${recCtx.baseUrl}/api/family/photos/recommendations?refresh=1`, { headers: ownerHeaders });
         assert.equal(rc1.status, 200);
         const dc1 = await rc1.json();
         assert.deepEqual(pagesBySeed.get(seedSample), [1, 2], "Exhausted page 1 must paginate to page 2");
@@ -12119,6 +12119,8 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
 
       let scanCount = 0;
       let useFresh = false;
+      // 规则写入前 Hub 会实时核验相册归属：此时把样例相册列为本人所有，且不计入推荐扫描次数。
+      let ruleListing = false;
       const scanGates = new Map(); // scanIdx -> { arrivedResolve, release }
 
       const armGate = (idx) => {
@@ -12131,6 +12133,13 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
       };
 
       setHandler((req, res, urlObj) => {
+        if (urlObj.pathname === "/api/albums" && req.method === "GET" && ruleListing) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(urlObj.searchParams.get("shared") === "true" ? [] : [
+            { id: sampleAlbumId, albumName: "RuleAlb", assetCount: 0, shared: false, albumUsers: [{ user: { id: OWNER_ID, name: "Owner" }, role: "owner" }] },
+          ]));
+          return;
+        }
         if (urlObj.pathname === "/api/albums" && req.method === "GET") {
           const myIdx = ++scanCount;
           const respond = () => {
@@ -12264,8 +12273,16 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         ["patch album", () => fetch(`${recCtx.baseUrl}/api/family/photos/albums/${sampleAlbumId}`, { method: "PATCH", headers: ownerJsonHeaders, body: JSON.stringify({ albumName: "RenamedAlb" }) })],
         ["add album assets", () => fetch(`${recCtx.baseUrl}/api/family/photos/albums/${sampleAlbumId}/assets`, { method: "POST", headers: ownerJsonHeaders, body: JSON.stringify({ ids: [sampleAssetId] }) })],
         ["remove album assets", () => fetch(`${recCtx.baseUrl}/api/family/photos/albums/${sampleAlbumId}/assets`, { method: "DELETE", headers: ownerJsonHeaders, body: JSON.stringify({ ids: [sampleAssetId] }) })],
+        // 规则写入会实时核验相册归属，须在删除相册之前。
+        ["update smart-rule", async () => {
+          ruleListing = true;
+          try {
+            return await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${sampleAlbumId}/smart-rule`, { method: "PUT", headers: ownerJsonHeaders, body: JSON.stringify({ matchMode: "visual", autoAdd: false }) });
+          } finally {
+            ruleListing = false;
+          }
+        }],
         ["delete album", () => fetch(`${recCtx.baseUrl}/api/family/photos/albums/${sampleAlbumId}`, { method: "DELETE", headers: ownerHeaders })],
-        ["update smart-rule", () => fetch(`${recCtx.baseUrl}/api/family/photos/albums/${sampleAlbumId}/smart-rule`, { method: "PUT", headers: ownerJsonHeaders, body: JSON.stringify({ matchMode: "visual", autoAdd: false }) })],
         ["dismiss cluster", () => fetch(`${recCtx.baseUrl}/api/family/photos/recommendations/dismiss`, { method: "POST", headers: ownerJsonHeaders, body: JSON.stringify({ type: "new_cluster", clusterKey: "2026-01-01..2026-01-02" }) })],
         ["resolve duplicate", () => fetch(`${recCtx.baseUrl}/api/family/photos/duplicates/${sampleDupId}/resolve`, { method: "POST", headers: ownerJsonHeaders, body: JSON.stringify({ action: "keep_all" }) })],
         ["upload photo", () => fetch(`${recCtx.baseUrl}/api/family/photos/upload?filename=test.jpg`, { method: "POST", headers: { Cookie: recCtx.ownerCookie, "Content-Type": "image/jpeg" }, body: Buffer.from("fake-jpeg") })],
@@ -12314,13 +12331,6 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         else albumAssetMap.set(albId, [mkUuid("43000000", i * 10 + 1), mkUuid("43000000", i * 10 + 2)]);
       }
 
-      // Enable autoAdd on Album #1 so Fail-Closed also proves zero auto-adds happen when index is incomplete
-      const setAutoAdd = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albums18[0].id}/smart-rule`, {
-        method: "PUT",
-        headers: ownerJsonHeaders,
-        body: JSON.stringify({ matchMode: "visual", autoAdd: true }),
-      });
-      assert.equal(setAutoAdd.status, 200);
 
       const timelineRows = oldTripIds.map((id, idx) => ({
         id,
@@ -12406,6 +12416,13 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         res.writeHead(404);
         res.end("{}");
       });
+      // Enable autoAdd on Album #1 so Fail-Closed also proves zero auto-adds happen when index is incomplete
+      const setAutoAdd = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albums18[0].id}/smart-rule`, {
+        method: "PUT",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ matchMode: "visual", autoAdd: true }),
+      });
+      assert.equal(setAutoAdd.status, 200);
 
       // (1) Negative: Album #16 bucket persistently fails -> Fail-Closed HTTP 502, zero autoAdd, retried, NOT cached!
       const failRes = await fetch(`${recCtx.baseUrl}/api/family/photos/recommendations?refresh=1`, { headers: ownerHeaders });
@@ -12745,12 +12762,6 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
       const assetX = mkUuid("46000300", 1); // Recalled on page 2 of A, AND stronger on page 2 of all 3 seeds of B!
       const pureA = mkUuid("46000400", 1);
 
-      const offArchive = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albArchive}/smart-rule`, {
-        method: "PUT",
-        headers: ownerJsonHeaders,
-        body: JSON.stringify({ matchMode: "off", autoAdd: false }),
-      });
-      assert.equal(offArchive.status, 200);
 
       const pagesBySeed = new Map();
       const autoAddedIdsToA = [];
@@ -12853,6 +12864,13 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         res.writeHead(404);
         res.end("{}");
       });
+      // 规则写入会实时核验相册归属，须在模拟相册列表就绪之后
+      const offArchive = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albArchive}/smart-rule`, {
+        method: "PUT",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ matchMode: "off", autoAdd: false }),
+      });
+      assert.equal(offArchive.status, 200);
 
       // (1) Manual recommendation mode: sibling B must backfill to page 2 and intercept assetX!
       const r1 = await fetch(`${recCtx.baseUrl}/api/family/photos/recommendations?refresh=1`, { headers: ownerHeaders });
@@ -13020,16 +13038,6 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         const kwPage2Id = mkUuid("48000220", 1);
         const albumedBlockerIds = Array.from({ length: 500 }, (_, i) => mkUuid("48000300", i + 1));
 
-        await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albHolder}/smart-rule`, {
-          method: "PUT",
-          headers: ownerJsonHeaders,
-          body: JSON.stringify({ matchMode: "off", autoAdd: false }),
-        });
-        await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${alb3Seed}/smart-rule`, {
-          method: "PUT",
-          headers: ownerJsonHeaders,
-          body: JSON.stringify({ matchMode: "visual", keywords: "orange cat", autoAdd: false }),
-        });
 
         const kwPages = [];
         const seedPages = new Map();
@@ -13124,6 +13132,20 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
           res.writeHead(404);
           res.end("{}");
         });
+        // 规则写入会实时核验相册归属，须在模拟相册列表就绪之后。
+        const ruleSetup13041 = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albHolder}/smart-rule`, {
+          method: "PUT",
+          headers: ownerJsonHeaders,
+          body: JSON.stringify({ matchMode: "off", autoAdd: false }),
+        });
+        assert.equal(ruleSetup13041.status, 200);
+        // 规则写入会实时核验相册归属，须在模拟相册列表就绪之后。
+        const ruleSetup13046 = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${alb3Seed}/smart-rule`, {
+          method: "PUT",
+          headers: ownerJsonHeaders,
+          body: JSON.stringify({ matchMode: "visual", keywords: "orange cat", autoAdd: false }),
+        });
+        assert.equal(ruleSetup13046.status, 200);
 
         // (2a) Keyword pagination via no-nextPage full-page fallback + 3-seed multi-hit threshold filtering out single-hit candidates
         const rM1 = await fetch(`${recCtx.baseUrl}/api/family/photos/recommendations?refresh=1`, { headers: ownerHeaders });
@@ -13371,11 +13393,6 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
       const tripIds = Array.from({ length: 18 }, (_, i) => mkUuid("52000020", i + 1));
       const freshVisual = mkUuid("52000099", 1);
 
-      await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albId}/smart-rule`, {
-        method: "PUT",
-        headers: ownerJsonHeaders,
-        body: JSON.stringify({ matchMode: "visual", autoAdd: true }),
-      });
 
       let schemaMode = "albums-empty-obj"; // "albums-empty-obj" | "buckets-illegal-entry" | "bucket-detail-empty-obj" | "valid"
       let autoAddPuts = 0;
@@ -13446,6 +13463,14 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         res.writeHead(404);
         res.end("{}");
       });
+      // 规则写入会实时核验相册归属，须在模拟相册列表就绪（且列表合法）之后；下方循环再逐个注入非法响应。
+      schemaMode = "valid";
+      const ruleSetup13392 = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albId}/smart-rule`, {
+        method: "PUT",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ matchMode: "visual", autoAdd: true }),
+      });
+      assert.equal(ruleSetup13392.status, 200);
 
       for (const mode of ["albums-empty-obj", "buckets-illegal-entry", "bucket-detail-empty-obj"]) {
         schemaMode = mode;
@@ -13605,11 +13630,6 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
       const assetX = mkUuid("54000300", 1);
       const pureA = mkUuid("54000400", 1);
 
-      await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albArch}/smart-rule`, {
-        method: "PUT",
-        headers: ownerJsonHeaders,
-        body: JSON.stringify({ matchMode: "off", autoAdd: false }),
-      });
 
       let failSiblingBPage2 = false;
       const pagesBySeed = new Map();
@@ -13726,6 +13746,13 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         res.writeHead(404);
         res.end("{}");
       });
+      // 规则写入会实时核验相册归属，须在模拟相册列表就绪之后。
+      const ruleSetup13626 = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albArch}/smart-rule`, {
+        method: "PUT",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ matchMode: "off", autoAdd: false }),
+      });
+      assert.equal(ruleSetup13626.status, 200);
 
       // (1) Exact symmetric depth: B has nextPage="3" on page 2, must stop strictly at [1, 2]
       const r1 = await fetch(`${recCtx.baseUrl}/api/family/photos/recommendations?refresh=1`, { headers: ownerHeaders });
@@ -14312,11 +14339,6 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
       }
       const monthsDesc = Array.from(rowsByBucket.keys()).sort((a, b) => b.localeCompare(a));
 
-      await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albId}/smart-rule`, {
-        method: "PUT",
-        headers: ownerJsonHeaders,
-        body: JSON.stringify({ matchMode: "visual", autoAdd: true }),
-      });
 
       let mode = "missing-owner"; // "missing-owner" | "missing-assetCount" | "invalid-date" | "count-diff-1" | "healthy"
       let autoAddPuts = 0;
@@ -14391,6 +14413,14 @@ assert "2026_Tokyo: 2 file(s)" in dry.stdout, f"Missing subfolder album count in
         res.writeHead(404);
         res.end("{}");
       });
+      // 规则写入会实时核验相册归属，须在模拟相册列表就绪（且列表合法）之后；下方再逐个注入非法响应。
+      mode = "healthy";
+      const ruleSetup14333 = await fetch(`${recCtx.baseUrl}/api/family/photos/albums/${albId}/smart-rule`, {
+        method: "PUT",
+        headers: ownerJsonHeaders,
+        body: JSON.stringify({ matchMode: "visual", autoAdd: true }),
+      });
+      assert.equal(ruleSetup14333.status, 200);
 
       // (1) Missing ownerId -> Fail-Closed 502, no cache, no autoAdd
       mode = "missing-owner";

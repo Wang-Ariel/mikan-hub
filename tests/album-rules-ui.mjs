@@ -183,6 +183,12 @@ try {
     await page.fill("#album-create-name", peopleName);
     await page.locator("label.rule-switch-row").click();
     await page.click('.rule-type-btn[data-mode="people"]');
+    // 「识别后自动加入」不跨类型继承：勾选后切到别的类型再切回，应恢复为待确认。
+    await page.locator('[data-rule-field="autoJoin"]').check();
+    await page.click('.rule-type-btn[data-mode="pets"]');
+    assert.equal(await page.locator('[data-rule-field="autoJoin"]').isChecked(), false, "切换类型后自动加入重置");
+    await page.click('.rule-type-btn[data-mode="people"]');
+    assert.equal(await page.locator('[data-rule-field="autoJoin"]').isChecked(), false, "切回人物也不继承自动加入");
     await page.locator('.rule-pick[data-kind="people"]').nth(1).waitFor();
     for (const person of people.slice(0, 2)) await page.click(`.rule-pick[data-kind="people"][data-id="${person.id}"]`);
     await page.locator(".rule-seg").waitFor();

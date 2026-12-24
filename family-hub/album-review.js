@@ -251,7 +251,14 @@ function init(db) {
     CREATE TABLE IF NOT EXISTS photo_rule_migrations (
       owner TEXT NOT NULL, kind TEXT NOT NULL, rev TEXT NOT NULL, albums TEXT NOT NULL,
       prev_rules TEXT NOT NULL DEFAULT '[]', migrated_at INTEGER NOT NULL,
-      PRIMARY KEY(owner, kind, rev));`);
+      PRIMARY KEY(owner, kind, rev));
+    CREATE TABLE IF NOT EXISTS photo_subject_feedback (
+      owner TEXT NOT NULL, kind TEXT NOT NULL, asset TEXT NOT NULL, choice TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'user', updated_at INTEGER NOT NULL,
+      PRIMARY KEY(owner, kind, asset));
+    CREATE TABLE IF NOT EXISTS photo_subject_auto_receipts (
+      owner TEXT NOT NULL, kind TEXT NOT NULL, asset TEXT NOT NULL, album TEXT NOT NULL, added_at INTEGER NOT NULL,
+      PRIMARY KEY(owner, kind, asset, album));`);
   const cols = tableColumns(db, 'photo_album_smart_rules');
   const add = (name, ddl) => { if (!cols.includes(name)) db.exec(`ALTER TABLE photo_album_smart_rules ADD COLUMN ${ddl}`); };
   add('pet_ids', "pet_ids TEXT NOT NULL DEFAULT '[]'");
@@ -289,9 +296,9 @@ function migrateLegacyPairs(db, now = Date.now()) {
     try {
       const prev = db.prepare(`SELECT * FROM photo_album_smart_rules WHERE album_id IN (${albums.map(() => '?').join(',')})`).all(...albums);
       // 旧版里新的一对相册替换上一对：上一次迁移出的、仍是同类规则的相册退出管理。
-      const before = db.prepare('SELECT albums FROM photo_rule_migrations WHERE owner=? AND kind=? ORDER BY migrated_at DESC LIMIT 1').get(row.owner, row.kind);
+      const before = db.prepare('SELECT albums, migrated_at FROM photo_rule_migrations WHERE owner=? AND kind=? ORDER BY migrated_at DESC LIMIT 1').get(row.owner, row.kind);
       for (const old of before ? parseIds(before.albums).filter(a => !albums.includes(a)) : []) {
-        db.prepare('DELETE FROM photo_album_smart_rules WHERE owner=? AND album_id=? AND match_mode=?').run(row.owner, old, row.kind);
+        removeLegacyRule(db, row.owner, row.kind, old, before.migrated_at);
       }
       const upsert = db.prepare(`INSERT OR REPLACE INTO photo_album_smart_rules
         (user_id, album_id, match_mode, keywords, auto_add, max_visual_items, updated_at, pet_ids, person_ids, multi_match, require_confirm, owner)
@@ -307,10 +314,19 @@ function migrateLegacyPairs(db, now = Date.now()) {
         const personIds = row.kind === 'people' ? [people[i]] : [];
         for (const user of users) upsert.run(user, album, row.kind, now, JSON.stringify(petIds), JSON.stringify(personIds), row.owner);
       });
-      // 历史确认、排除与「保留现状」反馈复制到新通道，旧行不删除。
-      db.prepare(`INSERT OR IGNORE INTO subject_feedback (owner, pair, asset, choice)
-        SELECT owner, ?, asset, choice FROM subject_feedback WHERE owner=? AND pair=?`)
-        .run(laneKey(row.kind), row.owner, legacyPairKey(row.kind, settings));
+      // 历史确认、排除与「保留现状」反馈按稳定身份写入新表（宠物 → pet:<宠物>，人物 → album:<相册>），旧行不删除。
+      // 后一次旧版迁移覆盖前一次迁移来的反馈，但绝不覆盖用户在新版里做过的决定。
+      const upsertFeedback = db.prepare(`INSERT INTO photo_subject_feedback (owner, kind, asset, choice, source, updated_at)
+        VALUES (?, ?, ?, ?, 'legacy', ?)
+        ON CONFLICT(owner, kind, asset) DO UPDATE SET choice=excluded.choice, updated_at=excluded.updated_at
+        WHERE photo_subject_feedback.source='legacy'`);
+      for (const fb of db.prepare('SELECT asset, choice FROM subject_feedback WHERE owner=? AND pair=?')
+        .all(row.owner, legacyPairKey(row.kind, settings))) {
+        const choice = ['keep', 'neither'].includes(fb.choice) ? fb.choice
+          : !albums.includes(fb.choice) ? null
+          : row.kind === 'pets' ? `pet:${legacyPetId(row.owner, fb.choice)}` : `album:${fb.choice}`;
+        if (choice) upsertFeedback.run(row.owner, row.kind, fb.asset, choice, now);
+      }
       db.prepare('INSERT INTO photo_rule_migrations (owner, kind, rev, albums, prev_rules, migrated_at) VALUES (?, ?, ?, ?, ?, ?)')
         .run(row.owner, row.kind, row.rev, JSON.stringify(albums), JSON.stringify(prev), now);
       db.exec('COMMIT');
@@ -322,6 +338,10 @@ function migrateLegacyPairs(db, now = Date.now()) {
     }
   }
   return migrated;
+}
+// 只移除由旧版写入且之后未被改动过的规则（更新时间仍等于那次写入），绝不误伤用户另行设置的规则。
+function removeLegacyRule(db, owner, kind, album, writtenAt) {
+  db.prepare('DELETE FROM photo_album_smart_rules WHERE owner=? AND album_id=? AND match_mode=? AND updated_at=?').run(owner, album, kind, writtenAt);
 }
 // 旧版写入（回滚后再升级、或旧脚本直接写库）在读取时补迁移；无待迁移行时只是一次索引查询。
 function ensureMigrated(db) {
@@ -349,16 +369,18 @@ function pairs(db, owner) {
   ensureMigrated(db);
   const rules = subjectRules(db, owner);
   const profiles = new Map(petProfiles(db, owner).map(p => [p.id, p]));
-  const anchorRow = db.prepare("SELECT albums FROM photo_rule_migrations WHERE owner=? AND kind='pets' ORDER BY migrated_at DESC LIMIT 1").get(owner);
+  const anchorRow = db.prepare("SELECT albums FROM photo_rule_migrations WHERE owner=? AND kind='pets' AND rev NOT LIKE 'adapter-%' ORDER BY migrated_at DESC LIMIT 1").get(owner);
   const out = [];
   for (const kind of SUBJECT_MODES) {
     const config = {};
     for (const [album, rule] of rules) {
       if (rule.kind !== kind) continue;
-      const ids = kind === 'pets' ? rule.ids.filter(id => profiles.has(id)) : rule.ids;
+      // 规则里有已不存在的宠物时整条不生效，不悄悄缩小成剩下的宠物。
+      if (kind === 'pets' && rule.ids.some(id => !profiles.has(id))) continue;
+      const ids = rule.ids;
       if (ids.length) config[album] = { ids: [...ids].sort(), multi: ids.length > 1 ? rule.multi : 'any', confirm: rule.confirm };
     }
-    const albums = Object.keys(config).sort().slice(0, MAX_TARGETS);
+    const albums = Object.keys(config).sort();
     if (!albums.length) continue;
     const ruleMap = Object.fromEntries(albums.map(a => [a, config[a]]));
     const subjects = [...new Set(albums.flatMap(a => ruleMap[a].ids))].sort();
@@ -403,9 +425,24 @@ function kindsAmong(db, owner, albumIds) {
   for (const p of pairs(db, owner)) for (const id of p.albums) kinds.set(id, p.kind);
   return new Map((albumIds || []).filter(id => kinds.has(id)).map(id => [id, kinds.get(id)]));
 }
+// 本人通道的人工反馈按稳定身份存放（pet:<宠物> / album:<相册> / keep / neither）；家人共享通道沿用旧表。
 function feedback(db, owner, p) {
+  if (!p) return new Map();
+  if (!p.source) {
+    return new Map(db.prepare('SELECT asset, choice FROM photo_subject_feedback WHERE owner=? AND kind=?')
+      .all(owner, p.kind).map(x => [x.asset, x.choice]));
+  }
   return new Map(db.prepare('SELECT asset,choice FROM subject_feedback WHERE owner=? AND pair=?')
     .all(owner, pairKey(p)).map(x => [x.asset, x.choice]));
+}
+function autoReceipts(db, owner, kind) {
+  const out = new Set();
+  for (const r of db.prepare('SELECT asset, album FROM photo_subject_auto_receipts WHERE owner=? AND kind=?').all(owner, kind)) out.add(`${r.asset}:${r.album}`);
+  return out;
+}
+// 某条建议是否已由人工处理（保留、都不是、已确认加入该相册）。
+function decided(choice, item) {
+  return choice === 'keep' || choice === 'neither' || choice === item.to || choice === `album:${item.to}`;
 }
 // 规则是否命中。宠物身份为单只编号或同框编号数组；人物为合格人脸的集合。
 function ruleMatches(rule, identity) {
@@ -429,12 +466,19 @@ function saveRule(db, { userId, owner = '', albumId, mode, keywords = '', autoAd
       .run(albumId, owner, String(userId));
   }
   const ids = mode === 'pets' ? petIds : mode === 'people' ? personIds : [];
-  db.prepare(`INSERT OR REPLACE INTO photo_album_smart_rules
-    (user_id, album_id, match_mode, keywords, auto_add, max_visual_items, updated_at, pet_ids, person_ids, multi_match, require_confirm, owner)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(String(userId), albumId, mode, subject ? '' : keywords,
-    subject ? (confirm ? 0 : 1) : (autoAdd ? 1 : 0), maxVisualItems, now,
+  const values = [mode, subject ? '' : keywords, subject ? (confirm ? 0 : 1) : (autoAdd ? 1 : 0), maxVisualItems,
     JSON.stringify(mode === 'pets' ? petIds : []), JSON.stringify(mode === 'people' ? personIds : []),
-    subject && ids.length > 1 && multi === 'all' ? 'all' : 'any', subject && !confirm ? 0 : 1, owner || '');
+    subject && ids.length > 1 && multi === 'all' ? 'all' : 'any', subject && !confirm ? 0 : 1, owner || ''];
+  // 内容完全相同的保存不算修改：保留原更新时间（旧版兼容接口据此识别自己写入、未被改动的规则）。
+  const existing = db.prepare(`SELECT match_mode, keywords, auto_add, max_visual_items, pet_ids, person_ids, multi_match, require_confirm, owner, updated_at
+    FROM photo_album_smart_rules WHERE user_id=? AND album_id=?`).get(String(userId), albumId);
+  if (existing && [existing.match_mode, existing.keywords, existing.auto_add, existing.max_visual_items, existing.pet_ids,
+    existing.person_ids, existing.multi_match, existing.require_confirm, existing.owner].every((v, i) => v === values[i])) {
+    return existing.updated_at;
+  }
+  db.prepare(`INSERT OR REPLACE INTO photo_album_smart_rules
+    (user_id, album_id, match_mode, keywords, auto_add, max_visual_items, pet_ids, person_ids, multi_match, require_confirm, owner, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(String(userId), albumId, ...values, now);
   return now;
 }
 const UNSAFE_NAME = /[<>"'`\\&\u0000-\u001f\u007f]/;
@@ -452,7 +496,7 @@ function plan(matches, albums, present, choices, groupShots = new Set(), meta = 
     const choice = choices.get(id);
     if (choice === 'keep' || choice === 'neither') continue;
     const info = meta?.get?.(id);
-    const date = typeof info?.date === 'string' && /^d{4}-d{2}-d{2}$/.test(info.date) ? info.date : '';
+    const date = typeof info?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(info.date) ? info.date : '';
     const score = Number.isFinite(info?.score) ? Number(info.score) : null;
     const hit = new Set(targets);
     const wrong = albums.map((_, i) => i).filter(i => albums[i] && !hit.has(i) && present[i]?.has(id) && (!singles || singles.has(i)));
@@ -802,7 +846,7 @@ function install(app, deps) {
     if (!j.snap) {
       j.snap=ctx.snap;
       const choices=feedback(db(),ctx.owner,j.scope || current(ctx));
-      j.items=j.items.filter(x=>!['keep','neither',x.to].includes(choices.get(x.id)));
+      j.items=j.items.filter(x=>!decided(choices.get(x.id),x));
     }
     return j;
   }
@@ -933,14 +977,6 @@ function install(app, deps) {
     return {albums:own.map(projectAlbum),pairs:configured,pets:listPets(ctx,own),petReady:petReady(),binding:bindingId(ctx.snap),
       shared:shared.map(({source,rev,albums})=>({source,rev,albums:albums.map(projectAlbum)}))};
   });
-  // 旧版接口语义是「整对替换」：由它（或迁移）建立、且参考相册已不在新的一对里的宠物一并移除。
-  function dropLegacyPets(conn,owner,keepAlbums) {
-    for (const pet of petProfiles(conn,owner)) {
-      if (pet.id===legacyPetId(owner,pet.refAlbumId) && !keepAlbums.includes(pet.refAlbumId)) {
-        conn.prepare('DELETE FROM photo_pet_profiles WHERE owner=? AND pet_id=?').run(owner,pet.id);
-      }
-    }
-  }
   // 兼容旧版「两本相册」接口：把一对相册写成两条统一规则（每本一只宠物或一位人物），不再写旧表。
   route('put','/:kind',async ctx=>{
     const body=ctx.req.body || {};
@@ -961,16 +997,25 @@ function install(app, deps) {
     ctx.check();
     if (locked.has(ctx.owner) || (body.rev || null)!==(current(ctx)?.rev || null)) fail('设置已变化，请重新进入。');
     const conn=db();
+    // 只动这一对相册自己的规则：上一次由旧接口（或迁移）写入、之后未被改过的那几条。其他独立规则一概不碰。
+    const last=conn.prepare('SELECT albums, migrated_at FROM photo_rule_migrations WHERE owner=? AND kind=? ORDER BY migrated_at DESC LIMIT 1').get(ctx.owner,ctx.kind);
+    const lastAlbums=last ? parseIds(last.albums) : [];
+    const record=(albums,now)=>conn.prepare("INSERT INTO photo_rule_migrations (owner, kind, rev, albums, prev_rules, migrated_at) VALUES (?, ?, ?, ?, '[]', ?)")
+      .run(ctx.owner,ctx.kind,`adapter-${randomUUID()}`,JSON.stringify(albums),now);
     if (body.disable===true) {
-      conn.prepare('DELETE FROM photo_album_smart_rules WHERE owner=? AND match_mode=?').run(ctx.owner,ctx.kind);
-      if (ctx.kind==='pets') dropLegacyPets(conn,ctx.owner,[]);
+      conn.exec('BEGIN IMMEDIATE');
+      try {
+        for (const album of lastAlbums) removeLegacyRule(conn,ctx.owner,ctx.kind,album,last.migrated_at);
+        record([],Math.max(Date.now(),(last?.migrated_at||0)+1));
+        conn.exec('COMMIT');
+      } catch (e) { conn.exec('ROLLBACK'); throw e; }
     } else {
       if (body.disable || pairs(conn,ctx.owner).some(p=>p.kind!==ctx.kind && p.albums.some(id=>body.albums.includes(id)))) fail('相册不能同时用于人物和宠物。');
       conn.exec('BEGIN IMMEDIATE');
       try {
-        const now=Date.now();
-        conn.prepare('DELETE FROM photo_album_smart_rules WHERE owner=? AND match_mode=? AND album_id NOT IN (?,?)').run(ctx.owner,ctx.kind,...body.albums);
-        if (ctx.kind==='pets') dropLegacyPets(conn,ctx.owner,body.albums);
+        const now=Math.max(Date.now(),(last?.migrated_at||0)+1);
+        for (const album of lastAlbums.filter(a=>!body.albums.includes(a))) removeLegacyRule(conn,ctx.owner,ctx.kind,album,last.migrated_at);
+        record(body.albums,now);
         body.albums.forEach((albumId,i)=>{
           let petIds=[], personIds=[];
           if (ctx.kind==='pets') {
@@ -991,7 +1036,7 @@ function install(app, deps) {
 
   // 宠物档案：每只宠物独立的名字与参考来源（参考相册和/或指定样图），供任意相册的「按宠物」规则选用。
   const PETS_ROOT='/api/family/photos/pet-profiles';
-  function petInput(body,own,prev) {
+  async function petInput(ctx,body,own,prev) {
     const out={};
     if (!prev || body.name!==undefined) out.name=petName(body.name);
     if (!prev || body.refAlbumId!==undefined) {
@@ -1003,6 +1048,11 @@ function install(app, deps) {
       const raw=body.sampleAssetIds==null ? [] : body.sampleAssetIds;
       if (!Array.isArray(raw) || raw.length>MAX_SAMPLES || !raw.every(valid)) fail(`样图最多 ${MAX_SAMPLES} 张。`,400);
       out.samples=[...new Set(raw)];
+      // 样图必须是本人图库里的有效照片，逐张实时核验。
+      for (const id of out.samples.filter(id=>!prev?.samples?.includes(id))) {
+        const asset=await ctx.read(`/api/assets/${id}`).catch(e=>{ if (e.reviewStatus) throw e; return null; });
+        if (asset?.id!==id || !isPhoto(asset,ctx)) fail('样图不可用：只能选自己图库里的照片。',400);
+      }
     }
     const ref=out.refAlbumId!==undefined ? out.refAlbumId : prev?.refAlbumId;
     const samples=out.samples || prev?.samples || [];
@@ -1022,7 +1072,7 @@ function install(app, deps) {
   route('post','',async ctx=>{
     if (locked.has(ctx.owner)) fail('有操作正在处理，请稍后再试。');
     const own=await albums(ctx);
-    const input=petInput(ctx.req.body || {},own,null);
+    const input=await petInput(ctx,ctx.req.body || {},own,null);
     ctx.check();
     const existing=petProfiles(db(),ctx.owner);
     if (existing.length>=MAX_PETS) fail(`最多 ${MAX_PETS} 只宠物。`);
@@ -1039,7 +1089,7 @@ function install(app, deps) {
     const prev=petProfiles(db(),ctx.owner).find(p=>p.id===petId);
     if (!prev) fail('宠物不存在或已删除。',404);
     const own=await albums(ctx);
-    const input=petInput(ctx.req.body || {},own,prev);
+    const input=await petInput(ctx,ctx.req.body || {},own,prev);
     ctx.check();
     if (input.name && sameName(listPets(ctx,own),input.name,petId)) fail('已有同名宠物。');
     const next={name:input.name ?? prev.name,ref:input.refAlbumId ?? prev.refAlbumId,samples:input.samples ?? prev.samples};
@@ -1061,16 +1111,10 @@ function install(app, deps) {
       for (const r of rows) {
         const ids=parseIds(r.pet_ids);
         if (!ids.includes(petId)) continue;
-        const rest=ids.filter(id=>id!==petId);
-        if (rest.length) {
-          conn.prepare("UPDATE photo_album_smart_rules SET pet_ids=?, multi_match=CASE WHEN ?>1 THEN multi_match ELSE 'any' END, updated_at=? WHERE user_id=? AND album_id=?")
-            .run(JSON.stringify(rest),rest.length,Date.now(),r.user_id,r.album_id);
-        } else {
-          // 规则里已没有宠物：关闭该相册的智能规则，不静默换成别的匹配方式。
-          conn.prepare("UPDATE photo_album_smart_rules SET match_mode='off', pet_ids='[]', auto_add=0, updated_at=? WHERE user_id=? AND album_id=?")
-            .run(Date.now(),r.user_id,r.album_id);
-          off++;
-        }
+        // 任何用到这只宠物的规则（包括多宠合集/合照、自动加入）一律关闭，等用户重新确认；绝不静默缩小条件继续加图。
+        conn.prepare("UPDATE photo_album_smart_rules SET match_mode='off', pet_ids='[]', auto_add=0, require_confirm=1, updated_at=? WHERE user_id=? AND album_id=?")
+          .run(Date.now(),r.user_id,r.album_id);
+        off++;
       }
       conn.prepare('DELETE FROM photo_pet_profiles WHERE owner=? AND pet_id=?').run(ctx.owner,petId);
       conn.exec('COMMIT');
@@ -1174,7 +1218,8 @@ function install(app, deps) {
           const label=choice==='neither'?-2:targets.includes(choice)?targets.indexOf(choice):bits[0]===bits[1]?-1:bits.indexOf(true);
           records.push({...item,label,both:bits[0] && bits[1],confirmed:!!choice && targets.includes(choice)});
         }
-        identityOf=k=>[k];
+        // 家人共享的每本相册是一只宠物的参考；多猫同框结果不进入单宠相册。
+        identityOf=k=>Array.isArray(k) ? [] : [k];
       } else {
         // 每只宠物的参考 = 参考相册成员 ∪ 指定样图；确认加入单宠相册的照片记为该宠物。
         const slot=new Map(watch.map((id,i)=>[id,i]));
@@ -1190,10 +1235,8 @@ function install(app, deps) {
         const pets=pair.pets.filter((_,k)=>keep[k]);
         const refs=allRefs.filter((_,k)=>keep[k]);
         classes=pets.length;
-        const fixed=choice=>{
-          const ids=targets.includes(choice) ? pair.rules[choice]?.ids : null;
-          return ids && ids.length===1 ? pets.findIndex(p=>p.id===ids[0]) : -1;
-        };
+        // 人工确认按宠物 ID 记录，改规则、换相册都不会把旧确认解释成另一只宠物。
+        const fixed=choice=>typeof choice==='string' && choice.startsWith('pet:') ? pets.findIndex(p=>p.id===choice.slice(4)) : -1;
         for (const [id,item] of images) {
           itemMeta.set(id, { date: item.date || '' });
           const choice=choices.get(id), bits=refs.map(s=>s.has(id)), count=bits.filter(Boolean).length, k=fixed(choice);
@@ -1228,16 +1271,10 @@ function install(app, deps) {
       await livePetJob(ctx,job);
       matches=new Map();
       for (const [id,identity] of identities) {
+        // 同框照片绝不作为从单宠相册「移出」的依据。模型弃权的参考照片也不按参考标签补回。
+        if (Array.isArray(identity)) groupShots.add(id);
         const hit=identityOf(identity);
         if (hit.length) matches.set(id,hit);
-      }
-      if (!family) {
-        // 模型对参考照片弃权时以参考归属为身份：新建的同宠物相册仍能收到这些照片；原相册内本就已有。
-        for (const r of records) {
-          if (r.label<0 || identities.has(r.id) || matches.has(r.id)) continue;
-          const hit=identityOf(r.label);
-          if (hit.length) matches.set(r.id,hit);
-        }
       }
     } else {
       const people=pair.people;
@@ -1261,6 +1298,11 @@ function install(app, deps) {
     }
     check();
     let items=plan(matches,single ? [targets[0],null] : targets,present,choices,groupShots,itemMeta,singles);
+    if (!family) {
+      // 自动加入过、之后被用户移出的照片不再自动加回或反复建议。
+      const done=autoReceipts(db(),ctx.owner,ctx.kind);
+      items=items.filter(x=>!(x.action==='add' && done.has(`${x.id}:${x.to}`)));
+    }
     if (family) {
       // 已在模型返回后核权；成员只能建议将自己的照片加入可编辑的共享相册。
       const addable=new Set(selected.filter(a=>a.canAdd).map(a=>a.id));
@@ -1271,7 +1313,8 @@ function install(app, deps) {
     store.save(job);
     job.state='ready';
   }
-  // 「识别后自动加入」的相册：只执行加入（从不移出），写后按相册索引逐张核实；其余仍留作待确认建议。
+  // 「识别后自动加入」的相册：只执行加入（从不移出）。每一批写入前实时复核绑定、规则版本、相册归属和照片资格，
+  // 任一项变化即停止，余下照片留作待确认建议。自动加入只记回执，不当作人工身份反馈。
   async function autoApply(ctx,pair,job) {
     if (job.kind==='family' || job.state!=='ready' || !pair?.rules) return;
     const auto=new Set(job.targets.filter(id=>pair.rules[id]?.confirm===false));
@@ -1280,8 +1323,9 @@ function install(app, deps) {
     if (locked.has(ctx.owner)) { job.auto={added:0,failed:0,message:'有操作正在处理，自动加入稍后进行。'}; return; }
     locked.add(ctx.owner);
     job.applying=true;
-    let added=0, failed=0, wrote=false;
+    let added=0, failed=0, wrote=false, stopped=false;
     const before=job.items;
+    const receipt=db().prepare('INSERT OR IGNORE INTO photo_subject_auto_receipts (owner, kind, asset, album, added_at) VALUES (?, ?, ?, ?, ?)');
     try {
       const check=()=>{ctx.check();if(jobFor(ctx)!==job)fail('本次扫描已过期。');};
       const byAlbum=new Map();
@@ -1291,21 +1335,48 @@ function install(app, deps) {
       }
       for (const [album,list] of byAlbum) {
         await checkReferences(ctx,job);check();
+        const beforeBatch=async({chunk})=>{
+          try {
+            ctx.check();
+            if (jobFor(ctx)!==job) return false;
+            const live=current(ctx);
+            const rule=live?.rules?.[album];
+            if (!live || live.rev!==job.rev || !rule || rule.confirm!==false) return false;
+            if (!(await albums(ctx)).some(a=>a.id===album)) return false;
+            for (const id of chunk) {
+              const asset=await ctx.read(`/api/assets/${id}`);
+              if (asset?.id!==id || !isPhoto(asset,ctx)) return false;
+              if (job.kind==='people' && !peopleOk(asset,rule)) return false;
+            }
+            ctx.check();
+            return jobFor(ctx)===job;
+          } catch {
+            return false; // 读不到实时状态时不写。
+          }
+        };
         if (!wrote) store.removeStrict(job.key);
         wrote=true;
-        const receipt=await add(album,list.map(x=>x.id),ctx.row.api_key);
+        const result=await add(album,list.map(x=>x.id),ctx.row.api_key,{beforeBatch});
         check();
-        const failedIds=new Set(Array.isArray(receipt?.failedIds)?receipt.failedIds:[]);
+        if (result?.stopped) stopped=true;
+        const failedIds=new Set(Array.isArray(result?.failedIds)?result.failedIds:[]);
         const index=await albumIds(album,ctx.row.api_key);
         check();
         if (!index.complete) fail('自动加入后未能核实相册内容，请重新扫描。',502);
         const confirmed=list.filter(x=>!failedIds.has(x.id) && index.ids.has(x.id));
         failed+=list.length-confirmed.length;
         const renewed=confirmed.length ? await afterWrite(ctx,job,album,confirmed.map(x=>x.id)) : job;
-        for (const x of confirmed) { applyFeedbackAndRemove(ctx,job,pair,x,'add'); added++; }
-        if (!renewed) break;
+        const now=Date.now();
+        for (const x of confirmed) {
+          receipt.run(ctx.owner,job.kind,x.id,album,now);
+          removeItem(job,x);
+          added++;
+        }
+        if (!renewed || stopped) break;
       }
-      job.auto={added,failed,message:failed ? `${failed} 张未能自动加入，已保留为待确认建议。` : ''};
+      const left=picks.length-added;
+      job.auto={added,failed:left,message:stopped ? `规则或照片已变化，已停止自动加入；${left} 张保留为待确认建议。`
+        : left ? `${left} 张未能自动加入，已保留为待确认建议。` : ''};
     } catch (e) {
       job.auto={added,failed:picks.length-added,message:e.reviewStatus ? e.message : '自动加入未完成，请重新扫描。'};
       if (wrote && jobs.get(job.key)===job) { job.state='error';job.items=[];job.message='部分自动加入可能已生效，请重新扫描核对。'; }
@@ -1531,12 +1602,26 @@ function install(app, deps) {
   });
 
   function applyFeedbackAndRemove(ctx, job, pair, item, action) {
-    const choice = action === item.action ? item.to : action;
-    db().prepare('INSERT OR REPLACE INTO subject_feedback(owner,pair,asset,choice) VALUES(?,?,?,?)')
-      .run(ctx.owner, pairKey(job.scope || pair), item.id, choice);
+    let choice;
+    if (job.kind==='family') {
+      choice = action === item.action ? item.to : action;
+      db().prepare('INSERT OR REPLACE INTO subject_feedback(owner,pair,asset,choice) VALUES(?,?,?,?)')
+        .run(ctx.owner, pairKey(job.scope || pair), item.id, choice);
+    } else {
+      // 人工确认按稳定身份记：加入单宠相册 = 认定为这只宠物；其余只记「已加入这本相册」，不推断身份。
+      const ids = pair?.rules?.[item.to]?.ids;
+      choice = action !== item.action ? action
+        : job.kind==='pets' && Array.isArray(ids) && ids.length===1 ? `pet:${ids[0]}` : `album:${item.to}`;
+      db().prepare(`INSERT INTO photo_subject_feedback (owner, kind, asset, choice, source, updated_at) VALUES (?, ?, ?, ?, 'user', ?)
+        ON CONFLICT(owner, kind, asset) DO UPDATE SET choice=excluded.choice, source='user', updated_at=excluded.updated_at`)
+        .run(ctx.owner, job.kind, item.id, choice, Date.now());
+    }
     if (choice==='neither') job.needsRecompare=true;
-    job.items = job.items.filter(x => x.ticket !== item.ticket && (action === item.action || x.id !== item.id));
-    for (const pending of job.items) if (pending.id === item.id && pending.to !== item.to) pending.inOther = true;
+    removeItem(job, item, action !== item.action);
+  }
+  function removeItem(job, item, dropAll=false) {
+    job.items = job.items.filter(x => x.ticket !== item.ticket && (!dropAll || x.id !== item.id));
+    if (!dropAll) for (const pending of job.items) if (pending.id === item.id && pending.to !== item.to) pending.inOther = true;
   }
 
   // 家人路径的相册核验：只核对本人可见的那几本，目标必须可编辑，只允许加入。
@@ -1874,5 +1959,5 @@ function install(app, deps) {
   scheduleReviews.purgeUser = purgeUser;
   return scheduleReviews;
 }
-module.exports={install,init,migrateLegacyPairs,petReady,petRuntime,reviewStore,jobKey,featureUserDir,featureKey,managed,managedAmong,kindsAmong,
+module.exports={install,init,migrateLegacyPairs,MAX_TARGETS,petReady,petRuntime,reviewStore,jobKey,featureUserDir,featureKey,managed,managedAmong,kindsAmong,
   plan,buildBatches,eligibleFace,pairs,petProfiles,saveRule,ruleMatches,laneKey,legacyPetId,SUBJECT_MODES,DEFAULT_BATCH_SIZE,MAX_BATCH_SIZE};

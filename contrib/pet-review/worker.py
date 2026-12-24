@@ -113,6 +113,12 @@ def classify(rows, features, *, queries_only=False, classes=2):
         neg = negative[~np.isin(groups[negative], groups[te])]
         pred[reject_unfamiliar(data, tr, neg, te, pred[:, -1]), -1] = -1
         result[te] = pred[:, -1]
+        # 参考相册里的多猫照片同样折外判定同框，绝不按参考标签当作单只。
+        crowd = te[multiple[te]]
+        if len(crowd):
+            for i, row in zip(crowd, co_occurrence(data, tr, crowd, classes, screen)):
+                if row.any():
+                    together[i] = [int(k) for k in np.flatnonzero(row)]
     if len(undecided):
         tr = known[days[known] != '']
         pred, _ = predict(data, tr, undecided, classes)
@@ -126,7 +132,8 @@ def classify(rows, features, *, queries_only=False, classes=2):
                 if row.any():
                     together[i] = [int(k) for k in np.flatnonzero(row)]
     for i, row in enumerate(rows):
-        if row['confirmed'] and labels[i] in (0, 1):
+        # 人工确认的身份永远优先，适用于任意一只已登记宠物。
+        if row['confirmed'] and labels[i] >= 0:
             result[i] = labels[i]
         if result[i] < 0 or labels[i] >= 0 or row.get('both'):
             continue
@@ -210,9 +217,10 @@ class Scan:
         self.path = (encoder.shared_cache if family else encoder.cache) / 'decisions-v1.json'
         self.caches = [encoder.shared_cache if family and row.get('sharedRef') else encoder.cache for row in rows]
         self.keys = [fingerprint(row) for row in rows]
-        self.refs = [i for i, row in enumerate(rows) if row['label'] >= 0]
+        # 「都不是」与参考样本一样决定训练范围：变化时必须完整重算，增量时也要带上。
+        self.refs = [i for i, row in enumerate(rows) if row['label'] >= 0 or row['label'] == NEITHER]
         # 双册重叠项也影响参考范围，但不进入训练集。保留折外纠错的原始顺序。
-        members = [key for key, row in zip(self.keys, rows) if row['label'] >= 0 or row['both']]
+        members = [key for key, row in zip(self.keys, rows) if row['label'] >= 0 or row['label'] == NEITHER or row['both']]
         self.scope = fingerprint([config, single, members] + ([] if classes in (1, 2) else [classes]))
         self.pruned = False
         self.decisions = {}
