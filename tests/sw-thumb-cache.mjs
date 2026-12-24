@@ -92,7 +92,7 @@ function bootSw({ caches, clock, meUser = OWNER, thumbStatus = () => 200, bytesF
   const channels = [];
   const counters = { me: 0, thumbs: 0 };
   const warnings = [];
-  const state = { meUser, thumbStatus, bytesFor, thumbGate: null };
+  const state = { meUser, thumbStatus, bytesFor, thumbGate: null, meGate: null };
   class FakeDate extends Date {
     static now() {
       return clock.now;
@@ -111,6 +111,7 @@ function bootSw({ caches, clock, meUser = OWNER, thumbStatus = () => 200, bytesF
     const u = typeof input === "string" ? input : input.url;
     if (u.endsWith("/api/family/me")) {
       counters.me += 1;
+      if (state.meGate) await state.meGate(counters.me);
       const body = state.meUser
         ? { authenticated: true, user: { id: state.meUser }, mediaRev: MEDIA_REV }
         : { authenticated: false };
@@ -518,6 +519,285 @@ await step("[P1-01] Page-side delete eviction verifies the SW ack and falls back
   const broken = { keys: async () => { throw new Error("storage unavailable"); } };
   const last = await run({ ack: null, windowCaches: broken });
   assert.deepEqual({ mode: last.mode, clear: last.calls.clear }, { mode: "cleared", clear: 1 }, "Both paths failing must clear the whole thumbnail cache");
+});
+
+// 冷启动竞态：首批缩略图的 /api/family/me 校验在途时，clients.claim() 触发的 FAMILY_HUB_AUTH_SYNC（force）
+// 发起新一轮校验，使首轮变为 superseded。以下用例逐个放行 /api/family/me 以确定性复现该时序。
+function holdSessionVerifications(sw) {
+  const held = new Map();
+  sw.state.meGate = (n) =>
+    new Promise((resolve, reject) => {
+      held.set(n, { resolve, reject });
+    });
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  return {
+    async waitFor(n) {
+      for (let i = 0; i < 500 && !held.has(n); i++) await tick();
+      assert.ok(held.has(n), `/api/family/me call #${n} must be in flight`);
+    },
+    async release(n) {
+      await this.waitFor(n);
+      held.get(n).resolve();
+      for (let i = 0; i < 5; i++) await tick();
+    },
+    async fail(n) {
+      await this.waitFor(n);
+      held.get(n).reject(new TypeError("Failed to fetch"));
+      for (let i = 0; i < 5; i++) await tick();
+    },
+    highest: () => (held.size ? Math.max(...held.keys()) : 0),
+    stop() {
+      sw.state.meGate = null;
+    },
+  };
+}
+
+async function seedPersistedOwnerBucket(caches, clock, uid = OWNER) {
+  const warm = bootSw({ caches, clock, meUser: uid });
+  await warm.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: uid });
+  for (let i = 1; i <= 5; i++) assert.equal((await warm.get(thumbUrl(i))).status, 200);
+  assert.equal(bucketKeys(caches, uid).length, 5);
+}
+
+async function settleThumbs(pending) {
+  const out = [];
+  for (const p of pending) {
+    const resp = await p.response();
+    const bytes = resp.status === 200 ? new Uint8Array(await resp.clone().arrayBuffer()).length : 0;
+    out.push({
+      status: resp.status,
+      staleAuth: resp.headers.get("X-FH-SW-Stale-Auth") === "1",
+      owner: resp.headers.get("x-fh-thumb-owner") || "",
+      bytes,
+    });
+    await p.settled();
+  }
+  return out;
+}
+
+function assertAllFailClosed(results, label) {
+  for (const [i, r] of results.entries()) {
+    assert.equal(r.status, 401, `${label}: thumbnail #${i + 1} must fail closed with 401`);
+    assert.equal(r.staleAuth, true, `${label}: thumbnail #${i + 1} must be the SW stale-auth response`);
+    assert.equal(r.bytes, 0, `${label}: thumbnail #${i + 1} must not leak any image bytes`);
+  }
+}
+
+for (const order of [
+  { name: "superseded first-wave verification resolves before the AUTH_SYNC rounds", releases: [1, 2, 3] },
+  { name: "AUTH_SYNC rounds resolve before the superseded first-wave verification", releases: [3, 2, 1] },
+]) {
+  await step(`[cold-start 401] First-wave thumbnails follow the newer same-account AUTH_SYNC verification (${order.name}) -> 5x 200, 0x 401`, async () => {
+    const caches = makeCaches();
+    const clock = { now: 11_000_000 };
+    await seedPersistedOwnerBucket(caches, clock);
+    const cold = bootSw({ caches, clock });
+    const gate = holdSessionVerifications(cold);
+    const pending = [1, 2, 3, 4, 5].map((i) => cold.getDeferred(thumbUrl(i)));
+    await gate.waitFor(1);
+    // clients.claim() -> controllerchange + serviceWorker.ready: the page posts AUTH_SYNC twice.
+    const syncA = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+    await gate.waitFor(2);
+    const syncB = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+    await gate.waitFor(3);
+    for (const n of order.releases) await gate.release(n);
+    const results = await settleThumbs(pending);
+    for (const [i, r] of results.entries()) {
+      assert.equal(r.status, 200, `Cold-start thumbnail #${i + 1} must not be a stale-auth 401 (got ${r.status})`);
+      assert.equal(r.staleAuth, false);
+      assert.equal(r.owner, OWNER);
+      assert.equal(r.bytes, 64);
+    }
+    assert.equal(cold.counters.thumbs, 0, "Same-account cold start may serve the persisted bucket without refetching");
+    assert.equal(cold.counters.me, 3, "Followers must reuse the latest verification instead of issuing extra /api/family/me calls");
+    const [ackA, ackB] = await Promise.all([syncA, syncB]);
+    assert.ok([ackA, ackB].some((a) => a && a.ok === true && a.userId === OWNER), "The latest AUTH_SYNC must still ack ok");
+    assert.equal(bucketKeys(caches).length, 5, "Same-account sync must keep the owner's bucket");
+  });
+}
+
+await step("[cold-start 401] Warm worker: a concurrent same-account AUTH_SYNC from another tab no longer breaks in-flight thumbnails", async () => {
+  const caches = makeCaches();
+  const clock = { now: 12_000_000 };
+  const sw = bootSw({ caches, clock });
+  await sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  for (let i = 1; i <= 5; i++) await sw.get(thumbUrl(i));
+  clock.now += 21_000;
+  const base = sw.counters.me;
+  const gate = holdSessionVerifications(sw);
+  const pending = [1, 2, 3, 4, 5].map((i) => sw.getDeferred(thumbUrl(i)));
+  await gate.waitFor(base + 1);
+  const sync = sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  await gate.release(base + 1);
+  await gate.release(base + 2);
+  const results = await settleThumbs(pending);
+  assert.deepEqual(results.map((r) => r.status), [200, 200, 200, 200, 200]);
+  assert.equal((await sync).ok, true);
+});
+
+await step("[cold-start 401][fail-closed] Logout (AUTH_CLEAR) while first-wave verification is superseded -> 5x 401, bucket purged, 0 cached bytes", async () => {
+  const caches = makeCaches();
+  const clock = { now: 13_000_000 };
+  await seedPersistedOwnerBucket(caches, clock);
+  const cold = bootSw({ caches, clock });
+  const gate = holdSessionVerifications(cold);
+  const pending = [1, 2, 3, 4, 5].map((i) => cold.getDeferred(thumbUrl(i)));
+  await gate.waitFor(1);
+  const sync = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  await gate.waitFor(2);
+  cold.state.meUser = "";
+  const cleared = await cold.message({ type: "FAMILY_HUB_AUTH_CLEAR" });
+  assert.equal(cleared.ok, true);
+  await gate.release(1);
+  await gate.release(2);
+  for (let n = 3; n <= gate.highest(); n++) await gate.release(n);
+  assertAllFailClosed(await settleThumbs(pending), "logout");
+  await sync;
+  assert.equal(bucketKeys(caches).length, 0, "Logout must purge the owner's bucket");
+  assert.equal(cold.counters.thumbs, 0, "No protected media may be fetched across the logout boundary");
+});
+
+await step("[cold-start 401][fail-closed] Newer AUTH_SYNC verification reports unauthenticated -> 5x 401, bucket purged, 0 cached bytes", async () => {
+  const caches = makeCaches();
+  const clock = { now: 14_000_000 };
+  await seedPersistedOwnerBucket(caches, clock);
+  const cold = bootSw({ caches, clock });
+  const gate = holdSessionVerifications(cold);
+  const pending = [1, 2, 3, 4, 5].map((i) => cold.getDeferred(thumbUrl(i)));
+  await gate.waitFor(1);
+  const sync = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  await gate.waitFor(2);
+  cold.state.meUser = "";
+  await gate.release(1);
+  await gate.release(2);
+  for (let n = 3; n <= gate.highest(); n++) await gate.release(n);
+  assertAllFailClosed(await settleThumbs(pending), "unauthenticated");
+  await sync;
+  assert.equal(bucketKeys(caches).length, 0, "An unauthenticated verification must purge the bucket");
+  assert.equal(cold.counters.thumbs, 0);
+});
+
+await step("[cold-start 401][fail-closed] Newer AUTH_SYNC verification hits a network error -> 5x 401 without touching cache or network media", async () => {
+  const caches = makeCaches();
+  const clock = { now: 15_000_000 };
+  await seedPersistedOwnerBucket(caches, clock);
+  const cold = bootSw({ caches, clock });
+  const gate = holdSessionVerifications(cold);
+  const pending = [1, 2, 3, 4, 5].map((i) => cold.getDeferred(thumbUrl(i)));
+  await gate.waitFor(1);
+  const sync = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  await gate.waitFor(2);
+  caches.reset();
+  await gate.release(1);
+  await gate.fail(2);
+  for (let n = 3; n <= gate.highest(); n++) await gate.fail(n);
+  assertAllFailClosed(await settleThumbs(pending), "network error");
+  assert.equal(caches.stats.match, 0, "No cache lookup may happen without a verified session");
+  assert.equal(cold.counters.thumbs, 0);
+  assert.notEqual((await sync).ok, true);
+});
+
+await step("[cold-start 401][fail-closed] Account switch (A -> B) while A's in-flight thumbnails are superseded -> 5x 401, A's bucket purged", async () => {
+  const caches = makeCaches();
+  const clock = { now: 16_000_000 };
+  const sw = bootSw({ caches, clock });
+  await sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  for (let i = 1; i <= 5; i++) await sw.get(thumbUrl(i));
+  clock.now += 21_000;
+  const base = sw.counters.me;
+  const thumbsBefore = sw.counters.thumbs;
+  const gate = holdSessionVerifications(sw);
+  const pending = [1, 2, 3, 4, 5].map((i) => sw.getDeferred(thumbUrl(i)));
+  await gate.waitFor(base + 1);
+  const sync = sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: "user-B" });
+  await gate.waitFor(base + 2);
+  sw.state.meUser = "user-B";
+  await gate.release(base + 1);
+  await gate.release(base + 2);
+  for (let n = base + 3; n <= gate.highest(); n++) await gate.release(n);
+  assertAllFailClosed(await settleThumbs(pending), "account switch");
+  assert.equal((await sync).userId, "user-B");
+  assert.equal(bucketKeys(caches, OWNER).length, 0, "Account A's thumbnails must be purged on switch");
+  assert.equal(sw.counters.thumbs, thumbsBefore, "No network media may be fetched for A's superseded requests");
+});
+
+await step("[cold-start 401][fail-closed] Cold start under a different account never serves the persisted bucket of the previous account", async () => {
+  const caches = makeCaches();
+  const clock = { now: 17_000_000 };
+  await seedPersistedOwnerBucket(caches, clock);
+  const cold = bootSw({ caches, clock, meUser: "user-B" });
+  const gate = holdSessionVerifications(cold);
+  const pending = [1, 2, 3, 4, 5].map((i) => cold.getDeferred(thumbUrl(i)));
+  await gate.waitFor(1);
+  const sync = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: "user-B" });
+  await gate.release(1);
+  await gate.release(2);
+  const results = await settleThumbs(pending);
+  for (const r of results) {
+    assert.notEqual(r.owner, OWNER, "Previous account's cached thumbnail must never be served");
+    if (r.status === 200) assert.equal(r.owner, "user-B");
+  }
+  assert.equal(bucketKeys(caches, OWNER).length, 0, "Previous account's bucket must be purged");
+  assert.equal((await sync).userId, "user-B");
+});
+
+await step("[cold-start 401][bounded] An endless stream of AUTH_SYNC rounds cannot keep thumbnails waiting forever -> bounded fail-closed 401", async () => {
+  const caches = makeCaches();
+  const clock = { now: 18_000_000 };
+  await seedPersistedOwnerBucket(caches, clock);
+  const cold = bootSw({ caches, clock });
+  const gate = holdSessionVerifications(cold);
+  const pending = [1, 2, 3, 4, 5].map((i) => cold.getDeferred(thumbUrl(i)));
+  let settled = false;
+  const all = Promise.all(pending.map((p) => p.response())).then((r) => {
+    settled = true;
+    return r;
+  });
+  const syncs = [];
+  let rounds = 0;
+  await gate.waitFor(1);
+  for (let n = 1; n <= 12 && !settled; n++) {
+    syncs.push(cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER }));
+    await gate.waitFor(n + 1);
+    await gate.release(n);
+    rounds = n;
+  }
+  assert.equal(settled, true, "Followers must give up after a bounded number of superseded rounds");
+  assert.ok(rounds <= 6, `Bounded follow must stop within a few rounds (took ${rounds})`);
+  gate.stop();
+  for (let k = rounds + 1; k <= gate.highest(); k++) await gate.release(k);
+  for (const r of await all) {
+    assert.equal(r.status, 401, "Exhausted follow budget must fail closed");
+    assert.equal(r.headers.get("X-FH-SW-Stale-Auth"), "1");
+  }
+  await Promise.all(syncs);
+});
+
+await step("[cold-start 401][fail-closed] Logout then same-account re-login while thumbnails are in flight -> requests from before the logout stay 401", async () => {
+  const caches = makeCaches();
+  const clock = { now: 19_000_000 };
+  const sw = bootSw({ caches, clock });
+  await sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  for (let i = 1; i <= 5; i++) await sw.get(thumbUrl(i));
+  clock.now += 21_000;
+  const base = sw.counters.me;
+  const thumbsBefore = sw.counters.thumbs;
+  const gate = holdSessionVerifications(sw);
+  const pending = [1, 2, 3, 4, 5].map((i) => sw.getDeferred(thumbUrl(i)));
+  await gate.waitFor(base + 1);
+  const cleared = await sw.message({ type: "FAMILY_HUB_AUTH_CLEAR" });
+  assert.equal(cleared.ok, true);
+  // The same account signs back in before the pre-logout verification returns.
+  const sync = sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  await gate.waitFor(base + 2);
+  await gate.release(base + 1);
+  await gate.release(base + 2);
+  for (let n = base + 3; n <= gate.highest(); n++) await gate.release(n);
+  assertAllFailClosed(await settleThumbs(pending), "logout + re-login");
+  assert.equal((await sync).ok, true, "The re-login sync itself succeeds");
+  assert.equal(sw.counters.thumbs, thumbsBefore, "Requests issued before the logout must not fetch protected media");
+  gate.stop();
+  assert.equal((await sw.get(thumbUrl(1))).status, 200, "Requests issued after the re-login are served normally");
 });
 
 console.log("SW thumbnail cache tests passed!\n");
