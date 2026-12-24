@@ -46,6 +46,22 @@ public static class ShellPaths
         return space > 0 ? trimmed.Substring(0, space) : trimmed;
     }
 
+    /// <summary>Executable name before the Orange Hub -> Mikan Hub rename.</summary>
+    public const string LegacyExecutableName = "OrangeHub.exe";
+
+    /// <summary>
+    /// True when an existing registration should be re-pointed at the running executable automatically:
+    /// it targets another path AND that target is the pre-rename OrangeHub.exe or no longer exists.
+    /// A different, still-present install (portable / test build) is left alone.
+    /// </summary>
+    public static bool ShouldMigrate(string? registeredExecutable, string currentExecutable, Func<string, bool>? fileExists = null)
+    {
+        if (!NeedsRefresh(registeredExecutable, currentExecutable)) return false;
+        var registered = registeredExecutable!.Trim();
+        if (string.Equals(Path.GetFileName(registered), LegacyExecutableName, StringComparison.OrdinalIgnoreCase)) return true;
+        return !(fileExists ?? File.Exists)(registered);
+    }
+
     /// <summary>True when an existing registration targets a different executable than the running one.</summary>
     public static bool NeedsRefresh(string? registeredExecutable, string currentExecutable)
     {

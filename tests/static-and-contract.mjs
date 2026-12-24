@@ -1009,6 +1009,7 @@ step("Android security hardening invariants (allowBackup=false, B1 WebMessage, B
   assert.ok(read("scripts/release-android.sh").includes('"appName": ks_cfg.get("APP_NAME", "").strip(),'), "release-android.sh must pass the keystore-env APP_NAME to the publish helper");
   assert.ok(/LEGACY_APP_NAMES\.has\(raw\.toLowerCase\(\)\) \? DEFAULT_APP_NAME : raw/.test(serverJsCheck), "server.js must treat a legacy APP_NAME from an old .env as the default name");
   assert.ok(gradle.includes('val legacyAppNames = setOf("family hub", "family file relay", "pingvin share", "orange hub")'), "build.gradle.kts must map a legacy APP_NAME to Mikan Hub");
+  assert.ok(gradle.includes('.removeSurrounding("\\"").removeSurrounding("\'").trim()') && gradle.includes('it.isEmpty() || it.lowercase() in legacyAppNames'), "build.gradle.kts must strip env-file quotes before the legacy APP_NAME check (same as release-android.sh)");
   assert.ok(read("android/app/src/main/java/org/orangehub/app/DropInbox.kt").includes('private const val NOTIFICATION_TAG = "orange_drop"'), "Drop notification tag stays frozen");
   assert.ok(serverJsCheck.includes('const ANDROID_APP_SHARE_ID = (process.env.ANDROID_APP_SHARE_ID || "orange-hub-android")'), "Android APK share id default stays frozen");
   assert.ok(serverJsCheck.includes(': "orangehub";') && gradle.includes('cfg("MOBILE_URL_SCHEME", "orangehub.mobileUrlScheme", "orangehub")') && gradle.includes('"orangehub-notif"'), "Mobile / notification URL schemes stay frozen");

@@ -85,8 +85,8 @@ public static class SendToIntegrator
 
     /// <summary>
     /// Re-points an existing SendTo shortcut / context-menu entry at the running executable when it still
-    /// targets another one (e.g. OrangeHub.exe before the rename to MikanHub.exe). Only entries the user
-    /// already enabled are touched. Returns user-facing messages for any entry that could not be updated.
+    /// targets the pre-rename OrangeHub.exe or an executable that no longer exists. Only entries the user
+    /// already enabled are touched; another still-present install keeps its registration. Returns user-facing messages for any entry that could not be updated.
     /// </summary>
     public static IReadOnlyList<string> RefreshStaleRegistrations(string? executablePath = null)
     {
@@ -104,7 +104,7 @@ public static class SendToIntegrator
 
         try
         {
-            if (IsSendToRegistered() && ShellPaths.NeedsRefresh(ReadShortcutTarget(GetSendToShortcutPath()), exePath))
+            if (IsSendToRegistered() && ShellPaths.ShouldMigrate(ReadShortcutTarget(GetSendToShortcutPath()), exePath))
             {
                 RegisterSendTo(exePath);
             }
@@ -121,7 +121,7 @@ public static class SendToIntegrator
             {
                 command = key?.GetValue(string.Empty) as string;
             }
-            if (command is not null && ShellPaths.NeedsRefresh(ShellPaths.ExtractExecutablePath(command), exePath))
+            if (command is not null && ShellPaths.ShouldMigrate(ShellPaths.ExtractExecutablePath(command), exePath))
             {
                 RegisterContextMenu(exePath);
             }

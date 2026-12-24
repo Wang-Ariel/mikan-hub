@@ -26,7 +26,10 @@ val schemeRe = Regex("^[a-z][a-z0-9+.-]{1,31}$")
 val appId = cfg("ANDROID_APPLICATION_ID", "orangehub.applicationId", "org.orangehub.app")
 // 历史品牌名（含旧 keystore env 里的 APP_NAME=Orange Hub）不算自定义名称，统一回落到 Mikan Hub
 val legacyAppNames = setOf("family hub", "family file relay", "pingvin share", "orange hub")
-val appName = cfg("APP_NAME", "orangehub.appName", "Mikan Hub").let { if (it.lowercase() in legacyAppNames) "Mikan Hub" else it }
+// docker run --env-file 会保留引号（APP_NAME="Orange Hub"），与 release-android.sh 解析 keystore env 的方式对齐先去掉外层引号
+val appName = cfg("APP_NAME", "orangehub.appName", "Mikan Hub")
+    .removeSurrounding("\"").removeSurrounding("'").trim()
+    .let { if (it.isEmpty() || it.lowercase() in legacyAppNames) "Mikan Hub" else it }
 val hubBaseHost = cfg("HUB_BASE_HOST", "orangehub.hubBaseHost", "hub.example.com").lowercase()
 val photosBaseHost = cfg("PHOTOS_BASE_HOST", "orangehub.photosBaseHost", "").lowercase()
 val immichEnabled = cfg(
