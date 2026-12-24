@@ -8124,6 +8124,75 @@ try {
       const toastDeleted = await page.textContent(".toast");
       assert.ok(toastDeleted && (toastDeleted.includes("不存在") || toastDeleted.includes("已删除")), `Expected deleted fallback toast, got: ${toastDeleted}`);
 
+      // (2b) Share-page terminal fallback: while its post-fallback list loads are still awaited, the user commits #tab=mine.
+      // If the loads settle BEFORE that hashchange is dispatched, the closing re-persist of the (unchanged) Store state must
+      // not overwrite the pending Mine fragment. The init script defers the app's hashchange (capture listener registered
+      // before the app's) and replays it after the loads settle, pinning that exact ordering.
+      {
+        const bctxFb = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        await mockAvatars(bctxFb);
+        await bctxFb.addCookies([
+          { name: "access_token", value: ctx.ownerCookie.replace("access_token=", ""), domain: urlObj.hostname, path: "/" },
+        ]);
+        await bctxFb.addInitScript(() => {
+          window.__e2eDeferHashchange = false;
+          window.__e2eDeferredHashchange = null;
+          window.addEventListener(
+            "hashchange",
+            (e) => {
+              if (!window.__e2eDeferHashchange || e.__e2eReplay) return;
+              e.stopImmediatePropagation();
+              window.__e2eDeferredHashchange = { oldURL: e.oldURL, newURL: e.newURL };
+            },
+            true
+          );
+        });
+        const pageFb = await bctxFb.newPage();
+        let releaseFbStore = null;
+        let markFbStoreHeld = null;
+        const fbStoreHeld = new Promise((r) => { markFbStoreHeld = r; });
+        const fbStoreGate = new Promise((r) => { releaseFbStore = r; });
+        let fbHoldArmed = false;
+        await pageFb.route("**/api/family/store*", async (route) => {
+          if (fbHoldArmed) {
+            fbHoldArmed = false;
+            markFbStoreHeld();
+            await fbStoreGate;
+          }
+          await route.continue().catch(() => {});
+        });
+        try {
+          fbHoldArmed = true;
+          await pageFb.goto(`${ctx.baseUrl}/s/deleted-gone-999`);
+          await fbStoreHeld;
+          await pageFb.evaluate(() => {
+            window.__e2eDeferHashchange = true;
+            window.location.hash = "#tab=mine";
+          });
+          await pageFb.waitForFunction(() => Boolean(window.__e2eDeferredHashchange));
+          releaseFbStore();
+          await pageFb.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("已返回列表"));
+          await pageFb.evaluate(() => {
+            const d = window.__e2eDeferredHashchange;
+            window.__e2eDeferHashchange = false;
+            const ev = new HashChangeEvent("hashchange", { oldURL: d.oldURL, newURL: d.newURL });
+            ev.__e2eReplay = true;
+            window.dispatchEvent(ev);
+          });
+          await pageFb.waitForSelector('.nav-tab.active[data-tab="mine"]');
+          await pageFb.waitForTimeout(300);
+          const fbState = await pageFb.evaluate(() => ({
+            active: Array.from(document.querySelectorAll(".nav-tab.active")).map((el) => el.getAttribute("data-tab")),
+            tab: new URLSearchParams(String(window.location.hash || "").replace(/^#/, "")).get("tab"),
+          }));
+          assert.deepEqual(fbState.active, ["mine"], `Share fallback settling before a pending #tab=mine hashchange must keep Mine, active: ${JSON.stringify(fbState.active)}`);
+          assert.equal(fbState.tab, "mine", "Share fallback closing re-persist must not overwrite the pending #tab=mine fragment");
+        } finally {
+          releaseFbStore();
+          await bctxFb.close();
+        }
+      }
+
       // (3) Malicious target /?target=https://evil.com -> rejected with toast, stays on list view
       await page.goto(`${ctx.baseUrl}/?target=${encodeURIComponent("https://evil.com/phish")}`, { waitUntil: "networkidle" });
       await page.waitForSelector("#store-results");

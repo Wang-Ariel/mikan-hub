@@ -696,7 +696,7 @@
     try {
       await Promise.all([loadHubLists(), loadPhotosConfig(), loadLatestAppVersion(false), loadNotificationState()]);
     } catch (_e) {}
-    persistNavState({ forceSync: true });
+    persistNavState();
     showToast(msg);
     render();
     return false;
