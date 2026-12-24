@@ -37,7 +37,7 @@ class WorkerTests(unittest.TestCase):
         self.sample('group', 1, -1, multiple=True)
         self.sample('other', 2, -1)
         self.sample('explicit', 0, 1, confirmed=True)
-        self.sample('rejected', 2, 2)
+        self.sample('rejected', 2, -2)
         matches = dict(classify(self.rows, self.features))
         self.assertEqual(matches['missing'], 0)
         self.assertEqual(matches['wrong'], 0)
@@ -49,11 +49,11 @@ class WorkerTests(unittest.TestCase):
     def test_no_self_votes(self):
         from recognition import predict
         seen = set()
-        def inspect(data, tr, te):
+        def inspect(data, tr, te, *rest):
             self.assertFalse(set(tr) & set(te))
             self.assertFalse(set(data[1][tr]) & set(data[1][te]))
             seen.update(te.tolist())
-            return predict(data, tr, te)
+            return predict(data, tr, te, *rest)
         with patch('worker.predict', side_effect=inspect):
             classify(self.rows, self.features)
         self.assertEqual(seen, set(range(60)))
@@ -70,7 +70,7 @@ class WorkerTests(unittest.TestCase):
         self.sample('other-cat', 1, -1)
         self.sample('stranger', 3, -1)
         self.sample('group', 0, -1, multiple=True)
-        self.sample('said-no', 0, 2)
+        self.sample('said-no', 0, -2)
         matches = dict(classify_single(self.rows, self.features))
         self.assertEqual(matches, {'same': 0})
 
@@ -250,7 +250,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(len(full.work), len(rows))
                 self.assertEqual(run(full), result)
                 self.assertEqual(infer.call_count, 1, '重比对仍可复用特征')
-                for i, change in [(0, {'stamp': 'changed'}), (1, {'label': 0}), (60, {'label': 2})]:
+                for i, change in [(0, {'stamp': 'changed'}), (1, {'label': 0}), (60, {'label': -2})]:
                     changed = rows.copy()
                     changed[i] = dict(rows[i], **change)
                     self.assertFalse(Scan(encoder, changed, 'pair').incremental)

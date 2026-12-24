@@ -193,8 +193,17 @@ try {
   assert.equal((await put(config)).code,409);
   const ruleUrl = `${ctx.baseUrl}/api/family/photos/albums/${a}/smart-rule`;
   const options = {headers:{Cookie:ctx.ownerCookie,'Content-Type':'application/json'}};
-  assert.equal((await (await fetch(ruleUrl,options)).json()).managed,true);
-  assert.equal((await fetch(ruleUrl,{...options,method:'PUT',body:JSON.stringify({autoAdd:true})})).status,409);
+  const ruleView=await (await fetch(ruleUrl,options)).json();
+  assert.equal(ruleView.managed,true);
+  assert.equal(ruleView.rule.matchMode,'people','旧版两本相册接口写入统一规则');
+  assert.deepEqual(ruleView.rule.personIds,[pa]);
+  assert.equal(ruleView.rule.requireConfirm,true);
+  // 统一规则后宠物/人物相册可直接在智能规则里编辑，不再 409；规则内容不变时通道版本不变。
+  const sameRule=await fetch(ruleUrl,{...options,method:'PUT',body:JSON.stringify({matchMode:'people',personIds:[pa],requireConfirm:true})});
+  assert.equal(sameRule.status,200,await sameRule.clone().text());
+  assert.equal((await api()).pairs.find(p=>p.kind==='people').rev,rev);
+  assert.equal((await fetch(ruleUrl,{...options,method:'PUT',body:JSON.stringify({matchMode:'people',personIds:[]})})).status,400);
+  assert.equal((await fetch(ruleUrl,{...options,method:'PUT',body:JSON.stringify({matchMode:'people',personIds:[randomUUID()]})})).status,400);
   const legacy = await fetch(`${ctx.baseUrl}/api/family/photos/recommendations?refresh=1`,options);
   assert.equal(legacy.status,200);
   const snapshot = await legacy.json();

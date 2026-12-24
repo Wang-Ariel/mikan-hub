@@ -216,6 +216,7 @@ jobs:
             python3 -B test_deploy_helpers.py
             python3 -B test_android_publish_helper.py
             node album-review.mjs
+            node album-rules.mjs
             node shared-family.mjs
             node drop-relay.mjs
             node drop-push.mjs
@@ -278,6 +279,7 @@ jobs:
             node duplicate-review-ui.mjs
             node album-organize-ui.mjs
             node album-review-ui.mjs
+            node album-rules-ui.mjs
             node drop-ui.mjs
             node desktop-auth-ui.mjs
             node oauth-login-ui.mjs

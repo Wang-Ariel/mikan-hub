@@ -26,6 +26,7 @@ const DIRECT_UI_FILES = new Set([
   "tests/duplicate-review-ui.mjs",
   "tests/album-organize-ui.mjs",
   "tests/album-review-ui.mjs",
+  "tests/album-rules-ui.mjs",
   "tests/drop-ui.mjs",
   "tests/drop-push-mock.mjs",
   "family-hub/drop-relay.js",

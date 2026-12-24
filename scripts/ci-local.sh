@@ -118,6 +118,7 @@ fi
 PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B test_deploy_helpers.py
 PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B test_android_publish_helper.py
 node album-review.mjs
+node album-rules.mjs
 node shared-family.mjs
 node drop-relay.mjs
 node drop-push.mjs
@@ -163,6 +164,7 @@ if [ -d "${REPO_ROOT}/tests/node_modules/playwright" ]; then
   node duplicate-review-ui.mjs
   node album-organize-ui.mjs
   node album-review-ui.mjs
+  node album-rules-ui.mjs
   node drop-ui.mjs
   node desktop-auth-ui.mjs
   node oauth-login-ui.mjs

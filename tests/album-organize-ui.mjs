@@ -439,8 +439,8 @@ try {
     await page.waitForSelector("#album-org-search");
   });
 
-  await step("390×844: 宠物智能规则复用人物圆头像与选中态，中英文、无图和坏图均只读", async () => {
-    // 仅模拟图片字节；绑定、规则和代表照 URL 全部来自真实 Hub API。
+  await step("390×844: 宠物相册的规则由所有者直接编辑，宠物卡复用人物圆头像与选中态，无图和坏图回落爪印", async () => {
+    // 仅模拟图片字节；迁移后的宠物档案、规则和代表照 URL 全部来自真实 Hub API。
     A.cat.albumThumbnailAssetId = randomUUID();
     const url = `/api/family/photos/assets/${A.cat.albumThumbnailAssetId}/thumbnail?albumId=${A.cat.id}`;
     const portrait = `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="120" viewBox="0 0 180 120">
@@ -449,10 +449,11 @@ try {
       <circle cx="68" cy="60" r="5"/><circle cx="112" cy="60" r="5"/><path fill="#96504c" d="M83 74h14l-7 7z"/>
       <path stroke="#78452d" fill="none" stroke-width="3" d="M90 80q-7 10-14 3m14-3q7 10 14 3"/></svg>`;
     await page.route(ctx.baseUrl + url, route => route.fulfill({ contentType: "image/svg+xml", body: portrait }));
+    const selectedPet = () => page.locator(".rule-pick.is-selected");
     const openRule = async () => {
       await page.click('.photo-album-detail-head [data-action="action-more-toggle"]');
       await page.click('.photo-album-detail-head [data-action="photo-open-smart-rule"]');
-      const badge = page.locator(".pet-rule-avatar > .photo-person-avatar-btn.is-selected + .photo-select-check.checked");
+      const badge = page.locator(".rule-pick.is-selected .pet-rule-avatar > .photo-person-avatar-btn.is-selected + .photo-select-check.checked");
       await badge.waitFor();
       assert.ok(await badge.evaluate(el => {
         const a = el.previousElementSibling.getBoundingClientRect();
@@ -463,16 +464,18 @@ try {
           b.left >= m.left && b.top >= m.top && b.right <= m.right && b.bottom <= m.bottom &&
           getComputedStyle(el.parentElement).overflow === "visible";
       }), "勾选徽标应跨在头像右下外沿，不受圆形裁切且完整位于弹窗内");
-      assert.equal(await page.locator('.modal-card input, .modal-card select, [data-action="photo-save-smart-rule"]').count(), 0);
-      assert.doesNotMatch(await page.innerText(".modal-card"), /已暂停|云相册设置/);
+      // 所有者看到的是可编辑的统一规则：按宠物、保存按钮可用，不再是只读卡片或 409。
+      assert.equal(await page.locator('.rule-type-btn[aria-checked="true"]').innerText(), "按宠物");
+      assert.equal(await page.locator('[data-action="photo-save-smart-rule"]').count(), 1);
+      assert.doesNotMatch(await page.innerText(".modal-card"), /已暂停|云相册设置|绑定/);
       await assertLayoutHealthy(page, "390 pet rule");
     };
     const close = () => page.click('[data-action="close-photo-smart-rule"]');
     await cardWrap(A.cat.albumName).locator(".photo-album-card").click();
     await openRule();
-    assert.match(await page.innerText(".pet-rule"), /特定宠物识别/);
-    assert.equal(await page.textContent(".pet-rule .photo-person-name-btn"), A.cat.albumName);
-    const photo = page.locator(".pet-rule-photo");
+    assert.equal(await selectedPet().locator(".photo-person-name-btn").textContent(), A.cat.albumName, "迁移来的宠物以参考相册命名");
+    assert.equal(await page.locator(".rule-pick").count(), 2, "两本旧宠物相册迁移为两只宠物");
+    const photo = selectedPet().locator(".pet-rule-photo");
     assert.equal(await photo.getAttribute("src"), url);
     await photo.evaluate(img => img.decode());
     assert.deepEqual(await photo.evaluate(img => {
@@ -486,8 +489,8 @@ try {
     A.cat.albumThumbnailAssetId = randomUUID();
     await page.route(`**/assets/${A.cat.albumThumbnailAssetId}/thumbnail*`, route => route.fulfill({ status: 403 }));
     await openRule();
-    await page.waitForSelector(".pet-rule-photo[hidden]", { state: "attached" });
-    assert.ok(await page.isVisible(".pet-rule .photo-person-avatar-btn > svg"));
+    await page.waitForSelector(".rule-pick.is-selected .pet-rule-photo[hidden]", { state: "attached" });
+    assert.ok(await page.isVisible(".rule-pick.is-selected .photo-person-avatar-btn > svg"));
     await close();
     await page.click('[data-action="photo-album-back"]');
     const original = A.dog.albumName;
@@ -495,10 +498,8 @@ try {
     await page.evaluate(() => { document.documentElement.lang = "en-US"; });
     await page.click(`[data-action="photo-open-album"][data-album-id="${A.dog.id}"]`);
     await openRule();
-    assert.match(await page.innerText(".pet-rule"), /Recognize a specific pet/);
-    assert.equal(await page.textContent(".pet-rule .photo-person-name-btn"), A.dog.albumName);
-    assert.equal(await photo.count(), 0);
-    assert.ok(await page.$eval(".pet-rule .photo-person-avatar-btn > svg", paw => {
+    assert.match(await page.innerText(".modal-card .modal-title"), /Smart rules/);
+    assert.ok(await page.$eval(".rule-pick.is-selected .photo-person-avatar-btn > svg", paw => {
       const p = paw.getBoundingClientRect();
       const a = paw.parentElement.getBoundingClientRect();
       return p.width > 0 && p.height > 0 && Math.abs(p.left + p.right - a.left - a.right) < 1 &&
@@ -508,10 +509,6 @@ try {
       const body = el.querySelector(":scope > .modal-body");
       return el.scrollWidth <= el.clientWidth && body.scrollWidth <= body.clientWidth && el.getBoundingClientRect().bottom <= innerHeight;
     }));
-    await close();
-    A.dog.albumName = "Pet album";
-    await openRule();
-    assert.equal(await page.textContent(".pet-rule .photo-person-name-btn"), A.dog.albumName);
     await shot(page, "pet-rule-en-390.png");
     await close();
     A.dog.albumName = original;
@@ -595,10 +592,10 @@ try {
     await desk.page.click(`[data-action="photo-open-album"][data-album-id="${A.cat.id}"]`);
     await desk.page.click('.photo-album-detail-head [data-action="action-more-toggle"]');
     await desk.page.click('.photo-album-detail-head [data-action="photo-open-smart-rule"]');
-    const petName = desk.page.locator(".pet-rule .photo-person-name-btn.is-static");
+    const petName = desk.page.locator(".rule-pick.is-selected .photo-person-name-btn.is-static");
     const color = await petName.evaluate(el => getComputedStyle(el).color);
     await petName.hover();
-    assert.equal(await petName.evaluate(el => getComputedStyle(el).color), color, "只读宠物名悬停不变灰");
+    assert.equal(await petName.evaluate(el => getComputedStyle(el).color), color, "选中的宠物名悬停不变灰");
     assert.deepEqual(desk.errors, []);
     await desk.context.close();
   });
