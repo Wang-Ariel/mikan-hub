@@ -8733,38 +8733,60 @@ function invalidatePhotoRecCache(userId) {
   }
 }
 
-function getAlbumSmartRule(userId, albumId) {
-  const row = hubDb
-    .prepare("SELECT match_mode, keywords, auto_add, max_visual_items, updated_at FROM photo_album_smart_rules WHERE user_id = ? AND album_id = ?")
-    .get(String(userId), String(albumId));
-  if (!row) {
-    return { matchMode: "auto", keywords: "", autoAdd: true, maxVisualItems: 48, updatedAt: null };
+const SMART_RULE_MODES = ["auto", "date_range", "visual", "pets", "people", "off"];
+const SMART_RULE_COLUMNS = "album_id, match_mode, keywords, auto_add, max_visual_items, updated_at, pet_ids, person_ids, multi_match, require_confirm";
+
+function parseRuleIds(raw) {
+  try {
+    const v = JSON.parse(raw || "[]");
+    return Array.isArray(v) ? v.filter((x) => typeof x === "string" && x).slice(0, 12) : [];
+  } catch {
+    return [];
   }
-  const matchMode = ["auto", "date_range", "visual", "off"].includes(row.match_mode) ? row.match_mode : "auto";
+}
+
+function smartRuleFromRow(row) {
+  const matchMode = SMART_RULE_MODES.includes(row.match_mode) ? row.match_mode : "auto";
+  const subject = matchMode === "pets" || matchMode === "people";
+  const requireConfirm = subject ? row.require_confirm !== 0 : false;
+  const petIds = matchMode === "pets" ? parseRuleIds(row.pet_ids) : [];
+  const personIds = matchMode === "people" ? parseRuleIds(row.person_ids) : [];
   return {
     matchMode,
-    keywords: String(row.keywords || ""),
-    autoAdd: matchMode === "off" ? false : Boolean(row.auto_add),
+    keywords: subject ? "" : String(row.keywords || ""),
+    autoAdd: matchMode === "off" ? false : subject ? !requireConfirm : Boolean(row.auto_add),
     maxVisualItems: Math.max(4, Math.min(120, Number(row.max_visual_items) || 48)),
+    petIds,
+    personIds,
+    multiMatch: (petIds.length > 1 || personIds.length > 1) && row.multi_match === "all" ? "all" : "any",
+    requireConfirm,
     updatedAt: row.updated_at || null,
   };
 }
 
+// 宠物与人物规则按图库（Immich 所有者）生效：同一图库的另一个登录别名保存的规则也能读到。
+function getAlbumSmartRule(userId, albumId, owner) {
+  const row = hubDb
+    .prepare(`SELECT ${SMART_RULE_COLUMNS} FROM photo_album_smart_rules WHERE user_id = ? AND album_id = ?`)
+    .get(String(userId), String(albumId));
+  const subjectRow = owner
+    ? hubDb
+        .prepare(`SELECT ${SMART_RULE_COLUMNS} FROM photo_album_smart_rules WHERE owner = ? AND album_id = ? AND match_mode IN ('pets','people') ORDER BY updated_at DESC LIMIT 1`)
+        .get(String(owner), String(albumId))
+    : null;
+  const picked = subjectRow && (!row || Number(subjectRow.updated_at) >= Number(row.updated_at)) ? subjectRow : row;
+  if (!picked) {
+    return { matchMode: "auto", keywords: "", autoAdd: true, maxVisualItems: 48, petIds: [], personIds: [], multiMatch: "any", requireConfirm: false, updatedAt: null };
+  }
+  return smartRuleFromRow(picked);
+}
+
 function getAllAlbumSmartRules(userId) {
   const rows = hubDb
-    .prepare("SELECT album_id, match_mode, keywords, auto_add, max_visual_items, updated_at FROM photo_album_smart_rules WHERE user_id = ?")
+    .prepare(`SELECT ${SMART_RULE_COLUMNS} FROM photo_album_smart_rules WHERE user_id = ?`)
     .all(String(userId));
   const map = new Map();
-  for (const r of rows) {
-    const matchMode = ["auto", "date_range", "visual", "off"].includes(r.match_mode) ? r.match_mode : "auto";
-    map.set(r.album_id, {
-      matchMode,
-      keywords: String(r.keywords || ""),
-      autoAdd: matchMode === "off" ? false : Boolean(r.auto_add),
-      maxVisualItems: Math.max(4, Math.min(120, Number(r.max_visual_items) || 48)),
-      updatedAt: r.updated_at || null,
-    });
-  }
+  for (const r of rows) map.set(r.album_id, smartRuleFromRow(r));
   return map;
 }
 
@@ -9429,7 +9451,8 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
     // 自动加入只作用于自己的相册；共享相册的每次加入都需要成员确认。
     const rule = owned ? storedRule : { ...storedRule, autoAdd: false };
     rulesOut[albId] = rule;
-    if (managedAlbums.has(albId)) continue;
+    // 宠物与人物规则只由身份整理处理，不进入以图搜图或行程推荐。
+    if (managedAlbums.has(albId) || rule.matchMode === "pets" || rule.matchMode === "people") continue;
     if (i < PHOTO_REC_MAX_ACTIVE_ALBUMS && rule.matchMode !== "off" && Number(alb.assetCount || 0) > 0) {
       let spanDays = Infinity;
       if (alb.startDate && alb.endDate) {
@@ -9789,7 +9812,7 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
       const canContinueAutoAdd = () => {
         if (getPhotoRecCacheVersion(userId) !== startVersion) return false;
         const latestRule = getAlbumSmartRule(userId, albId);
-        if (!latestRule || latestRule.updatedAt == null || !latestRule.autoAdd || latestRule.matchMode === "off" || albumReview.managed(hubDb, expectedOwner, albId)) return false;
+        if (!latestRule || latestRule.updatedAt == null || !latestRule.autoAdd || ["off", "pets", "people"].includes(latestRule.matchMode) || albumReview.managed(hubDb, expectedOwner, albId)) return false;
         if (
           latestRule.matchMode !== rule.matchMode ||
           latestRule.keywords !== rule.keywords ||
@@ -10038,7 +10061,7 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
         const idx = albumIndexById.get(albId);
         const access = albumAccess.get(albId);
         if (managedAlbums.has(albId) || !idx || !idx.profile || !access) continue;
-        if ((rulesMap.get(albId) || {}).matchMode === "off") continue;
+        if (["off", "pets", "people"].includes((rulesMap.get(albId) || {}).matchMode)) continue;
         tripAlbums.push({
           id: albId, name: alb.albumName || "未命名相册", startDate: alb.startDate || "", endDate: alb.endDate || "",
           isOwned: access.owned, canAdd: access.canAdd, ownerName: access.ownerName, profile: idx.profile,
@@ -10384,7 +10407,7 @@ app.get("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req
   const row = getUserImmichKeyRow(user);
   const snap = row && captureImmichBindingSnapshot(user, row);
   const viewer = snap?.immichUserId;
-  if (!viewer) return res.json({ albumId, rule: getAlbumSmartRule(user.id, albumId), managed: false });
+  if (!viewer) return res.json({ albumId, rule: getAlbumSmartRule(user.id, albumId), managed: false, petReady: albumReview.petReady() });
   let album;
   try {
     album = await smartRuleAlbum(row, viewer, albumId, false) || await smartRuleAlbum(row, viewer, albumId, true);
@@ -10397,55 +10420,93 @@ app.get("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req
   const owner = extractStrictAlbumOwnerId(album);
   const type = albumSubjectType(albumReview.kindsAmong(hubDb, owner, [albumId]).get(albumId));
   if (owner !== viewer && type !== "pet") return res.status(403).json({ message: "无法查看此规则" });
-  if (type === "pet") {
+  if (owner !== viewer) {
+    // 家人看到的是所有者设定的宠物相册：只展示识别对象，不暴露规则细节。
     const subject = { type, name: album.albumName || "", thumbUrl: albumCoverThumbUrl(album) };
     return res.json({ albumId, managed: true, subject, rule: { autoAdd: false } });
   }
-  return res.json({ albumId, rule: getAlbumSmartRule(user.id, albumId), managed: !!type });
+  const subject = type === "pet" ? { type, name: album.albumName || "", thumbUrl: albumCoverThumbUrl(album) } : undefined;
+  return res.json({ albumId, rule: getAlbumSmartRule(user.id, albumId, viewer), managed: !!type, ...(subject ? { subject } : {}), petReady: albumReview.petReady() });
 }));
 
+// 统一智能规则：智能自动 / 同行程日期 / 以图搜图 / 按宠物（多选）/ 按人物（多选）/ 关闭。
 app.put("/api/family/photos/albums/:albumId/smart-rule", asyncHandler(async (req, res) => {
   res.set("Cache-Control", "private, no-store");
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ statusCode: 401, error: "auth_required", message: "请先登录家庭账号" });
   const albumId = String(req.params.albumId || "").trim();
   if (!UUID_RE.test(albumId)) return res.status(400).json({ statusCode: 400, error: "invalid_album_id", message: "无效的相册 ID" });
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const matchMode = String(body.matchMode || "auto").trim();
+  if (!SMART_RULE_MODES.includes(matchMode)) {
+    return res.status(400).json({ statusCode: 400, error: "invalid_match_mode", message: "无效的匹配模式" });
+  }
+  const subject = matchMode === "pets" || matchMode === "people";
   const row = getUserImmichKeyRow(user);
   const snap = row && captureImmichBindingSnapshot(user, row);
-  if (snap?.immichUserId) {
+  const owner = snap?.immichUserId || "";
+  if (subject && !owner) return res.status(412).json({ message: "请先绑定云相册" });
+  let ids = [];
+  if (subject) {
+    const raw = matchMode === "pets" ? body.petIds : body.personIds;
+    ids = Array.isArray(raw) ? [...new Set(raw.filter((x) => typeof x === "string" && x))] : [];
+    if (!ids.length || ids.length > 12 || (matchMode === "people" && !ids.every((x) => UUID_RE.test(x)))) {
+      return res.status(400).json({ message: matchMode === "pets" ? "请选择 1–12 只宠物" : "请选择 1–12 位人物" });
+    }
+    if (body.multiMatch !== undefined && !["any", "all"].includes(body.multiMatch)) {
+      return res.status(400).json({ message: "无效的组合方式" });
+    }
+  }
+  if (owner) {
     let shared;
+    let people = null;
+    let ownAlbum;
     try {
-      shared = await smartRuleAlbum(row, snap.immichUserId, albumId, true);
+      shared = await smartRuleAlbum(row, owner, albumId, true);
+      if (subject) ownAlbum = await smartRuleAlbum(row, owner, albumId, false);
+      if (matchMode === "people") {
+        const raw = await fetchImmichJson(`${IMMICH_INTERNAL_URL}/api/people?size=150&withHidden=false`, row.api_key, null, 15000);
+        people = Array.isArray(raw) ? raw : raw && raw.people;
+      }
     } catch {
       return res.status(502).json({ message: "无法核实相册权限，请重试" });
     }
     const check = verifyImmichBindingSnapshot(user, snap);
     if (!check.ok) return res.status(check.status).json({ message: check.message });
     if (shared) return res.status(403).json({ message: "只有相册主人可以修改规则" });
-    if (albumReview.managed(hubDb, snap.immichUserId, albumId)) {
-      return res.status(409).json({ message: "此相册仅在确认后整理照片。" });
+    if (subject && !ownAlbum) return res.status(403).json({ message: "只能为自己的相册设置按宠物或人物整理" });
+    if (matchMode === "pets") {
+      if (!albumReview.petReady()) return res.status(503).json({ message: "宠物模型未就绪，请先配置本机识别服务" });
+      const known = new Set(albumReview.petProfiles(hubDb, owner).map((p) => p.id));
+      if (!ids.every((id) => known.has(id))) return res.status(400).json({ message: "宠物已删除或不存在，请刷新后重选" });
+    }
+    if (matchMode === "people" && (!Array.isArray(people) || !ids.every((id) => people.some((p) => p && p.id === id && !p.isHidden && String(p.name || "").trim())))) {
+      return res.status(400).json({ message: "请选择已命名且可见的人物" });
     }
   }
-  const matchMode = String((req.body && req.body.matchMode) || "auto").trim();
-  if (!["auto", "date_range", "visual", "off"].includes(matchMode)) {
-    return res.status(400).json({ statusCode: 400, error: "invalid_match_mode", message: "无效的匹配模式" });
-  }
-  const keywords = req.body && typeof req.body.keywords === "string" ? req.body.keywords.trim().slice(0, 120) : "";
-  const hasAutoAddField = Boolean(
-    req.body && Object.prototype.hasOwnProperty.call(req.body, "autoAdd") && req.body.autoAdd !== undefined
-  );
-  const requestedAutoAdd = hasAutoAddField ? req.body.autoAdd === true : true;
-  const autoAdd = requestedAutoAdd && matchMode !== "off";
-  const maxVisualItems = Math.max(4, Math.min(120, parseInt(String((req.body && req.body.maxVisualItems) || 48), 10) || 48));
-  const now = Date.now();
-  hubDb
-    .prepare(
-      `INSERT OR REPLACE INTO photo_album_smart_rules (user_id, album_id, match_mode, keywords, auto_add, max_visual_items, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(String(user.id), albumId, matchMode, keywords, autoAdd ? 1 : 0, maxVisualItems, now);
+  const keywords = typeof body.keywords === "string" ? body.keywords.trim().slice(0, 120) : "";
+  const hasAutoAddField = Object.prototype.hasOwnProperty.call(body, "autoAdd") && body.autoAdd !== undefined;
+  const requestedAutoAdd = hasAutoAddField ? body.autoAdd === true : !subject;
+  // 宠物与人物默认进入待确认建议；勾选「识别后自动加入」才直接入册。
+  const requireConfirm = subject
+    ? (typeof body.requireConfirm === "boolean" ? body.requireConfirm : !requestedAutoAdd)
+    : false;
+  const autoAdd = matchMode !== "off" && (subject ? !requireConfirm : requestedAutoAdd);
+  const maxVisualItems = Math.max(4, Math.min(120, parseInt(String(body.maxVisualItems || 48), 10) || 48));
+  const multiMatch = subject && ids.length > 1 && body.multiMatch === "all" ? "all" : "any";
+  const updatedAt = albumReview.saveRule(hubDb, {
+    userId: user.id, owner, albumId, mode: matchMode, keywords, autoAdd, maxVisualItems,
+    petIds: matchMode === "pets" ? ids : [], personIds: matchMode === "people" ? ids : [], multi: multiMatch, confirm: requireConfirm,
+  });
   invalidatePhotoRecCache(user.id);
-  return res.json({ ok: true, albumId, rule: { matchMode, keywords, autoAdd, maxVisualItems, updatedAt: now } });
+  invalidateUserPhotosReadCache(user.id, { allUsersAlbums: true });
+  return res.json({
+    ok: true,
+    albumId,
+    rule: getAlbumSmartRule(user.id, albumId, owner),
+    ...(subject ? { scanRequired: true } : {}),
+    updatedAt,
+  });
 }));
 
 app.post("/api/family/photos/recommendations/dismiss", asyncHandler(async (req, res) => {
@@ -11571,7 +11632,7 @@ async function runAutoAddRulesSweep() {
   autoAddSweepRunning = true;
   try {
     const userRows = hubDb
-      .prepare("SELECT DISTINCT user_id FROM photo_album_smart_rules WHERE auto_add = 1 AND match_mode != 'off'")
+      .prepare("SELECT DISTINCT user_id FROM photo_album_smart_rules WHERE auto_add = 1 AND match_mode NOT IN ('off', 'pets', 'people')")
       .all();
     for (const u of userRows) {
       const keyRow = hubDb

@@ -144,7 +144,7 @@ export PET_MODEL_PATH PET_BUILD_CONTEXT
 docker compose -f docker-compose.yml -f contrib/pet-review/compose.yml up -d --build family-hub
 ```
 
-Keep using the overlay when recreating the service. For managed deployments follow the separate host-marker procedure in the linked guide. In **Cloud Photos settings → Pet and person albums (宠物与人物相册)** bind two albums you own, one per cat, with examples from different days. Review **Explore → Smart suggestions (智能整理建议)**. Binding suspends ordinary recommendations and auto-add for that pair. Opening Explore can also trigger suggestions for eligible shared cat albums; adding a match still requires confirmation. Person albums instead use named Immich people, not the cat models.
+Keep using the overlay when recreating the service. For managed deployments follow the separate host-marker procedure in the linked guide. Register each pet once in **Cloud Photos settings → Pet recognition (宠物识别维护)** with a reference album (or sample photos) from different days. Then any album you own, including a new empty one, can use the smart rule **By pet (按宠物)** with one or more pets, either "any of them" (合集) or "together" (合照). **By person (按人物)** works the same way with named Immich people. Matches go to **Explore → Smart suggestions (智能整理建议)** for confirmation unless the album opts into adding them automatically. Pet and person rules replace ordinary recommendations and auto-add for that album. Opening Explore can also trigger suggestions for eligible shared cat albums; adding a match still requires confirmation.
 
 </details>
 

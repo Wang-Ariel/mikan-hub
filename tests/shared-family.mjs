@@ -486,7 +486,12 @@ try {
   const privateRule = await owner(rulePath(PET_D));
   assert.equal(privateRule.status, 200);
   assert.equal(privateRule.json.subject.thumbUrl, thumbPath(petD[0], PET_D));
-  assert.equal((await owner(rulePath(PET_D), { autoAdd: true }, 'PUT')).status, 409);
+  // 统一规则：宠物相册的规则可由所有者直接编辑（不再 409）；内容不变时不打断现有识别。
+  assert.equal(privateRule.json.rule.matchMode, 'pets');
+  assert.equal(privateRule.json.rule.petIds.length, 1);
+  const keepRule = await owner(rulePath(PET_D), { matchMode: 'pets', petIds: privateRule.json.rule.petIds, requireConfirm: true }, 'PUT');
+  assert.equal(keepRule.status, 200, keepRule.text);
+  assert.equal((await review(owner, '')).json.pairs.find((p) => p.kind === 'pets').rev, setSingle.json.pair.rev);
   const ownerCount = ownerCalls.length;
   const sharedRule = await member(rulePath(PET_A));
   assert.equal(sharedRule.status, 200);

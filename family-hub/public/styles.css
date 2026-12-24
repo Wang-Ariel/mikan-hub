@@ -4172,17 +4172,6 @@ body.lightbox-open {
 .subject-dialog .btn {
   min-height: 38px;
 }
-.subject-field {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 7px;
-  font-size: 13px;
-}
-.subject-field select {
-  width: 100%;
-  min-width: 0;
-  text-overflow: ellipsis;
-}
 .subject-warning {
   color: var(--danger);
 }
@@ -5014,6 +5003,300 @@ body.lightbox-open {
 
 .pet-rule .photo-person-name-btn.is-static:hover {
   color: var(--text);
+}
+
+/* 统一智能规则表单：新建相册与已有相册的「智能规则」共用。 */
+.rule-dialog .modal-body.rule-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.rule-dialog .form-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.rule-form,
+.rule-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+.rule-panel.is-entering {
+  animation: rule-panel-in 0.2s ease-out;
+}
+@keyframes rule-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.rule-type-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+}
+.rule-type-btn {
+  grid-column: span 2;
+  min-width: 0;
+  min-height: 38px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.rule-type-btn:nth-child(n + 4) {
+  grid-column: span 3;
+}
+.rule-type-btn > span {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rule-type-btn.is-active {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #fff;
+}
+.rule-type-btn:focus-visible,
+.rule-seg-btn:focus-visible,
+.rule-pick:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.rule-pick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
+  gap: 12px 8px;
+}
+.rule-pick {
+  min-width: 0;
+  padding: 2px 0 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.rule-pick .pet-rule-avatar {
+  display: block;
+}
+.rule-pick .photo-person-avatar-btn {
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+}
+.rule-pick .photo-person-avatar-btn.is-selected {
+  color: var(--primary);
+}
+.rule-pick:hover .photo-person-avatar-btn {
+  border-color: var(--primary, #ea580c);
+}
+.rule-pick .photo-select-check.checked {
+  top: auto;
+  left: auto;
+  right: -2px;
+  bottom: -2px;
+  border: 2px solid var(--surface, #fff);
+}
+.rule-pick .photo-person-name-btn {
+  max-width: 100%;
+  font-size: 13px;
+  color: var(--text);
+}
+.rule-pick.is-selected .photo-person-name-btn {
+  color: var(--primary);
+}
+.rule-pick .photo-person-name-btn.is-static:hover {
+  color: var(--text);
+}
+.rule-pick.is-selected .photo-person-name-btn.is-static:hover {
+  color: var(--primary);
+}
+.rule-seg {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--bg, #faf8f4);
+  border: 1px solid var(--border);
+}
+.rule-seg-btn {
+  min-width: 0;
+  min-height: 36px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.rule-seg-btn > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rule-seg-btn.is-active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+}
+.rule-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.rule-check input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--primary, #ea580c);
+}
+.rule-check + .subject-note {
+  margin-top: -8px;
+}
+.rule-manage-link {
+  justify-self: start;
+  gap: 6px;
+}
+.rule-subject-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.rule-subject-state .spinner {
+  flex-shrink: 0;
+}
+.modal-footer.rule-dialog-footer {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.modal-footer.rule-dialog-footer.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+.rule-dialog-footer > .btn {
+  width: 100%;
+  min-width: 0;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+/* 宠物识别维护 */
+.pet-mgr-list {
+  display: grid;
+  gap: 8px;
+}
+.pet-mgr-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+}
+.photo-person-avatar-btn.pet-mgr-avatar {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+}
+.pet-mgr-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.pet-mgr-info > strong,
+.pet-mgr-info > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pet-mgr-info > strong {
+  font-size: 14px;
+}
+.pet-mgr-info > span {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.pet-mgr-info > span.is-warning {
+  color: var(--danger);
+}
+.pet-mgr-actions {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: auto;
+  gap: 6px;
+}
+.pet-mgr-delete {
+  color: var(--danger);
+}
+.pet-mgr-editor {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--bg, #faf8f4);
+  border: 1px solid var(--border);
+}
+.pet-mgr-editor .form-field {
+  display: grid;
+  gap: 6px;
+}
+.pet-mgr-editor select {
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+.pet-mgr-add {
+  width: 100%;
+  justify-content: center;
+  gap: 6px;
+}
+.pet-mgr-scan {
+  padding: 8px 10px;
+  border-radius: 14px;
+  background: var(--bg, #faf8f4);
+}
+@media (prefers-reduced-motion: reduce) {
+  .rule-panel.is-entering {
+    animation: none;
+  }
 }
 
 .photo-places-grid {

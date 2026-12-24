@@ -12,7 +12,11 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from features import Encoder, cache_write
-from recognition import folds, make_groups, near_duplicate, predict, reject_unfamiliar, support_threshold
+from recognition import co_occurrence, folds, make_groups, near_duplicate, predict, reject_unfamiliar, support_threshold
+
+
+# 行标签：-1 未定，-2 明确「都不是」，0..N-1 为第几只宠物。
+NEITHER = -2
 
 
 def send(**fields):
@@ -80,36 +84,47 @@ def extract(encoder, row, cache):
     return result, digest
 
 
-def classify(rows, features, *, queries_only=False):
+def classify(rows, features, *, queries_only=False, classes=2):
+    """两只及以上宠物：单宠照片给出唯一身份；多只同框的照片另行给出同框宠物集合。"""
     labels = np.array([r['label'] for r in rows])
-    known = np.flatnonzero((labels == 0) | (labels == 1))
-    if len(known) < 15 or len(set(labels[known])) != 2:
+    known = np.flatnonzero((labels >= 0) & (labels < classes))
+    if classes < 2 or len(known) < 15 or len(set(labels[known])) != classes:
         raise ValueError('training')
-    negative = np.flatnonzero(labels == 2)
-    undecided = np.flatnonzero(labels < 0)
+    negative = np.flatnonzero(labels == NEITHER)
+    undecided = np.flatnonzero(labels == -1)
     whole, crop = np.stack([r['features'] for r in features]).transpose(1, 0, 2)
     days = np.array([r['date'] for r in rows])
     probs = np.array([float(r['prob']) for r in features])
     blocked = np.array([bool(r['screen'] or r['multiple']) for r in features])
+    screen = np.array([bool(r['screen']) for r in features])
+    multiple = np.array([bool(r['multiple']) for r in features])
     hashes = np.array([r['fingerprint'] for r in features])
     groups = np.arange(len(rows))
     train = np.r_[known, negative]
     groups[train] = train[make_groups(days[train], hashes[train], whole[train])]
-    y = np.where(labels == 2, -1, labels)
+    y = np.where(labels < 0, -1, labels)
     data = y, groups, whole, crop, probs, blocked
     result = np.full(len(rows), -1, dtype=int)
+    together = {}
     # 已入册的照片必须是折外预测，绝不能用自己的相册标签证明自己。
     for tr, te in (() if queries_only else folds(y, groups, known)):
         tr = tr[days[tr] != '']
-        pred, _ = predict(data, tr, te)
+        pred, _ = predict(data, tr, te, classes)
         neg = negative[~np.isin(groups[negative], groups[te])]
         pred[reject_unfamiliar(data, tr, neg, te, pred[:, -1]), -1] = -1
         result[te] = pred[:, -1]
     if len(undecided):
         tr = known[days[known] != '']
-        pred, _ = predict(data, tr, undecided)
+        pred, _ = predict(data, tr, undecided, classes)
         pred[reject_unfamiliar(data, tr, negative, undecided, pred[:, -1]), -1] = -1
         result[undecided] = pred[:, -1]
+        # 多只同框只看未定照片；单宠身份已拒绝多猫照片，二者互不覆盖。
+        crowd = undecided[multiple[undecided]]
+        if len(crowd):
+            hits = co_occurrence(data, tr, crowd, classes, screen)
+            for i, row in zip(crowd, hits):
+                if row.any():
+                    together[i] = [int(k) for k in np.flatnonzero(row)]
     for i, row in enumerate(rows):
         if row['confirmed'] and labels[i] in (0, 1):
             result[i] = labels[i]
@@ -120,7 +135,9 @@ def classify(rows, features, *, queries_only=False):
         scores = whole[same] @ whole[i]
         if any(near_duplicate(scores[j], hashes[i], hashes[same[j]]) for j in np.flatnonzero(scores >= .90)):
             result[i] = -1
-    return [[rows[i]['id'], int(value)] for i, value in enumerate(result) if value >= 0]
+    out = [[rows[i]['id'], int(value)] for i, value in enumerate(result) if value >= 0]
+    out += [[rows[i]['id'], members] for i, members in sorted(together.items()) if result[i] < 0]
+    return out
 
 
 def classify_single(rows, features):
@@ -131,8 +148,8 @@ def classify_single(rows, features):
     """
     labels = np.array([r['label'] for r in rows])
     known = np.flatnonzero(labels == 0)
-    negative = np.flatnonzero(labels == 2)
-    undecided = np.flatnonzero(labels < 0)
+    negative = np.flatnonzero(labels == NEITHER)
+    undecided = np.flatnonzero(labels == -1)
     if len(known) < 15:
         raise ValueError('training')
     whole, crop = np.stack([r['features'] for r in features]).transpose(1, 0, 2)
@@ -162,7 +179,7 @@ def classify_single(rows, features):
             scores = np.einsum('ij,j->i', centers, vectors[i], dtype=np.float64, optimize=False)
             accept[pos] &= np.sort(scores)[-3:].mean() >= threshold
     result[query[accept]] = 0
-    y = np.where(labels == 2, -1, np.where(labels == 0, 0, -1))
+    y = np.where(labels == 0, 0, -1)
     data = y, groups, whole, crop, probs, blocked
     rejected = reject_unfamiliar(data, good, negative, undecided, result[undecided])
     result[undecided[rejected]] = -1
@@ -176,8 +193,12 @@ def classify_single(rows, features):
 
 class Scan:
     """模型摘要目录内的判定基线；负结果也缓存，不保存照片、明文 ID 或操作票据。"""
-    def __init__(self, encoder, rows, config, single=False, full=False, family=False):
-        self.encoder, self.rows, self.single = encoder, rows, single
+    def __init__(self, encoder, rows, config, single=False, full=False, family=False, classes=2):
+        if single:
+            classes = 1
+        if not isinstance(classes, int) or isinstance(classes, bool) or not 1 <= classes <= 64:
+            raise ValueError('classes')
+        self.encoder, self.rows, self.single, self.classes = encoder, rows, single, classes
         # 同一模型会话，两套独立文件。共享判定与他人样本一起撤销，本人已入册的图仍走自有缓存。
         self.live = {encoder.cache: set()}
         if family:
@@ -192,7 +213,7 @@ class Scan:
         self.refs = [i for i, row in enumerate(rows) if row['label'] >= 0]
         # 双册重叠项也影响参考范围，但不进入训练集。保留折外纠错的原始顺序。
         members = [key for key, row in zip(self.keys, rows) if row['label'] >= 0 or row['both']]
-        self.scope = fingerprint([config, single, members])
+        self.scope = fingerprint([config, single, members] + ([] if classes in (1, 2) else [classes]))
         self.pruned = False
         self.decisions = {}
         self.features = {}
@@ -241,12 +262,18 @@ class Scan:
             names = files[self.caches[i]]
             if row['stamp'] and key in saved:
                 label, digest = saved[key]
-                if (label in (-1, 0, 1) and asset_index(row) in names and digest + '.npz' in names):
+                if (self.valid(label) and asset_index(row) in names and digest + '.npz' in names):
                     hits[key] = [label, digest]
         if not all(self.keys[i] in hits for i in self.refs):
             return {}
         self.pruned = len(saved) != len(hits)
         return hits
+
+    def valid(self, label):
+        if isinstance(label, list):
+            return (len(label) >= 2 and label == sorted(set(label))
+                    and all(type(k) is int and 0 <= k < self.classes for k in label))
+        return type(label) is int and -1 <= label < self.classes
 
     def load(self, i):
         self.features[i], self.digests[i] = extract(self.encoder, self.rows[i], self.caches[i])
@@ -257,7 +284,7 @@ class Scan:
         features = [self.features[i] for i in indices]
         if self.single:
             return classify_single(rows, features)
-        return classify(rows, features, queries_only=preview or self.incremental)
+        return classify(rows, features, queries_only=preview or self.incremental, classes=self.classes)
 
     def finish(self):
         for cache in {self.caches[i] for i in self.work if not self.rows[i]['stamp']}:
@@ -272,7 +299,7 @@ class Scan:
             data = dict(decisions=self.decisions, check=fingerprint([self.scope, self.decisions]))
             cache_write(self.path, lambda tmp: tmp.write(json.dumps(data).encode('ascii')))
         return [[row['id'], self.decisions[key][0]] for row, key in zip(self.rows, self.keys)
-                if self.decisions[key][0] >= 0]
+                if isinstance(self.decisions[key][0], list) or self.decisions[key][0] >= 0]
 
 
 def main():

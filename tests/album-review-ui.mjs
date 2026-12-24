@@ -121,12 +121,7 @@ try {
     const send = (json, status = 200) => route.fulfill({ status, json });
     if (fail) return send({ message: '相册未就绪' }, 502);
     if (url.pathname.endsWith('/album-review')) {
-      return send({ albums, petReady: ready, pairs: pair ? [pair] : [] });
-    }
-    if (url.pathname.endsWith('/pets')) {
-      assert.deepEqual(req.postDataJSON().albums, [a, b]);
-      pair = { kind: 'pets', albums: [a, b], people: [], rev: randomUUID() };
-      return send({ ok: true, pair });
+      return send({ albums, petReady: ready, pairs: pair ? [pair] : [], pets: pair ? pets : [] });
     }
     if (url.pathname.endsWith('/scan')) {
       scanMode = req.postDataJSON().mode;
@@ -199,6 +194,16 @@ try {
     return route.abort();
   });
 
+  // 宠物识别维护：宠物档案与参考相册。相册与宠物的对应改在各相册的智能规则里设置。
+  const pets = [
+    { id: 'pet-a', name: '暖阳', refAlbumId: a, refAlbumName: '暖阳', sampleCount: 0, thumbUrl: '' },
+    { id: 'pet-b', name: '雪团', refAlbumId: b, refAlbumName: '雪团', sampleCount: 0, thumbUrl: '' },
+  ];
+  await page.route('**/api/family/photos/pet-profiles**', route => {
+    if (fail) return route.fulfill({ status: 502, json: { message: '相册未就绪' } });
+    return route.fulfill({ json: { pets: pair ? pets : [], albums, petReady: ready, lane: pair ? { rev: pair.rev, albums: pair.albums } : null } });
+  });
+
   await page.route('**/api/family/photos/assets/**', route =>
     route.fulfill({
       contentType: 'image/svg+xml',
@@ -238,7 +243,7 @@ try {
       const overflow = document.documentElement.scrollWidth > innerWidth + 1;
       const clipped = [
         ...document.querySelectorAll(
-          '.subject-batch-card button, .subject-batch-card .subject-batch-tile, .subject-dialog button, .subject-dialog select, .subject-settings-card button'
+          '.subject-batch-card button, .subject-batch-card .subject-batch-tile, .subject-dialog button, .subject-dialog select, .subject-dialog input, .subject-settings-card button'
         ),
       ].some(b => {
         const r = b.getBoundingClientRect();
@@ -274,12 +279,13 @@ try {
   assert.equal(await page.locator('[data-action="subject-open"]').count(), 0, '首屏不应出现独立入口按钮');
   assert.equal(await page.getByText('智能补充与纠错').count(), 0, '首屏不应出现独立板块标题');
 
-  // 模型未就绪时不能保存；加载失败可重试；绑定两本相册后自动开始识别。
+  // 云相册设置只剩「宠物识别维护」：模型未就绪时提示；加载失败可重试；在管理视图里全库重扫。
   await openSettings();
   await page.locator('.subject-settings-card', { hasText: '宠物模型未就绪' }).waitFor();
+  assert.doesNotMatch(await page.locator('.subject-settings-card').innerText(), /宠物相册|人物相册|绑定/);
   await page.locator('[data-action="subject-setup-open"][data-kind="pets"]').click();
   await page.locator('.subject-dialog .subject-warning').waitFor();
-  assert.ok(await action('save').isDisabled());
+  assert.equal(await page.locator('.subject-dialog select').count(), 0, '管理视图不出现相册绑定');
   await action('setup-close').click();
 
   ready = true;
@@ -287,14 +293,18 @@ try {
   await page.locator('[data-action="subject-setup-open"][data-kind="pets"]').click();
   await action('setup-retry').waitFor();
   fail = false;
+  // 两本相册已在各自的智能规则里选了暖阳、雪团（服务端通道）。
+  pair = { kind: 'pets', albums: [a, b], rev: randomUUID(), watch: [a, b], pets: pets.map(({ id, name }) => ({ id, name })),
+    rules: { [a]: { ids: ['pet-a'], multi: 'any', confirm: true }, [b]: { ids: ['pet-b'], multi: 'any', confirm: true } } };
   await action('setup-retry').click();
-  await page.getByLabel('相册1', { exact: true }).selectOption(a);
-  await page.getByLabel('相册2', { exact: true }).selectOption(b);
+  await page.locator('.subject-dialog .pet-mgr-row', { hasText: '雪团' }).waitFor();
+  await page.locator('.subject-dialog [data-action="subject-scan"][data-kind="pets"]').waitFor();
   await checkLayout('setup');
-  await action('save').click();
-  await page.click('#fh-dialog-ok');
+  await page.locator('.subject-dialog [data-action="subject-scan"][data-kind="pets"]').click();
+  await page.waitForFunction(() => !document.querySelector('.subject-dialog [data-action="subject-scan"][disabled]'));
+  assert.equal(scan, true, '管理视图里可以全库重扫');
+  await action('setup-close').click();
   await page.locator('.subject-dialog').waitFor({ state: 'detached' });
-  assert.equal(scan, true, '保存后应自动开始识别');
   await page.locator('.subject-settings-card', { hasText: '暖阳 · 雪团 · 已识别' }).waitFor();
   assert.equal(await page.locator('[data-action="subject-scan"][data-kind="pets"]').count(), 1, '二级设置保留重扫');
   await checkLayout('settings');
@@ -360,7 +370,7 @@ try {
   assert.match(await addCard.locator('.subject-batch-meta').innerText(), /已选 0\/1 张 · 都不是 1 张/, '换批后状态 503 不得清空当前批次的「都不是」');
   assert.match(await inCard(addCard, 'batch-apply').innerText(), /确认反馈/);
   await inCard(addCard, 'batch-apply').click();
-  assert.match(await page.innerText('.fh-dialog-msg'), /均不属于这两只宠物/, '状态 503 后在旧卡点确认不得翻回加入相册');
+  assert.match(await page.innerText('.fh-dialog-msg'), /均不属于已登记的宠物/, '状态 503 后在旧卡点确认不得翻回加入相册');
   await page.click('#fh-dialog-cancel');
 
   // 再次换批（状态正常）-> 跳过的批次进队尾，循环回到第 1 批（24 张），且第 1 批原有勾选/都不是选择应完整保留
@@ -437,7 +447,7 @@ try {
 
   const callsBeforeB2Retry = batchCalls.length;
   await inCard(addCard, 'batch-apply').click();
-  assert.match(await page.innerText('.fh-dialog-msg'), /均不属于这两只宠物/);
+  assert.match(await page.innerText('.fh-dialog-msg'), /均不属于已登记的宠物/);
   await page.click('#fh-dialog-ok');
   await addCard.waitFor({ state: 'detached' });
   assert.equal(batchCalls.length, callsBeforeB2Retry + 1);
@@ -488,7 +498,7 @@ try {
   await closeSettings();
 
   assert.deepEqual(errors, []);
-  console.log('PASS 390px/1280px 首屏无独立入口/二级设置绑定与重扫/批次卡并入智能整理建议/勾选纠错/预览标都不是/刷新保态/换一批/防重提交/长名称/返回栈');
+  console.log('PASS 390px/1280px 首屏无独立入口/宠物识别维护与重扫/批次卡并入智能整理建议/勾选纠错/预览标都不是/刷新保态/换一批/防重提交/长名称/返回栈');
 } finally {
   if (browser) await browser.close();
   await ctx.stop();
