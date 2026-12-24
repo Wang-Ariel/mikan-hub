@@ -16,6 +16,8 @@ const SW_SRC = fs.readFileSync(path.join(__dirname, "../family-hub/public/family
 const ORIGIN = "https://hub.example.test";
 const OWNER = "user-A";
 const MEDIA_REV = "inc1:revA-1";
+// 假图片字节的填充值：0x07 不会出现在任何 JSON 文本里，可用来识别响应体中的图片泄漏。
+const FAKE_IMAGE_BYTE = 7;
 
 console.log("=== SW thumbnail cache: session TTL, zero-rewrite hits, in-memory LRU & precise eviction ===");
 
@@ -24,6 +26,9 @@ function uuid(n) {
 }
 function thumbUrl(n) {
   return `${ORIGIN}/api/family/photos/assets/${uuid(n)}/thumbnail`;
+}
+function avatarUrl(n) {
+  return n === 0 ? `${ORIGIN}/api/avatars/me` : `${ORIGIN}/api/avatars/${uuid(900 + n)}`;
 }
 function viewUrl(n) {
   return `${ORIGIN}/api/family/photos/assets/${uuid(n)}/view?type=image`;
@@ -125,7 +130,7 @@ function bootSw({ caches, clock, meUser = OWNER, thumbStatus = () => 200, bytesF
       Object.defineProperty(r, "type", { value: "basic" });
       return r;
     }
-    const r = new Response(new Uint8Array(state.bytesFor(u)).fill(7), {
+    const r = new Response(new Uint8Array(state.bytesFor(u)).fill(FAKE_IMAGE_BYTE), {
       status: 200,
       headers: {
         "Content-Type": "image/jpeg",
@@ -203,6 +208,11 @@ function bootSw({ caches, clock, meUser = OWNER, thumbStatus = () => 200, bytesF
     return { response: () => respP, settled: () => Promise.all(pending) };
   }
   return { message, get, getDeferred, request, counters, channels, state, warnings };
+}
+
+function avatarKeys(caches, uid = OWNER) {
+  const m = caches.store.get(`fh-avatars-v1-u-${uid}`);
+  return m ? Array.from(m.keys()) : [];
 }
 
 function bucketKeys(caches, uid = OWNER) {
@@ -559,27 +569,43 @@ async function seedPersistedOwnerBucket(caches, clock, uid = OWNER) {
   assert.equal(bucketKeys(caches, uid).length, 5);
 }
 
-async function settleThumbs(pending) {
+// 对任意状态码都真实读取响应体（含 401），不按状态码假设字节数。
+async function settleMedia(pending) {
   const out = [];
   for (const p of pending) {
     const resp = await p.response();
-    const bytes = resp.status === 200 ? new Uint8Array(await resp.clone().arrayBuffer()).length : 0;
+    const body = new Uint8Array(await resp.clone().arrayBuffer());
     out.push({
       status: resp.status,
       staleAuth: resp.headers.get("X-FH-SW-Stale-Auth") === "1",
+      contentType: resp.headers.get("content-type") || "",
       owner: resp.headers.get("x-fh-thumb-owner") || "",
-      bytes,
+      bytes: body.byteLength,
+      body,
     });
     await p.settled();
   }
   return out;
 }
+const settleThumbs = settleMedia;
 
+// fail closed 的响应体必须恰好是 SW 的 JSON 错误载荷 {statusCode:401,error}：不得混入任何图片字节或额外字节。
 function assertAllFailClosed(results, label) {
   for (const [i, r] of results.entries()) {
-    assert.equal(r.status, 401, `${label}: thumbnail #${i + 1} must fail closed with 401`);
-    assert.equal(r.staleAuth, true, `${label}: thumbnail #${i + 1} must be the SW stale-auth response`);
-    assert.equal(r.bytes, 0, `${label}: thumbnail #${i + 1} must not leak any image bytes`);
+    const tag = `${label}: media #${i + 1}`;
+    assert.equal(r.status, 401, `${tag} must fail closed with 401`);
+    assert.equal(r.staleAuth, true, `${tag} must be the SW stale-auth response`);
+    assert.ok(r.contentType.startsWith("application/json"), `${tag} must not carry an image content type (got ${r.contentType})`);
+    assert.ok(!r.body.includes(FAKE_IMAGE_BYTE), `${tag} must not leak any image bytes`);
+    let payload = null;
+    try {
+      payload = JSON.parse(new TextDecoder().decode(r.body));
+    } catch {}
+    assert.ok(payload && typeof payload === "object", `${tag} body must be the JSON stale-auth payload`);
+    assert.deepEqual(Object.keys(payload).sort(), ["error", "statusCode"], `${tag} payload must only carry statusCode/error`);
+    assert.equal(payload.statusCode, 401);
+    assert.equal(typeof payload.error, "string");
+    assert.equal(r.bytes, new TextEncoder().encode(JSON.stringify(payload)).byteLength, `${tag} body must be exactly the JSON payload (${r.bytes} bytes measured)`);
   }
 }
 
@@ -766,10 +792,8 @@ await step("[cold-start 401][bounded] An endless stream of AUTH_SYNC rounds cann
   assert.ok(rounds <= 6, `Bounded follow must stop within a few rounds (took ${rounds})`);
   gate.stop();
   for (let k = rounds + 1; k <= gate.highest(); k++) await gate.release(k);
-  for (const r of await all) {
-    assert.equal(r.status, 401, "Exhausted follow budget must fail closed");
-    assert.equal(r.headers.get("X-FH-SW-Stale-Auth"), "1");
-  }
+  await all;
+  assertAllFailClosed(await settleMedia(pending), "exhausted follow budget");
   await Promise.all(syncs);
 });
 
@@ -798,6 +822,123 @@ await step("[cold-start 401][fail-closed] Logout then same-account re-login whil
   assert.equal(sw.counters.thumbs, thumbsBefore, "Requests issued before the logout must not fetch protected media");
   gate.stop();
   assert.equal((await sw.get(thumbUrl(1))).status, 200, "Requests issued after the re-login are served normally");
+});
+
+// handleAvatarFetch 同样经 verifySessionForMediaFetch() 跟随最新一轮校验：头像的同边界正向用例与跨边界 fail-closed 用例。
+const AVATARS = [0, 1, 2];
+
+async function seedPersistedOwnerAvatars(caches, clock, uid = OWNER) {
+  const warm = bootSw({ caches, clock, meUser: uid });
+  await warm.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: uid });
+  for (const n of AVATARS) assert.equal((await warm.get(avatarUrl(n))).status, 200);
+  assert.equal(avatarKeys(caches, uid).length, AVATARS.length);
+}
+
+function assertAllAvatarsServed(results, label) {
+  for (const [i, r] of results.entries()) {
+    assert.equal(r.status, 200, `${label}: avatar #${i + 1} must not be a stale-auth 401 (got ${r.status})`);
+    assert.equal(r.staleAuth, false);
+    assert.ok(r.contentType.startsWith("image/"), `${label}: avatar #${i + 1} must be an image`);
+    assert.equal(r.bytes, 64, `${label}: avatar #${i + 1} must carry the full image body`);
+    assert.ok(r.body.every((b) => b === FAKE_IMAGE_BYTE));
+  }
+}
+
+for (const order of [
+  { name: "superseded first-wave verification resolves first", releases: [1, 2, 3] },
+  { name: "AUTH_SYNC rounds resolve first", releases: [3, 2, 1] },
+]) {
+  await step(`[cold-start 401][avatar] First-wave avatars follow the newer same-account AUTH_SYNC verification (${order.name}) -> 3x 200, 0x 401`, async () => {
+    const caches = makeCaches();
+    const clock = { now: 20_000_000 };
+    await seedPersistedOwnerAvatars(caches, clock);
+    const cold = bootSw({ caches, clock });
+    const gate = holdSessionVerifications(cold);
+    const pending = AVATARS.map((n) => cold.getDeferred(avatarUrl(n)));
+    await gate.waitFor(1);
+    const syncA = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+    await gate.waitFor(2);
+    const syncB = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+    await gate.waitFor(3);
+    for (const n of order.releases) await gate.release(n);
+    assertAllAvatarsServed(await settleMedia(pending), "cold-start avatar");
+    assert.equal(cold.counters.me, 3, "Avatar followers must reuse the latest verification");
+    const acks = await Promise.all([syncA, syncB]);
+    assert.ok(acks.some((a) => a && a.ok === true && a.userId === OWNER));
+    assert.equal(avatarKeys(caches).length, AVATARS.length, "Same-account sync must keep the owner's avatar bucket");
+  });
+}
+
+await step("[cold-start 401][avatar][fail-closed] Logout (AUTH_CLEAR) while first-wave avatar verification is superseded -> 401 JSON only, avatar bucket purged", async () => {
+  const caches = makeCaches();
+  const clock = { now: 21_000_000 };
+  await seedPersistedOwnerAvatars(caches, clock);
+  const cold = bootSw({ caches, clock });
+  const gate = holdSessionVerifications(cold);
+  const pending = AVATARS.map((n) => cold.getDeferred(avatarUrl(n)));
+  await gate.waitFor(1);
+  const sync = cold.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  await gate.waitFor(2);
+  cold.state.meUser = "";
+  assert.equal((await cold.message({ type: "FAMILY_HUB_AUTH_CLEAR" })).ok, true);
+  await gate.release(1);
+  await gate.release(2);
+  for (let n = 3; n <= gate.highest(); n++) await gate.release(n);
+  assertAllFailClosed(await settleMedia(pending), "avatar logout");
+  await sync;
+  assert.equal(avatarKeys(caches).length, 0, "Logout must purge the owner's avatar bucket");
+  assert.equal(cold.counters.thumbs, 0, "No protected avatar may be fetched across the logout boundary");
+});
+
+await step("[cold-start 401][avatar][fail-closed] Account switch (A -> B) while A's in-flight avatars are superseded -> 401 JSON only, A's avatars purged", async () => {
+  const caches = makeCaches();
+  const clock = { now: 22_000_000 };
+  const sw = bootSw({ caches, clock });
+  await sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  for (const n of AVATARS) await sw.get(avatarUrl(n));
+  assert.equal(avatarKeys(caches).length, AVATARS.length);
+  clock.now += 21_000;
+  const base = sw.counters.me;
+  const mediaBefore = sw.counters.thumbs;
+  const gate = holdSessionVerifications(sw);
+  const pending = AVATARS.map((n) => sw.getDeferred(avatarUrl(n)));
+  await gate.waitFor(base + 1);
+  const sync = sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: "user-B" });
+  await gate.waitFor(base + 2);
+  sw.state.meUser = "user-B";
+  await gate.release(base + 1);
+  await gate.release(base + 2);
+  for (let n = base + 3; n <= gate.highest(); n++) await gate.release(n);
+  assertAllFailClosed(await settleMedia(pending), "avatar account switch");
+  assert.equal((await sync).userId, "user-B");
+  assert.equal(avatarKeys(caches, OWNER).length, 0, "Account A's avatars must be purged on switch");
+  assert.equal(sw.counters.thumbs, mediaBefore, "No avatar may be fetched for A's superseded requests");
+});
+
+await step("[cold-start 401][avatar][fail-closed] Logout then same-account re-login while avatars are in flight -> pre-logout requests stay 401", async () => {
+  const caches = makeCaches();
+  const clock = { now: 23_000_000 };
+  const sw = bootSw({ caches, clock });
+  await sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  for (const n of AVATARS) await sw.get(avatarUrl(n));
+  clock.now += 21_000;
+  const base = sw.counters.me;
+  const mediaBefore = sw.counters.thumbs;
+  const gate = holdSessionVerifications(sw);
+  const pending = AVATARS.map((n) => sw.getDeferred(avatarUrl(n)));
+  await gate.waitFor(base + 1);
+  assert.equal((await sw.message({ type: "FAMILY_HUB_AUTH_CLEAR" })).ok, true);
+  const sync = sw.message({ type: "FAMILY_HUB_AUTH_SYNC", userId: OWNER });
+  await gate.waitFor(base + 2);
+  await gate.release(base + 1);
+  await gate.release(base + 2);
+  for (let n = base + 3; n <= gate.highest(); n++) await gate.release(n);
+  assertAllFailClosed(await settleMedia(pending), "avatar logout + re-login");
+  assert.equal((await sync).ok, true);
+  assert.equal(sw.counters.thumbs, mediaBefore, "Avatar requests issued before the logout must not fetch protected media");
+  gate.stop();
+  const after = await settleMedia([sw.getDeferred(avatarUrl(0))]);
+  assert.equal(after[0].status, 200, "Avatar requests issued after the re-login are served normally");
 });
 
 console.log("SW thumbnail cache tests passed!\n");
