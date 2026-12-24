@@ -513,11 +513,19 @@ async function assertModalCloseButtonVisible(page, cardSel, closeSel, label) {
       const br = btn.getBoundingClientRect();
       const title = header.querySelector(".modal-title");
       const tr = title.getBoundingClientRect();
+      const textEl = title.querySelector(":scope > span") || title;
+      const lineHeight = parseFloat(getComputedStyle(textEl).lineHeight) || parseFloat(getComputedStyle(textEl).fontSize) * 1.4; // "normal" ≈ 1.2–1.35em
+      const hs = getComputedStyle(header);
+      const headerChrome = parseFloat(hs.paddingTop) + parseFloat(hs.paddingBottom) + parseFloat(hs.borderTopWidth) + parseFloat(hs.borderBottomWidth);
       const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
       return {
         card: { left: cr.left, right: cr.right },
         btn: { left: br.left, right: br.right, top: br.top, bottom: br.bottom, width: br.width, height: br.height },
         titleRight: tr.right,
+        titleHeight: tr.height,
+        headerHeight: header.getBoundingClientRect().height,
+        lineHeight,
+        headerChrome,
         titleOverflow: title.scrollWidth - title.clientWidth,
         headerOverflow: header.scrollWidth - header.clientWidth,
         hitIsButton: Boolean(hit && btn.contains(hit)),
@@ -536,6 +544,9 @@ async function assertModalCloseButtonVisible(page, cardSel, closeSel, label) {
   assert.ok(r.titleRight <= r.btn.left + 0.5, `[${label}] title must end before the close button: ${JSON.stringify(r)}`);
   assert.ok(r.headerOverflow <= 0 && r.titleOverflow <= 1, `[${label}] header/title must not overflow horizontally: ${JSON.stringify(r)}`);
   assert.equal(r.hitIsButton, true, `[${label}] close button must be the topmost element at its centre (clickable)`);
+  // At most 3 title lines: a long name must not grow the pinned header and eat the body's height.
+  assert.ok(r.titleHeight <= 3 * r.lineHeight + 1, `[${label}] title must clamp to 3 lines: ${JSON.stringify(r)}`);
+  assert.ok(r.headerHeight <= Math.max(3 * r.lineHeight, r.btn.height) + r.headerChrome + 1, `[${label}] header height must stay bounded: ${JSON.stringify(r)}`);
 }
 
 /**
@@ -1436,6 +1447,32 @@ async function runUniversalUiGuardrailsSuite() {
       await page.click(`${detailSel} [data-action="close-detail"]`);
       await page.waitForFunction(() => !document.querySelector('.modal-card[data-modal-id="detail"]'));
       await page.unroute(/\/api\/family\/shares\/[^/?]+(\?.*)?$/);
+
+      // Icon titles (inline-flex <h2> with icon + <span>): a 200-char public-link description used as the QR title.
+      const LONG_LINK_TITLE = ("家庭旅行公开链接描述" + "UltraLongUnbrokenPublicLinkDescriptionFixture").repeat(4).slice(0, 200);
+      await page.route("**/api/family/photos/shared-links*", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            links: [
+              { id: "link-long-1", key: "long-key-1", type: "ALBUM", description: LONG_LINK_TITLE, assetCount: 2, url: "https://photos.example.test/share/long-key-1", expiresAt: null, hasPassword: false },
+            ],
+          }),
+        })
+      );
+      await page.goto(`${ctx.baseUrl}/#tab=photos`, { waitUntil: "networkidle" });
+      await page.click('.photos-subnav-btn[data-sub="shared"]');
+      await clickMenuItem(page, '[data-action="photo-open-link-qr"]');
+      const qrSel = '.modal-card[aria-label="公开链接二维码"]';
+      await page.waitForSelector(qrSel);
+      assert.equal((await page.textContent(`${qrSel} .modal-title`)).trim(), LONG_LINK_TITLE);
+      await assertModalCloseButtonVisible(page, qrSel, '[data-action="close-photo-qr"]', `${vp.tag} long icon-title QR`);
+      await assertGeometricHealth(page, `${vp.tag} long icon-title QR`);
+      await maybeSaveGuardScreenshot(page, `modal-long-icon-title-qr-${vp.tag}.png`);
+      await page.click(`${qrSel} [data-action="close-photo-qr"]`);
+      await page.waitForFunction((sel) => !document.querySelector(sel), qrSel);
+      await page.unroute("**/api/family/photos/shared-links*");
       assert.deepEqual(errors, [], `Unexpected JS/console errors in ${vp.tag} modal scroll guard: ${errors.join("; ")}`);
     } finally {
       await bctx.close();

@@ -1586,6 +1586,15 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
   overflow-wrap: anywhere;
 }
 
+/* Icon titles are inline-flex (inline style), which defeats the clamp above: clamp their text span instead.
+ * Titles that already ellipsize on one line (album tags, smart rules) keep their own rule. */
+.modal-title:not(.smart-rule-title) > span:not(.album-tag-title-text) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
 .modal-header > :not(.modal-title) {
   flex-shrink: 0;
 }
