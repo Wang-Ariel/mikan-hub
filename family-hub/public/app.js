@@ -659,6 +659,7 @@
         window.history.replaceState(window.history.state, "", `${u.pathname}${u.search}${u.hash}`);
       }
     } catch (_e) {}
+    syncedNavHashAfterWrite();
   }
 
   function getShareTerminalFallbackMessage(statusCode, fallbackMessage) {
@@ -691,6 +692,7 @@
         window.history.replaceState(window.history.state, "", "/#tab=store");
       }
     } catch (_e) {}
+    syncedNavHashAfterWrite();
     try {
       await Promise.all([loadHubLists(), loadPhotosConfig(), loadLatestAppVersion(false), loadNotificationState()]);
     } catch (_e) {}
@@ -882,7 +884,7 @@
         state.photoActiveAlbum = null;
         state.photoActiveAlbumLoading = false;
       }
-      persistNavState();
+      persistNavState({ forceSync: true });
       cleanLocationSearchAndHashToNav();
       if (parsed.tab === "photos") {
         loadPhotoStats(false);
@@ -1248,8 +1250,12 @@
         } else if (state.photoExploreFilterMeta && (state.photoExploreFilterMeta.takenAfter || state.photoExploreFilterMeta.takenBefore)) {
           if (state.photoExploreFilterMeta.takenAfter) params.set("from", state.photoExploreFilterMeta.takenAfter);
           if (state.photoExploreFilterMeta.takenBefore) params.set("to", state.photoExploreFilterMeta.takenBefore);
-        } else if (state.photoSearchQuery && state.photoSearchQuery.trim()) {
-          params.set("q", state.photoSearchQuery.trim());
+        } else {
+          // Only the COMMITTED query belongs in the URL; photoSearchQuery also tracks the unsubmitted input draft.
+          const committedQuery = state.photoExploreFilterMeta
+            ? String(state.photoExploreFilterMeta.query || "")
+            : String(state.photoSearchQuery || "");
+          if (committedQuery.trim()) params.set("q", committedQuery.trim());
         }
       }
     }
@@ -1279,7 +1285,19 @@
     };
   }
 
-  function persistNavState() {
+  // location.hash the app last wrote (or adopted) as its own nav URL. When the live hash differs, a
+  // fragment navigation (location.hash = …, link, address bar, Back across base entries) has committed
+  // but its queued hashchange has not been routed yet.
+  let lastSyncedNavHash = String(window.location.hash || "");
+
+  function syncedNavHashAfterWrite() {
+    lastSyncedNavHash = String(window.location.hash || "");
+  }
+
+  // opts.forceSync: explicit navigation entry points (tab switch, search submit, deep link, album open/close)
+  // always write, even when re-selecting the current target; only passive callers (render()) may be skipped below.
+  function persistNavState(opts) {
+    const forceSync = Boolean(opts && opts.forceSync);
     const valid = normalizeTab(state.tab) || "store";
     const navSnap = snapshotNavState();
     try {
@@ -1294,6 +1312,13 @@
         const u = new URL(window.location.href);
         u.searchParams.delete("tab");
         u.hash = desiredHash;
+        // Never let a passive re-persist of an UNCHANGED nav state (e.g. an async render from a superseded
+        // search/list load) clobber a committed-but-unrouted fragment navigation back to the old hash; the
+        // pending hashchange must still see its target. A changed nav state (a newer explicit tab switch or
+        // deep link) still writes, so the router then reads that newer hash instead of the stale fragment.
+        if (!forceSync && String(window.location.hash || "") !== lastSyncedNavHash && u.hash === lastSyncedNavHash) {
+          return;
+        }
         const nextUrl = `${u.pathname}${u.search}${u.hash}`;
         const curUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
         if (nextUrl === curUrl) {
@@ -1311,6 +1336,7 @@
       } catch (_e) {
         updatedUrl = false;
       }
+      syncedNavHashAfterWrite();
       try {
         if (updatedUrl) {
           window.sessionStorage.removeItem(TAB_FALLBACK_KEY);
@@ -1326,7 +1352,7 @@
 
   function persistActiveTab(tab) {
     state.tab = normalizeTab(tab) || "store";
-    persistNavState();
+    persistNavState({ forceSync: true });
   }
 
   function setActiveTab(nextTab) {
@@ -1354,7 +1380,7 @@
       }
     }
     state.tab = valid;
-    persistNavState();
+    persistNavState({ forceSync: true });
     return valid;
   }
 
@@ -10024,7 +10050,7 @@
       state.photoActiveAlbumLoading = true;
       state.photoSelectMode = false;
       state.photoSelectedIds = [];
-      persistNavState();
+      persistNavState({ forceSync: true });
       render();
     }
     // R2-M04 + SWR-LOCAL-MUTATION-SYNC: Require identical binding, navigation, account, album detail, and mutation epochs + active Photos/Albums view + exact albumId
@@ -10089,7 +10115,7 @@
     state.photoActiveAlbumLoading = false;
     state.photoSelectMode = false;
     state.photoSelectedIds = [];
-    persistNavState();
+    persistNavState({ forceSync: true });
     if (!state.photoAlbumsLoaded || !Array.isArray(state.photoAlbums) || state.photoAlbums.length === 0) {
       return loadPhotoAlbumsList(false, null, { returnFromDetail: true });
     }
@@ -13098,7 +13124,7 @@
     };
     state.photoSelectMode = false;
     state.photoSelectedIds = [];
-    persistNavState();
+    persistNavState({ forceSync: true });
     if (o.query) {
       state.photoSearchQuery = o.query;
       state.photoSearchTitle = `AI 搜图「${o.query}」`;
@@ -23484,6 +23510,11 @@
     if (IS_ANDROID_APP) return;
     const st = event && event.state && typeof event.state === "object" && !Array.isArray(event.state) ? event.state : null;
     const landing = classifyOverlayHistoryLanding(st);
+    if (pendingHistoryUnwind || overlayHistoryStack.length > 0 || landing.kind === "forward_closed") {
+      // Overlay history traversal: the app reconciles to its own nav state (and re-persists it) instead of
+      // routing the landed entry's hash, so adopt the landed URL rather than shielding it from that re-persist.
+      lastSyncedNavHash = String(window.location.hash || "");
+    }
 
     if (pendingHistoryUnwind) {
       const u = pendingHistoryUnwind;

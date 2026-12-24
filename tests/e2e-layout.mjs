@@ -8124,6 +8124,75 @@ try {
       const toastDeleted = await page.textContent(".toast");
       assert.ok(toastDeleted && (toastDeleted.includes("不存在") || toastDeleted.includes("已删除")), `Expected deleted fallback toast, got: ${toastDeleted}`);
 
+      // (2b) Share-page terminal fallback: while its post-fallback list loads are still awaited, the user commits #tab=mine.
+      // If the loads settle BEFORE that hashchange is dispatched, the closing re-persist of the (unchanged) Store state must
+      // not overwrite the pending Mine fragment. The init script defers the app's hashchange (capture listener registered
+      // before the app's) and replays it after the loads settle, pinning that exact ordering.
+      {
+        const bctxFb = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        await mockAvatars(bctxFb);
+        await bctxFb.addCookies([
+          { name: "access_token", value: ctx.ownerCookie.replace("access_token=", ""), domain: urlObj.hostname, path: "/" },
+        ]);
+        await bctxFb.addInitScript(() => {
+          window.__e2eDeferHashchange = false;
+          window.__e2eDeferredHashchange = null;
+          window.addEventListener(
+            "hashchange",
+            (e) => {
+              if (!window.__e2eDeferHashchange || e.__e2eReplay) return;
+              e.stopImmediatePropagation();
+              window.__e2eDeferredHashchange = { oldURL: e.oldURL, newURL: e.newURL };
+            },
+            true
+          );
+        });
+        const pageFb = await bctxFb.newPage();
+        let releaseFbStore = null;
+        let markFbStoreHeld = null;
+        const fbStoreHeld = new Promise((r) => { markFbStoreHeld = r; });
+        const fbStoreGate = new Promise((r) => { releaseFbStore = r; });
+        let fbHoldArmed = false;
+        await pageFb.route("**/api/family/store*", async (route) => {
+          if (fbHoldArmed) {
+            fbHoldArmed = false;
+            markFbStoreHeld();
+            await fbStoreGate;
+          }
+          await route.continue().catch(() => {});
+        });
+        try {
+          fbHoldArmed = true;
+          await pageFb.goto(`${ctx.baseUrl}/s/deleted-gone-999`);
+          await fbStoreHeld;
+          await pageFb.evaluate(() => {
+            window.__e2eDeferHashchange = true;
+            window.location.hash = "#tab=mine";
+          });
+          await pageFb.waitForFunction(() => Boolean(window.__e2eDeferredHashchange));
+          releaseFbStore();
+          await pageFb.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("已返回列表"));
+          await pageFb.evaluate(() => {
+            const d = window.__e2eDeferredHashchange;
+            window.__e2eDeferHashchange = false;
+            const ev = new HashChangeEvent("hashchange", { oldURL: d.oldURL, newURL: d.newURL });
+            ev.__e2eReplay = true;
+            window.dispatchEvent(ev);
+          });
+          await pageFb.waitForSelector('.nav-tab.active[data-tab="mine"]');
+          await pageFb.waitForTimeout(300);
+          const fbState = await pageFb.evaluate(() => ({
+            active: Array.from(document.querySelectorAll(".nav-tab.active")).map((el) => el.getAttribute("data-tab")),
+            tab: new URLSearchParams(String(window.location.hash || "").replace(/^#/, "")).get("tab"),
+          }));
+          assert.deepEqual(fbState.active, ["mine"], `Share fallback settling before a pending #tab=mine hashchange must keep Mine, active: ${JSON.stringify(fbState.active)}`);
+          assert.equal(fbState.tab, "mine", "Share fallback closing re-persist must not overwrite the pending #tab=mine fragment");
+        } finally {
+          releaseFbStore();
+          await bctxFb.close();
+        }
+      }
+
       // (3) Malicious target /?target=https://evil.com -> rejected with toast, stays on list view
       await page.goto(`${ctx.baseUrl}/?target=${encodeURIComponent("https://evil.com/phish")}`, { waitUntil: "networkidle" });
       await page.waitForSelector("#store-results");
@@ -8206,18 +8275,166 @@ try {
           if (body.query) searchQueriesSeen.push(body.query);
           await route.continue();
         });
+        // Register BEFORE triggering: the "AI 搜图「…」" title renders before the request is sent, so the title alone
+        // does not prove the search request was dispatched.
+        const waitForSearchQuery = (q) =>
+          page.waitForRequest((req) => {
+            if (req.method() !== "POST" || !req.url().endsWith("/api/family/photos/search")) return false;
+            try { return JSON.parse(req.postData() || "{}").query === q; } catch { return false; }
+          });
+        const readNavHash = () =>
+          page.evaluate(() => {
+            const p = new URLSearchParams(String(window.location.hash || "").replace(/^#/, ""));
+            return { tab: p.get("tab"), sub: p.get("sub"), q: p.get("q") };
+          });
+        // __e2eAfterHashchange() resolves after the NEXT hashchange is dispatched (registered after boot, so after the app router);
+        // __e2eRerenderUnchangedNav() runs a real render() pass without changing nav state (enters photo select mode).
+        await page.evaluate(() => {
+          window.__e2eAfterHashchange = () =>
+            new Promise((resolve) => window.addEventListener("hashchange", () => setTimeout(resolve, 0), { once: true }));
+          window.__e2eRerenderUnchangedNav = () => {
+            document.querySelector('[data-action="photo-toggle-select"]').click();
+          };
+        });
+
+        const seaReq = waitForSearchQuery("海边");
         await page.evaluate(() => { window.location.hash = "#tab=photos&sub=explore&q=海边"; });
+        await seaReq;
         await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「海边」"));
         // Change Explore search fragment to ANOTHER query while ALREADY on Explore!
+        const catReq = waitForSearchQuery("小猫");
         await page.evaluate(() => { window.location.hash = "#tab=photos&sub=explore&q=小猫"; });
+        await catReq;
         await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「小猫」"));
         assert.ok(searchQueriesSeen.includes("海边") && searchQueriesSeen.includes("小猫"), `Live Explore hashchange must dispatch both queries, saw: ${JSON.stringify(searchQueriesSeen)}`);
+        assert.deepEqual(await readNavHash(), { tab: "photos", sub: "explore", q: "小猫" }, "Live Explore hashchange must leave the address bar on the new query");
+
+        // Deterministic replay of the async-render race: a render() of the UNCHANGED nav state (an in-flight Explore search,
+        // subject feed or list load completing; replayed here by a same-task re-render) that lands between the fragment
+        // navigation commit and the queued hashchange runs persistNavState(); it must NOT rewrite the URL back to the old
+        // nav hash, or the router would route the stale hash instead of the new target.
+        await page.waitForSelector('[data-action="photo-toggle-select"]');
+        const sunsetReq = waitForSearchQuery("日落");
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=photos&sub=explore&q=日落";
+          window.__e2eRerenderUnchangedNav();
+          return afterHashchange;
+        });
+        await sunsetReq;
+        await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「日落」"));
+        assert.ok(searchQueriesSeen.includes("日落"), `Explore hashchange racing an unchanged-nav re-render must still dispatch the new query, saw: ${JSON.stringify(searchQueriesSeen)}`);
+        assert.deepEqual(await readNavHash(), { tab: "photos", sub: "explore", q: "日落" }, "Unchanged-nav re-render must not rewrite a pending fragment navigation back to the old query");
 
         // Invalid module fragment MUST trigger unified router's invalid-link notice and fall back to store!
         await page.evaluate(() => { window.location.hash = "#tab=invalid_module_xyz"; });
         await page.waitForSelector("#store-results");
         const badHashToast = await page.textContent(".toast");
         assert.ok(badHashToast && badHashToast.includes("无效的跳转链接"), `Invalid live hash fragment must show router notice, got: ${badHashToast}`);
+        assert.equal((await readNavHash()).tab, "store", "Invalid live hash fragment must fall back to #tab=store in the address bar");
+
+        // Same race on the invalid-module fallback (the flaky CI symptom): the Explore re-render lands before hashchange runs;
+        // the router MUST still reject the target and fall back to store.
+        const seaReq2 = waitForSearchQuery("海边");
+        await page.evaluate(() => { window.location.hash = "#tab=photos&sub=explore&q=海边"; });
+        await seaReq2;
+        await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「海边」"));
+        await page.evaluate(() => document.querySelector(".toast")?.remove());
+        await page.waitForSelector('[data-action="photo-toggle-select"]');
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=invalid_module_xyz";
+          window.__e2eRerenderUnchangedNav();
+          return afterHashchange;
+        });
+        await page.waitForSelector("#store-results");
+        const racedBadHashToast = await page.textContent(".toast");
+        assert.ok(racedBadHashToast && racedBadHashToast.includes("无效的跳转链接"), `Invalid hash racing an unchanged-nav re-render must still show router notice, got: ${racedBadHashToast}`);
+        assert.equal((await readNavHash()).tab, "store", "Invalid hash racing an unchanged-nav re-render must end on #tab=store");
+
+        // A NEWER explicit navigation issued after the fragment commit but before its hashchange runs MUST win:
+        // the stale hashchange (#tab=photos) must never drag the page or the address bar back.
+        const assertStaysOnMine = async (label) => {
+          await page.waitForSelector('.nav-tab.active[data-tab="mine"]');
+          await page.waitForTimeout(300);
+          const st = await page.evaluate(() => ({
+            active: Array.from(document.querySelectorAll(".nav-tab.active")).map((el) => el.getAttribute("data-tab")),
+            photosUi: Boolean(document.querySelector(".photos-subnav-btn")),
+          }));
+          assert.deepEqual(st.active, ["mine"], `[${label}] stale hashchange must not switch away from the newer Mine navigation, active tabs: ${JSON.stringify(st.active)}`);
+          assert.equal(st.photosUi, false, `[${label}] stale #tab=photos hashchange must not render Photos`);
+          assert.equal((await readNavHash()).tab, "mine", `[${label}] address bar must stay on #tab=mine`);
+        };
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=photos";
+          document.querySelector('.nav-tab[data-tab="mine"]').click();
+          return afterHashchange;
+        });
+        await assertStaysOnMine("explicit Mine tab click");
+
+        await page.click('.nav-tab[data-tab="store"]');
+        await page.waitForSelector("#store-results");
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=photos";
+          window.__onNotificationDeepLink__("/#tab=mine");
+          return afterHashchange;
+        });
+        await assertStaysOnMine("notification deep link /#tab=mine");
+        // Re-selecting the CURRENT target is still an explicit navigation: clicking Mine while already on Mine (scrollY 0)
+        // right after a #tab=photos fragment commit must keep Mine, not be skipped as a passive re-render.
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=photos";
+          document.querySelector('.nav-tab[data-tab="mine"]').click();
+          return afterHashchange;
+        });
+        await assertStaysOnMine("re-click current Mine tab");
+
+        const openExploreSearch = async (q) => {
+          const req = waitForSearchQuery(q);
+          await page.evaluate((query) => { window.location.hash = `#tab=photos&sub=explore&q=${query}`; }, q);
+          await req;
+          await page.waitForFunction((query) => document.body.textContent.includes(`AI 搜图「${query}」`), q);
+          await page.waitForSelector('#photo-ai-search-input');
+          await page.waitForSelector('[data-action="photo-toggle-select"]');
+        };
+
+        // Re-submitting the SAME committed Explore query (Enter) right after an invalid-hash commit must keep that search.
+        await openExploreSearch("小猫");
+        const catResubmitReq = waitForSearchQuery("小猫");
+        await page.evaluate(() => document.querySelector(".toast")?.remove());
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=invalid_module_xyz";
+          const input = document.getElementById("photo-ai-search-input");
+          input.value = "小猫";
+          input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          return afterHashchange;
+        });
+        await catResubmitReq;
+        await page.waitForTimeout(300);
+        assert.deepEqual(await readNavHash(), { tab: "photos", sub: "explore", q: "小猫" }, "Re-submitting the same Explore query must win over the stale invalid-hash hashchange");
+        assert.equal(await page.locator("#store-results").count(), 0, "Re-submitted Explore search must not be dragged back to the store fallback");
+        assert.ok((await page.textContent("body")).includes("AI 搜图「小猫」"), "Re-submitted Explore search results must stay rendered");
+
+        // An UNSUBMITTED search-box draft is not navigation state: a passive re-render racing a #tab=mine fragment commit
+        // must neither write the draft into the URL nor override the pending Mine navigation.
+        await openExploreSearch("海边");
+        await page.evaluate(() => {
+          const input = document.getElementById("photo-ai-search-input");
+          input.value = "日落";
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=mine";
+          window.__e2eRerenderUnchangedNav();
+          return afterHashchange;
+        });
+        await assertStaysOnMine("unsubmitted search draft + passive re-render");
         await page.unroute("**/api/family/photos/search");
       }
 
@@ -10051,8 +10268,16 @@ try {
       assert.ok(retryTextB.includes("重试补加 (60)"), `Expected restored pending retry button after pre-207 empty refresh, got: ${retryTextB}`);
 
       const createsBeforeRetryB = createPostCalls.length;
+      // A successful Retry B also fires an UN-awaited loadPhotoRecommendations(true) (GET ?refresh=1) while the card is
+      // removed synchronously. Wait for THAT in-flight response before switching the shared r4RecMode mock below, or a
+      // late request (CI load) is served as "clusterC" and replaces the empty state that (2) starts from.
+      const retryBRecsRefresh = pageR4.waitForResponse((res) => {
+        const u = new URL(res.url());
+        return res.request().method() === "GET" && u.pathname === "/api/family/photos/recommendations" && u.searchParams.get("refresh") === "1";
+      });
       await pageR4.click('.photo-rec-card[data-rec-cluster="2026-09-10..2026-09-12"] [data-action="photo-rec-create-new"]');
       await pageR4.waitForFunction(() => document.querySelectorAll('.photo-rec-card[data-rec-cluster="2026-09-10..2026-09-12"]').length === 0);
+      await (await retryBRecsRefresh).finished();
       assert.equal(createPostCalls.length, createsBeforeRetryB, "Scenario B retry must NOT duplicate POST /albums");
       assert.equal(retryAddCalls.length, 2);
       assert.ok(retryAddCalls[1].url.includes(albumIdB));
@@ -10115,9 +10340,12 @@ try {
         await pageR4.waitForSelector(".photo-rec-refresh-error");
 
         r4RecMode = "clusterA";
+        // Read the URL of THIS retry request (registered before the click): the error bar clears before the request
+        // reaches the route handler, so recUrls[recUrls.length - 1] could still be the previous failed request under load.
+        const skewRetryReq = pageR4.waitForRequest((req) => new URL(req.url()).pathname === "/api/family/photos/recommendations");
         await pageR4.click('.photo-rec-section [data-action="photo-recs-refresh"]');
         await pageR4.waitForFunction(() => !document.querySelector(".photo-rec-refresh-error"));
-        const urlStr = recUrls[recUrls.length - 1] || "";
+        const urlStr = (await skewRetryReq).url();
         const mAge = /[?&]retryAgeMs=(\d+)/.exec(urlStr);
         assert.ok(mAge, `Expected retryAgeMs query param under clock skew ${offsetMs}ms, got: ${urlStr}`);
         const ageVal = Number(mAge[1]);
@@ -12829,7 +13057,13 @@ try {
       if (!injected409) {
         const loadMoreBtn = pageAv.locator('[data-action="photos-load-more"]');
         assert.ok((await loadMoreBtn.count()) > 0, "Expected Load More button on page 1 of timeline");
-        await loadMoreBtn.click();
+        // The timeline sentinel (IntersectionObserver) may already be auto-loading the same continuation: the button is
+        // then disabled ("加载中…") and is replaced by the 409 recovery reload before it ever re-enables. Check-and-click
+        // atomically in the page; if a load is already in flight, that request is the one that receives the 409.
+        await pageAv.evaluate(() => {
+          const btn = document.querySelector('[data-action="photos-load-more"]');
+          if (btn && !btn.disabled) btn.click();
+        });
       }
       await refreshAfter409;
       await pageAv.waitForFunction(
