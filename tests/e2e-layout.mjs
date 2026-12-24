@@ -12988,7 +12988,13 @@ try {
       if (!injected409) {
         const loadMoreBtn = pageAv.locator('[data-action="photos-load-more"]');
         assert.ok((await loadMoreBtn.count()) > 0, "Expected Load More button on page 1 of timeline");
-        await loadMoreBtn.click();
+        // The timeline sentinel (IntersectionObserver) may already be auto-loading the same continuation: the button is
+        // then disabled ("加载中…") and is replaced by the 409 recovery reload before it ever re-enables. Check-and-click
+        // atomically in the page; if a load is already in flight, that request is the one that receives the 409.
+        await pageAv.evaluate(() => {
+          const btn = document.querySelector('[data-action="photos-load-more"]');
+          if (btn && !btn.disabled) btn.click();
+        });
       }
       await refreshAfter409;
       await pageAv.waitForFunction(
