@@ -8313,6 +8313,59 @@ try {
           return afterHashchange;
         });
         await assertStaysOnMine("notification deep link /#tab=mine");
+        // Re-selecting the CURRENT target is still an explicit navigation: clicking Mine while already on Mine (scrollY 0)
+        // right after a #tab=photos fragment commit must keep Mine, not be skipped as a passive re-render.
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=photos";
+          document.querySelector('.nav-tab[data-tab="mine"]').click();
+          return afterHashchange;
+        });
+        await assertStaysOnMine("re-click current Mine tab");
+
+        const openExploreSearch = async (q) => {
+          const req = waitForSearchQuery(q);
+          await page.evaluate((query) => { window.location.hash = `#tab=photos&sub=explore&q=${query}`; }, q);
+          await req;
+          await page.waitForFunction((query) => document.body.textContent.includes(`AI 搜图「${query}」`), q);
+          await page.waitForSelector('#photo-ai-search-input');
+          await page.waitForSelector('[data-action="photo-toggle-select"]');
+        };
+
+        // Re-submitting the SAME committed Explore query (Enter) right after an invalid-hash commit must keep that search.
+        await openExploreSearch("小猫");
+        const catResubmitReq = waitForSearchQuery("小猫");
+        await page.evaluate(() => document.querySelector(".toast")?.remove());
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=invalid_module_xyz";
+          const input = document.getElementById("photo-ai-search-input");
+          input.value = "小猫";
+          input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          return afterHashchange;
+        });
+        await catResubmitReq;
+        await page.waitForTimeout(300);
+        assert.deepEqual(await readNavHash(), { tab: "photos", sub: "explore", q: "小猫" }, "Re-submitting the same Explore query must win over the stale invalid-hash hashchange");
+        assert.equal(await page.locator("#store-results").count(), 0, "Re-submitted Explore search must not be dragged back to the store fallback");
+        assert.ok((await page.textContent("body")).includes("AI 搜图「小猫」"), "Re-submitted Explore search results must stay rendered");
+
+        // An UNSUBMITTED search-box draft is not navigation state: a passive re-render racing a #tab=mine fragment commit
+        // must neither write the draft into the URL nor override the pending Mine navigation.
+        await openExploreSearch("海边");
+        await page.evaluate(() => {
+          const input = document.getElementById("photo-ai-search-input");
+          input.value = "日落";
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await page.evaluate(() => {
+          const afterHashchange = window.__e2eAfterHashchange();
+          window.location.hash = "#tab=mine";
+          window.__e2eRerenderUnchangedNav();
+          return afterHashchange;
+        });
+        await assertStaysOnMine("unsubmitted search draft + passive re-render");
         await page.unroute("**/api/family/photos/search");
       }
 
