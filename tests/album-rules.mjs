@@ -61,7 +61,8 @@ const OWNER = 'immich-u-1';
   const feedbackOf = (kind) => new Map(db.prepare('SELECT asset, choice FROM photo_subject_feedback WHERE owner=? AND kind=?').all(OWNER, kind).map((r) => [r.asset, r.choice]));
   // 人工确认按稳定宠物身份保存，不再存相册 ID（改规则后不会被解释成另一只宠物）。
   assert.deepEqual([...feedbackOf('pets')].sort(), [[x1, `pet:${review.legacyPetId(OWNER, catA)}`], [x2, 'neither'], [x3, 'keep']].sort());
-  assert.deepEqual([...feedbackOf('people')], [[x1, `album:${alb2}`]]);
+  assert.deepEqual([...feedbackOf('people')], [], '人物入册确认不混进身份判定');
+  assert.deepEqual(db.prepare("SELECT asset, album, choice FROM photo_subject_album_decisions WHERE owner=? AND kind='people'").all(OWNER).map((r) => [r.asset, r.album, r.choice]), [[x1, alb2, 'added']]);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM subject_feedback WHERE pair=?').get(legacyPets).n, 3, '旧反馈行保留');
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM subject_pairs').get().n, 2, '旧表保留');
   const prev = JSON.parse(db.prepare("SELECT prev_rules FROM photo_rule_migrations WHERE kind='pets'").get().prev_rules);
@@ -145,13 +146,21 @@ const OWNER = 'immich-u-1';
   const both = randomUUID();
   ins.run(both, 'pets', now, JSON.stringify(['pet-a', 'pet-gone']), '[]', 'all', OWNER);
   assert.equal(review.pairs(db, OWNER).find((p) => p.kind === 'pets'), undefined, '缺宠物的合照规则不得退化成单宠规则');
+  for (let i = 0; i < 12; i++) {
+    db.prepare("INSERT INTO photo_pet_profiles (owner, pet_id, name, ref_album_id, sample_asset_ids, updated_at) VALUES (?, ?, ?, 'ref', '[]', 1)").run(OWNER, `pet-x${i}`, `X${i}`);
+  }
+  ins.run(randomUUID(), 'pets', now, JSON.stringify(['pet-a']), '[]', 'any', OWNER);
+  assert.equal(review.pairs(db, OWNER).find((p) => p.kind === 'pets').pets.length, 13, '宠物超过 12 只时不得静默只加载前 12 只');
   db.close();
-  ok('规则数不截断；缺失宠物的规则整条失效');
+  ok('规则数与宠物数都不静默截断；缺失宠物的规则整条失效');
 }
 
 // === 3. HTTP：宠物档案、多选宠物/人物规则、识别后自动加入 ===
 const ids = () => randomUUID();
 const [CURRY_ALBUM, ORANGE_ALBUM, BEAN_ALBUM, PAIR_ALBUM, ANY_ALBUM, PEOPLE_ALL, PEOPLE_ANY, PLAIN] = Array.from({ length: 8 }, ids);
+const [ANY2, PLAIN2, PLAIN3] = Array.from({ length: 3 }, ids);
+const LEG = Array.from({ length: 8 }, ids);
+const SWAP = Array.from({ length: 16 }, ids);
 const [pa, pb] = [ids(), ids()].sort();
 const curryRefs = Array.from({ length: 6 }, ids), orangeRefs = Array.from({ length: 6 }, ids), beanRefs = Array.from({ length: 5 }, ids);
 const [groupShot, currySolo, orangeSolo, beanSolo, faceBoth, faceA, stranger, foreign, groupShot2] = Array.from({ length: 9 }, ids);
@@ -166,6 +175,11 @@ const albums = new Map([
   [PEOPLE_ALL, { name: '父子', ids: new Set() }],
   [PEOPLE_ANY, { name: '家人', ids: new Set() }],
   [PLAIN, { name: '普通', ids: new Set() }],
+  [ANY2, { name: '两只猫待确认', ids: new Set() }],
+  [PLAIN2, { name: '换绑前的旧规则', ids: new Set() }],
+  [PLAIN3, { name: '无图库归属的旧规则', ids: new Set() }],
+  ...LEG.map((id, i) => [id, { name: `旧版人物${i}`, ids: new Set() }]),
+  ...SWAP.map((id, i) => [id, { name: `旧版宠物${i}`, ids: new Set() }]),
 ]);
 const photos = [...curryRefs, ...orangeRefs, ...beanRefs, groupShot, groupShot2, currySolo, orangeSolo, beanSolo, faceBoth, faceA, stranger];
 const face = { imageWidth: 100, imageHeight: 100, boundingBoxX1: 20, boundingBoxX2: 60, boundingBoxY1: 10, boundingBoxY2: 60 };
@@ -334,6 +348,7 @@ try {
   assert.equal(pairRule.json.rule.multiMatch, 'all');
   assert.equal(pairRule.json.rule.requireConfirm, true, '宠物默认待确认');
   const anyRule = await rule(ANY_ALBUM, { matchMode: 'pets', petIds: [curry.id, orange.id], multiMatch: 'any', requireConfirm: false });
+  assert.equal((await rule(ANY2, { matchMode: 'pets', petIds: [curry.id, orange.id], multiMatch: 'any' })).status, 200);
   assert.equal(anyRule.json.rule.autoAdd, true);
   // 宠物/人物相册改为其他规则不再被拒绝。
   assert.equal((await rule(PLAIN, { matchMode: 'pets', petIds: [curry.id] })).status, 200);
@@ -342,7 +357,7 @@ try {
   ok('空相册可直接选多只宠物（合照/合集），宠物相册可改回普通规则（不再 409）');
 
   const lane = (await call('/api/family/photos/album-review')).json.pairs.find((p) => p.kind === 'pets');
-  assert.deepEqual(lane.albums, [CURRY_ALBUM, ORANGE_ALBUM, BEAN_ALBUM, PAIR_ALBUM, ANY_ALBUM].sort());
+  assert.deepEqual(lane.albums, [CURRY_ALBUM, ORANGE_ALBUM, BEAN_ALBUM, PAIR_ALBUM, ANY_ALBUM, ANY2].sort());
   const order = lane.pets.map((p) => p.id);
   const k = (pet) => order.indexOf(pet.id);
   const refIdentities = Object.fromEntries([...curryRefs.slice(1).map((id) => [id, k(curry)]), ...orangeRefs.map((id) => [id, k(orange)])]);
@@ -396,6 +411,30 @@ try {
   assert.ok(writes.every(([album]) => album === ANY_ALBUM), '只有勾选自动加入的相册被写入');
   ok('多选宠物：一次扫描三只、合照只收同框、合集识别后自动加入并逐张核实');
 
+  // 先手动确认「小橘」单宠相册（身份 = 小橘），再手动确认同一张进待确认的合集：身份判定不得被覆盖。
+  {
+    const decide = (item) => call('/api/family/photos/album-review/pets/decide', { ticket: item.ticket, action: item.action });
+    const single = again.items.find((x) => x.id === orangeSolo && x.to === ORANGE_ALBUM);
+    assert.ok(single, JSON.stringify(again.items.filter((x) => x.id === orangeSolo)));
+    assert.equal((await decide(single)).status, 200);
+    const now = (await call('/api/family/photos/album-review/pets/status?view=add')).json;
+    const multi = now.items.find((x) => x.id === orangeSolo && x.to === ANY2);
+    assert.ok(multi, '同一张照片仍有待确认的合集建议');
+    const res = await decide(multi);
+    assert.equal(res.status, 200, res.text);
+    const db = new DatabaseSync(ctx.hubDbPath);
+    const identity = db.prepare("SELECT choice FROM photo_subject_feedback WHERE owner=? AND kind='pets' AND asset=?").get(OWNER, orangeSolo);
+    const added = db.prepare("SELECT album FROM photo_subject_album_decisions WHERE owner=? AND kind='pets' AND asset=? ORDER BY album").all(OWNER, orangeSolo).map((r) => r.album);
+    db.close();
+    assert.equal(identity?.choice, `pet:${orange.id}`, '确认加入多宠合集不得覆写单宠身份');
+    assert.deepEqual(added, [ORANGE_ALBUM, ANY2].sort());
+    await call('/api/family/photos/album-review?auto=1&force=1');
+    assert.equal((await waitReady('pets')).state, 'ready');
+    const relabel = JSON.parse(fs.readFileSync(path.join(petDir, 'header.json'), 'utf8'));
+    assert.equal(relabel.labels[orangeSolo], k(orange), '下一轮识别仍带着人工身份');
+    ok('手动确认入多宠合集与单宠身份判定分开保存，互不覆盖');
+  }
+
   // 旧版两本相册接口只动它自己那一对的规则，绝不清掉合照/合集等其他独立规则。
   const petsRev = (await call('/api/family/photos/album-review')).json.pairs.find((p) => p.kind === 'pets').rev;
   const swapped = await call('/api/family/photos/album-review/pets', { albums: [CURRY_ALBUM, BEAN_ALBUM], rev: petsRev }, 'PUT');
@@ -406,13 +445,14 @@ try {
   const disabled = await call('/api/family/photos/album-review/pets', { disable: true, rev: swapped.json.pair.rev }, 'PUT');
   assert.equal(disabled.status, 200, disabled.text);
   assert.equal((await rule(PAIR_ALBUM)).json.rule.matchMode, 'pets', '停用旧版一对不影响其他规则');
-  assert.equal((await rule(BEAN_ALBUM)).json.rule.matchMode, 'auto');
+  assert.deepEqual((await rule(BEAN_ALBUM)).json.rule.petIds, [bean.json.pet.id], '用户自己设置的豆豆相册不被旧接口接管或停用');
+  assert.deepEqual(swapped.json.skipped, [BEAN_ALBUM]);
   ok('旧版两本相册兼容接口只读写自己那一对的规则');
 
   // 删除宠物：任何用到它的规则（含合照、开启自动加入的合集）一律关闭，绝不静默缩小条件。
   const removed = await profiles('/' + orange.id, undefined, 'DELETE');
   assert.equal(removed.status, 200, removed.text);
-  assert.equal(removed.json.rulesOff, 2);
+  assert.equal(removed.json.rulesOff, 3);
   assert.equal((await rule(PAIR_ALBUM)).json.rule.matchMode, 'off');
   const anyAfter = (await rule(ANY_ALBUM)).json.rule;
   assert.equal(anyAfter.matchMode, 'off');
@@ -442,6 +482,72 @@ try {
   assert.equal(listed.get(PEOPLE_ALL).subjectType, 'person');
   assert.equal(listed.get(PAIR_ALBUM).subjectType, null, '规则关闭后不再标为宠物相册');
   ok('多选人物：合照（同时出现）与合集（任意一位）按 Immich 人物组合');
+
+  // 旧版两本相册接口按来源识别自己写的规则，不依赖时间戳。
+  {
+    const peopleRev = async () => (await call('/api/family/photos/album-review')).json.pairs.find((p) => p.kind === 'people')?.rev || null;
+    const legacy = async (body) => {
+      const r = await call('/api/family/photos/album-review/people', { ...body, rev: await peopleRev() }, 'PUT');
+      assert.equal(r.status, 200, r.text);
+      return r.json;
+    };
+    const mode = async (album) => (await rule(album)).json.rule.matchMode;
+    // ① A/B → A/C → 停用：被复用的 A 也要干净停用。
+    await legacy({ albums: [LEG[0], LEG[1]], people: [pa, pb] });
+    await legacy({ albums: [LEG[0], LEG[2]], people: [pa, pb] });
+    assert.equal(await mode(LEG[1]), 'auto', '换掉的 B 退出');
+    await legacy({ disable: true });
+    assert.deepEqual([await mode(LEG[0]), await mode(LEG[2])], ['auto', 'auto'], 'A/B → A/C → 停用后 A 与 C 都不再生效');
+    // ② D/E 连续保存两次再停用：不残留。
+    await legacy({ albums: [LEG[3], LEG[4]], people: [pa, pb] });
+    await legacy({ albums: [LEG[3], LEG[4]], people: [pa, pb] });
+    await legacy({ disable: true });
+    assert.deepEqual([await mode(LEG[3]), await mode(LEG[4])], ['auto', 'auto'], '连续保存两次后停用不残留');
+    // ③ F 被用户独立改成双人合照：旧接口换对不得覆写 F，停用也不动它。
+    await legacy({ albums: [LEG[5], LEG[6]], people: [pa, pb] });
+    assert.equal((await rule(LEG[5], { matchMode: 'people', personIds: [pa, pb], multiMatch: 'all' })).status, 200);
+    const swapped = await legacy({ albums: [LEG[5], LEG[7]], people: [pa, pb] });
+    assert.deepEqual(swapped.skipped, [LEG[5]], '已独立编辑的相册不由旧接口接管');
+    const f = (await rule(LEG[5])).json.rule;
+    assert.deepEqual([f.matchMode, [...f.personIds].sort(), f.multiMatch], ['people', [pa, pb].sort(), 'all'], '独立编辑的合照规则保持原样');
+    await legacy({ disable: true });
+    assert.equal((await rule(LEG[5])).json.rule.multiMatch, 'all', '停用旧版一对不影响独立编辑的相册');
+    assert.deepEqual([await mode(LEG[6]), await mode(LEG[7])], ['auto', 'auto']);
+    assert.equal((await rule(PEOPLE_ALL)).json.rule.matchMode, 'people', '其他独立人物规则不受影响');
+    ok('旧版两本相册接口：换对后停用干净、重复保存后停用干净、绝不覆写独立编辑的相册');
+  }
+
+  // 旧版接口反复换对不让旧版自建的宠物越积越多，也不静默截断。
+  {
+    const petsRev = async () => (await call('/api/family/photos/album-review')).json.pairs.find((p) => p.kind === 'pets')?.rev || null;
+    for (let i = 0; i < SWAP.length; i += 2) {
+      const r = await call('/api/family/photos/album-review/pets', { albums: [SWAP[i], SWAP[i + 1]], rev: await petsRev() }, 'PUT');
+      assert.equal(r.status, 200, r.text);
+    }
+    const all = (await profiles()).json.pets;
+    assert.ok(all.length <= 12, `反复换对后宠物数 ${all.length} 不得超过上限`);
+    assert.deepEqual(all.filter((p) => SWAP.includes(p.refAlbumId)).map((p) => p.refAlbumId).sort(), [SWAP[14], SWAP[15]].sort(), '只保留当前这一对旧版宠物');
+    ok('旧版接口反复换对：未被引用的旧版宠物自动清理，宠物数不超上限');
+  }
+
+  // 换绑图库后，批量读取规则（相册列表、整理建议）只返回当前图库的规则。
+  {
+    const db = new DatabaseSync(ctx.hubDbPath);
+    const ins = db.prepare(`INSERT OR REPLACE INTO photo_album_smart_rules (user_id, album_id, match_mode, keywords, auto_add, max_visual_items, updated_at, pet_ids, person_ids, multi_match, require_confirm, owner)
+      VALUES (?, ?, 'visual', ?, 1, 48, 1, ?, '[]', 'any', 1, ?)`);
+    ins.run(ctx.owner.id, PLAIN2, 'old-library-secret', JSON.stringify(['pet-old']), 'immich-old-library');
+    ins.run(ctx.owner.id, PLAIN3, 'pre-owner-rule', '[]', '');
+    db.close();
+    const listed = new Map(((await call('/api/family/photos/albums?refresh=1')).json.albums).map((a) => [a.id, a]));
+    assert.equal(listed.get(PLAIN2).hasSmartRule, false, '上一个图库的规则不得出现在新图库的相册列表');
+    assert.equal(listed.get(PLAIN3).hasSmartRule, true, '没有图库归属的早期规则归入当前图库');
+    const recs = await call('/api/family/photos/recommendations?refresh=1');
+    assert.equal(recs.status, 200, recs.text);
+    assert.equal(recs.json.rules[PLAIN2].keywords, '');
+    assert.equal(recs.json.rules[PLAIN3].keywords, 'pre-owner-rule');
+    assert.ok(!recs.text.includes('old-library-secret') && !recs.text.includes('pet-old'), '整理建议不得带出旧图库规则');
+    ok('换绑后批量规则读取按当前图库隔离');
+  }
   console.log(`PASS 统一相册智能规则（${passed} 项）`);
 } finally {
   if (ctx) await ctx.stop();

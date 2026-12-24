@@ -7703,7 +7703,7 @@ function decorateAlbumsWithMeta(userId, viewerOwner, list) {
     metas = albumMetaStore.forUser(userId);
   } catch {}
   try {
-    rules = getAllAlbumSmartRules(userId);
+    rules = getAllAlbumSmartRules(userId, viewerOwner);
   } catch {}
   try {
     const owner = String(viewerOwner || "").trim();
@@ -8783,10 +8783,16 @@ function getAlbumSmartRule(userId, albumId, owner) {
   return smartRuleFromRow(picked);
 }
 
-function getAllAlbumSmartRules(userId) {
+// 批量读取只返回当前绑定图库下的规则：换绑后上一个图库的规则（含宠物、人物与关键词）一律不出现。
+function getAllAlbumSmartRules(userId, owner) {
+  const uid = String(userId);
+  const current = String(owner || "").trim();
+  if (!current) return new Map();
+  // 早于图库归属字段的旧规则没有 owner：在已绑定时首次读取即归入当前图库，之后严格按图库隔离。
+  hubDb.prepare("UPDATE photo_album_smart_rules SET owner = ? WHERE user_id = ? AND owner = ''").run(current, uid);
   const rows = hubDb
-    .prepare(`SELECT ${SMART_RULE_COLUMNS} FROM photo_album_smart_rules WHERE user_id = ?`)
-    .all(String(userId));
+    .prepare(`SELECT ${SMART_RULE_COLUMNS} FROM photo_album_smart_rules WHERE user_id = ? AND owner = ?`)
+    .all(uid, current);
   const map = new Map();
   for (const r of rows) map.set(r.album_id, smartRuleFromRow(r));
   return map;
@@ -9357,7 +9363,7 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
     opts && Number.isInteger(opts.startVersion) ? opts.startVersion : getPhotoRecCacheVersion(userId);
   const apiKey = immichRow.api_key;
   const expectedOwner = String(immichRow.immich_user_id || "").trim();
-  const rulesMap = getAllAlbumSmartRules(userId);
+  const rulesMap = getAllAlbumSmartRules(userId, expectedOwner);
   const dismissals = getUserDismissalSets(userId, expectedOwner);
 
   const ownListRes = await fetchImmichJsonWithRetry(`${IMMICH_INTERNAL_URL}/api/albums`, apiKey, {
@@ -9449,9 +9455,10 @@ async function computePhotoRecommendationsForUser(userId, immichRow, opts) {
     // Unconfigured albums (no saved row in photo_album_smart_rules) stay in manual-recommendation mode
     // so existing albums are never silently batch-mutated before the user saves a smart rule.
     const owned = albumAccess.get(albId).owned;
-    const storedRule = rulesMap.get(albId) || { matchMode: "auto", keywords: "", autoAdd: false, maxVisualItems: 48, updatedAt: null };
-    // 自动加入只作用于自己的相册；共享相册的每次加入都需要成员确认。
-    const rule = owned ? storedRule : { ...storedRule, autoAdd: false };
+    const unconfigured = { matchMode: "auto", keywords: "", autoAdd: false, maxVisualItems: 48, updatedAt: null };
+    // 自动加入只作用于自己的相册；共享相册的每次加入都需要成员确认。成员不能给共享相册设规则，
+    // 所以共享相册只给出安全的默认摘要，绝不带出任何已存规则的宠物、人物或关键词。
+    const rule = owned ? rulesMap.get(albId) || unconfigured : unconfigured;
     rulesOut[albId] = rule;
     // 宠物与人物规则只由身份整理处理，不进入以图搜图或行程推荐。
     if (managedAlbums.has(albId) || rule.matchMode === "pets" || rule.matchMode === "people") continue;
