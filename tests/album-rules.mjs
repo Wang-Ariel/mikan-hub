@@ -132,6 +132,21 @@ const OWNER = 'immich-u-1';
   ok('多选合集/合照匹配、N 本相册纠错规则、日期保留与同框不移出');
 }
 
+// === 2a. 首次补迁移也不覆写用户在新版里保存的规则 ===
+{
+  const db = new DatabaseSync(':memory:');
+  review.init(db);
+  const [F, G, P, Q] = Array.from({ length: 4 }, () => randomUUID());
+  review.saveRule(db, { userId: 'account-1', owner: OWNER, albumId: F, mode: 'people', personIds: [P, Q], multi: 'all' });
+  db.prepare('INSERT INTO subject_pairs (owner, kind, rev, settings) VALUES (?, ?, ?, ?)').run(OWNER, 'people', 'rev-late', JSON.stringify({ albums: [F, G], people: [P, Q] }));
+  assert.equal(review.migrateLegacyPairs(db), 1);
+  const rows = (album) => db.prepare('SELECT match_mode, person_ids, multi_match, source FROM photo_album_smart_rules WHERE album_id=?').all(album)
+    .map((r) => [r.match_mode, JSON.parse(r.person_ids), r.multi_match, r.source]);
+  assert.deepEqual(rows(F), [['people', [P, Q], 'all', 'user']], '用户在新版保存的双人合照规则不被首次迁移覆写');
+  assert.deepEqual(rows(G).map((r) => r.slice(0, 2)), [['people', [Q]]], '另一本相册照常接管');
+  ok('首次补迁移跳过用户已在新版保存规则的相册');
+}
+
 // === 2b. 超过 64 本相册不静默截断；规则引用已删除的宠物时整条失效而不是悄悄缩小 ===
 {
   const db = new DatabaseSync(':memory:');
@@ -161,6 +176,7 @@ const [CURRY_ALBUM, ORANGE_ALBUM, BEAN_ALBUM, PAIR_ALBUM, ANY_ALBUM, PEOPLE_ALL,
 const [ANY2, PLAIN2, PLAIN3] = Array.from({ length: 3 }, ids);
 const LEG = Array.from({ length: 8 }, ids);
 const SWAP = Array.from({ length: 16 }, ids);
+const KEEP = Array.from({ length: 5 }, ids);
 const [pa, pb] = [ids(), ids()].sort();
 const curryRefs = Array.from({ length: 6 }, ids), orangeRefs = Array.from({ length: 6 }, ids), beanRefs = Array.from({ length: 5 }, ids);
 const [groupShot, currySolo, orangeSolo, beanSolo, faceBoth, faceA, stranger, foreign, groupShot2] = Array.from({ length: 9 }, ids);
@@ -180,6 +196,7 @@ const albums = new Map([
   [PLAIN3, { name: '无图库归属的旧规则', ids: new Set() }],
   ...LEG.map((id, i) => [id, { name: `旧版人物${i}`, ids: new Set() }]),
   ...SWAP.map((id, i) => [id, { name: `旧版宠物${i}`, ids: new Set() }]),
+  ...KEEP.map((id, i) => [id, { name: `人工改档${i}`, ids: new Set() }]),
 ]);
 const photos = [...curryRefs, ...orangeRefs, ...beanRefs, groupShot, groupShot2, currySolo, orangeSolo, beanSolo, faceBoth, faceA, stranger];
 const face = { imageWidth: 100, imageHeight: 100, boundingBoxX1: 20, boundingBoxX2: 60, boundingBoxY1: 10, boundingBoxY2: 60 };
@@ -528,6 +545,33 @@ try {
     assert.ok(all.length <= 12, `反复换对后宠物数 ${all.length} 不得超过上限`);
     assert.deepEqual(all.filter((p) => SWAP.includes(p.refAlbumId)).map((p) => p.refAlbumId).sort(), [SWAP[14], SWAP[15]].sort(), '只保留当前这一对旧版宠物');
     ok('旧版接口反复换对：未被引用的旧版宠物自动清理，宠物数不超上限');
+  }
+
+  // 宠物档案经档案接口人工改过后，旧版接口重存不重置它，换对也不清理它。
+  {
+    const petsRev = async () => (await call('/api/family/photos/album-review')).json.pairs.find((p) => p.kind === 'pets')?.rev || null;
+    const legacy = async (pair) => {
+      const r = await call('/api/family/photos/album-review/pets', { albums: pair, rev: await petsRev() }, 'PUT');
+      assert.equal(r.status, 200, r.text);
+    };
+    const [W, X, Y, Z1, Z2] = KEEP;
+    const w = review.legacyPetId(OWNER, W);
+    await legacy([W, X]);
+    const edited = await profiles(`/${w}`, { refAlbumId: Y, sampleAssetIds: [beanSolo] }, 'PUT');
+    assert.equal(edited.status, 200, edited.text);
+    const stored = () => {
+      const db = new DatabaseSync(ctx.hubDbPath);
+      const row = db.prepare('SELECT ref_album_id, sample_asset_ids FROM photo_pet_profiles WHERE owner=? AND pet_id=?').get(OWNER, w);
+      db.close();
+      return row && [row.ref_album_id, JSON.parse(row.sample_asset_ids)];
+    };
+    await legacy([W, X]);
+    assert.deepEqual(stored(), [Y, [beanSolo]], '旧版接口重存不重置人工改过的参考相册与样图');
+    await legacy([Z1, Z2]);
+    assert.deepEqual(stored(), [Y, [beanSolo]], '换对后不清理人工改过的宠物档案');
+    const left = (await profiles()).json.pets.map((p) => p.refAlbumId);
+    assert.ok(!left.includes(X), '未被人工改动且无规则引用的旧版宠物照常清理');
+    ok('人工改过的宠物档案不被旧版接口重置或清理');
   }
 
   // 换绑图库后，批量读取规则（相册列表、整理建议）只返回当前图库的规则。

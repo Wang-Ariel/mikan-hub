@@ -247,7 +247,7 @@ function init(db) {
     CREATE TABLE IF NOT EXISTS photo_pet_profiles (
       owner TEXT NOT NULL, pet_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
       ref_album_id TEXT NOT NULL DEFAULT '', sample_asset_ids TEXT NOT NULL DEFAULT '[]',
-      updated_at INTEGER NOT NULL, PRIMARY KEY(owner, pet_id));
+      updated_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'user', PRIMARY KEY(owner, pet_id));
     CREATE TABLE IF NOT EXISTS photo_rule_migrations (
       owner TEXT NOT NULL, kind TEXT NOT NULL, rev TEXT NOT NULL, albums TEXT NOT NULL,
       prev_rules TEXT NOT NULL DEFAULT '[]', migrated_at INTEGER NOT NULL,
@@ -262,6 +262,8 @@ function init(db) {
     CREATE TABLE IF NOT EXISTS photo_subject_auto_receipts (
       owner TEXT NOT NULL, kind TEXT NOT NULL, asset TEXT NOT NULL, album TEXT NOT NULL, added_at INTEGER NOT NULL,
       PRIMARY KEY(owner, kind, asset, album));`);
+  // 宠物档案来源：legacy = 旧版相册对自动建立且未经档案接口改过；user = 人工创建或改过，旧版接口不重置、不清理。
+  if (!tableColumns(db, 'photo_pet_profiles').includes('source')) db.exec("ALTER TABLE photo_pet_profiles ADD COLUMN source TEXT NOT NULL DEFAULT 'user'");
   const cols = tableColumns(db, 'photo_album_smart_rules');
   const add = (name, ddl) => { if (!cols.includes(name)) db.exec(`ALTER TABLE photo_album_smart_rules ADD COLUMN ${ddl}`); };
   add('pet_ids', "pet_ids TEXT NOT NULL DEFAULT '[]'");
@@ -269,8 +271,9 @@ function init(db) {
   add('multi_match', "multi_match TEXT NOT NULL DEFAULT 'any'");
   add('require_confirm', 'require_confirm INTEGER NOT NULL DEFAULT 1');
   add('owner', "owner TEXT NOT NULL DEFAULT ''");
-  // 规则来源：legacy = 由旧版迁移或旧版两本相册接口写入且之后未被用户在智能规则里改过；user = 用户自己设置。
-  add('source', "source TEXT NOT NULL DEFAULT 'user'");
+  // 规则来源：legacy = 由旧版迁移或旧版两本相册接口写入且之后未被用户在智能规则里改过；user = 用户在新版里保存；
+  // 空 = 早于本字段的旧规则（只有首次迁移可以接管，之后同样受保护）。
+  add('source', "source TEXT NOT NULL DEFAULT ''");
   db.exec('CREATE INDEX IF NOT EXISTS idx_smart_rules_owner_mode ON photo_album_smart_rules(owner, match_mode)');
   // 早期版本把「已加入某相册」与身份判定混存在一行里：拆到按相册的决定表，身份表只留 pet:/neither/keep。
   db.exec(`INSERT OR IGNORE INTO photo_subject_album_decisions (owner, kind, asset, album, choice, updated_at)
@@ -311,13 +314,13 @@ function migrateLegacyPairs(db, now = Date.now()) {
         (user_id, album_id, match_mode, keywords, auto_add, max_visual_items, updated_at, pet_ids, person_ids, multi_match, require_confirm, owner, source)
         VALUES (?, ?, ?, '', 0, 48, ?, ?, ?, 'any', 1, ?, 'legacy')`);
       albums.forEach((album, i) => {
-        // 第一次迁移接管旧版管理的相册；之后旧版再写入时，不覆盖用户在新版里改过的规则。
-        if (!firstTime && userOwnsRule(db, row.owner, album)) return;
+        // 用户在新版里保存过的规则永不覆写；早于来源字段的旧规则只在第一次迁移时由旧版接管。
+        if (userOwnsRule(db, row.owner, album, users, firstTime ? ['user'] : undefined)) return;
         let petIds = [];
         if (row.kind === 'pets') {
           const petId = legacyPetId(row.owner, album);
-          db.prepare(`INSERT OR IGNORE INTO photo_pet_profiles (owner, pet_id, name, ref_album_id, sample_asset_ids, updated_at)
-            VALUES (?, ?, '', ?, '[]', ?)`).run(row.owner, petId, album, now);
+          db.prepare(`INSERT OR IGNORE INTO photo_pet_profiles (owner, pet_id, name, ref_album_id, sample_asset_ids, updated_at, source)
+            VALUES (?, ?, '', ?, '[]', ?, 'legacy')`).run(row.owner, petId, album, now);
           petIds = [petId];
         }
         const personIds = row.kind === 'people' ? [people[i]] : [];
@@ -360,22 +363,22 @@ function removeLegacyRules(db, owner, kind, keep = []) {
     if (!keep.includes(r.album_id)) db.prepare('DELETE FROM photo_album_smart_rules WHERE user_id=? AND album_id=?').run(r.user_id, r.album_id);
   }
 }
-// 这本相册是否已有用户自己设置的规则（任一登录别名、任一匹配方式）。
-function userOwnsRule(db, owner, album, userIds = []) {
-  const byOwner = db.prepare("SELECT 1 FROM photo_album_smart_rules WHERE owner=? AND album_id=? AND source='user'").get(owner, album);
+// 这本相册是否已有用户自己设置的规则（任一登录别名、任一匹配方式）；默认把早于来源字段的旧规则也算作用户的。
+function userOwnsRule(db, owner, album, userIds = [], sources = ['user', '']) {
+  const marks = sources.map(() => '?').join(',');
+  const byOwner = db.prepare(`SELECT 1 FROM photo_album_smart_rules WHERE owner=? AND album_id=? AND source IN (${marks})`).get(owner, album, ...sources);
   if (byOwner) return true;
-  return userIds.some(u => db.prepare("SELECT 1 FROM photo_album_smart_rules WHERE user_id=? AND album_id=? AND source='user'").get(String(u), album));
+  return userIds.some(u => db.prepare(`SELECT 1 FROM photo_album_smart_rules WHERE user_id=? AND album_id=? AND source IN (${marks})`)
+    .get(String(u), album, ...sources));
 }
-// 由旧版建立、已没有任何规则引用的宠物一并清理，避免反复换对后宠物越积越多。
+// 由旧版建立、未经人工改动且已没有任何规则引用的宠物一并清理，避免反复换对后宠物越积越多。
 function dropUnusedLegacyPets(db, owner) {
   const used = new Set();
   for (const r of db.prepare("SELECT pet_ids FROM photo_album_smart_rules WHERE owner=? AND match_mode='pets'").all(owner)) {
     for (const id of parseIds(r.pet_ids)) used.add(id);
   }
-  for (const pet of petProfiles(db, owner)) {
-    if (pet.id === legacyPetId(owner, pet.refAlbumId) && !used.has(pet.id)) {
-      db.prepare('DELETE FROM photo_pet_profiles WHERE owner=? AND pet_id=?').run(owner, pet.id);
-    }
+  for (const pet of db.prepare("SELECT pet_id FROM photo_pet_profiles WHERE owner=? AND source='legacy'").all(owner)) {
+    if (!used.has(pet.pet_id)) db.prepare('DELETE FROM photo_pet_profiles WHERE owner=? AND pet_id=?').run(owner, pet.pet_id);
   }
 }
 // 旧版写入（回滚后再升级、或旧脚本直接写库）在读取时补迁移；无待迁移行时只是一次索引查询。
@@ -510,7 +513,7 @@ function saveRule(db, { userId, owner = '', albumId, mode, keywords = '', autoAd
   const values = [mode, subject ? '' : keywords, subject ? (confirm ? 0 : 1) : (autoAdd ? 1 : 0), maxVisualItems,
     JSON.stringify(mode === 'pets' ? petIds : []), JSON.stringify(mode === 'people' ? personIds : []),
     subject && ids.length > 1 && multi === 'all' ? 'all' : 'any', subject && !confirm ? 0 : 1, owner || ''];
-  // 内容完全相同的保存不算修改：保留原更新时间（旧版兼容接口据此识别自己写入、未被改动的规则）。
+  // 内容完全相同的保存不算修改：保留原更新时间与来源。
   const existing = db.prepare(`SELECT match_mode, keywords, auto_add, max_visual_items, pet_ids, person_ids, multi_match, require_confirm, owner, updated_at
     FROM photo_album_smart_rules WHERE user_id=? AND album_id=?`).get(String(userId), albumId);
   if (existing && [existing.match_mode, existing.keywords, existing.auto_add, existing.max_visual_items, existing.pet_ids,
@@ -1054,8 +1057,9 @@ function install(app, deps) {
           let petIds=[], personIds=[];
           if (ctx.kind==='pets') {
             const id=legacyPetId(ctx.owner,albumId);
-            conn.prepare(`INSERT INTO photo_pet_profiles (owner, pet_id, name, ref_album_id, sample_asset_ids, updated_at) VALUES (?, ?, ?, ?, '[]', ?)
-              ON CONFLICT(owner, pet_id) DO UPDATE SET ref_album_id=excluded.ref_album_id, updated_at=excluded.updated_at`)
+            // 人工建立或改过的档案（source='user'）不被旧版接口重置。
+            conn.prepare(`INSERT INTO photo_pet_profiles (owner, pet_id, name, ref_album_id, sample_asset_ids, updated_at, source) VALUES (?, ?, ?, ?, '[]', ?, 'legacy')
+              ON CONFLICT(owner, pet_id) DO UPDATE SET ref_album_id=excluded.ref_album_id, updated_at=excluded.updated_at WHERE photo_pet_profiles.source='legacy'`)
               .run(ctx.owner,id,Array.from(named[i]?.name || '').slice(0,20).join(''),albumId,now);
             petIds=[id];
           } else personIds=[body.people[i]];
@@ -1117,7 +1121,7 @@ function install(app, deps) {
     if (existing.length>=MAX_PETS) fail(`最多 ${MAX_PETS} 只宠物。`);
     if (sameName(listPets(ctx,own),input.name)) fail('已有同名宠物。');
     const id='pet-'+randomUUID().replace(/-/g,'').slice(0,20);
-    db().prepare('INSERT INTO photo_pet_profiles (owner, pet_id, name, ref_album_id, sample_asset_ids, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+    db().prepare("INSERT INTO photo_pet_profiles (owner, pet_id, name, ref_album_id, sample_asset_ids, updated_at, source) VALUES (?, ?, ?, ?, ?, ?, 'user')")
       .run(ctx.owner,id,input.name,input.refAlbumId,JSON.stringify(input.samples),Date.now());
     afterPetChange(ctx);
     return {ok:true,pet:listPets(ctx,own).find(p=>p.id===id)};
@@ -1132,7 +1136,7 @@ function install(app, deps) {
     ctx.check();
     if (input.name && sameName(listPets(ctx,own),input.name,petId)) fail('已有同名宠物。');
     const next={name:input.name ?? prev.name,ref:input.refAlbumId ?? prev.refAlbumId,samples:input.samples ?? prev.samples};
-    db().prepare('UPDATE photo_pet_profiles SET name=?, ref_album_id=?, sample_asset_ids=?, updated_at=? WHERE owner=? AND pet_id=?')
+    db().prepare("UPDATE photo_pet_profiles SET name=?, ref_album_id=?, sample_asset_ids=?, updated_at=?, source='user' WHERE owner=? AND pet_id=?")
       .run(next.name,next.ref,JSON.stringify(next.samples),Date.now(),ctx.owner,petId);
     afterPetChange(ctx);
     return {ok:true,pet:listPets(ctx,own).find(p=>p.id===petId)};
