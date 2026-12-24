@@ -1566,10 +1566,28 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
   background: var(--surface);
 }
 
+/* Titles carry user data (share / album names): they take the remaining width, may shrink below their longest word
+ * and wrap anywhere (at most 3 lines), so the header's close button (.btn-icon, flex-shrink: 0) never leaves the card. */
 .modal-title {
+  flex: 1 1 auto;
+  min-width: 0;
   margin: 0;
   font-size: 17px;
   font-weight: 700;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.modal-title > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.modal-header > :not(.modal-title) {
+  flex-shrink: 0;
 }
 
 .modal-body {

@@ -426,6 +426,9 @@ async function assertModalPinnedHeaderScroll(page, cardSel, label, { scrollBy = 
         }
       }
       const bg = header ? getComputedStyle(header).backgroundColor : "";
+      // Effective opacity of the header band: its own opacity times every ancestor's up to (and including) the card.
+      let opacity = 1;
+      for (let el = header; el && el !== card.parentElement; el = el.parentElement) opacity *= Number(getComputedStyle(el).opacity);
       const alpha = /rgba\(/.test(bg) ? Number(bg.replace(/^.*,\s*([\d.]+)\)$/, "$1")) : bg && bg !== "transparent" ? 1 : 0;
       const last = body ? body.lastElementChild : null;
       const lr = last ? last.getBoundingClientRect() : null;
@@ -445,6 +448,7 @@ async function assertModalPinnedHeaderScroll(page, cardSel, label, { scrollBy = 
         bodyBottom: br ? br.bottom : null,
         headerAlpha: alpha,
         headerBg: bg,
+        headerOpacity: opacity,
         leaks: leaks.slice(0, 6),
         lastBottom: lr ? lr.bottom : null,
         vh: window.innerHeight,
@@ -456,7 +460,8 @@ async function assertModalPinnedHeaderScroll(page, cardSel, label, { scrollBy = 
   assert.deepEqual(before.strays, [], `[${label}] every .modal-card child must be .modal-header / .modal-body / .modal-footer`);
   assert.ok(before.hasHeader && before.hasBody, `[${label}] modal must have .modal-header and .modal-body`);
   assert.equal(before.cardOverflowY, "hidden", `[${label}] .modal-card must not be a scroll container (overflow-y=${before.cardOverflowY})`);
-  assert.equal(before.headerAlpha, 1, `[${label}] .modal-header background must be opaque, got ${before.headerBg}`);
+  assert.equal(before.headerAlpha, 1, `[${label}] .modal-header background must be opaque before scrolling, got ${before.headerBg}`);
+  assert.equal(before.headerOpacity, 1, `[${label}] .modal-header must be fully opaque (opacity) before scrolling, got ${before.headerOpacity}`);
   assert.ok(before.bodyMaxScroll >= scrollBy, `[${label}] fixture body must overflow by >= ${scrollBy}px to exercise scrolling (max ${before.bodyMaxScroll})`);
   if (beforeShot) await maybeSaveGuardScreenshot(page, beforeShot);
 
@@ -480,6 +485,8 @@ async function assertModalPinnedHeaderScroll(page, cardSel, label, { scrollBy = 
   assert.ok(after.headerTop >= after.cardTop - 0.5, `[${label}] .modal-header must stay inside the card`);
   assert.ok(after.bodyTop >= after.headerBottom - 0.5, `[${label}] .modal-body viewport must start below the header (${after.bodyTop} < ${after.headerBottom})`);
   assert.deepEqual(after.leaks, [], `[${label}] scrolled body content must never show above or behind .modal-header`);
+  assert.equal(after.headerAlpha, 1, `[${label}] .modal-header background must stay opaque after scrolling, got ${after.headerBg}`);
+  assert.equal(after.headerOpacity, 1, `[${label}] .modal-header must stay fully opaque (opacity) after scrolling, got ${after.headerOpacity}`);
 
   await page.locator(`${cardSel} > .modal-body`).evaluate((el) => (el.scrollTop = el.scrollHeight));
   const end = await probe(cardSel);
@@ -488,6 +495,47 @@ async function assertModalPinnedHeaderScroll(page, cardSel, label, { scrollBy = 
   assert.ok(end.cardBottom <= end.vh + 1, `[${label}] modal sheet must stay inside the viewport`);
   assert.equal(end.cardScrollTop, 0, `[${label}] card must still not scroll after scrolling body to the end`);
   await page.locator(`${cardSel} > .modal-body`).evaluate((el) => (el.scrollTop = 0));
+}
+
+/**
+ * Long modal titles (unbroken Latin runs from album / share names) must wrap or ellipsize inside the header and
+ * never push the header's close button out of the card: the button stays fully inside the card and the viewport,
+ * is the topmost element at its centre (clickable), and no header child overflows the card horizontally.
+ */
+async function assertModalCloseButtonVisible(page, cardSel, closeSel, label) {
+  const r = await page.evaluate(
+    ({ cardSel, closeSel }) => {
+      const card = document.querySelector(cardSel);
+      const header = card && card.querySelector(":scope > .modal-header");
+      const btn = card && card.querySelector(closeSel);
+      if (!btn) return { missing: true };
+      const cr = card.getBoundingClientRect();
+      const br = btn.getBoundingClientRect();
+      const title = header.querySelector(".modal-title");
+      const tr = title.getBoundingClientRect();
+      const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+      return {
+        card: { left: cr.left, right: cr.right },
+        btn: { left: br.left, right: br.right, top: br.top, bottom: br.bottom, width: br.width, height: br.height },
+        titleRight: tr.right,
+        titleOverflow: title.scrollWidth - title.clientWidth,
+        headerOverflow: header.scrollWidth - header.clientWidth,
+        hitIsButton: Boolean(hit && btn.contains(hit)),
+        vw: innerWidth,
+        vh: innerHeight,
+      };
+    },
+    { cardSel, closeSel }
+  );
+  assert.ok(!r.missing, `[${label}] close button ${closeSel} not found`);
+  assert.ok(r.btn.width >= 32 && r.btn.height >= 32, `[${label}] close button must keep its tap size: ${JSON.stringify(r.btn)}`);
+  assert.ok(
+    r.btn.left >= r.card.left - 0.5 && r.btn.right <= r.card.right + 0.5 && r.btn.right <= r.vw + 0.5 && r.btn.top >= 0 && r.btn.bottom <= r.vh,
+    `[${label}] close button must sit fully inside the card and viewport: ${JSON.stringify(r)}`
+  );
+  assert.ok(r.titleRight <= r.btn.left + 0.5, `[${label}] title must end before the close button: ${JSON.stringify(r)}`);
+  assert.ok(r.headerOverflow <= 0 && r.titleOverflow <= 1, `[${label}] header/title must not overflow horizontally: ${JSON.stringify(r)}`);
+  assert.equal(r.hitIsButton, true, `[${label}] close button must be the topmost element at its centre (clickable)`);
 }
 
 /**
@@ -1366,12 +1414,34 @@ async function runUniversalUiGuardrailsSuite() {
         beforeShot: `modal-photos-settings-${vp.tag}-top.png`,
         afterShot: `modal-photos-settings-${vp.tag}-scrolled-200.png`,
       });
+      await page.click('[data-action="close-photos-settings"]');
+      await page.waitForFunction(() => !document.querySelector('.modal-card[data-modal-id="photos-settings"]'));
+
+      // Long unbroken share title (album/share names are user data) must not push the header close button out.
+      const LONG_SHARE_TITLE = "UltraLongUnbrokenShareTitleRegressionFixture0123456789ABCDEFGHIJ.zip";
+      await page.route(/\/api\/family\/shares\/[^/?]+(\?.*)?$/, async (route) => {
+        const res = await route.fetch();
+        const data = await res.json();
+        if (data && data.item) data.item.name = LONG_SHARE_TITLE;
+        await route.fulfill({ response: res, json: data });
+      });
+      await page.goto(`${ctx.baseUrl}/#tab=store`, { waitUntil: "networkidle" });
+      await page.locator('.store-card [data-action="open-detail"]').first().click();
+      const detailSel = '.modal-card[data-modal-id="detail"]';
+      await page.waitForSelector(`${detailSel} .detail-content`);
+      assert.equal((await page.textContent(`${detailSel} .modal-title`)).trim(), LONG_SHARE_TITLE);
+      await assertModalCloseButtonVisible(page, detailSel, '[data-action="close-detail"]', `${vp.tag} long-title share detail`);
+      await assertGeometricHealth(page, `${vp.tag} long-title share detail`);
+      await maybeSaveGuardScreenshot(page, `modal-long-title-detail-${vp.tag}.png`);
+      await page.click(`${detailSel} [data-action="close-detail"]`);
+      await page.waitForFunction(() => !document.querySelector('.modal-card[data-modal-id="detail"]'));
+      await page.unroute(/\/api\/family\/shares\/[^/?]+(\?.*)?$/);
       assert.deepEqual(errors, [], `Unexpected JS/console errors in ${vp.tag} modal scroll guard: ${errors.join("; ")}`);
     } finally {
       await bctx.close();
     }
   }
-  console.log("  [PASS] [UI Guard] Modal sheets pin an opaque header and scroll only .modal-body (390 light/dark, 1280)");
+  console.log("  [PASS] [UI Guard] Modal sheets pin an opaque header, scroll only .modal-body, and keep the close button visible under long titles (390 light/dark, 1280)");
 
   // 2. Extreme Long Album Name & Filename Regression Fixture (390x844)
   {
