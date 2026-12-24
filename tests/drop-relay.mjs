@@ -31,6 +31,9 @@ const ctx = await startFixtureServer({
     DROP_TOTAL_QUOTA_BYTES: String(QUOTA),
     DROP_SSE_HEARTBEAT_MS: "800",
     DROP_SWEEP_INTERVAL_MS: "1000",
+    // 未配置一键添加链接：/drop 默认带上内置的开源通用快捷指令模板
+    DROP_SHORTCUT_ICLOUD_URL: "",
+    ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: "",
   },
 });
 const base = ctx.baseUrl;
@@ -296,6 +299,7 @@ try {
     assert.match(html, /\/assets\/family\/drop\.js\?v=[a-f0-9]{10}/);
     assert.ok(!html.includes("app.js"), "/drop 不加载主应用（不挂主导航）");
     assert.ok(!html.includes("瞬传"), "对外名称统一为小橘传书");
+    assert.ok(html.includes('"shortcutUrl":"https://www.icloud.com/shortcuts/2e0f98106369451ab1f65b9917c94e91"'), "未配置时 /drop 内置通用快捷指令模板");
     const manifest = await (await fetch(`${base}/drop/manifest.webmanifest`)).json();
     assert.equal(manifest.start_url, "/drop");
     assert.equal(manifest.name, "小橘传书");

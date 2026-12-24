@@ -68,6 +68,8 @@ const ctx = await startFixtureServer({
   env: {
     NODE_EXTRA_CA_CERTS: mockPush.certPath,
     DROP_PUSH_TEST_ENDPOINT_ORIGINS: mockPush.origin,
+    // 走旧变量名：新变量显式置空，宿主环境里的 DROP_SHORTCUT_ICLOUD_URL 不会干扰
+    DROP_SHORTCUT_ICLOUD_URL: "",
     ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: ICLOUD_SHORTCUT,
   },
 });
@@ -986,37 +988,98 @@ try {
     assert.ok(r.left >= -0.5 && r.right <= r.vw + 0.5, `${label}: modal off-screen`);
   }
 
-  await test("「iPhone 分享菜单设置」弹窗：生成密钥只显示一次 → 一键复制（剪贴板即明文且可调用 /targets）→ 复制地址 → 重开只见前缀 → 重新生成旧密钥失效 → 两步确认停用；Esc / 遮罩关闭", async () => {
+  // 首屏（不含折叠起来的高级步骤）用户真正看得到的文字
+  async function visibleModalText(page) {
+    return page.evaluate(() => document.querySelector("#drop-sc-modal .modal-card").innerText);
+  }
+
+  await test("「iPhone 分享菜单设置」弹窗：首屏极简 3 步（两项一键复制 → 橙色一键添加 → 一句话粘贴即用），不露 Authorization / Bearer / 接口路径，390 一屏看完；手动 5 步收进默认折叠的高级步骤", async () => {
     await phone.locator('[data-op="sc-open"]').click();
     const modal = phone.locator("#drop-sc-modal");
     await modal.waitFor();
     assert.equal(await modal.getAttribute("role"), "dialog");
     assert.equal(await modal.getAttribute("aria-modal"), "true");
     await modal.locator('[data-op="sc-create"]').waitFor();
-    const text0 = await modal.textContent();
-    assert.ok(text0.includes("在任意 App 点「分享」→「小橘传书」"));
-    assert.equal(await modal.locator(`a[href="${ICLOUD_SHORTCUT}"]`).count(), 1, "一键添加快捷指令");
-    assert.ok(text0.includes("5 步") || text0.includes("手动设置"));
+    assert.ok((await modal.textContent()).includes("在任意 App 点「分享」→「小橘传书」"));
+    // 3 步
+    const steps = modal.locator(".drop-sc-flow > .drop-sc-step");
+    assert.equal(await steps.count(), 3);
+    assert.deepEqual(
+      (await modal.locator(".drop-sc-step-title").allTextContents()).map((t) => t.trim()),
+      ["1准备两项信息", "2一键导入", "3粘贴即用"]
+    );
+    // 第 1 步：服务地址（不带末尾 /）+ 复制；专属密钥未生成时只有「生成并复制密钥」
+    assert.equal(await phone.inputValue("#drop-sc-origin"), base);
+    assert.ok(!base.endsWith("/"));
+    const step1 = steps.nth(0);
+    assert.equal((await step1.locator('[data-op="sc-copy-url"]').textContent()).trim(), "复制");
+    assert.equal((await step1.locator('[data-op="sc-create"]').textContent()).trim(), "生成并复制密钥");
+    assert.equal(await step1.locator('[data-op="sc-revoke"]').count(), 0, "没有密钥时不出现停用");
+    // 第 2 步：唯一的橙色主按钮，新标签页安全打开 iCloud 模板
+    const add = steps.nth(1).locator("a.drop-sc-add");
+    assert.equal(await add.count(), 1);
+    assert.equal(await add.getAttribute("href"), ICLOUD_SHORTCUT);
+    assert.equal(await add.getAttribute("target"), "_blank");
+    assert.deepEqual((await add.getAttribute("rel")).split(/\s+/).sort(), ["noopener", "noreferrer"]);
+    assert.equal((await add.textContent()).trim(), "一键添加「小橘传书」快捷指令");
+    assert.ok((await add.getAttribute("class")).split(/\s+/).includes("btn-primary"));
+    assert.equal(await modal.locator(".btn-primary").count(), 1, "首屏只有一个主按钮");
+    // 第 3 步：一句话
+    assert.equal(
+      (await steps.nth(2).locator(".drop-sc-note").textContent()).trim(),
+      "导入时按提示依次粘贴服务地址和专属密钥，可随时切回本页分别点复制，完成后即可在系统「分享」菜单中使用（直接点快捷指令也可发送剪贴板）。"
+    );
+    // 首屏不露技术字符串；手动步骤默认折叠
+    const firstScreen = await visibleModalText(phone);
+    for (const tech of ["Authorization", "Bearer", "/api/drop", "byLabel", "labels"]) assert.ok(!firstScreen.includes(tech), `首屏不应出现「${tech}」`);
+    const manual = modal.locator("details#drop-sc-manual");
+    assert.equal(await manual.evaluate((el) => el.open), false, "高级步骤默认折叠");
+    assert.equal((await manual.locator("summary").textContent()).trim(), "想自己手动搭建？展开高级步骤");
+    assert.ok(!(await modal.locator(".drop-sc-steps").isVisible()));
+    assert.ok(!(await modal.locator(".drop-sc-mac").isVisible()), "iPhone 上 Mac 提示收在高级步骤里");
+    // 一屏看完：390×844 底部弹层无需滚动，3 步和折叠入口全在视口内
+    const fit = await phone.evaluate(() => {
+      const card = document.querySelector("#drop-sc-modal .modal-card");
+      const summary = card.querySelector(".drop-sc-summary").getBoundingClientRect();
+      return { scroll: card.scrollHeight - card.clientHeight, summaryBottom: summary.bottom, vh: innerHeight };
+    });
+    assert.ok(fit.scroll <= 1 && fit.summaryBottom <= fit.vh, `一屏看完：${JSON.stringify(fit)}`);
+    await modalHealthy(phone, "shortcut modal empty");
+    await shot(phone, "drop-shortcut-modal-empty-390.png");
+
+    // 展开高级步骤：5 步，对齐新版 iOS 界面提示；路径整块不在内部折行
+    await manual.locator("summary").click();
+    assert.equal(await manual.evaluate((el) => el.open), true);
     assert.equal(await modal.locator(".drop-sc-steps li").count(), 5);
-    // 复审 P1-01：指引改为从 byLabel 取固定编号作为 target；中文「服务地址」与英文路径分开，路径整块不在中文处折断
-    const steps = await modal.locator(".drop-sc-steps").textContent();
-    assert.ok(steps.includes("获取词典值") && steps.includes("byLabel") && steps.includes("固定编号"), steps);
-    assert.ok(steps.includes("「服务地址」后接 /api/drop/shortcut/targets") && steps.includes("「服务地址」后接 /api/drop/shortcut/send"), steps);
+    const stepsText = await modal.locator(".drop-sc-steps").textContent();
+    assert.ok(stepsText.includes("获取词典值") && stepsText.includes("byLabel") && stepsText.includes("固定编号"), stepsText);
+    assert.ok(stepsText.includes("「服务地址」后接 /api/drop/shortcut/targets") && stepsText.includes("「服务地址」后接 /api/drop/shortcut/send"), stepsText);
+    assert.ok(stepsText.includes("收起底部的动作搜索抽屉") && stepsText.includes("点底部 ⓘ 打开「在共享表单中显示」"), stepsText);
+    assert.ok(stepsText.includes("「快捷指令输入」") && stepsText.includes("「输入快捷指令的信息」"), stepsText);
     const codes = await modal.locator(".drop-sc-steps code").evaluateAll((els) =>
       els.map((el) => ({ text: el.textContent, lines: Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)) }))
     );
     assert.ok(!codes.some((c) => c.text.includes("服务地址")), "code 里不再混入中文「服务地址」");
     for (const c of codes) assert.equal(c.lines, 1, `「${c.text}」不应在内部折行`);
-    await modalHealthy(phone, "shortcut modal empty");
-    // 生成
+    assert.ok(await modal.locator(".drop-sc-mac").isVisible());
+    assert.equal(await modal.locator(".drop-sc-mac.is-current").count(), 0);
+    await modalHealthy(phone, "shortcut modal manual");
+    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await shot(phone, "drop-shortcut-modal-manual-390.png");
+    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = 0));
+
+    // 生成并复制：同一次点击里明文直接进剪贴板，且能调用 /targets；重绘后高级步骤保持展开
     await modal.locator('[data-op="sc-create"]').click();
-    await phone.locator("#drop-toast", { hasText: "已生成新密钥" }).waitFor();
+    await phone.locator("#drop-toast", { hasText: "已生成并复制密钥" }).waitFor();
     const token = await phone.inputValue("#drop-sc-token");
     assert.match(token, /^ohs_[A-Za-z0-9_-]{43}$/);
+    assert.equal(await phone.evaluate(() => navigator.clipboard.readText()), token, "生成后已自动复制");
+    assert.equal(await manual.evaluate((el) => el.open), true, "重绘不收起用户展开的高级步骤");
     assert.ok((await modal.textContent()).includes("只显示这一次"));
-    await modal.locator('[data-op="sc-copy-token"]').click();
-    await phone.locator("#drop-toast", { hasText: "已复制" }).waitFor();
-    assert.equal(await phone.evaluate(() => navigator.clipboard.readText()), token);
+    const s1 = steps.nth(0);
+    assert.deepEqual((await s1.locator(".action-grid-2 .btn").allTextContents()).map((t) => t.trim()), ["复制密钥", "重新生成"]);
+    assert.equal((await s1.locator('.drop-sc-keyfoot [data-op="sc-revoke"]').textContent()).trim(), "停用密钥");
+    assert.ok((await s1.locator('[data-op="sc-revoke"]').getAttribute("class")).includes("btn-ghost"), "停用入口不抢戏");
     const tg = await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${token}` } });
     assert.equal(tg.status, 200);
     const tj = await tg.json();
@@ -1024,17 +1087,24 @@ try {
     await modal.locator('[data-op="sc-copy-url"]').click();
     await phone.waitForTimeout(150);
     assert.equal(await phone.evaluate(() => navigator.clipboard.readText()), base);
+    await modal.locator('[data-op="sc-copy-token"]').click();
+    await phone.locator("#drop-toast", { hasText: "已复制" }).waitFor();
+    assert.equal(await phone.evaluate(() => navigator.clipboard.readText()), token);
+    await modalHealthy(phone, "shortcut modal token + manual");
+    await manual.locator("summary").click();
+    assert.equal(await manual.evaluate((el) => el.open), false);
     await modalHealthy(phone, "shortcut modal token");
-    await phone.locator("#drop-toast").waitFor({ state: "hidden", timeout: 5000 });
-    await shot(phone, "drop-shortcut-modal-light-390.png");
-    await modal.locator(".modal-body").evaluate((el) => (el.scrollTop = el.scrollHeight));
-    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = el.scrollHeight));
-    await shot(phone, "drop-shortcut-modal-steps-390.png");
+    const tokenFit = await phone.evaluate(() => {
+      const card = document.querySelector("#drop-sc-modal .modal-card");
+      return card.querySelector(".drop-sc-add").getBoundingClientRect().bottom <= innerHeight;
+    });
+    assert.ok(tokenFit, "生成密钥后一键添加按钮仍在首屏");
+    await shot(phone, "drop-shortcut-modal-token-390.png");
     // Esc 关闭：明文随之丢弃
     await phone.keyboard.press("Escape");
     await modal.waitFor({ state: "detached" });
     assert.equal(await phone.locator("#drop-sc-token").count(), 0);
-    // 重开：只显示前缀与绑定设备，不再出现明文
+    // 重开：只显示前缀与绑定设备，不再出现明文；高级步骤回到折叠
     await phone.locator('[data-op="sc-open"]').click();
     await modal.locator('[data-op="sc-revoke"]').waitFor();
     const text1 = await modal.textContent();
@@ -1042,25 +1112,175 @@ try {
     assert.ok(!text1.includes(token.slice(8)), "plaintext never shown again");
     assert.equal(await phone.locator("#drop-sc-token").count(), 0);
     assert.ok(text1.includes("我的 iPhone"));
-    // 重新生成：旧密钥立即失效
+    assert.equal((await modal.locator('[data-op="sc-create"]').textContent()).trim(), "重新生成并复制");
+    assert.equal(await modal.locator("details#drop-sc-manual").evaluate((el) => el.open), false);
+    await modalHealthy(phone, "shortcut modal existing");
+    await shot(phone, "drop-shortcut-modal-existing-390.png");
+    // 重新生成：旧密钥立即失效，新密钥同样自动复制
     await modal.locator('[data-op="sc-create"]').click();
     await phone.locator("#drop-sc-token").waitFor();
     const token2 = await phone.inputValue("#drop-sc-token");
     assert.notEqual(token2, token);
+    await phone.locator("#drop-toast", { hasText: "已生成并复制密钥" }).waitFor();
+    assert.equal(await phone.evaluate(() => navigator.clipboard.readText()), token2);
     assert.equal((await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${token}` } })).status, 401);
     assert.equal((await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${token2}` } })).status, 200);
     // 停用：两步确认
     await modal.locator('[data-op="sc-revoke"]').click();
     await modal.locator('[data-op="sc-revoke"].btn-danger', { hasText: "确认停用" }).waitFor();
     assert.equal((await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${token2}` } })).status, 200, "first tap only arms");
+    await modalHealthy(phone, "shortcut modal confirm revoke");
     await modal.locator('[data-op="sc-revoke"]').click();
     await phone.locator("#drop-toast", { hasText: "已停用" }).waitFor();
-    await modal.locator('[data-op="sc-create"]').waitFor();
+    await modal.locator('[data-op="sc-create"]', { hasText: "生成并复制密钥" }).waitFor();
     assert.equal((await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${token2}` } })).status, 401);
     // 点遮罩关闭
     await phone.mouse.click(195, 30);
     await modal.waitFor({ state: "detached" });
     assert.deepEqual(phone.errors, []);
+  });
+
+  await test("快捷指令弹窗兜底：没有一键模板（管理员显式关闭）时第 2 步改指向手动步骤且高级步骤默认展开；最新元数据显式 null 不回退页面启动值；前端与后端同一条 iCloud 链接规则", async () => {
+    // [用例, 页面启动时的 BOOT.shortcutUrl, 最新元数据里的 shortcutUrl]
+    for (const [label, bootUrl, metaUrl] of [
+      ["disabled", "", null],
+      ["hostile", "javascript:alert(1)//https://www.icloud.com/shortcuts/0123456789abcdef", "javascript:alert(1)//https://www.icloud.com/shortcuts/0123456789abcdef"],
+      ["meta-null-overrides-boot", ICLOUD_SHORTCUT, null],
+      ["prefix-only", ICLOUD_SHORTCUT, "https://www.icloud.com/shortcuts/../x"],
+      ["query-suffix", ICLOUD_SHORTCUT, `${ICLOUD_SHORTCUT}?next=https://evil.example`],
+    ]) {
+      const pg = await newPage({ width: 390, height: 844 }, ctx.ownerCookie, { userAgent: UA.iphone });
+      await pg.route(`${base}/drop`, async (route) => {
+        const res = await route.fetch();
+        const html = (await res.text()).replace(`"shortcutUrl":"${ICLOUD_SHORTCUT}"`, `"shortcutUrl":${JSON.stringify(bootUrl)}`);
+        await route.fulfill({ response: res, body: html });
+      });
+      await pg.route(`${base}/api/drop/shortcut/token`, async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        const res = await route.fetch();
+        const body = await res.json();
+        await route.fulfill({ response: res, json: Object.assign(body, { shortcutUrl: metaUrl }) });
+      });
+      await pg.goto(`${base}/drop`);
+      await waitLive(pg);
+      await pg.locator('[data-op="sc-open"]').click();
+      const modal = pg.locator("#drop-sc-modal");
+      await modal.locator('[data-op="sc-create"]').waitFor();
+      assert.equal(await modal.locator("a.drop-sc-add, a[href^='javascript']").count(), 0, `${label}: 不渲染一键添加`);
+      assert.equal((await modal.locator(".drop-sc-step-title").nth(1).textContent()).trim(), "2搭建快捷指令");
+      assert.ok((await modal.locator(".drop-sc-step").nth(1).textContent()).includes("按下方「手动搭建」的 5 步完成"));
+      assert.equal(await modal.locator("details#drop-sc-manual").evaluate((el) => el.open), true, `${label}: 没有模板时手动步骤默认展开`);
+      assert.ok(await modal.locator(".drop-sc-steps").isVisible());
+      await modalHealthy(pg, `shortcut modal ${label}`);
+      if (label === "disabled") await shot(pg, "drop-shortcut-modal-no-template-390.png");
+      assert.deepEqual(pg.errors, []);
+      // 每个新上下文都会登记一台设备：用完即移除，不占后续用例的设备名额
+      const devId = await pg.evaluate(() => localStorage.getItem("orangeDrop.deviceId"));
+      await pg.context().close();
+      await fetch(`${base}/api/drop/devices/${devId}`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
+    }
+  });
+
+  await test("快捷指令弹窗生命周期：剪贴板授权挂起时密钥照样立即显示；生成中关窗重开，迟到的响应绝不把明文带进新弹窗或剪贴板、也不覆盖新弹窗的元数据；迟到的旧停用不清掉新密钥；被拒后的回退复制不覆盖之后的复制", async () => {
+    await fetch(`${base}/api/drop/shortcut/token`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
+    const pg = await openDrop({ width: 390, height: 844 }, ctx.ownerCookie, UA.iphone);
+    const modal = pg.locator("#drop-sc-modal");
+    // 1) 剪贴板一直不答复（例如系统授权弹窗挂着）：明文先显示，按钮恢复可用
+    await pg.evaluate(() => {
+      const hang = () => new Promise(() => {});
+      navigator.clipboard.write = hang;
+      navigator.clipboard.writeText = hang;
+    });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-create"]').click();
+    await pg.locator("#drop-sc-token").waitFor({ timeout: 3000 });
+    assert.match(await pg.inputValue("#drop-sc-token"), /^ohs_[A-Za-z0-9_-]{43}$/);
+    assert.equal(await modal.locator('[data-op="sc-create"]:disabled').count(), 0, "busy 已解除");
+    await pg.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    await pg.reload();
+    await waitLive(pg);
+    // 2) 生成请求在途时关窗再重开（新弹窗的元数据说一键模板已关闭）：旧响应既不带明文，也不覆盖新弹窗的元数据
+    const tokenUrl = `${base}/api/drop/shortcut/token`;
+    await pg.evaluate(() => navigator.clipboard.writeText("sentinel"));
+    await pg.route(tokenUrl, async (route) => {
+      const method = route.request().method();
+      if (method === "GET") {
+        const res = await route.fetch();
+        return route.fulfill({ response: res, json: Object.assign(await res.json(), { shortcutUrl: null }) });
+      }
+      if (method !== "POST") return route.continue();
+      const res = await route.fetch();
+      await new Promise((r) => setTimeout(r, 900));
+      await route.fulfill({ response: res });
+    });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    const posted = pg.waitForResponse((r) => r.url().endsWith("/api/drop/shortcut/token") && r.request().method() === "POST");
+    await modal.locator('[data-op="sc-create"]').click();
+    await pg.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    assert.equal(await modal.locator("a.drop-sc-add").count(), 0, "新弹窗：一键模板已关闭");
+    const late = await (await posted).json();
+    assert.match(late.token, /^ohs_[A-Za-z0-9_-]{43}$/);
+    await pg.waitForTimeout(300);
+    assert.equal(await pg.locator("#drop-sc-token").count(), 0, "旧响应不把明文注入新弹窗");
+    assert.ok(!(await modal.textContent()).includes(late.token.slice(8)));
+    assert.equal(await modal.locator("a.drop-sc-add").count(), 0, "迟到的旧 POST 不覆盖新弹窗的 shortcutUrl: null");
+    assert.equal(await modal.locator("details#drop-sc-manual").evaluate((el) => el.open), true);
+    assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), "sentinel", "旧响应不写剪贴板");
+    await pg.unroute(tokenUrl);
+    await pg.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+
+    // 3) 停用请求在途时关窗重开并生成新密钥：迟到的旧停用响应不清掉新明文与复制源
+    await pg.route(tokenUrl, async (route) => {
+      if (route.request().method() !== "DELETE") return route.continue();
+      const res = await route.fetch();
+      await new Promise((r) => setTimeout(r, 900));
+      await route.fulfill({ response: res });
+    });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-revoke"]').waitFor();
+    const deleted = pg.waitForResponse((r) => r.url() === tokenUrl && r.request().method() === "DELETE");
+    await modal.locator('[data-op="sc-revoke"]').click();
+    await modal.locator('[data-op="sc-revoke"].btn-danger').click();
+    await pg.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    await pg.waitForTimeout(100);
+    await modal.locator('[data-op="sc-create"]').click();
+    await pg.locator("#drop-sc-token").waitFor();
+    const fresh = await pg.inputValue("#drop-sc-token");
+    assert.equal((await deleted).status(), 200);
+    await pg.waitForTimeout(300);
+    assert.equal(await pg.inputValue("#drop-sc-token"), fresh, "迟到的旧停用不清掉新密钥");
+    assert.equal((await fetch(`${base}/api/drop/shortcut/targets`, { headers: { Authorization: `Bearer ${fresh}` } })).status, 200);
+    await modal.locator('[data-op="sc-copy-token"]').click();
+    await pg.waitForTimeout(150);
+    assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), fresh);
+    await pg.unroute(tokenUrl);
+    await pg.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+
+    // 4) 生成时的剪贴板写入稍后被拒，回退重试前用户已点「复制」服务地址：旧回调静默放弃，不覆盖
+    await pg.evaluate(() => {
+      navigator.clipboard.write = () => new Promise((_, reject) => setTimeout(() => reject(new Error("denied")), 700));
+    });
+    await pg.locator('[data-op="sc-open"]').click();
+    await modal.locator('[data-op="sc-create"]').waitFor();
+    await modal.locator('[data-op="sc-create"]').click();
+    await pg.locator("#drop-sc-token").waitFor();
+    await modal.locator('[data-op="sc-copy-url"]').click();
+    await pg.waitForTimeout(1200);
+    assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), base, "旧的回退复制不覆盖之后的复制");
+    assert.deepEqual(pg.errors, []);
+    await fetch(`${base}/api/drop/shortcut/token`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
+    await pg.context().close();
+    await fetch(`${base}/api/drop/devices/${pg.deviceId}`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
   });
 
   await test("「iPhone 分享菜单设置」暗色模式：跟随系统外观，对比清晰、无溢出；桌面 1280 居中弹窗", async () => {
@@ -1103,6 +1323,40 @@ try {
   });
 
 
+
+  await test("快捷指令弹窗桌面 1280（Mac Safari）：居中窄弹窗一屏看完 3 步，Mac 提示在首屏高亮；未生成 / 已生成 / 展开高级步骤三态无溢出", async () => {
+    await fetch(`${base}/api/drop/shortcut/token`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
+    const mac = await openDrop({ width: 1280, height: 800 }, ctx.ownerCookie, MAC_SAFARI_UA);
+    await mac.locator('[data-op="sc-open"]').click();
+    const modal = mac.locator("#drop-sc-modal");
+    await modal.locator('[data-op="sc-create"]', { hasText: "生成并复制密钥" }).waitFor();
+    const box = await modal.locator(".modal-card").boundingBox();
+    assert.ok(box.width <= 441 && Math.abs(box.x + box.width / 2 - 640) < 2, `desktop modal centered (${box.x}, ${box.width})`);
+    assert.ok(await modal.locator(".drop-sc-mac.is-current").isVisible(), "Mac 提示在首屏");
+    assert.equal(await modal.locator("details#drop-sc-manual .drop-sc-mac").count(), 0, "Mac 上提示不重复");
+    const fit = await mac.evaluate(() => {
+      const card = document.querySelector("#drop-sc-modal .modal-card");
+      return card.scrollHeight - card.clientHeight;
+    });
+    assert.ok(fit <= 1, `desktop one screen (${fit})`);
+    await modalHealthy(mac, "shortcut modal mac empty");
+    await shot(mac, "drop-shortcut-modal-empty-1280.png");
+    await modal.locator('[data-op="sc-create"]').click();
+    await mac.locator("#drop-sc-token").waitFor();
+    await modalHealthy(mac, "shortcut modal mac token");
+    await shot(mac, "drop-shortcut-modal-token-1280.png");
+    await modal.locator("details#drop-sc-manual summary").click();
+    await modal.locator(".drop-sc-steps").waitFor();
+    await modalHealthy(mac, "shortcut modal mac manual");
+    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await shot(mac, "drop-shortcut-modal-manual-1280.png");
+    await mac.keyboard.press("Escape");
+    await modal.waitFor({ state: "detached" });
+    await fetch(`${base}/api/drop/shortcut/token`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
+    assert.deepEqual(mac.errors, []);
+    await mac.context().close();
+    await fetch(`${base}/api/drop/devices/${mac.deviceId}`, { method: "DELETE", headers: { Cookie: ctx.ownerCookie, Origin: base } });
+  });
 
   // ---------------- 复审 P1-02：通知开关状态必须真实 ----------------
   async function openNotifyPage(path) {
@@ -1313,7 +1567,7 @@ try {
     await modal.waitFor({ state: "detached" });
     // iPhone 上同一提示保留但不高亮；iPad 标题自适应；Windows 用通用标题
     await phone.locator('[data-op="sc-open"]').click();
-    await phone.locator("#drop-sc-modal .drop-sc-mac").waitFor();
+    await phone.locator("#drop-sc-modal .drop-sc-mac").waitFor({ state: "attached" });
     assert.equal(await phone.locator("#drop-sc-modal .drop-sc-mac.is-current").count(), 0);
     assert.equal((await phone.locator("#drop-sc-title").textContent()).trim(), "iPhone 分享菜单设置");
     await phone.keyboard.press("Escape");

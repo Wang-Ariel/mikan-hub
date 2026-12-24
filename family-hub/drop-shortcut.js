@@ -22,9 +22,24 @@ function newToken() {
   return TOKEN_PREFIX + crypto.randomBytes(32).toString("base64url");
 }
 
+// 内置的开源通用「小橘传书」快捷指令：导入时只询问「服务地址」与「专属密钥」两项，不含任何个人域名或密钥，
+// 自部署无需配置即可「一键添加」。可用 DROP_SHORTCUT_ICLOUD_URL（旧名 ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL）换成自己的链接。
+const DEFAULT_ICLOUD_URL = "https://www.icloud.com/shortcuts/2e0f98106369451ab1f65b9917c94e91";
+const DISABLED_RE = /^(?:off|none|disabled|false|0)$/i;
+
+// 未设置 / 留空 → 内置模板；off / none / disabled → 不显示一键添加；合法的 https://www.icloud.com/shortcuts/… → 用它；
+// 其余一律视为配置错误，不显示按钮（绝不静默回落到默认模板，也绝不放行其他网址）
+function resolveShortcutUrl(env) {
+  const e = env || {};
+  const raw = String(e.DROP_SHORTCUT_ICLOUD_URL || "").trim() || String(e.ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL || "").trim();
+  if (!raw) return { url: DEFAULT_ICLOUD_URL, source: "default" };
+  if (DISABLED_RE.test(raw)) return { url: "", source: "disabled" };
+  if (ICLOUD_RE.test(raw)) return { url: raw, source: "custom" };
+  return { url: "", source: "invalid" };
+}
+
 function icloudShortcutUrl(env) {
-  const raw = String((env && env.ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL) || "").trim();
-  return ICLOUD_RE.test(raw) ? raw : "";
+  return resolveShortcutUrl(env).url;
 }
 
 // 请求头只能是 latin1：既支持百分号编码，也把快捷指令直接塞进来的 UTF-8 字节还原成中文
@@ -84,7 +99,11 @@ function labelTargets(entries) {
 }
 
 function install(app, core) {
-  const shortcutUrl = icloudShortcutUrl(core.env);
+  const resolved = resolveShortcutUrl(core.env);
+  const shortcutUrl = resolved.url;
+  if (resolved.source === "invalid") {
+    console.warn("[drop] DROP_SHORTCUT_ICLOUD_URL must be https://www.icloud.com/shortcuts/… or off; one-tap add is hidden");
+  }
   const lastTouch = new Map();
 
   function initSchema(d) {
@@ -471,4 +490,4 @@ function install(app, core) {
   return { initSchema, forgetDevice, shortcutUrl };
 }
 
-module.exports = { install, hashToken, decodeHeaderText, icloudShortcutUrl, labelTargets, TOKEN_RE };
+module.exports = { install, hashToken, decodeHeaderText, icloudShortcutUrl, resolveShortcutUrl, labelTargets, TOKEN_RE, DEFAULT_ICLOUD_URL };
