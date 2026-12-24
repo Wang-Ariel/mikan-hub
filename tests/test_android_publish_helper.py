@@ -15,8 +15,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HELPER_PATH = REPO_ROOT / "scripts" / "android-publish-helper.py"
 # android/ 源码变更须同步递增 baseVersionCode（PR 门禁），日常小修只升 patch。
-GRADLE_VERSION_NAME = "0.1.3"
-GRADLE_BASE_VERSION_CODE = 4
+GRADLE_VERSION_NAME = "0.1.4"
+GRADLE_BASE_VERSION_CODE = 5
 
 
 def load_helper():

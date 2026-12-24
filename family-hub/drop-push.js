@@ -446,7 +446,7 @@ function install(app, core) {
     return { ok: true, endpoint: sub.endpoint, p256dh: b64u(p256dh), auth: b64u(auth) };
   }
 
-  // ---------- 路由（均需 Orange Hub 登录态） ----------
+  // ---------- 路由（均需 Mikan Hub 登录态） ----------
   app.get("/api/drop/push/vapid-public-key", (req, res) => {
     const user = core.requireUser(req, res);
     if (!user) return;

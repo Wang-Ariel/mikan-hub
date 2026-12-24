@@ -1,4 +1,4 @@
-# Camera & SD Card Auto-Ingest Tool for Orange Hub (Windows / Linux)
+# Camera & SD Card Auto-Ingest Tool for Mikan Hub (Windows / Linux)
 
 Automatically import photos, RAW files, and videos from a camera Wi-Fi inbox (for example, Canon EOS Utility) or removable SD cards straight into your self-hosted Immich Cloud Photos (`https://photos.example.com`), with zero local disk accumulation:
 
@@ -16,12 +16,12 @@ Automatically import photos, RAW files, and videos from a camera Wi-Fi inbox (fo
 ### Step 1: Configure Your Camera Utility (Optional Wireless Mode)
 1. Point your camera utility's auto-download destination folder to `C:\CameraIngest\Inbox` and enable auto-start on login.
 
-### Step 2: Install the Orange Hub Camera Ingest Watcher
+### Step 2: Install the Mikan Hub Camera Ingest Watcher
 Run in PowerShell (Python 3 stdlib only, zero third-party dependencies):
 
 ```powershell
-git clone <your-orange-hub-repo-url>
-cd orange-hub\camera-ingest
+git clone <your-mikan-hub-repo-url>
+cd mikan-hub\camera-ingest
 powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
 ```
 

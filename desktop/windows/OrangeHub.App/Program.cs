@@ -63,7 +63,7 @@ internal static class Program
             if (!bridge.TryForwardToPrimary(cmd))
             {
                 MessageBox.Show(
-                    "无法将请求转发到正在运行的 Orange Hub 实例，请从系统托盘打开「小橘传书」重试。",
+                    "无法将请求转发到正在运行的 Mikan Hub 实例，请从系统托盘打开「小橘传书」重试。",
                     "小橘传书",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
@@ -89,8 +89,8 @@ internal static class Program
             if (t.Exception is not null)
             {
                 MessageBox.Show(
-                    $"Orange Hub 初始化遇到异常：{t.Exception.GetBaseException().Message}",
-                    "Orange Hub",
+                    $"Mikan Hub 初始化遇到异常：{t.Exception.GetBaseException().Message}",
+                    "Mikan Hub",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
             }

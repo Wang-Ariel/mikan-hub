@@ -1,4 +1,4 @@
-name: Orange Hub CI & Optional Auto-CD
+name: Mikan Hub CI & Optional Auto-CD
 
 on:
   workflow_dispatch:
@@ -373,7 +373,7 @@ jobs:
       ((needs.detect-changes.outputs.android_changed == 'true' && needs.android-build-ci.result == 'success') ||
        (needs.detect-changes.outputs.android_changed == 'false' && (needs.android-build-ci.result == 'skipped' || needs.android-build-ci.result == 'success')))
     concurrency:
-      group: deploy-orange-hub
+      group: deploy-mikan-hub
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4

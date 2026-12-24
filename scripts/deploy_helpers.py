@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Shared Compose-compatible deployment & Caddy verification helpers for Orange Hub.
+"""Shared Compose-compatible deployment & Caddy verification helpers for Mikan Hub.
 
 Used by both scripts/deploy.sh and scripts/ci-deploy-to-vm.py so manual and Auto-CD
 rollouts share one exact implementation for:
-  - Compose-compatible .env parsing (supports unquoted multi-word values like APP_NAME=Orange Hub)
+  - Compose-compatible .env parsing (supports unquoted multi-word values like APP_NAME=Mikan Hub)
   - Flag-to-managed-Caddy-fragment parity enforcement (while preserving unrelated private fragments)
   - Complete imported Caddy configuration SHA-256 manifest verification (Caddyfile + site-addons + conf.d)
   - Running Caddy container mount + 4-variable environment drift detection (explicit maintenance window guard)
@@ -26,7 +26,7 @@ CADDY_REQUIRED_MOUNT_TARGETS = ("/etc/caddy/Caddyfile", "/etc/caddy/conf.d", "/e
 def parse_compose_env_text(text: str) -> dict:
     """Parse a Docker Compose .env file without shell evaluation.
 
-    Handles unquoted multi-word values (e.g. APP_NAME=Orange Hub), optional leading
+    Handles unquoted multi-word values (e.g. APP_NAME=Mikan Hub), optional leading
     `export `, single/double quoted values, blank lines, and `#` comment lines.
     """
     env_map = {}
@@ -543,7 +543,7 @@ def verify_caddy_live_routes(live_json_text: str, env_map: dict) -> None:
 
 
 def _cli() -> int:
-    parser = argparse.ArgumentParser(description="Orange Hub deploy & Caddy verification helper")
+    parser = argparse.ArgumentParser(description="Mikan Hub deploy & Caddy verification helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_env = sub.add_parser("parse-env")

@@ -1026,7 +1026,7 @@ class PhotoBackupWorker(
             NotificationHelper.ensureChannels(ctx)
             val notification = NotificationCompat.Builder(ctx, NotificationHelper.CHANNEL_SERVICE)
                 .setSmallIcon(R.mipmap.ic_launcher)
-                .setContentTitle("Orange Hub 相册备份")
+                .setContentTitle("Mikan Hub 相册备份")
                 .setContentText(statusText)
                 .setPriority(NotificationCompat.PRIORITY_MIN)
                 .setOngoing(true)
@@ -1468,7 +1468,7 @@ class PhotoBackupWorker(
                 )
                 notifyStatus()
 
-                // 删除防回传：先查本人在 Orange Hub 删除过的指纹，命中直接跳过并本地标记；
+                // 删除防回传：先查本人在 Mikan Hub 删除过的指纹，命中直接跳过并本地标记；
                 // 查询失败时本批不跳过任何照片（新图照常备份），原因记录日志并在结果中提示。
                 val deletedLookup = queryDeletedChecksums(
                     ctx = ctx,

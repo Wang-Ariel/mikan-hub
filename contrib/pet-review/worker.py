@@ -1,4 +1,4 @@
-"""Orange Hub 本机模型进程。通过标准输入/输出逐张索取缩略图，不持有云相册密钥。"""
+"""Mikan Hub 本机模型进程。通过标准输入/输出逐张索取缩略图，不持有云相册密钥。"""
 import base64
 import hashlib
 import io

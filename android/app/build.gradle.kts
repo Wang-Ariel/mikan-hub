@@ -3,11 +3,15 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// 优先级：环境变量 > -Pmikanhub.* > -Porangehub.*（改名前的属性名，保留兼容） > 默认值
 fun cfg(envKey: String, propKey: String, defaultVal: String): String {
     val fromEnv = System.getenv(envKey)?.trim()
     if (!fromEnv.isNullOrEmpty()) return fromEnv
-    val fromProp = (project.findProperty(propKey) as? String)?.trim()
-    if (!fromProp.isNullOrEmpty()) return fromProp
+    val propKeys = listOf(propKey.replaceFirst("orangehub.", "mikanhub."), propKey).distinct()
+    for (key in propKeys) {
+        val fromProp = (project.findProperty(key) as? String)?.trim()
+        if (!fromProp.isNullOrEmpty()) return fromProp
+    }
     return defaultVal
 }
 
@@ -20,7 +24,7 @@ val appIdRe = Regex("^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$")
 val schemeRe = Regex("^[a-z][a-z0-9+.-]{1,31}$")
 
 val appId = cfg("ANDROID_APPLICATION_ID", "orangehub.applicationId", "org.orangehub.app")
-val appName = cfg("APP_NAME", "orangehub.appName", "Orange Hub")
+val appName = cfg("APP_NAME", "orangehub.appName", "Mikan Hub")
 val hubBaseHost = cfg("HUB_BASE_HOST", "orangehub.hubBaseHost", "hub.example.com").lowercase()
 val photosBaseHost = cfg("PHOTOS_BASE_HOST", "orangehub.photosBaseHost", "").lowercase()
 val immichEnabled = cfg(
@@ -51,7 +55,7 @@ val resolvedKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim()?.takeIf { it.i
 val resolvedKeyPass = System.getenv("ANDROID_KEY_PASS")?.takeIf { it.isNotEmpty() }
     ?: System.getenv("FAMILYHUB_KEY_PASS").orEmpty()
 
-val baseVersionCode = 4
+val baseVersionCode = 5
 val versionCodeOffsetRaw = cfg("ANDROID_VERSION_CODE_OFFSET", "orangehub.versionCodeOffset", "0")
 val versionCodeOffset = versionCodeOffsetRaw.takeIf { Regex("^[0-9]+$").matches(it) }?.toIntOrNull()
     ?: throw GradleException(
@@ -84,7 +88,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = effectiveVersionCode
-        versionName = "0.1.3"
+        versionName = "0.1.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // Single source of truth for app_name (duplicate removed from res/values/strings.xml)

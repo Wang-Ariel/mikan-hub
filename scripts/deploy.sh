@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Manual deployment script for Orange Hub.
+# Manual deployment script for Mikan Hub.
 # Shares the exact host-side exclusive lock (.deploy.lock), Compose-compatible .env parsing,
 # managed Caddy fragment parity check, candidate pre-validation, complete imported Caddy hash
 # & structured /config/ JSON route verification, full config + image rollback through Gate 6,

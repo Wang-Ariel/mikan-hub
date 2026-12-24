@@ -1,4 +1,4 @@
-# Orange Hub — Agent Engineering Guide
+# Mikan Hub — Agent Engineering Guide
 
 Concise operational rules for AI coding agents working in this repository.
 
@@ -6,7 +6,7 @@ Concise operational rules for AI coding agents working in this repository.
 
 1. **Worktree & Branch Isolation**: Develop on a dedicated feature branch or git worktree. Never force-push or rewrite shared history on `main`.
 2. **No Unrequested Deployments**: Never run `scripts/deploy.sh`, never SSH to a production host, and never restart/modify live containers unless the user explicitly asks to deploy.
-3. **Zero Privacy Leaks**: Never commit real domains, public IP addresses, personal email addresses, local user paths, credentials, or unallowlisted UUIDs. Use RFC 2606 / placeholder values (`example.com`, `orangehub.local`). Always verify `node scripts/privacy-guard.mjs` reports 0 findings.
+3. **Zero Privacy Leaks**: Never commit real domains, public IP addresses, personal email addresses, local user paths, credentials, or unallowlisted UUIDs. Use RFC 2606 / placeholder values (`example.com`, `mikanhub.local`). Always verify `node scripts/privacy-guard.mjs` reports 0 findings.
 4. **Keep the Repo Clean**: Never leave untracked temporary files, screenshots, or `__pycache__/` directories in the working tree.
 
 ## Mandatory UI Workflow (`family-hub/public/`)

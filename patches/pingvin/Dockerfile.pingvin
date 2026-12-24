@@ -1,9 +1,9 @@
-# Derived Pingvin Share image with Orange Hub build-time patches (no committed upstream compiled files).
+# Derived Pingvin Share image with Mikan Hub build-time patches (no committed upstream compiled files).
 # Pinned to verified Pingvin Share 1.13.0 digest.
 ARG PINGVIN_IMAGE=stonith404/pingvin-share@sha256:6bf2bcd3043ee68cb61264f0857511ccf7f212fdb984382b7f2d491635184ad6
 FROM ${PINGVIN_IMAGE}
 
-ARG APP_NAME="Orange Hub"
+ARG APP_NAME="Mikan Hub"
 ENV APP_NAME=${APP_NAME}
 
 COPY apply.py /tmp/pingvin-patch/apply.py

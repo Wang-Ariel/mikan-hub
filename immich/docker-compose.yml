@@ -1,5 +1,5 @@
 # Optional Immich Cloud Photos stack.
-# Start the core Orange Hub stack first so the shared external network `home-hub-net` exists,
+# Start the core Mikan Hub stack first so the shared external network `home-hub-net` exists,
 # then run:
 #   docker compose --env-file immich/.env -f immich/docker-compose.yml up -d
 name: immich

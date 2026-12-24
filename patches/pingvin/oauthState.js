@@ -1,5 +1,5 @@
 "use strict";
-// Orange Hub add-on: hardened OAuth `state` cookies for Pingvin Share.
+// Mikan Hub add-on: hardened OAuth `state` cookies for Pingvin Share.
 //
 // Upstream keeps ONE `oauth_<provider>_state` cookie (no path/httpOnly/secure/
 // maxAge) and compares it to `?state=`. Two overlapping sign-in starts (double
@@ -141,7 +141,7 @@ function verifyAndConsume(request, response, provider, now = Date.now()) {
     return ok;
 }
 // OAuthExceptionFilter: a rejected state (403 from OAuthGuard, no IdP `error`) goes
-// back to the Orange Hub home with a hint instead of Pingvin's /error page.
+// back to the Mikan Hub home with a hint instead of Pingvin's /error page.
 function stateFailureRedirect(exception, request, appUrl) {
     if (!request || request[REJECTED] !== true)
         return null;

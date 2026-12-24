@@ -229,7 +229,7 @@ public sealed class OrangeHubHttpClient : IDisposable
         {
             if (_baseUri is null)
             {
-                throw new InvalidOperationException("尚未配置 Orange Hub 服务器地址");
+                throw new InvalidOperationException("尚未配置 Mikan Hub 服务器地址");
             }
 
             var nextContainer = new CookieContainer();
@@ -286,7 +286,7 @@ public sealed class OrangeHubHttpClient : IDisposable
             Timeout = Timeout.InfiniteTimeSpan
         };
         client.DefaultRequestHeaders.UserAgent.Clear();
-        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("OrangeHubWindows", "0.1.0"));
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("MikanHubWindows", "0.1.0"));
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
         var effectiveTimeout = timeout ?? DefaultRequestTimeout;
@@ -354,7 +354,7 @@ public sealed class OrangeHubHttpClient : IDisposable
 
     public Uri BuildUri(string relativePathAndQuery)
     {
-        var baseUri = BaseUri ?? throw new InvalidOperationException("尚未配置 Orange Hub 服务器地址");
+        var baseUri = BaseUri ?? throw new InvalidOperationException("尚未配置 Mikan Hub 服务器地址");
         return new Uri(baseUri, relativePathAndQuery.TrimStart('/'));
     }
 
@@ -467,7 +467,7 @@ public sealed class OrangeHubHttpClient : IDisposable
             Timeout = Timeout.InfiniteTimeSpan
         };
         client.DefaultRequestHeaders.UserAgent.Clear();
-        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("OrangeHubWindows", "0.1.0"));
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("MikanHubWindows", "0.1.0"));
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         return client;
     }

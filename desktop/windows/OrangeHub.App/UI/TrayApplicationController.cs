@@ -50,7 +50,7 @@ public sealed class TrayApplicationController : ApplicationContext
 
         _menu = new ContextMenuStrip();
 
-        _statusItem = new ToolStripMenuItem("Orange Hub · 正在初始化…") { Enabled = false };
+        _statusItem = new ToolStripMenuItem("Mikan Hub · 正在初始化…") { Enabled = false };
         _menu.Items.Add(_statusItem);
 
         _hotkeyNoticeItem = new ToolStripMenuItem(string.Empty) { Enabled = false, Visible = false };
@@ -67,7 +67,7 @@ public sealed class TrayApplicationController : ApplicationContext
                 }
                 catch (Exception ex)
                 {
-                    ShowBalloon("Orange Hub", $"打开主界面失败：{ex.Message}", ToolTipIcon.Error);
+                    ShowBalloon("Mikan Hub", $"打开主界面失败：{ex.Message}", ToolTipIcon.Error);
                 }
             }
         })
@@ -79,7 +79,7 @@ public sealed class TrayApplicationController : ApplicationContext
 
         _menu.Items.Add("小橘传书：发送剪贴板 (Ctrl+Alt+V)", null, (_, _) => RunOnUi(OpenSendPickerWithClipboard));
         _menu.Items.Add("小橘传书：选择文件发送…", null, (_, _) => RunOnUi(OpenFilePickerAndSend));
-        _menu.Items.Add("打开收件目录 (下载\\OrangeHub)", null, (_, _) => OpenDownloadDirectory());
+        _menu.Items.Add("打开收件目录 (下载\\MikanHub)", null, (_, _) => OpenDownloadDirectory());
         _menu.Items.Add(new ToolStripSeparator());
 
         var integrationMenu = new ToolStripMenuItem("系统右键集成（免管理员）");
@@ -95,7 +95,7 @@ public sealed class TrayApplicationController : ApplicationContext
         _menu.Items.Add(accountMenu);
 
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("退出 Orange Hub", null, (_, _) => ExitThread());
+        _menu.Items.Add("退出 Mikan Hub", null, (_, _) => ExitThread());
 
         _menu.Opening += (_, _) => RefreshMenuState();
 
@@ -119,7 +119,7 @@ public sealed class TrayApplicationController : ApplicationContext
         _coordinator.AuthenticationExpired += cleanupWarning => RunOnUi(() => HandleAuthenticationExpired(cleanupWarning));
         if (_configStore is JsonConfigStore jsonConfigStore)
         {
-            jsonConfigStore.LoadWarning += msg => RunOnUi(() => ShowBalloon("Orange Hub", msg, ToolTipIcon.Warning));
+            jsonConfigStore.LoadWarning += msg => RunOnUi(() => ShowBalloon("Mikan Hub", msg, ToolTipIcon.Warning));
         }
         _coordinator.DeviceRemoved += _ => RunOnUi(() =>
         {
@@ -139,7 +139,7 @@ public sealed class TrayApplicationController : ApplicationContext
 
             if (loadResult.Status == ConfigLoadStatus.Corrupted && !string.IsNullOrWhiteSpace(loadResult.WarningMessage))
             {
-                RunOnUi(() => ShowBalloon("Orange Hub", loadResult.WarningMessage, ToolTipIcon.Warning));
+                RunOnUi(() => ShowBalloon("Mikan Hub", loadResult.WarningMessage, ToolTipIcon.Warning));
             }
 
             // P2-04: Never ignore global hotkey registration conflicts
@@ -174,7 +174,7 @@ public sealed class TrayApplicationController : ApplicationContext
         }
         catch (Exception ex)
         {
-            RunOnUi(() => ShowBalloon("Orange Hub", $"初始化失败：{ex.Message}", ToolTipIcon.Error));
+            RunOnUi(() => ShowBalloon("Mikan Hub", $"初始化失败：{ex.Message}", ToolTipIcon.Error));
         }
     }
 
@@ -217,7 +217,7 @@ public sealed class TrayApplicationController : ApplicationContext
             }
             catch (Exception ex)
             {
-                RunOnUi(() => ShowBalloon("Orange Hub", $"启动后台扩展服务失败：{ex.Message}", ToolTipIcon.Warning));
+                RunOnUi(() => ShowBalloon("Mikan Hub", $"启动后台扩展服务失败：{ex.Message}", ToolTipIcon.Warning));
             }
         }
     }
@@ -231,9 +231,9 @@ public sealed class TrayApplicationController : ApplicationContext
             _activePicker.Close();
         }
         var msg = string.IsNullOrWhiteSpace(cleanupWarning)
-            ? "登录状态已失效，请重新登录 Orange Hub。"
+            ? "登录状态已失效，请重新登录 Mikan Hub。"
             : cleanupWarning;
-        ShowBalloon("Orange Hub", msg, ToolTipIcon.Warning);
+        ShowBalloon("Mikan Hub", msg, ToolTipIcon.Warning);
     }
 
     private async Task StopBackgroundWorkersSafelyAsync()
@@ -244,7 +244,7 @@ public sealed class TrayApplicationController : ApplicationContext
         }
         catch (Exception ex)
         {
-            RunOnUi(() => ShowBalloon("Orange Hub", $"停止后台扩展服务失败：{ex.Message}", ToolTipIcon.Warning));
+            RunOnUi(() => ShowBalloon("Mikan Hub", $"停止后台扩展服务失败：{ex.Message}", ToolTipIcon.Warning));
         }
     }
 
@@ -269,11 +269,11 @@ public sealed class TrayApplicationController : ApplicationContext
     {
         var (statusText, tooltip) = state switch
         {
-            DropConnectionState.Connected => ("Orange Hub · 小橘传书（已连接）", "Orange Hub · 小橘传书（在线实时接收中）"),
-            DropConnectionState.Connecting => ("Orange Hub · 小橘传书（连接中…）", "Orange Hub · 小橘传书（正在连接）"),
-            DropConnectionState.Reconnecting => ("Orange Hub · 小橘传书（断线重连中…）", "Orange Hub · 小橘传书（断线重连中）"),
-            DropConnectionState.DeviceRemoved => ("Orange Hub · 本机已被移除", "Orange Hub · 本机已被移除，请重新登录"),
-            _ => ("Orange Hub · 未登录", "Orange Hub · 点击登录家庭中心")
+            DropConnectionState.Connected => ("Mikan Hub · 小橘传书（已连接）", "Mikan Hub · 小橘传书（在线实时接收中）"),
+            DropConnectionState.Connecting => ("Mikan Hub · 小橘传书（连接中…）", "Mikan Hub · 小橘传书（正在连接）"),
+            DropConnectionState.Reconnecting => ("Mikan Hub · 小橘传书（断线重连中…）", "Mikan Hub · 小橘传书（断线重连中）"),
+            DropConnectionState.DeviceRemoved => ("Mikan Hub · 本机已被移除", "Mikan Hub · 本机已被移除，请重新登录"),
+            _ => ("Mikan Hub · 未登录", "Mikan Hub · 点击登录家庭中心")
         };
 
         _statusItem.Text = statusText;
@@ -361,7 +361,7 @@ public sealed class TrayApplicationController : ApplicationContext
                 }
                 catch (Exception ex)
                 {
-                    RunOnUi(() => ShowBalloon("Orange Hub", $"登录后启动服务失败：{ex.Message}", ToolTipIcon.Error));
+                    RunOnUi(() => ShowBalloon("Mikan Hub", $"登录后启动服务失败：{ex.Message}", ToolTipIcon.Error));
                 }
             }
         };
@@ -391,7 +391,7 @@ public sealed class TrayApplicationController : ApplicationContext
             RunOnUi(() =>
             {
                 ApplyConnectionState(DropConnectionState.Unauthenticated);
-                ShowBalloon("Orange Hub", "已退出登录并清除本地加密会话。", ToolTipIcon.Info);
+                ShowBalloon("Mikan Hub", "已退出登录并清除本地加密会话。", ToolTipIcon.Info);
             });
         }
         catch (Exception ex)
@@ -400,7 +400,7 @@ public sealed class TrayApplicationController : ApplicationContext
             RunOnUi(() =>
             {
                 ApplyConnectionState(DropConnectionState.Unauthenticated);
-                ShowBalloon("Orange Hub", $"退出登录时清理本地凭据文件失败：{ex.Message}", ToolTipIcon.Error);
+                ShowBalloon("Mikan Hub", $"退出登录时清理本地凭据文件失败：{ex.Message}", ToolTipIcon.Error);
             });
         }
     }

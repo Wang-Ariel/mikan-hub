@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Orange Hub Camera Ingest Daemon (Raspberry Pi / Mini Linux Host)
+Mikan Hub Camera Ingest Daemon (Raspberry Pi / Mini Linux Host)
 Supports:
   1. SD Card auto-ingest (triggered by udev -> systemd on USB card reader plug-in)
   2. Camera Wi-Fi PTP/IP auto-pull (via gphoto2, streaming one file at a time with zero local bloat)
@@ -570,7 +570,7 @@ def _resolve_default_state_db() -> str:
 
 
 def _load_optional_linux_env() -> None:
-    for candidate in ("/etc/orangehub-camera-ingest.env", "/etc/familyhub-camera-ingest.env"):
+    for candidate in ("/etc/mikanhub-camera-ingest.env", "/etc/orangehub-camera-ingest.env", "/etc/familyhub-camera-ingest.env"):
         if os.path.isfile(candidate):
             try:
                 for raw in open(candidate, "r", encoding="utf-8"):
@@ -589,7 +589,7 @@ def _load_optional_linux_env() -> None:
 
 def main() -> int:
     _load_optional_linux_env()
-    parser = argparse.ArgumentParser(description="Orange Hub Camera Ingest Daemon")
+    parser = argparse.ArgumentParser(description="Mikan Hub Camera Ingest Daemon")
     parser.add_argument("--mode", choices=["sdcard", "ptpip", "dir", "self-test"], required=True)
     parser.add_argument("--device", default="", help="Block device path for sdcard mode (e.g. /dev/sda1)")
     parser.add_argument("--dir", default="", help="Local directory for dir mode")
@@ -603,7 +603,7 @@ def main() -> int:
     immich_url = os.environ.get("IMMICH_URL", "").strip()
     immich_key = os.environ.get("IMMICH_API_KEY", "").strip()
     if not immich_url or not immich_key:
-        log.error("IMMICH_URL and IMMICH_API_KEY must be configured in environment or /etc/orangehub-camera-ingest.env")
+        log.error("IMMICH_URL and IMMICH_API_KEY must be configured in environment or /etc/mikanhub-camera-ingest.env (legacy /etc/orangehub-camera-ingest.env is still read)")
         return 2
 
     client = ImmichClient(immich_url, immich_key, device_id=os.environ.get("INGEST_DEVICE_ID", "camera-ingest-linux"))

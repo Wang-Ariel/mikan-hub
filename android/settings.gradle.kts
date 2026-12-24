@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "OrangeHub"
+rootProject.name = "MikanHub"
 include(":app")

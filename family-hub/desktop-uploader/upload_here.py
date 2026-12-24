@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-Orange Hub Zero-Config Recursive Photo Uploader
+Mikan Hub Zero-Config Recursive Photo Uploader
 Drop this folder (or these 3 files) into ANY photo directory and double-click Start_Upload_Here.bat!
 
 Features:
@@ -304,7 +304,7 @@ def main() -> int:
     immich_url = str(cfg.get("immichUrl") or "").strip()
     api_key = str(cfg.get("apiKey") or "").strip()
     if not immich_url or not api_key:
-        print("配置文件缺少云相册地址或密钥，请从 Orange Hub 重新下载工具包。", file=sys.stderr)
+        print("配置文件缺少云相册地址或密钥，请从 Mikan Hub 重新下载工具包。", file=sys.stderr)
         return 2
 
     # Default target folder = current working directory (or folder passed as CLI arg)
@@ -315,7 +315,7 @@ def main() -> int:
     skip_all_raw = "--no-raw" in sys.argv
 
     print("============================================================")
-    print("  Orange Hub 云相册 · 文件夹递归批量上传工具（开箱即用）")
+    print("  Mikan Hub 云相册 · 文件夹递归批量上传工具（开箱即用）")
     print("============================================================")
     print(f"扫描目录：{target_root}")
     scan_stats: dict = {}
@@ -353,10 +353,13 @@ def main() -> int:
     print(f"已登录：{me.get('name') or me.get('email')} ({me.get('email')})", flush=True)
 
     base_local_data = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-    legacy_state_dir = base_local_data / "FamilyHubPhotoUploader"
-    state_dir = base_local_data / "OrangeHubPhotoUploader"
-    if (legacy_state_dir / "state.db").is_file() and not (state_dir / "state.db").is_file():
-        state_dir = legacy_state_dir
+    state_dir = base_local_data / "MikanHubPhotoUploader"
+    if not (state_dir / "state.db").is_file():
+        # 沿用改名前的断点续传状态，已上传的文件不会重复上传
+        for legacy_state_dir in (base_local_data / "OrangeHubPhotoUploader", base_local_data / "FamilyHubPhotoUploader"):
+            if (legacy_state_dir / "state.db").is_file():
+                state_dir = legacy_state_dir
+                break
     db = StateDB(state_dir / "state.db")
 
     album_id_map = {}

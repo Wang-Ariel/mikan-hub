@@ -136,7 +136,7 @@ class DeployHelpersTest(unittest.TestCase):
 
     def test_parse_shipped_env_example_with_unquoted_multiword_values(self):
         env_map = self.dh.parse_compose_env_file(os.path.join(REPO_ROOT, ".env.example"))
-        self.assertEqual(env_map["APP_NAME"], "Orange Hub")
+        self.assertEqual(env_map["APP_NAME"], "Mikan Hub")
         self.assertEqual(env_map["APP_DESCRIPTION"], "Private file sharing, hosted pages, and cloud photo hub")
         self.assertEqual(env_map["APP_DOMAIN"], "hub.example.com")
         self.assertEqual(env_map["ENABLE_IMMICH"], "false")
@@ -145,11 +145,11 @@ class DeployHelpersTest(unittest.TestCase):
         # Also test sanitized private-shape env with export prefix and quotes
         parsed = self.dh.parse_compose_env_text(
             'APP_DOMAIN=hub.example.test\n'
-            'APP_NAME=Orange Hub\n'
+            'APP_NAME=Mikan Hub\n'
             'export ACME_EMAIL="admin@example.test"\n'
             "CADDY_EXTRA_REQUIRED_TOKENS='tok-a,tok-b'\n"
         )
-        self.assertEqual(parsed["APP_NAME"], "Orange Hub")
+        self.assertEqual(parsed["APP_NAME"], "Mikan Hub")
         self.assertEqual(parsed["ACME_EMAIL"], "admin@example.test")
         self.assertEqual(parsed["CADDY_EXTRA_REQUIRED_TOKENS"], "tok-a,tok-b")
 

@@ -1,4 +1,4 @@
-# Orange Hub Windows Native Desktop Architecture
+# Mikan Hub Windows Native Desktop Architecture
 
 ## 1. Design Goals
 
@@ -49,7 +49,7 @@ desktop/windows/
 - **Reliable Real-Time Receive**:
   - Persistent SSE (`GET /api/drop/events?deviceId=...`) handling `drop`, `delete`, `device_removed`, `devices`, `ready`, and `: ping` heartbeats with exponential backoff reconnect; immediately halts reconnect on `device_removed` or `401 Unauthorized`.
   - `EchoDeduplicator` (30-minute TTL, 500-entry bounded FIFO) suppresses echo notifications for own sent items and duplicate pushes.
-  - `AtomicFileDownloader` (`GET /api/drop/items/:id/file`) writes strictly to `.part` temp files inside `%USERPROFILE%\Downloads\OrangeHub`, verifies `Content-Length` / expected byte size, deletes `.part` on any failure/truncation/404 (zero leftover artifacts), sanitizes path traversal & reserved Windows device names, and atomically moves into collision-safe names (`file (1).ext`, `file (2).ext`).
+  - `AtomicFileDownloader` (`GET /api/drop/items/:id/file`) writes strictly to `.part` temp files inside `%USERPROFILE%\Downloads\MikanHub`, verifies `Content-Length` / expected byte size, deletes `.part` on any failure/truncation/404 (zero leftover artifacts), sanitizes path traversal & reserved Windows device names, and atomically moves into collision-safe names (`file (1).ext`, `file (2).ext`).
 
 ## 4. Phase 2+ Extension Roadmap (`MainShellHost`)
 
@@ -58,7 +58,7 @@ desktop/windows/
 1. **System Built-in WebView2 Main Window (`IWebShellSurface`)**:
    - Windows 10/11 ships with Microsoft Edge WebView2 Runtime preinstalled (no Chromium bundling required).
    - Phase 2 creates a `WebView2MainForm : IWebShellSurface` module (`Microsoft.Web.WebView2.WinForms`) that reads `MainShellContext.ConfigStore` (`ServerUrl`) and mirrors `MainShellContext.HttpClient.GetCurrentCookiesSnapshot()` into `CoreWebView2.CookieManager` so Cloud Photos, Family Square, and Albums open already signed in.
-   - Once registered via `shellHost.RegisterMainSurface(...)`, `TrayApplicationController` automatically exposes the **"打开 Orange Hub 主界面"** menu entry.
+   - Once registered via `shellHost.RegisterMainSurface(...)`, `TrayApplicationController` automatically exposes the **"打开 Mikan Hub 主界面"** menu entry.
 2. **Background Desktop Workers (`IBackgroundSyncWorker`)**:
    - Future local folder auto-backup (e.g., DSLR / NAS / Desktop photo folder watcher) implements `IBackgroundSyncWorker` and registers via `shellHost.RegisterBackgroundWorker(...)`.
    - Workers start/stop cleanly with the tray lifecycle and share the exact authenticated `OrangeHubHttpClient` and DPAPI session without duplicating login flows.

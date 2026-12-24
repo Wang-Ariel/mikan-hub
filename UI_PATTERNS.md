@@ -1,4 +1,4 @@
-# Orange Hub — UI Patterns & Guardrail Enforcement
+# Mikan Hub — UI Patterns & Guardrail Enforcement
 
 Companion to [`DESIGN_GUIDELINES.md`](DESIGN_GUIDELINES.md). Every change under `family-hub/public/` must follow these six patterns. Each section distinguishes **design/code-review conventions** from **properties automatically asserted by CI Gates 1 & 4**.
 

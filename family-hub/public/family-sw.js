@@ -2252,7 +2252,7 @@ function focusOrOpenDrop() {
 }
 
 self.addEventListener("push", (event) => {
-  let payload = { title: "Orange Hub 新分享", body: "点击查看详情", target: "", url: "", tag: "family-hub" };
+  let payload = { title: "Mikan Hub 新分享", body: "点击查看详情", target: "", url: "", tag: "family-hub" };
   try {
     if (event.data) {
       const parsed = event.data.json();
@@ -2272,7 +2272,7 @@ self.addEventListener("push", (event) => {
   }
   const safeTarget = sanitizeNotificationTarget(payload.target || payload.url || "/");
   event.waitUntil(
-    self.registration.showNotification(payload.title || "Orange Hub", {
+    self.registration.showNotification(payload.title || "Mikan Hub", {
       body: payload.body || "",
       icon: `/assets/family/icons/icon-192.png?v=${ASSET_VER}`,
       badge: `/assets/family/icons/icon-192.png?v=${ASSET_VER}`,

@@ -2,7 +2,7 @@
 // 1. apply.py 在隔离的上游片段上打补丁后，真实执行补丁后的 OAuthController.auth / OAuthGuard / OAuthExceptionFilter：
 //    state Cookie 属性完整（path / httpOnly / secure / sameSite=lax / 10 分钟）+ Cache-Control: no-store；
 //    并发两次发起登录后第一次的 state 回调仍通过；消费后重放被拒；不匹配 / 篡改 / 过期 state 一律 403；
-//    未消费 state 数量有上限；state 失效（且无 IdP error）302 回 Orange Hub 首页 /?auth_error=oauth_state。
+//    未消费 state 数量有上限；state 失效（且无 IdP error）302 回 Mikan Hub 首页 /?auth_error=oauth_state。
 // 2. avatars.js afterLogin 登录后不再自动二次跳转微软 OAuth 拉头像，手动 /api/avatars/connect/msa 仍可用。
 // 3. Caddyfile /api/oauth/* 与 /api/auth/* 一样强制 no-store。
 // 4. app.js 登录按钮防双击锁、pageshow 解锁、?auth_error=oauth_state 提示的接线契约（行为另由 Gate 4 oauth-login-ui.mjs 实测）。
@@ -257,7 +257,7 @@ try {
     assert.deepEqual(stateCookies(jar), []);
   });
 
-  await test("replay of a consumed state is rejected (403) and lands on the Orange Hub home with auth_error=oauth_state", async () => {
+  await test("replay of a consumed state is rejected (403) and lands on the Mikan Hub home with auth_error=oauth_state", async () => {
     const jar = new Map();
     const start = await startLogin(jar);
     applyToJar(jar, start.res);

@@ -646,7 +646,7 @@ step("Pingvin Share pure-file patch transformer (Docker-free, zero committed ups
         "--output-dir",
         tmpOut,
         "--app-name",
-        "Orange Hub",
+        "Mikan Hub",
         "--copy-extras",
         "--only",
         [oidcRel, manifestRel, shareCtrlRel, shareSvcRel, "/opt/app/backend/dist/src/uploadAttempt.js"].join(","),
@@ -660,7 +660,7 @@ step("Pingvin Share pure-file patch transformer (Docker-free, zero committed ups
     const outSvc = fs.readFileSync(path.join(tmpOut, shareSvcRel.slice(1)), "utf8");
 
     assert.ok(outOidc.includes('prompt: "select_account"'), "Transformed OIDC patch must include prompt: select_account");
-    assert.ok(outManifest.includes('"name": "Orange Hub"') && outManifest.includes('"short_name": "Orange Hub"'), "Transformed manifest must use Orange Hub");
+    assert.ok(outManifest.includes('"name": "Mikan Hub"') && outManifest.includes('"short_name": "Mikan Hub"'), "Transformed manifest must use Mikan Hub");
     assert.ok(outCtrl.includes("parseReclaimOptions"), "Transformed share.controller.js must parse reclaim options (P0-03)");
     assert.ok(outSvc.includes("verifyShareReclaimMatch") && outSvc.includes("this.prisma.share.deleteMany("), "Transformed share.service.js must enforce atomic deleteMany (P0-03)");
     assert.ok(outSvc.includes("prepareShareDirOnCreate") && outSvc.includes("writeReclaimIntent") && !outSvc.includes('fs.mkdirSync(`${constants_1.SHARE_DIRECTORY}/${share.id}`'), "Transformed share.service.js must quarantine dirs and write reclaim WAL");
@@ -932,7 +932,7 @@ step("Android security hardening invariants (allowBackup=false, B1 WebMessage, B
   assert.ok(secKt.includes("class PendingShareBatchQueue"), "NativeBridgeSecurity.kt must provide PendingShareBatchQueue (P0-12)");
   assert.ok(mainKt.includes("pendingShareQueue"), "MainActivity.kt must use batch-ID-scoped pendingShareQueue (P0-12)");
 
-  // Orange Hub parameterized Android build & upgrade-safe WorkManager migration
+  // Mikan Hub parameterized Android build & upgrade-safe WorkManager migration
   const gradle = read("android/app/build.gradle.kts");
   const stringsXml = read("android/app/src/main/res/values/strings.xml");
   const webManifest = read("family-hub/public/manifest.webmanifest");
@@ -963,18 +963,18 @@ step("Android security hardening invariants (allowBackup=false, B1 WebMessage, B
     "scripts/release-android.sh must support ANDROID_VERSION_CODE_OFFSET and ANDROID_VERSION_CODE_OVERRIDE end-to-end"
   );
   assert.ok(
-    workerKt.includes('.setContentTitle("Orange Hub 相册备份")') && !workerKt.includes('.setContentTitle("Family Hub 相册备份")'),
-    "PhotoBackupWorker.kt foreground notification title must use Orange Hub"
+    workerKt.includes('.setContentTitle("Mikan Hub 相册备份")') && !workerKt.includes('.setContentTitle("Family Hub 相册备份")'),
+    "PhotoBackupWorker.kt foreground notification title must use Mikan Hub"
   );
-  assert.ok(webManifest.includes('"short_name": "Orange Hub"'), "manifest.webmanifest short_name must be Orange Hub");
+  assert.ok(webManifest.includes('"short_name": "Mikan Hub"'), "manifest.webmanifest short_name must be Mikan Hub");
   assert.ok(
-    pingvinApplyPy.includes('"Orange Hub"') && !pingvinApplyPy.includes("Family Hub"),
-    "patches/pingvin/apply.py must default to Orange Hub and not stale Family Hub"
+    pingvinApplyPy.includes('"Mikan Hub"') && !pingvinApplyPy.includes("Family Hub"),
+    "patches/pingvin/apply.py must default to Mikan Hub and not stale Family Hub"
   );
-  assert.ok(swJsCheck.includes("Orange Hub"), "family-sw.js must use Orange Hub display name");
-  assert.ok(serverJsCheck.includes("Orange Hub"), "server.js must use Orange Hub display name");
+  assert.ok(swJsCheck.includes("Mikan Hub"), "family-sw.js must use Mikan Hub display name");
+  assert.ok(serverJsCheck.includes("Mikan Hub"), "server.js must use Mikan Hub display name");
   assert.ok(serverJsCheck.includes("resolveCanonicalAppName"), "server.js must block stale Pingvin DB general.appName values like 'Family Hub'");
-  assert.ok(appJsCheck.includes("Orange Hub"), "app.js must use Orange Hub display name");
+  assert.ok(appJsCheck.includes("Mikan Hub"), "app.js must use Mikan Hub display name");
   assert.ok(mainKt.includes('"getBridgeCapabilities"'), "MainActivity.kt must expose getBridgeCapabilities for P0-12 capability negotiation");
   assert.ok(mainKt.includes('"isolateAccountNotifications"'), "MainActivity.kt must expose dedicated auditable isolateAccountNotifications method (M3)");
   assert.ok(secKt.includes("fun removeBatchStrict("), "NativeBridgeSecurity.kt must provide strict batchId removal with receipt");
@@ -986,7 +986,32 @@ step("Android security hardening invariants (allowBackup=false, B1 WebMessage, B
   assert.ok(serverJsCheck.includes("X-Reclaim-Attempt-Id") && serverJsCheck.includes("X-Reclaim-Created-At"), "server.js /reclaim must forward immutable reclaim identity headers to Pingvin DELETE (P0-03)");
   assert.ok(serverJsCheck.includes("doesUploadSessionMatchCurrentShare"), "server.js PUT /settings must compare share generation identity instead of blocking reused short links (P0-03)");
   assert.ok(serverJsCheck.includes("notification_device_aliases"), "server.js must persist Web Push candidate->real deviceId aliases for M4");
-  assert.ok(read("patches/pingvin/brand.js").includes("resolveConfigValue"), "patches/pingvin/brand.js must unify Orange Hub brand resolution across Pingvin edit page & emails");
+  assert.ok(read("patches/pingvin/brand.js").includes("resolveConfigValue"), "patches/pingvin/brand.js must unify Mikan Hub brand resolution across Pingvin edit page & emails");
+  // Mikan Hub rename: legacy-name remap, back-compat aliases and frozen production identifiers
+  const brandJsCheck = read("patches/pingvin/brand.js");
+  const legacySetRe = /LEGACY_APP_NAMES = new Set\(\[[^\]]*"orange hub"[^\]]*\]\)/;
+  assert.ok(legacySetRe.test(serverJsCheck), "server.js LEGACY_APP_NAMES must remap the pre-rename 'orange hub' to the current display name");
+  assert.ok(legacySetRe.test(brandJsCheck) && brandJsCheck.includes("Orange\\s+Hub"), "brand.js must remap the pre-rename Orange Hub in general.appName and email templates");
+  assert.ok(!serverJsCheck.includes("Orange Hub") && !appJsCheck.includes("Orange Hub") && !swJsCheck.includes("Orange Hub"), "server.js / app.js / family-sw.js must not hardcode the pre-rename Orange Hub name");
+  assert.ok(appJsCheck.includes("/FamilyHubAndroid|OrangeHubAndroid|MikanHubAndroid/i.test(navigator.userAgent"), "app.js must keep legacy Android App UA tokens and accept MikanHubAndroid");
+  const dropJsCheck = read("family-hub/public/drop.js");
+  assert.ok(dropJsCheck.includes('"orangeDrop.deviceId"') && dropJsCheck.includes('"orangeDrop.target"') && dropJsCheck.includes('"orangeDrop.pushOptOut"'), "drop.js localStorage keys stay frozen so registered devices keep their state");
+  assert.ok(gradle.includes('"orangehub.appName"') && gradle.includes('replaceFirst("orangehub.", "mikanhub.")'), "build.gradle.kts must accept -Pmikanhub.* first while keeping -Porangehub.* compatible");
+  assert.ok(gradle.includes('cfg("ANDROID_APPLICATION_ID", "orangehub.applicationId", "org.orangehub.app")'), "Android applicationId default must stay org.orangehub.app");
+  assert.ok(read("android/app/src/main/java/org/orangehub/app/DropInbox.kt").includes('const val CHANNEL_DROP = "orange_drop_inbox"'), "Drop notification channel id stays frozen");
+  assert.ok(read("android/app/src/main/java/org/orangehub/app/DropClient.kt").includes('private const val PREFS_NAME = "orange_drop"'), "Drop SharedPreferences name stays frozen");
+  assert.ok(read("desktop/windows/OrangeHub.Core/Security/DpapiSessionStore.cs").includes('"OrangeHub.Desktop.Session.v1"'), "Windows DPAPI entropy stays frozen so saved desktop sessions remain decryptable");
+  assert.ok(read("desktop/windows/OrangeHub.Core/Config/JsonConfigStore.cs").includes('Path.Combine(localAppData, "OrangeHub")'), "Windows config directory stays frozen");
+  assert.ok(read("desktop/windows/OrangeHub.App/OrangeHub.App.csproj").includes("<AssemblyName>MikanHub</AssemblyName>"), "Windows executable is named MikanHub");
+  assert.ok(read("scripts/release-android.sh").includes('.strip() or "MikanHub"'), "release-android.sh default APK prefix must be MikanHub");
+  const publishHelperPy = read("scripts/android-publish-helper.py");
+  assert.ok(publishHelperPy.includes('os.environ.get("APP_NAME")') && publishHelperPy.includes('or "Mikan Hub"'), "android-publish-helper.py share title must honour APP_NAME and default to Mikan Hub");
+  const privacyGuardSrc = read("scripts/privacy-guard.mjs");
+  for (const host of ["mikanhub.local", "mikanhub.test", "orangehub.local", "orangehub.test"]) {
+    assert.ok(privacyGuardSrc.includes(`"${host}"`), `privacy-guard.mjs must allowlist placeholder ${host}`);
+  }
+  assert.ok(read("docker-compose.yml").includes("ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL=${ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL:-}"), "docker-compose keeps the legacy ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL passthrough");
+  assert.ok(read("scripts/pet_runtime.py").includes("ORANGE_HUB_PET_OVERLAY"), "pet_runtime.py keeps the ORANGE_HUB_PET_OVERLAY guard");
   assert.ok(read("patches/pingvin/uploadAttempt.js").includes("persistShareAttempt") && read("patches/pingvin/uploadAttempt.js").includes("verifyShareReclaimMatch"), "patches/pingvin/uploadAttempt.js must enforce immutable attempt binding on both creation and reclaim deletion (P0-03)");
   assert.ok(read("patches/pingvin/uploadAttempt.js").includes("prepareShareDirOnCreate") && read("patches/pingvin/uploadAttempt.js").includes("writeReclaimIntent") && read("patches/pingvin/uploadAttempt.js").includes("quarantineReclaimShareDir"), "patches/pingvin/uploadAttempt.js must provide generation directory handoff and pre-delete reclaim intent WAL (P0-03-atomic-delete)");
   assert.ok(serverJsCheck.includes("isVisibilityRowMatchingShare") && serverJsCheck.includes("share_generation_changed"), "server.js must bind share_visibility reads and writes to immutable Pingvin share generation (P0-03-shortlink-reuse-settings)");
@@ -1348,7 +1373,7 @@ step("Topbar brand icon: zero-request inline default, persistent topbar DOM & im
   const serverJs = read("family-hub/server.js");
   const stylesCss = read("family-hub/public/styles.css");
 
-  // 1. Default Orange Hub brand icon is inlined as a compact WebP data URI (0 network requests, instant first frame)
+  // 1. Default Mikan Hub brand icon is inlined as a compact WebP data URI (0 network requests, instant first frame)
   assert.ok(
     /const DEFAULT_BRAND_ICON_DATA_URI\s*=\s*"data:image\/webp;base64,[A-Za-z0-9+/=]{200,}"/.test(appJs),
     "app.js must inline DEFAULT_BRAND_ICON_DATA_URI as a WebP data URI for 0-request first-frame display"
@@ -1646,7 +1671,7 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   // 零令牌：小橘传书主体只复用登录态，不存在令牌表 / Bearer 鉴权 / 脚本客户端；
   // 唯一例外是 drop-shortcut.js 里只能发送的 iOS 快捷指令密钥（哈希存储，只在 /targets 与 /send 生效，见上）
   assert.ok(!/CREATE TABLE[^;]*drop_tokens/.test(relay) && !/token_hash|Bearer|req\.headers\.authorization|getHeader\(req, "authorization"\)/i.test(relay), "drop must not issue or accept device tokens");
-  assert.ok(/function requireUser\(req, res\)[\s\S]*?getAuthUser\(req\)/.test(relay), "drop auth must reuse the Orange Hub login session");
+  assert.ok(/function requireUser\(req, res\)[\s\S]*?getAuthUser\(req\)/.test(relay), "drop auth must reuse the Mikan Hub login session");
   assert.ok(!/Bearer|req\.headers\.authorization/i.test(desk), "desktop sign-in must not invent a bearer-token channel");
   assert.ok(!fs.existsSync(path.join(ROOT, "contrib/drop-client")) && !fs.existsSync(path.join(ROOT, "family-hub/drop-client")), "drop client scripts must be removed");
   assert.ok(!/\/api\/drop\/(?:tokens|client)/.test(relay + appJs + dropJs), "no token or client-download routes may remain");
@@ -1684,7 +1709,7 @@ step("小橘传书 (Orange Drop): native contract + Track B aliases, iOS-Safari-
   assert.ok(gradle.includes('resValue("string", "drop_share_label", "小橘传书")') && gradle.includes('resValue("string", "app_name", appName)'), "share label 小橘传书, app_name unchanged");
   assert.ok(dropKt.includes('const val NAME = "小橘传书"') && dropKt.includes('const val SHEET_TITLE = "$NAME · 发送到…"'), "sheet title must be 小橘传书 · 发送到…");
   assert.ok(/NotificationChannel\(CHANNEL_DROP, DropBrand\.NAME,/.test(read("android/app/src/main/java/org/orangehub/app/DropInbox.kt")), "notification channel named 小橘传书");
-  assert.ok(desk.includes('String(deps.appName || "Orange Hub")') && !desk.includes("小橘传书"), "/desktop-auth keeps the Orange Hub name");
+  assert.ok(desk.includes('String(deps.appName || "Mikan Hub")') && !desk.includes("小橘传书"), "/desktop-auth keeps the Mikan Hub name");
   for (const line of (relay + "\n" + desk).split("\n").filter((l) => /console\./.test(l))) {
     assert.ok(!/cookie|access_token|verifier|csrf/i.test(line), `drop/desktop modules must not log credentials: ${line.trim()}`);
   }

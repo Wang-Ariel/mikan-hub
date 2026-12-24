@@ -57,7 +57,7 @@ public sealed class AppConfig
         {
             userProfile = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
         }
-        return Path.Combine(userProfile, "Downloads", "OrangeHub");
+        return Path.Combine(userProfile, "Downloads", "MikanHub");
     }
 
     public static string ResolveDefaultDeviceName()
@@ -71,7 +71,7 @@ public sealed class AppConfig
         var trimmed = (rawUrl ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(trimmed))
         {
-            throw new ArgumentException("请输入 Orange Hub 服务器地址", nameof(rawUrl));
+            throw new ArgumentException("请输入 Mikan Hub 服务器地址", nameof(rawUrl));
         }
 
         if (!trimmed.Contains("://", StringComparison.Ordinal))

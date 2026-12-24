@@ -1541,8 +1541,9 @@ def publish_release(cfg: dict, *, check_eligibility_only: bool = False, reconcil
 
         # 5. Prepare durable transaction journal BEFORE mutating live Share/File rows
         now_ms = int(time.time() * 1000)
-        share_title = f"Orange Hub 安卓 App v{ver_name}"
-        share_desc = f"Orange Hub 安卓客户端 v{ver_name} (versionCode={ver_code}, sha256={expected_sha256})"
+        app_name = (os.environ.get("APP_NAME") or "").strip() or "Mikan Hub"
+        share_title = f"{app_name} 安卓 App v{ver_name}"
+        share_desc = f"{app_name} 安卓客户端 v{ver_name} (versionCode={ver_code}, sha256={expected_sha256})"
 
         prev_share = {
             "name": pre_live["name"],

@@ -11,7 +11,7 @@ import org.junit.Test
 import java.util.Locale
 
 /**
- * Pure-JVM JUnit 4 tests for Orange Hub Android notification click-to-deep-link (Batch 2, Round 4):
+ * Pure-JVM JUnit 4 tests for Mikan Hub Android notification click-to-deep-link (Batch 2, Round 4):
  *  - Strict same-origin & relative-path validator with strictly idempotent 512-char canonical length policy
  *  - Comprehensive malicious / malformed / length-limit security rejections (fail-closed to "/")
  *  - Server notification payload extraction (SSE & Poll JSON fields)
@@ -1512,7 +1512,7 @@ class NotificationDeepLinkTest {
         )
 
         // (a) Ambiguous late same-URL error from load #1 arriving BETWEEN load #2's onPageStarted and onPageFinished:
-        //     Healthy Orange Hub document probe MUST recover, stamp a fresh committedDocToken, and dispatch!
+        //     Healthy Mikan Hub document probe MUST recover, stamp a fresh committedDocToken, and dispatch!
         val tokA = "p:200102:902:late-err-recover"
         val macA = signTarget("/#tab=photos&sub=timeline", 902L, tokA)
         ctrl.beginNavigation("$baseOrigin/") // Load #1 of URL X
@@ -1543,7 +1543,7 @@ class NotificationDeepLinkTest {
             ctrl.shouldProbeHealthyCommitAfterPreCommitError("$baseOrigin/")
         )
 
-        // Live-DOM health probe confirms genuine Orange Hub app document -> recovers & mints fresh committedDocToken!
+        // Live-DOM health probe confirms genuine Mikan Hub app document -> recovers & mints fresh committedDocToken!
         val recoveredToken = ctrl.onVerifiedHealthyCommitAfterPreCommitError(
             expectedGeneration = gen2,
             expectedMainFrameLoadId = loadId2,

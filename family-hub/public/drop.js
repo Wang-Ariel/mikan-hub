@@ -169,7 +169,7 @@
     }, 2800);
   }
 
-  // ---------- 网络：只用 Orange Hub 登录态，过期时先尝试刷新一次 ----------
+  // ---------- 网络：只用 Mikan Hub 登录态，过期时先尝试刷新一次 ----------
   var refreshTried = false;
   function tryRefreshSession() {
     if (refreshTried) return Promise.resolve(false);
@@ -1366,7 +1366,7 @@
       '<div class="drop-group-label">我的设备</div><div class="drop-device-grid" id="drop-mine">' + mine.join("") + "</div>" +
       manage +
       '<div class="drop-group-label">家人设备</div>' +
-      (family.length ? '<div class="drop-device-grid" id="drop-family">' + family.join("") + "</div>" : '<div class="drop-hint">家人登录 Orange Hub 后，TA 的设备会出现在这里</div>') +
+      (family.length ? '<div class="drop-device-grid" id="drop-family">' + family.join("") + "</div>" : '<div class="drop-hint">家人登录 Mikan Hub 后，TA 的设备会出现在这里</div>') +
       (people.length ? '<div class="drop-group-label">家人</div><div class="drop-device-grid" id="drop-people">' + people.join("") + "</div>" : "") +
       (state.targetLost
         ? '<div class="drop-tip drop-tip-warn" role="alert">' + (state.targetLostOnLoad ? "上次目标已移除，请重新选择" : "目标设备已移除，请重新选择设备") + "</div>"
@@ -1676,7 +1676,7 @@
     return (
       '<section class="drop-card drop-state drop-login">' +
       "<h2>请先登录家庭账号</h2>" +
-      '<p class="drop-hint">登录 ' + esc(BOOT.appName || "Orange Hub") + " 后回到本页，就能在自己和家人的设备之间直接互传。</p>" +
+      '<p class="drop-hint">登录 ' + esc(BOOT.appName || "Mikan Hub") + " 后回到本页，就能在自己和家人的设备之间直接互传。</p>" +
       '<a class="btn btn-primary" href="/">' + icon("arrowLeft", 16) + "<span>前往登录</span></a>" +
       "</section>"
     );

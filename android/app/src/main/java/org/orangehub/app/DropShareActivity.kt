@@ -13,7 +13,7 @@ import android.widget.Toast
 import java.util.concurrent.Executors
 
 /**
- * 系统分享 →「Orange Hub 瞬传」：不启动 WebView 主界面，直接弹原生底部半屏选设备面板（DropSheetView）。
+ * 系统分享 →「Mikan Hub 瞬传」：不启动 WebView 主界面，直接弹原生底部半屏选设备面板（DropSheetView）。
  * 分组展示「上次发送 / 我的设备 / 家人设备 / 家人」，点一下即直传 /api/drop/items，Toast 反馈进度与结果；
  * 未登录时引导打开 App 登录。
  *

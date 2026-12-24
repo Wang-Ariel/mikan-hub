@@ -1,5 +1,5 @@
 "use strict";
-// Orange Hub add-on: profile pictures for Google (id_token "picture") and
+// Mikan Hub add-on: profile pictures for Google (id_token "picture") and
 // personal Microsoft accounts (Graph /me/photo via a consumers-only app).
 // Stored under DATA_DIRECTORY/avatars as <userId>.img + <userId>.json.
 Object.defineProperty(exports, "__esModule", { value: true });

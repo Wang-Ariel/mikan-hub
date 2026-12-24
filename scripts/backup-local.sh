@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Generic local backup for self-hosted Orange Hub (cloud-agnostic).
-# Creates a consistent WAL-safe SQLite snapshot of Pingvin & Orange Hub DBs,
+# Generic local backup for self-hosted Mikan Hub (cloud-agnostic).
+# Creates a consistent WAL-safe SQLite snapshot of Pingvin & Mikan Hub DBs,
 # optional Immich PostgreSQL dump, and configuration archive in BACKUP_DIR.
 # Pipe or sync BACKUP_DIR with rclone, restic, S3, Backblaze B2, or an encrypted drive.
 #
 # Environment variables:
-#   DEPLOY_DIR       — Orange Hub deployment directory (default: /opt/orange-hub)
+#   DEPLOY_DIR       — Mikan Hub deployment directory (default: /opt/orange-hub)
 #   BACKUP_DIR       — Target backup directory (default: ${DEPLOY_DIR}/backups)
 #   RETENTION        — Number of most-recent archives to keep (default: 14)
 #   ALBUM_META_PATH  — Optional host path to album-meta.json (default: ${DEPLOY_DIR}/data/family-hub/album-meta.json)

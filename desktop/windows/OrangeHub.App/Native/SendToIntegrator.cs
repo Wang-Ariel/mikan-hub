@@ -46,7 +46,7 @@ public static class SendToIntegrator
             shortcut.TargetPath = exePath;
             shortcut.Arguments = "--send";
             shortcut.WorkingDirectory = Path.GetDirectoryName(exePath) ?? string.Empty;
-            shortcut.Description = "使用 Orange Hub 小橘传书发送选中文件";
+            shortcut.Description = "使用 Mikan Hub 小橘传书发送选中文件";
             shortcut.IconLocation = $"{exePath},0";
             shortcut.Save();
         }
@@ -87,7 +87,7 @@ public static class SendToIntegrator
         var path = string.IsNullOrWhiteSpace(overridePath) ? Environment.ProcessPath : overridePath;
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
         {
-            throw new InvalidOperationException("无法定位 OrangeHub 可执行文件路径");
+            throw new InvalidOperationException("无法定位 Mikan Hub 可执行文件路径");
         }
         return path;
     }

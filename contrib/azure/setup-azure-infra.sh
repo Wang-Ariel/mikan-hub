@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optional reference Azure CLI provisioning script for self-hosted Orange Hub.
+# Optional reference Azure CLI provisioning script for self-hosted Mikan Hub.
 # Run with your target Azure subscription active (`az account set -s <sub-id>`).
 #
 # Required environment variables:

@@ -1,4 +1,4 @@
-# Orange Hub — Public Caddyfile (Three-layer extensible routing)
+# Mikan Hub — Public Caddyfile (Three-layer extensible routing)
 # Layer 1: Core site block below (parameterized via {$ACME_EMAIL} and {$APP_DOMAIN})
 # Layer 2: Optional in-site route extensions imported from /etc/caddy/site-addons/*.caddy
 # Layer 3: Optional extra virtual hosts imported from /etc/caddy/conf.d/*.caddy

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-Recursive Folder Uploader for Orange Hub Immich Cloud Photos.
+Recursive Folder Uploader for Mikan Hub Immich Cloud Photos.
 
 Features:
   - Recursively scans ALL subfolders for photos, RAW (CR2/CR3/DNG/ARW/NEF/RAF), and videos (MOV/MP4)

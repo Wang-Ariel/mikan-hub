@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Locked Auto-CD deployment orchestrator for self-hosted Orange Hub.
+Locked Auto-CD deployment orchestrator for self-hosted Mikan Hub.
 
 Under an exclusive host-side deployment lock (<DEPLOY_DIR>/.deploy.lock) and BEFORE
 the first remote write (syncing files, rebuilding containers, or reloading Caddy):
@@ -1552,7 +1552,7 @@ def rollback_locked(ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Locked Auto-CD deploy orchestrator for Orange Hub")
+    parser = argparse.ArgumentParser(description="Locked Auto-CD deploy orchestrator for Mikan Hub")
     parser.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     parser.add_argument("--github-sha", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument("--git-remote", default="origin")

@@ -145,7 +145,7 @@ object DropPrefs {
 class DropHttpException(val status: Int, val error: String, message: String) : Exception(message)
 
 /**
- * 瞬传 HTTP 客户端：只访问编译期固定的 Orange Hub 源站，鉴权只用 WebView 里现有的登录会话 Cookie（零令牌）。
+ * 瞬传 HTTP 客户端：只访问编译期固定的 Mikan Hub 源站，鉴权只用 WebView 里现有的登录会话 Cookie（零令牌）。
  * 原生请求不带 Origin，服务端按「非浏览器请求」放行同源校验。
  */
 object DropApi {
@@ -212,7 +212,7 @@ object DropApi {
         return json
     }
 
-    private fun requireCookie(): String = sessionCookie() ?: throw DropHttpException(401, "auth_required", "请先登录 Orange Hub")
+    private fun requireCookie(): String = sessionCookie() ?: throw DropHttpException(401, "auth_required", "请先登录 Mikan Hub")
 
     private fun postJson(path: String, body: JSONObject, created: Boolean = false): JSONObject {
         val conn = open(path, "POST", requireCookie())

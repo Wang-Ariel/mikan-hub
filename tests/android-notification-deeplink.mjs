@@ -1,6 +1,6 @@
 /**
  * SDK-free CI contract, parity & security regression tests for:
- *   Orange Hub "通知点击直达 · 第二批 Android App 端" (Round 4 final pure-Android closure)
+ *   Mikan Hub "通知点击直达 · 第二批 Android App 端" (Round 4 final pure-Android closure)
  *
  * Verifies:
  *  - R4 / R3 Major 1: Genuine post-boot settlement BEFORE invoking window.__onNotificationDeepLink__
@@ -20,7 +20,7 @@
  *  - Preserved R3 Minor 2 (strictly idempotent 512-char canonical length fail-closed check),
  *    R1 Major 1 (HMAC-SHA256 provenance, ACTION_OPEN_NOTIFICATION_DEEPLINK gating, bounded replay
  *    cache), R1 Minor 3 (Custom Tab / ACTION_VIEW exception guard)
- *  - Redlines: parameterized ANDROID_APPLICATION_ID, signingConfigs, Orange Hub branding, version 0.1.3 (baseVersionCode=4 + ANDROID_VERSION_CODE_OFFSET)
+ *  - Redlines: parameterized ANDROID_APPLICATION_ID, signingConfigs, Mikan Hub branding, version 0.1.4 (baseVersionCode=5 + ANDROID_VERSION_CODE_OFFSET)
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -1053,9 +1053,9 @@ export function runAndroidNotificationDeepLinkChecks() {
   );
   assert.ok(gradle.includes("signingConfigs") && gradle.includes("ANDROID_KEYSTORE") && gradle.includes("FAMILYHUB_KEYSTORE"));
   assert.ok(
-    gradle.includes("val baseVersionCode = 4") &&
+    gradle.includes("val baseVersionCode = 5") &&
       gradle.includes("versionCode = effectiveVersionCode") &&
-      gradle.includes('versionName = "0.1.3"') &&
+      gradle.includes('versionName = "0.1.4"') &&
       gradle.includes("ANDROID_VERSION_CODE_OFFSET") &&
       gradle.includes("ANDROID_VERSION_CODE_OVERRIDE")
   );

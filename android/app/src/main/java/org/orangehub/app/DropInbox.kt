@@ -271,7 +271,7 @@ object DropNotifier {
         .put("expiresAt", expiresAt)
 }
 
-/** 通知按钮：复制文字到剪贴板 / 用已登录会话下载保存到 Download/OrangeHub/（图片同时进入系统相册索引）。 */
+/** 通知按钮：复制文字到剪贴板 / 用已登录会话下载保存到 Download/MikanHub/（图片同时进入系统相册索引）。 */
 class DropActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val app = context.applicationContext
@@ -351,7 +351,7 @@ class DropActionReceiver : BroadcastReceiver() {
     private fun save(ctx: Context, json: JSONObject): String {
         val item = DropIncoming.parse(json.put("incoming", true)) ?: return "条目无效"
         if (item.expiresAt in 1..System.currentTimeMillis()) return "该条目已过期"
-        val cookie = DropApi.sessionCookie() ?: return "请先打开 Orange Hub 登录"
+        val cookie = DropApi.sessionCookie() ?: return "请先打开 Mikan Hub 登录"
         val plan = DropSaveLocation.planFor(ctx, item)
         return try {
             val req = DownloadManager.Request(Uri.parse("${OriginGuard.BASE_URL}/api/drop/items/${item.id}/file?download=1")).apply {
