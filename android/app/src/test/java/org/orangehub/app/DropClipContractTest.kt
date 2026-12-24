@@ -366,8 +366,8 @@ class DropClipContractTest {
     @Test
     fun gradleVersionAndShortcutPackageWiring() {
         val g = moduleFile("build.gradle.kts").readText()
-        assertTrue(g.contains("val baseVersionCode = 4\n") || g.contains("val baseVersionCode = 4\r\n"))
-        assertTrue(g.contains("versionName = \"0.1.3\""))
+        assertTrue(g.contains("val baseVersionCode = 5\n") || g.contains("val baseVersionCode = 5\r\n"))
+        assertTrue(g.contains("versionName = \"0.1.4\""))
         assertTrue(g.contains("resValue(\"string\", \"drop_shortcut_target_package\", appId)"))
         assertTrue(g.contains("namespace = \"org.orangehub.app\""))
         val strings = moduleFile("src/main/res/values/strings.xml").readText()
