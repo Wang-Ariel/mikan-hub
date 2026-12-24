@@ -318,7 +318,8 @@ fs.writeFileSync(path.join(petDir, 'worker.py'), [
   "        print(json.dumps({'matches': [[r['id'], 0] for r in rows]}), flush=True)",
   '        continue',
   "    if m.get('finish'):",
-  "        out = [[r['id'], 0 if m.get('single') else int((r.get('date') or '2000-01-02')[8:10]) % 2] for r in rows if r['label'] < 0 and not r.get('both')]",
+  "        group = lambda r: header['family'] and not m.get('single') and r.get('date') == '2026-05-13'",
+  "        out = [[r['id'], [0, 1] if group(r) else 0 if m.get('single') else int((r.get('date') or '2000-01-02')[8:10]) % 2] for r in rows if r['label'] < 0 and not r.get('both')]",
   "        print(json.dumps({'matches': out}), flush=True)",
   '        break',
   "    if 'bytes' in m:",
@@ -486,7 +487,12 @@ try {
   const privateRule = await owner(rulePath(PET_D));
   assert.equal(privateRule.status, 200);
   assert.equal(privateRule.json.subject.thumbUrl, thumbPath(petD[0], PET_D));
-  assert.equal((await owner(rulePath(PET_D), { autoAdd: true }, 'PUT')).status, 409);
+  // 统一规则：宠物相册的规则可由所有者直接编辑（不再 409）；内容不变时不打断现有识别。
+  assert.equal(privateRule.json.rule.matchMode, 'pets');
+  assert.equal(privateRule.json.rule.petIds.length, 1);
+  const keepRule = await owner(rulePath(PET_D), { matchMode: 'pets', petIds: privateRule.json.rule.petIds, requireConfirm: true }, 'PUT');
+  assert.equal(keepRule.status, 200, keepRule.text);
+  assert.equal((await review(owner, '')).json.pairs.find((p) => p.kind === 'pets').rev, setSingle.json.pair.rev);
   const ownerCount = ownerCalls.length;
   const sharedRule = await member(rulePath(PET_A));
   assert.equal(sharedRule.status, 200);
@@ -957,6 +963,8 @@ try {
   const PET_F = addAlbum('Pet F', OWNER2, 'editor', days('2026-01-15', 16).map((d) => addAsset(OWNER2, d)));
   albums.get(PET_A).members.set(MEMBER, 'editor');
   albums.get(PET_B).members.set(MEMBER, 'editor');
+  // 双册共享时模型认出两只同框：不得崩溃，也不得把合照建议加入任一单宠相册。
+  const groupShot = addAsset(MEMBER, '2026-05-13');
   {
     const db = new DatabaseSync(ctx.hubDbPath);
     db.prepare('INSERT OR REPLACE INTO subject_pairs (owner,kind,rev,settings) VALUES (?,?,?,?)')
@@ -980,8 +988,10 @@ try {
     }
     throw new Error('owner2 scan timeout');
   })();
-  assert.equal(s1.json.state, 'ready');
+  assert.equal(s1.json.state, 'ready', JSON.stringify(s1.json));
   assert.equal(s2.json.state, 'ready');
+  assert.ok(!s1.json.items.some((x) => x.id === groupShot), '同框照片不进入家人共享的单宠相册');
+  ok('家人共享双册同框：扫描不崩溃，合照不建议加入单宠相册');
   assert.equal((await review(member, '/family/status')).status, 409, '多来源省略 source 必须拒绝猜测');
   assert.equal((await review(member, '/family/stop', {}, 'POST')).status, 409, '多来源无 source 停止必须返回 409');
   assert.equal((await review(member, `/family/status?source=${OWNER}`)).json.jobId, s1.json.jobId, '来源 A 任务未受影响');

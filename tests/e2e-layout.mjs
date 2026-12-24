@@ -1906,9 +1906,10 @@ async function runUniversalUiGuardrailsSuite() {
         await adminPage.waitForSelector('[data-modal-id="photos-settings"] [data-admin-section="duplicate-threshold"] #dup-threshold-input');
 
         await assertGeometricHealth(adminPage, "390px Admin Cloud Photos Settings (Duplicate Threshold)");
-        // 宠物与人物相册的最小设置收在云相册设置里（绑定 + 重扫）
+        // 云相册设置只保留一条「宠物识别维护」：没有宠物/人物相册的绑定入口（规则在各相册里设置）
         await adminPage.waitForSelector('[data-modal-id="photos-settings"] .subject-settings-card [data-action="subject-setup-open"][data-kind="pets"]');
-        assert.equal(await adminPage.locator('[data-modal-id="photos-settings"] .subject-settings-card [data-action="subject-setup-open"]').count(), 2, "Subject settings card must expose pets & people setup");
+        assert.equal(await adminPage.locator('[data-modal-id="photos-settings"] .subject-settings-card [data-action="subject-setup-open"]').count(), 1, "Subject settings card must expose only pet recognition maintenance");
+        assert.doesNotMatch(await adminPage.locator('[data-modal-id="photos-settings"] .subject-settings-card').innerText(), /人物相册|绑定/, "No album binding card in Cloud Photos settings");
 
         const presetGeom = await adminPage.evaluate(() => {
           const btns = Array.from(document.querySelectorAll('[data-admin-section="duplicate-threshold"] [data-action="dup-threshold-preset"]'));
@@ -2155,9 +2156,9 @@ async function runUniversalUiGuardrailsSuite() {
         assert.equal(await page.locator('.photo-album-detail-head [data-action="action-more-toggle"]').getAttribute("aria-expanded"), "false");
         // Every menu action still works: smart rule, public link, rename (cancel), delete (cancel)
         await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
-        await page.waitForSelector("#photo-sr-mode");
+        await page.waitForSelector("#edit-rule-on");
         await page.click('[data-action="close-photo-smart-rule"]');
-        await page.waitForSelector("#photo-sr-mode", { state: "detached" });
+        await page.waitForSelector("#edit-rule-on", { state: "detached" });
         await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-share-active-album"]');
         await page.waitForSelector('[data-action="photo-submit-share-link"]');
         await page.click('[data-action="close-photo-share-link"]');
@@ -3895,25 +3896,25 @@ try {
     await page.waitForSelector(".photo-album-detail-head");
     assert.ok((await page.textContent(".photo-album-detail-title")).includes("三亚旅行"), "Reload inside album detail must preserve exact album page!");
     await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
-    await page.waitForSelector("#photo-sr-mode");
-    await page.waitForSelector("#photo-sr-autoadd");
+    await page.waitForSelector("#edit-rule-on");
+    await page.waitForSelector("#edit-rule-autoadd");
     assert.equal(
-      await page.isChecked("#photo-sr-autoadd"),
+      await page.isChecked("#edit-rule-autoadd"),
       true,
       "Unconfigured album Smart Rule modal must default '后台自动加入匹配的新照片' switch to ON"
     );
     await maybeSaveGuardScreenshot(page, "smart-rule-modal-390.png");
     await assertCleanMobileLayout(page, "Mobile Smart Rule Modal (Default ON)");
     // Explicitly disable autoAdd, save, reload, and verify OFF state is preserved (never overwritten back to ON)
-    await page.locator("label.toggle-row:has(#photo-sr-autoadd)").click();
-    assert.equal(await page.isChecked("#photo-sr-autoadd"), false, "Toggling smart rule switch must uncheck #photo-sr-autoadd");
+    await page.locator("label.toggle-row:has(#edit-rule-autoadd)").click();
+    assert.equal(await page.isChecked("#edit-rule-autoadd"), false, "Toggling smart rule switch must uncheck #edit-rule-autoadd");
     await page.click('[data-action="photo-save-smart-rule"]');
-    await page.waitForSelector("#photo-sr-autoadd", { state: "detached" });
+    await page.waitForSelector("#edit-rule-autoadd", { state: "detached" });
     await page.reload({ waitUntil: "networkidle" });
     await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
-    await page.waitForSelector("#photo-sr-autoadd");
+    await page.waitForSelector("#edit-rule-autoadd");
     assert.equal(
-      await page.isChecked("#photo-sr-autoadd"),
+      await page.isChecked("#edit-rule-autoadd"),
       false,
       "Explicitly disabled autoAdd=false must stay OFF after save + reload"
     );
@@ -3937,13 +3938,13 @@ try {
     try {
       await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
       await page.waitForSelector('.modal-card [data-action="photo-open-smart-rule"]');
-      assert.equal(await page.locator("#photo-sr-autoadd").count(), 0, "GET smart-rule failure must NOT render default-ON switch form");
+      assert.equal(await page.locator("#edit-rule-autoadd").count(), 0, "GET smart-rule failure must NOT render default-ON switch form");
       assert.equal(await page.locator('[data-action="photo-save-smart-rule"]').count(), 0, "GET smart-rule failure must NOT allow saving over persisted rule");
       assert.ok((await page.textContent(".modal-card")).includes("模拟规则读取失败"), "GET smart-rule failure must display explicit error state");
       await page.click('.modal-card [data-action="photo-open-smart-rule"]');
-      await page.waitForSelector("#photo-sr-autoadd");
+      await page.waitForSelector("#edit-rule-autoadd");
       assert.equal(
-        await page.isChecked("#photo-sr-autoadd"),
+        await page.isChecked("#edit-rule-autoadd"),
         false,
         "Retrying GET smart-rule after failure must restore persisted autoAdd=false without overwriting"
       );
@@ -3955,15 +3956,15 @@ try {
       errors.splice(errCountBeforeSmartRule500);
     }
     // Re-enable autoAdd, save, reload, and verify ON state is persisted
-    await page.locator("label.toggle-row:has(#photo-sr-autoadd)").click();
-    assert.equal(await page.isChecked("#photo-sr-autoadd"), true);
+    await page.locator("label.toggle-row:has(#edit-rule-autoadd)").click();
+    assert.equal(await page.isChecked("#edit-rule-autoadd"), true);
     await page.click('[data-action="photo-save-smart-rule"]');
-    await page.waitForSelector("#photo-sr-autoadd", { state: "detached" });
+    await page.waitForSelector("#edit-rule-autoadd", { state: "detached" });
     await page.reload({ waitUntil: "networkidle" });
     await clickMenuItem(page, '.photo-album-detail-head [data-action="photo-open-smart-rule"]');
-    await page.waitForSelector("#photo-sr-autoadd");
+    await page.waitForSelector("#edit-rule-autoadd");
     assert.equal(
-      await page.isChecked("#photo-sr-autoadd"),
+      await page.isChecked("#edit-rule-autoadd"),
       true,
       "Re-enabled autoAdd=true must stay ON after save + reload"
     );
@@ -9484,8 +9485,8 @@ try {
       await pageBind.waitForFunction(() => document.body.textContent.includes("旧账号三亚相册"));
       await pageBind.click(`[data-action="photo-open-album"][data-album-id="${oldAlbumId}"]`);
       await clickMenuItem(pageBind, `.photo-album-detail-head [data-action="photo-open-smart-rule"][data-album-id="${oldAlbumId}"]`);
-      await pageBind.waitForSelector("#photo-sr-keywords");
-      await pageBind.fill("#photo-sr-keywords", "旧绑定敏感规则词");
+      await pageBind.waitForSelector("#edit-rule-keywords");
+      await pageBind.fill("#edit-rule-keywords", "旧绑定敏感规则词");
 
       holdNextSmartRuleSave = true;
       heldSmartRuleSaveHit = new Promise((r) => { heldSmartRuleSaveHitResolve = r; });
@@ -9507,8 +9508,8 @@ try {
       await pageBind.waitForFunction(() => document.body.textContent.includes("新账号东京相册"));
       await pageBind.click(`[data-action="photo-open-album"][data-album-id="${newAlbumId}"]`);
       await clickMenuItem(pageBind, `.photo-album-detail-head [data-action="photo-open-smart-rule"][data-album-id="${newAlbumId}"]`);
-      await pageBind.waitForSelector("#photo-sr-keywords");
-      const newRuleValBefore = await pageBind.inputValue("#photo-sr-keywords");
+      await pageBind.waitForSelector("#edit-rule-keywords");
+      const newRuleValBefore = await pageBind.inputValue("#edit-rule-keywords");
       assert.equal(newRuleValBefore, "新账号东京规则");
       recsRefreshCountAfterRebind = 0;
 
@@ -9517,8 +9518,8 @@ try {
       await pageBind.waitForTimeout(300);
 
       // The NEW binding's smart rule modal MUST stay open with its own value, and NO stale recs refresh or old rule leak!
-      assert.ok(await pageBind.isVisible("#photo-sr-keywords"), "Stale saveAlbumSmartRule response after rebind must NOT close the new binding's open modal");
-      assert.equal(await pageBind.inputValue("#photo-sr-keywords"), "新账号东京规则", "Stale saveAlbumSmartRule response must NOT overwrite new modal input");
+      assert.ok(await pageBind.isVisible("#edit-rule-keywords"), "Stale saveAlbumSmartRule response after rebind must NOT close the new binding's open modal");
+      assert.equal(await pageBind.inputValue("#edit-rule-keywords"), "新账号东京规则", "Stale saveAlbumSmartRule response must NOT overwrite new modal input");
       assert.equal(recsRefreshCountAfterRebind, 0, "Stale saveAlbumSmartRule response after rebind must NOT trigger loadPhotoRecommendations(true)");
       const domAfterLateRuleSave = await pageBind.textContent("#app");
       assert.ok(!domAfterLateRuleSave.includes("旧绑定敏感规则词") && !domAfterLateRuleSave.includes("智能归类规则已保存"), "Stale saveAlbumSmartRule response must NOT leak old rule text or toast into new binding");

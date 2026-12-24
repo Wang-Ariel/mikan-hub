@@ -801,6 +801,7 @@
       state.subjectSetup = null;
     }
     state.photoSmartRuleModal = null;
+    state.photoAlbumCreateModal = null;
     state.photoAlbumMenuId = "";
     state.photoAlbumTagModal = null;
     state.photoQrUrlModal = null;
@@ -1549,7 +1550,8 @@
     subjectFeed: null,
     subjectPreview: null,
     subjectSetup: null,
-    photoSmartRuleModal: null, // { albumId, albumName, matchMode, keywords, autoAdd, busy }
+    photoSmartRuleModal: null, // { albumId, albumName, loading, busy, pet, form }
+    photoAlbumCreateModal: null, // { name, busy, form }
     photoAlbumOrg: null, // 相册列表的搜索 / 排序 / 分组 / 筛选（按账号记在 sessionStorage）
     photoAlbumMenuId: "", // 当前打开整理菜单的相册
     photoAlbumTagModal: null, // { mode: "album" | "manage", albumId, albumName, tags, draft, busy, error }
@@ -2799,6 +2801,7 @@
       state.photoAlbumMembersOpen = false;
       state.photoQrUrlModal = null;
       state.photoSmartRuleModal = null;
+      state.photoAlbumCreateModal = null;
       state.photoAlbumOrg = null;
       state.photoAlbumMenuId = "";
       state.photoAlbumTagModal = null;
@@ -5584,6 +5587,10 @@
     if (state.photoAlbumMenuId) {
       state.photoAlbumMenuId = "";
       render();
+      return true;
+    }
+    if (state.photoAlbumCreateModal) {
+      closeAlbumCreateModal();
       return true;
     }
     if (state.photoSmartRuleModal) {
@@ -10427,6 +10434,7 @@
     }
     if (typeof clearSubjectDraft === "function") clearSubjectDraft("", "", getCurrentAccountKey());
     state.photoSmartRuleModal = null;
+    state.photoAlbumCreateModal = null;
     state.photoAlbumOrg = null;
     state.photoAlbumMenuId = "";
     state.photoAlbumTagModal = null;
@@ -11347,44 +11355,92 @@
     }
   }
 
-  async function createNewPhotoAlbumPrompt(assetIds) {
+  // 新建相册：先问名字；「开启智能规则」默认关闭，打开后才展开规则配置（与已有相册的智能规则同一套表单）。
+  function openAlbumCreateModal() {
+    state.photoAlbumCreateModal = {
+      name: "",
+      busy: false,
+      epoch: photoBindingEpoch,
+      form: makeRuleForm(null, false),
+    };
+    render();
+    focusSoon("album-create-name");
+  }
+
+  async function createNewPhotoAlbumPrompt() {
+    openAlbumCreateModal();
+  }
+
+  function closeAlbumCreateModal() {
+    const m = state.photoAlbumCreateModal;
+    if (!m || m.busy) return;
+    state.photoAlbumCreateModal = null;
+    render();
+  }
+
+  async function submitAlbumCreate() {
+    const m = state.photoAlbumCreateModal;
+    if (!m || m.busy) return;
+    const nameEl = document.getElementById("album-create-name");
+    if (nameEl) m.name = nameEl.value;
+    const name = (m.name || "").trim();
+    if (!name) {
+      showToast("请填写相册名字");
+      focusSoon("album-create-name");
+      return;
+    }
+    const rule = m.form.enabled ? ruleFormPayload(m.form) : null;
+    if (rule && rule.error) {
+      showToast(rule.error);
+      return;
+    }
     const bindEpoch = photoBindingEpoch;
-    const name = await showPromptDialog({
-      title: "新建相册",
-      message: "给相册起个名字，方便和家人一起整理回忆",
-      placeholder: "例如：家庭旅行、周末聚会",
-      confirmLabel: "创建",
-    });
-    if (!name || !name.trim() || photoBindingEpoch !== bindEpoch) return;
+    m.busy = true;
+    m.form.busy = true;
+    render();
+    let created = null;
     try {
-      const clientRequestId = createPhotoClientRequestId();
       const res = await apiFetch("/api/family/photos/albums", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          albumName: name.trim(),
-          assetIds: Array.isArray(assetIds) ? assetIds : undefined,
-          clientRequestId,
-        }),
+        body: JSON.stringify({ albumName: name, clientRequestId: createPhotoClientRequestId() }),
         timeoutMs: PHOTO_ALBUM_WRITE_TIMEOUT_MS,
       });
       const data = await res.json().catch(() => ({}));
       if (photoBindingEpoch !== bindEpoch) return;
-      if (!res.ok) {
+      if (!res.ok || !data.id) {
         showToast(data.message || "创建相册失败");
+        m.busy = false;
+        m.form.busy = false;
+        render();
         return;
       }
-      if (res.status === 207 || data.partial || Number(data.failedCount || 0) > 0) {
-        showToast(data.message || `已创建相册「${data.albumName || name.trim()}」，但部分照片加入失败`);
-        await loadPhotoAlbumsList(true);
-        return;
-      }
-      showToast(`已创建相册「${data.albumName || name.trim()}」`);
-      await loadPhotoAlbumsList(true);
+      created = data;
     } catch (_e) {
       if (photoBindingEpoch !== bindEpoch) return;
       showToast("网络异常，创建失败");
+      m.busy = false;
+      m.form.busy = false;
+      render();
+      return;
     }
+    const label = created.albumName || name;
+    let message = `已创建相册「${label}」`;
+    if (rule) {
+      // 相册已建好；规则保存失败时明确告知，不静默变成普通相册。
+      const saved = await putAlbumSmartRule(created.id, rule).catch((e) => ({ ok: false, message: e.message }));
+      if (photoBindingEpoch !== bindEpoch) return;
+      if (saved.ok) {
+        message = rule.matchMode === "pets" || rule.matchMode === "people" ? `已创建「${label}」，开始识别` : `已创建「${label}」并开启智能规则`;
+        afterRuleSaved(created.id, saved.data, rule);
+      } else {
+        message = `已创建相册，规则未保存：${saved.message || "请稍后在智能规则里重试"}`;
+      }
+    }
+    if (state.photoAlbumCreateModal === m) state.photoAlbumCreateModal = null;
+    showToast(message);
+    render();
+    await loadPhotoAlbumsList(true);
   }
 
   const PHOTO_REC_FETCH_TIMEOUT_MS = 45000;
@@ -12996,18 +13052,269 @@
     } catch (_e) {}
   }
 
+  // ===== 统一相册智能规则表单：新建相册与已有相册共用 =====
+  const RULE_TYPES = [
+    ["auto", "智能自动"],
+    ["date_range", "同行程日期"],
+    ["visual", "以图搜图"],
+    ["pets", "按宠物"],
+    ["people", "按人物"],
+  ];
+  const RULE_SUBJECT_MODES = ["pets", "people"];
+
+  function makeRuleForm(rule, enabled) {
+    const r = rule || {};
+    const mode = RULE_TYPES.some(([v]) => v === r.matchMode) ? r.matchMode : "auto";
+    const subject = RULE_SUBJECT_MODES.includes(mode);
+    return {
+      enabled: Boolean(enabled),
+      matchMode: mode,
+      keywords: subject ? "" : String(r.keywords || ""),
+      autoAdd: subject || r.autoAdd === undefined ? true : Boolean(r.autoAdd),
+      petIds: mode === "pets" && Array.isArray(r.petIds) ? r.petIds.slice() : [],
+      personIds: mode === "people" && Array.isArray(r.personIds) ? r.personIds.slice() : [],
+      multiMatch: r.multiMatch === "all" ? "all" : "any",
+      autoJoin: subject ? r.requireConfirm === false : false,
+      epoch: photoBindingEpoch,
+      busy: false,
+      pets: null,
+      petReady: true,
+      petsLoading: false,
+      petsError: "",
+      people: null,
+      peopleLoading: false,
+      peopleError: "",
+    };
+  }
+
+  function ruleFormAlive(f) {
+    if (!f || f.epoch !== photoBindingEpoch) return false;
+    return (state.photoAlbumCreateModal && state.photoAlbumCreateModal.form === f) ||
+      (state.photoSmartRuleModal && state.photoSmartRuleModal.form === f);
+  }
+
+  function ruleFormByScope(scope) {
+    if (scope === "create") return state.photoAlbumCreateModal ? state.photoAlbumCreateModal.form : null;
+    if (scope === "edit") return state.photoSmartRuleModal ? state.photoSmartRuleModal.form || null : null;
+    return null;
+  }
+
+  function focusSoon(id) {
+    setTimeout(() => {
+      const el = document.getElementById(id);
+      if (el && typeof el.focus === "function") {
+        try { el.focus({ preventScroll: true }); } catch (_e) {}
+      }
+    }, 0);
+  }
+
+  // 宠物档案与 Immich 人物按需加载；换号或关闭表单后丢弃迟到的响应。
+  async function ensureRuleFormSubjects(f, force) {
+    if (!f) return;
+    if (f.matchMode === "pets" && (force || (!f.pets && !f.petsLoading))) {
+      f.petsLoading = true;
+      f.petsError = "";
+      render();
+      try {
+        const res = await apiFetch("/api/family/photos/pet-profiles");
+        const data = await res.json().catch(() => null);
+        if (!ruleFormAlive(f)) return;
+        if (!res.ok || !data || !Array.isArray(data.pets)) throw new Error((data && data.message) || "宠物列表加载失败");
+        f.pets = data.pets;
+        f.petReady = data.petReady === true;
+        const known = new Set(f.pets.map((p) => p.id));
+        f.petIds = f.petIds.filter((id) => known.has(id));
+      } catch (e) {
+        if (ruleFormAlive(f)) f.petsError = e.message || "宠物列表加载失败";
+      } finally {
+        if (ruleFormAlive(f)) {
+          f.petsLoading = false;
+          render();
+        }
+      }
+    }
+    if (f.matchMode === "people" && (force || (!f.people && !f.peopleLoading))) {
+      f.peopleLoading = true;
+      f.peopleError = "";
+      render();
+      try {
+        const res = await apiFetch("/api/family/photos/people");
+        const data = await res.json().catch(() => null);
+        if (!ruleFormAlive(f)) return;
+        if (!res.ok || !data || !Array.isArray(data.people)) throw new Error((data && data.message) || "人物列表加载失败");
+        f.people = data.people.filter((p) => p && p.id && !p.isHidden && String(p.name || "").trim());
+      } catch (e) {
+        if (ruleFormAlive(f)) f.peopleError = e.message || "人物列表加载失败";
+      } finally {
+        if (ruleFormAlive(f)) {
+          f.peopleLoading = false;
+          render();
+        }
+      }
+    }
+  }
+
+  function ruleFormPayload(f) {
+    if (!f.enabled) return { matchMode: "off", keywords: "", autoAdd: false };
+    if (f.matchMode === "pets") {
+      if (!f.pets) return { error: "宠物列表尚未加载" };
+      if (!f.petReady) return { error: "宠物模型未就绪，暂不能按宠物识别" };
+      if (!f.petIds.length) return { error: "请至少选择一只宠物" };
+      return { matchMode: "pets", petIds: f.petIds.slice(), multiMatch: f.petIds.length > 1 ? f.multiMatch : "any", requireConfirm: !f.autoJoin };
+    }
+    if (f.matchMode === "people") {
+      if (!f.people) return { error: "人物列表尚未加载" };
+      if (!f.personIds.length) return { error: "请至少选择一位人物" };
+      return { matchMode: "people", personIds: f.personIds.slice(), multiMatch: f.personIds.length > 1 ? f.multiMatch : "any", requireConfirm: !f.autoJoin };
+    }
+    return { matchMode: f.matchMode, keywords: f.keywords || "", autoAdd: Boolean(f.autoAdd) };
+  }
+
+  async function putAlbumSmartRule(albumId, payload) {
+    const res = await apiFetch(`/api/family/photos/albums/${encodeURIComponent(albumId)}/smart-rule`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? { ok: true, data } : { ok: false, message: data.message || "保存规则失败" };
+  }
+
+  function afterRuleSaved(albumId, data, payload) {
+    if (data && data.rule) state.photoRecs.rules[albumId] = data.rule;
+    if (RULE_SUBJECT_MODES.includes(payload.matchMode)) {
+      // 宠物/人物规则交给身份整理：立即重新识别，结果出现在「智能整理建议」。
+      state.photoRecs.loaded = false;
+      loadSubjectFeed(true, true);
+    }
+    loadPhotoRecommendations(true);
+  }
+
+  function renderRulePick(kind, item, selected, scope) {
+    const name = item.name || (kind === "pets" ? "未命名宠物" : "未命名人物");
+    const img = kind === "pets"
+      ? item.thumbUrl ? `<img class="pet-rule-photo" src="${esc(item.thumbUrl)}" alt="" loading="lazy" decoding="async" />` : ""
+      : item.thumbUrl ? `<img src="${esc(withMediaRevUrl(item.thumbUrl))}" alt="" loading="lazy" decoding="async" />` : "";
+    return `<button type="button" class="photo-person-card rule-pick ${selected ? "is-selected" : ""}" data-action="rule-pick" data-scope="${scope}" data-kind="${kind}" data-id="${esc(item.id)}" aria-pressed="${selected}" title="${esc(name)}">
+      <span class="pet-rule-avatar">
+        <span class="photo-person-avatar-btn is-static ${selected ? "is-selected" : ""}">${kind === "pets" ? icon("paw", 28) : icon("user", 28)}${img}</span>
+        ${selected ? `<span class="photo-select-check checked" aria-hidden="true">${icon("check", 11)}</span>` : ""}
+      </span>
+      <span class="photo-person-name-btn is-static">${esc(name)}</span>
+    </button>`;
+  }
+
+  function renderRuleSubjectPanel(f, scope) {
+    const pets = f.matchMode === "pets";
+    const list = pets ? f.pets : f.people;
+    const loading = pets ? f.petsLoading : f.peopleLoading;
+    const error = pets ? f.petsError : f.peopleError;
+    const chosen = pets ? f.petIds : f.personIds;
+    const disabled = f.busy ? "disabled" : "";
+    const manage = pets
+      ? `<button type="button" class="btn btn-ghost btn-sm rule-manage-link" data-action="subject-setup-open" data-kind="pets" ${disabled}>${icon("settings", 14)}<span>管理宠物与扫描</span></button>`
+      : "";
+    if (!list || loading) {
+      if (error && !loading) {
+        return `<div class="rule-subject-state" role="alert"><p class="subject-warning">${esc(error)}</p>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="rule-reload-subjects" data-scope="${scope}" ${disabled}><span>重新加载</span></button></div>${manage}`;
+      }
+      return `<div class="rule-subject-state" role="status"><div class="spinner"></div><span>${pets ? "正在读取宠物…" : "正在读取人物…"}</span></div>`;
+    }
+    const empty = !list.length
+      ? `<p class="subject-note">${pets ? "还没有登记宠物，先在「管理宠物与扫描」里添加。" : "还没有已命名的人物，可在「探索 · 人物」里命名。"}</p>`
+      : "";
+    const unit = pets ? "只" : "位";
+    const multi = chosen.length > 1
+      ? `<div class="rule-seg" role="radiogroup" aria-label="组合方式">
+          <button type="button" role="radio" aria-checked="${f.multiMatch !== "all"}" class="rule-seg-btn ${f.multiMatch !== "all" ? "is-active" : ""}" data-action="rule-multi" data-scope="${scope}" data-value="any" ${disabled}><span>包含任意一${unit}（合集）</span></button>
+          <button type="button" role="radio" aria-checked="${f.multiMatch === "all"}" class="rule-seg-btn ${f.multiMatch === "all" ? "is-active" : ""}" data-action="rule-multi" data-scope="${scope}" data-value="all" ${disabled}><span>同时出现（合照）</span></button>
+        </div>`
+      : "";
+    return `${pets && !f.petReady ? `<p class="subject-warning">宠物模型未就绪，暂不能按宠物识别。</p>` : ""}
+      ${empty}
+      ${list.length ? `<div class="rule-pick-grid" role="group" aria-label="${pets ? "选择宠物" : "选择人物"}">${list.map((x) => renderRulePick(f.matchMode, x, chosen.includes(x.id), scope)).join("")}</div>` : ""}
+      ${multi}
+      <label class="rule-check">
+        <input type="checkbox" data-rule-field="autoJoin" data-scope="${scope}" ${f.autoJoin ? "checked" : ""} ${disabled} />
+        <span>识别后自动加入</span>
+      </label>
+      <p class="subject-note">${f.autoJoin ? "识别出的照片直接加入，不再逐张确认。" : "识别结果先进入「智能整理建议」，确认后才加入。"}</p>
+      ${manage}`;
+  }
+
+  function renderRuleForm(f, scope) {
+    const disabled = f.busy ? "disabled" : "";
+    const toggle = `<label class="toggle-row rule-switch-row">
+        <div><div class="toggle-title">开启智能规则</div></div>
+        <span class="switch-ctrl">
+          <input type="checkbox" class="switch-input" id="${scope}-rule-on" data-rule-field="enabled" data-scope="${scope}" ${f.enabled ? "checked" : ""} ${disabled} />
+          <span class="switch-track" aria-hidden="true"></span>
+        </span>
+      </label>`;
+    if (!f.enabled) return `<div class="rule-form">${toggle}</div>`;
+    const types = `<div class="rule-type-grid" role="radiogroup" aria-label="规则类型">${RULE_TYPES.map(
+      ([value, label]) => `<button type="button" role="radio" aria-checked="${f.matchMode === value}" class="rule-type-btn ${f.matchMode === value ? "is-active" : ""}" data-action="rule-type" data-scope="${scope}" data-mode="${value}" ${disabled}><span>${label}</span></button>`
+    ).join("")}</div>`;
+    let body;
+    if (RULE_SUBJECT_MODES.includes(f.matchMode)) {
+      body = renderRuleSubjectPanel(f, scope);
+    } else {
+      body = `${f.matchMode === "date_range" ? `<p class="subject-note">按相册已有照片的拍摄日期，收入同一行程的照片。</p>` : `<div class="form-field">
+            <label class="form-label" for="${scope}-rule-keywords">关键词（可选）</label>
+            <input type="text" class="form-input" id="${scope}-rule-keywords" data-rule-field="keywords" data-scope="${scope}" maxlength="120" placeholder="例如：orange white cat" value="${esc(f.keywords || "")}" ${disabled} />
+          </div>`}
+        <label class="toggle-row">
+          <div><div class="toggle-title">后台自动加入匹配的新照片</div></div>
+          <span class="switch-ctrl">
+            <input type="checkbox" class="switch-input" id="${scope}-rule-autoadd" data-rule-field="autoAdd" data-scope="${scope}" ${f.autoAdd ? "checked" : ""} ${disabled} />
+            <span class="switch-track" aria-hidden="true"></span>
+          </span>
+        </label>`;
+    }
+    // 只在刚打开开关的那一次渲染播放展开动画，后续勾选不重播。
+    const entering = f.entering;
+    f.entering = false;
+    return `<div class="rule-form">${toggle}<div class="rule-panel${entering ? " is-entering" : ""}">${types}${body}</div></div>`;
+  }
+
+  function renderPhotoAlbumCreateModal() {
+    const m = state.photoAlbumCreateModal;
+    if (!m) return "";
+    const disabled = m.busy ? "disabled" : "";
+    return `
+      <div class="modal-backdrop" data-action="close-album-create-backdrop">
+        <div class="modal-card narrow rule-dialog" data-modal-id="album-create" role="dialog" aria-modal="true" aria-label="新建相册">
+          <div class="modal-header">
+            <h2 class="modal-title">新建相册</h2>
+            <button type="button" class="btn btn-ghost btn-icon" data-action="close-album-create" aria-label="关闭" title="关闭" ${disabled}>${icon("x", 18)}</button>
+          </div>
+          <div class="modal-body rule-dialog-body">
+            <div class="form-field">
+              <label class="form-label" for="album-create-name">相册名字</label>
+              <input type="text" class="form-input" id="album-create-name" data-rule-field="albumName" maxlength="80" placeholder="例如：家庭旅行" value="${esc(m.name || "")}" autocomplete="off" ${disabled} />
+            </div>
+            ${renderRuleForm(m.form, "create")}
+          </div>
+          <div class="modal-footer rule-dialog-footer">
+            <button type="button" class="btn btn-secondary" data-action="close-album-create" ${disabled}><span>取消</span></button>
+            <button type="button" class="btn btn-primary" data-action="album-create-submit" ${disabled}><span>${m.busy ? "创建中" : "创建"}</span></button>
+          </div>
+        </div>
+      </div>`;
+  }
+
   async function openAlbumSmartRuleModal(albumId, albumName) {
     const bindEpoch = photoBindingEpoch;
     const m = {
       albumId,
       albumName: albumName || "相册",
-      matchMode: "auto",
-      keywords: "",
-      autoAdd: true,
       loading: true,
       loadFailed: false,
       error: "",
       busy: false,
+      pet: null,
+      form: null,
     };
     state.photoSmartRuleModal = m;
     render();
@@ -13016,11 +13323,13 @@
       const data = await res.json().catch(() => null);
       if (photoBindingEpoch !== bindEpoch || state.photoSmartRuleModal !== m) return;
       if (res.ok && data?.rule && typeof data.rule === "object" && (!data.albumId || data.albumId === albumId)) {
-        m.managed = Boolean(data.managed);
-        m.pet = m.managed && data.subject?.type === "pet" ? data.subject : null;
-        m.matchMode = data.rule.matchMode || "auto";
-        m.keywords = data.rule.keywords || "";
-        m.autoAdd = !m.managed && (data.rule.autoAdd !== undefined ? Boolean(data.rule.autoAdd) : true);
+        // 家人共享来的宠物相册：只展示识别对象，规则由相册主人维护。
+        if (data.managed && data.subject?.type === "pet" && !data.rule.matchMode) {
+          m.pet = data.subject;
+        } else {
+          m.form = makeRuleForm(data.rule, data.rule.matchMode && data.rule.matchMode !== "off");
+          if (data.petReady === false) m.form.petReady = false;
+        }
       } else {
         m.loadFailed = true;
         m.error = (data && data.message) || "读取智能规则失败，请稍后重试";
@@ -13032,54 +13341,108 @@
       if (photoBindingEpoch === bindEpoch && state.photoSmartRuleModal === m) {
         m.loading = false;
         render();
+        if (m.form && m.form.enabled) ensureRuleFormSubjects(m.form);
       }
     }
   }
 
   async function saveAlbumSmartRule() {
     const m = state.photoSmartRuleModal;
-    if (!m || m.busy || m.loading || m.loadFailed || m.managed) return;
+    if (!m || m.busy || m.loading || m.loadFailed || !m.form) return;
     const bindEpoch = photoBindingEpoch;
-    const modeEl = document.getElementById("photo-sr-mode");
-    const kwEl = document.getElementById("photo-sr-keywords");
-    const autoEl = document.getElementById("photo-sr-autoadd");
-    if (modeEl) m.matchMode = modeEl.value;
-    if (kwEl) m.keywords = kwEl.value;
-    if (autoEl) m.autoAdd = Boolean(autoEl.checked);
+    const kwEl = document.getElementById("edit-rule-keywords");
+    if (kwEl) m.form.keywords = kwEl.value;
+    const payload = ruleFormPayload(m.form);
+    if (payload.error) {
+      showToast(payload.error);
+      return;
+    }
     m.busy = true;
+    m.form.busy = true;
     render();
     try {
-      const res = await apiFetch(`/api/family/photos/albums/${encodeURIComponent(m.albumId)}/smart-rule`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          matchMode: m.matchMode,
-          keywords: m.keywords,
-          autoAdd: m.autoAdd,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
+      const saved = await putAlbumSmartRule(m.albumId, payload);
       if (photoBindingEpoch !== bindEpoch) return;
-      if (!res.ok) {
-        showToast(data.message || "保存规则失败");
+      if (!saved.ok) {
+        showToast(saved.message);
         m.busy = false;
+        m.form.busy = false;
         render();
         return;
       }
-      state.photoRecs.rules[m.albumId] = data.rule;
-      if (state.photoSmartRuleModal === m) {
-        state.photoSmartRuleModal = null;
-      }
-      const effectiveAutoAdd = data.rule ? Boolean(data.rule.autoAdd) : (m.autoAdd && m.matchMode !== "off");
-      showToast(effectiveAutoAdd ? `已为「${m.albumName}」开启自动归类入册` : "智能归类规则已保存");
-      loadPhotoRecommendations(true);
+      if (state.photoSmartRuleModal === m) state.photoSmartRuleModal = null;
+      afterRuleSaved(m.albumId, saved.data, payload);
+      const rule = saved.data && saved.data.rule;
+      showToast(
+        payload.matchMode === "off" ? "已关闭智能规则"
+          : RULE_SUBJECT_MODES.includes(payload.matchMode) ? "规则已保存，开始识别"
+          : rule && rule.autoAdd ? `已为「${m.albumName}」开启自动归类入册` : "智能归类规则已保存"
+      );
       render();
     } catch (_e) {
       if (photoBindingEpoch !== bindEpoch) return;
       m.busy = false;
+      m.form.busy = false;
       showToast("网络异常");
       render();
     }
+  }
+
+  function handleRuleAction(action, el) {
+    const f = ruleFormByScope(el.dataset.scope);
+    if (!f || f.busy) return;
+    if (action === "rule-type") {
+      const mode = el.dataset.mode;
+      if (!RULE_TYPES.some(([v]) => v === mode) || mode === f.matchMode) return;
+      f.matchMode = mode;
+      f.multiMatch = "any";
+      // 「识别后自动加入」不跨类型继承：每次切换都回到默认的待确认。
+      f.autoJoin = false;
+      render();
+      ensureRuleFormSubjects(f);
+    } else if (action === "rule-pick") {
+      const list = el.dataset.kind === "pets" ? f.petIds : f.personIds;
+      const id = el.dataset.id;
+      if (!id) return;
+      const i = list.indexOf(id);
+      if (i >= 0) list.splice(i, 1);
+      else if (list.length < 12) list.push(id);
+      else showToast("最多选择 12 个");
+      render();
+    } else if (action === "rule-multi") {
+      f.multiMatch = el.dataset.value === "all" ? "all" : "any";
+      render();
+    } else if (action === "rule-reload-subjects") {
+      ensureRuleFormSubjects(f, true);
+    }
+  }
+
+  function handleRuleField(target, isInput) {
+    const field = target.dataset && target.dataset.ruleField;
+    if (!field) return false;
+    if (field === "albumName") {
+      if (state.photoAlbumCreateModal) state.photoAlbumCreateModal.name = target.value;
+      return true;
+    }
+    const f = ruleFormByScope(target.dataset.scope);
+    if (!f) return true;
+    if (field === "keywords") {
+      f.keywords = target.value;
+      return true;
+    }
+    if (isInput) return true;
+    if (field === "enabled") {
+      f.enabled = Boolean(target.checked);
+      f.entering = f.enabled;
+      render();
+      if (f.enabled) ensureRuleFormSubjects(f);
+    } else if (field === "autoAdd") {
+      f.autoAdd = Boolean(target.checked);
+    } else if (field === "autoJoin") {
+      f.autoJoin = Boolean(target.checked);
+      render();
+    }
+    return true;
   }
 
   async function runPhotoExploreSearch(opts) {
@@ -14432,6 +14795,7 @@
       albums: data.albums,
       pairs: data.pairs.filter((p) => p && (p.kind === "pets" || p.kind === "people") && Array.isArray(p.albums)),
       petReady: data.petReady === true,
+      pets: Array.isArray(data.pets) ? data.pets.filter((x) => x && x.id) : [],
       binding: typeof data.binding === "string" ? data.binding : "",
       shared: Array.isArray(data.shared)
         ? data.shared.filter((p) => p && p.source && Array.isArray(p.albums) && p.albums.length >= 1 && p.albums.length <= 2)
@@ -14747,7 +15111,7 @@
     if (applyCount === 0) {
       if (neitherCount > 0 && keepCount === 0) {
         const single = lane.kind === "family" && subjectLaneAlbums(lane).length === 1;
-        prompt = `确认本批 ${neitherCount} 张均不属于${single ? "这只" : "这两只"}宠物？仅用于识别学习，不会移出相册。`;
+        prompt = `确认本批 ${neitherCount} 张均不属于${single ? "这只" : lane.kind === "family" ? "这两只" : "已登记的"}宠物？仅用于识别学习，不会移出相册。`;
       } else {
         prompt = `确认本批 ${decisions.length} 张保留现状，不再提示？${neitherCount > 0 ? `其中 ${neitherCount} 张将标记为「都不是」。` : ""}`;
       }
@@ -14955,6 +15319,17 @@
       </article>`;
     }
     const batch = resolveActiveSubjectBatch(s);
+    // 识别后自动加入的结果（含部分失败）要明确告知，不能静默吞掉。
+    const auto = lane.view === "add" && s.state === "ready" && s.auto && typeof s.auto === "object" ? s.auto : null;
+    const autoAdded = auto ? Number(auto.added) || 0 : 0;
+    const autoNote = auto && autoAdded ? `<div role="status" class="subject-success">已自动加入 ${autoAdded} 张</div>` : "";
+    const autoWarn = auto && auto.message ? `<div role="alert" class="subject-warning">${esc(String(auto.message))}</div>` : "";
+    if (s.state === "ready" && !batch && (autoNote || autoWarn)) {
+      return `<article class="photo-rec-card subject-scan-card" data-subject-lane="${k}">
+        <div class="photo-rec-card-title"><span>${esc(label)} · 识别后自动加入</span></div>
+        ${autoNote}${autoWarn}
+      </article>`;
+    }
     if (s.state !== "ready" || !batch) return "";
     const disabled = lane.busy || lane.loading ? "disabled" : "";
     const items = batch.items || [];
@@ -14994,6 +15369,7 @@
       <div class="subject-batch-meta">${esc(statusParts.join(" · "))}</div>
       ${lane.notice ? `<div role="status" class="subject-success">${esc(lane.notice)}</div>` : ""}
       ${lane.warning || lane.error ? `<div role="alert" class="subject-warning">${esc(lane.warning || lane.error)}</div>` : ""}
+      ${autoNote}${autoWarn}
       ${skipped && lane.kind === "people" ? `<div class="subject-note">${skipped} 张缺少人脸位置，未参与推荐。</div>` : ""}
       <div class="subject-batch-grid" role="list" aria-label="本批候选照片">
         ${items
@@ -15084,9 +15460,11 @@
     }
   }
 
+  // 「宠物识别维护」：登记宠物、选择参考相册，以及全库重扫 / 停止。相册与宠物的对应只在各相册的智能规则里设置。
   async function openSubjectSetup(kind) {
-    if (kind !== "pets" && kind !== "people") return;
+    if (kind !== "pets") return;
     if (!state.subjectSetup) pushOverlayHistory("subject-setup");
+    const prev = subjectSetupCurrent(state.subjectSetup) ? state.subjectSetup : null;
     const m = {
       kind,
       owner: getCurrentAccountKey(),
@@ -15094,32 +15472,26 @@
       loading: true,
       busy: false,
       error: "",
-      ready: false,
-      pair: null,
-      albums: [],
-      people: [],
-      draft: { albums: ["", ""], people: ["", ""] },
+      petReady: prev ? prev.petReady : true,
+      loaded: prev ? Boolean(prev.loaded) : false,
+      pets: prev ? prev.pets : [],
+      albums: prev ? prev.albums : [],
+      editor: null,
     };
     state.subjectSetup = m;
     render();
+    // 每次打开都核对一次通道（规则可能刚在相册里改过），扫描状态才准确。
+    const feed = state.subjectFeed;
+    if (!subjectFeedCurrent(feed) || !feed.loading) loadSubjectFeed(false);
     try {
-      const data = await subjectRequest("");
+      const res = await apiFetch("/api/family/photos/pet-profiles");
+      const data = await res.json().catch(() => null);
       if (!subjectSetupCurrent(m)) return;
-      if (!Array.isArray(data.albums) || !Array.isArray(data.pairs)) throw new Error("无法读取相册");
+      if (!res.ok || !data || !Array.isArray(data.pets) || !Array.isArray(data.albums)) throw new Error((data && data.message) || "宠物列表加载失败");
+      m.pets = data.pets;
       m.albums = data.albums;
-      m.ready = kind === "people" || data.petReady === true;
-      m.pair = data.pairs.find((p) => p.kind === kind) || null;
-      m.draft = {
-        albums: m.pair ? m.pair.albums.slice() : ["", ""],
-        people: m.pair && Array.isArray(m.pair.people) ? m.pair.people.slice() : ["", ""],
-      };
-      if (kind === "people") {
-        const res = await apiFetch("/api/family/photos/people");
-        const body = await res.json();
-        if (!subjectSetupCurrent(m)) return;
-        if (!res.ok || !Array.isArray(body.people)) throw new Error("人物列表加载失败");
-        m.people = body.people.filter((p) => p.name && !p.isHidden);
-      }
+      m.petReady = data.petReady === true;
+      m.loaded = true;
     } catch (e) {
       if (subjectSetupCurrent(m)) m.error = e.message || "加载失败";
     } finally {
@@ -15130,65 +15502,92 @@
     }
   }
 
-  async function saveSubjectSetup(m, disable) {
-    if (!subjectSetupCurrent(m) || m.busy || m.loading) return;
-    const body = { rev: m.pair ? m.pair.rev : null };
-    if (disable) {
-      body.disable = true;
-    } else {
-      if (
-        [m.draft.albums, ...(m.kind === "people" ? [m.draft.people] : [])].some(
-          (ids) => !ids[0] || !ids[1] || ids[0] === ids[1]
-        )
-      ) {
-        showToast("请选择两个不同的相册和对应身份");
-        return;
-      }
-      Object.assign(body, m.draft);
+  // 宠物档案变化后，打开中的规则表单与推荐流都要重新读取。
+  function refreshPetConsumers() {
+    for (const f of [state.photoAlbumCreateModal && state.photoAlbumCreateModal.form, state.photoSmartRuleModal && state.photoSmartRuleModal.form]) {
+      if (f && f.matchMode === "pets" && ruleFormAlive(f)) ensureRuleFormSubjects(f, true);
     }
-    const ok = await showConfirmDialog({
-      title: disable ? "停用整理" : "确认设置",
-      message: disable
-        ? "停用后将恢复这两本相册之前的智能规则。"
-        : "这两本相册只接收整理建议，暂停原推荐和自动加入；保存后开始识别，不会移动或删除照片。",
-      confirmLabel: "确认",
-      danger: !!disable,
-    });
-    if (!ok || !subjectSetupCurrent(m) || m.busy) return;
-    const accountAlive = () =>
-      m.owner === getCurrentAccountKey() && m.binding === photoBindingEpoch && !signOutInProgress;
+    if (state.subjectFeed && subjectFeedCurrent(state.subjectFeed)) loadSubjectFeed(true);
+  }
+
+  function editPet(m, petId) {
+    if (!subjectSetupCurrent(m) || m.busy) return;
+    const pet = petId ? m.pets.find((p) => p.id === petId) : null;
+    if (petId && !pet) return;
+    m.editor = { id: pet ? pet.id : "", name: pet ? pet.name : "", refAlbumId: pet ? pet.refAlbumId || "" : "", sampleCount: pet ? pet.sampleCount || 0 : 0 };
+    render();
+    focusSoon("pet-edit-name");
+  }
+
+  async function savePet(m) {
+    if (!subjectSetupCurrent(m) || m.busy || !m.editor) return;
+    const nameEl = document.getElementById("pet-edit-name");
+    const refEl = document.getElementById("pet-edit-ref");
+    if (nameEl) m.editor.name = nameEl.value;
+    if (refEl) m.editor.refAlbumId = refEl.value;
+    const name = (m.editor.name || "").trim();
+    if (!name) {
+      showToast("请填写宠物名字");
+      return;
+    }
+    if (!m.editor.refAlbumId && !m.editor.sampleCount) {
+      showToast("请选择参考相册");
+      return;
+    }
     m.busy = true;
     m.error = "";
     render();
     try {
-      const res = await subjectRequest(`/${m.kind}`, "PUT", body);
-      if (!accountAlive()) return;
-      if (!res.ok) throw new Error("操作未确认，请刷新核对");
-      state.photoRecs.loaded = false;
-      const affected = new Set([...(m.pair ? m.pair.albums : []), ...m.draft.albums]);
-      state.photoRecs.addToExisting = (state.photoRecs.addToExisting || []).filter((x) => !affected.has(x.albumId));
-      for (const albumId of affected) clearPhotoRecPendingRetry("existing", albumId);
-      clearSubjectDraft(m.kind);
-      let message = disable ? "已停用整理" : "已保存设置";
-      if (!disable && res.pair && res.pair.rev) {
-        try {
-          await subjectRequest(`/${m.kind}/scan`, "POST", { rev: res.pair.rev });
-          message = "已保存并开始识别";
-        } catch (scanErr) {
-          message = `已保存，${scanErr.message || "识别未开始"}`;
-        }
-      }
-      if (!accountAlive()) return;
-      if (subjectSetupCurrent(m)) closeSubjectSetup();
-      showToast(message);
-      loadSubjectFeed(true);
+      const editing = m.editor.id;
+      const res = await apiFetch(`/api/family/photos/pet-profiles${editing ? `/${encodeURIComponent(editing)}` : ""}`, {
+        method: editing ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, refAlbumId: m.editor.refAlbumId || null }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!subjectSetupCurrent(m)) return;
+      if (!res.ok) throw new Error(data.message || "保存失败");
+      m.busy = false;
+      m.editor = null;
+      showToast(editing ? "已保存" : `已添加「${name}」`);
+      refreshPetConsumers();
+      openSubjectSetup("pets");
     } catch (e) {
       if (subjectSetupCurrent(m)) {
-        m.error = e.message || "操作未确认，请刷新核对";
         m.busy = false;
+        m.error = e.message || "保存失败";
         render();
-      } else if (accountAlive()) {
-        showToast(e.message || "操作未确认，请刷新核对");
+      }
+    }
+  }
+
+  async function deletePet(m, petId) {
+    if (!subjectSetupCurrent(m) || m.busy) return;
+    const pet = m.pets.find((p) => p.id === petId);
+    if (!pet) return;
+    const ok = await showConfirmDialog({
+      title: "删除宠物",
+      message: `删除「${pet.name}」后，只按它识别的相册会关闭智能规则；相册里的照片不受影响。`,
+      confirmLabel: "删除",
+      danger: true,
+    });
+    if (!ok || !subjectSetupCurrent(m) || m.busy) return;
+    m.busy = true;
+    render();
+    try {
+      const res = await apiFetch(`/api/family/photos/pet-profiles/${encodeURIComponent(petId)}`, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!subjectSetupCurrent(m)) return;
+      if (!res.ok) throw new Error(data.message || "删除失败");
+      m.busy = false;
+      showToast(data.rulesOff ? `已删除，${data.rulesOff} 本相册的规则已关闭` : "已删除");
+      refreshPetConsumers();
+      openSubjectSetup("pets");
+    } catch (e) {
+      if (subjectSetupCurrent(m)) {
+        m.busy = false;
+        m.error = e.message || "删除失败";
+        render();
       }
     }
   }
@@ -15256,49 +15655,57 @@
     }
   }
 
+  function petScanState(feed) {
+    const loaded = subjectFeedCurrent(feed) && feed.loaded;
+    const setup = loaded ? feed.setup : null;
+    const pair = setup ? setup.pairs.find((p) => p.kind === "pets") : null;
+    const lane = loaded ? feed.lanes["pets:add"] : null;
+    const s = lane && lane.status;
+    const scanning = !!s && s.state === "scanning";
+    let text;
+    if (!setup) text = "";
+    else if (!setup.petReady) text = "宠物模型未就绪";
+    else if (!setup.pets.length) text = "未登记宠物";
+    else if (!pair) text = "未用于相册";
+    else if (scanning) text = `${s.applying ? "自动加入中" : `${subjectScanMode(s)}识别中`}${s.total && !s.applying ? ` ${Number(s.processed) || 0}/${Number(s.total) || 0}` : "…"}`;
+    else if (!s || s.state === "idle") text = "未扫描";
+    else if (s.state === "error") text = s.message || "上次扫描未完成";
+    else text = "已识别";
+    return { loaded, setup, pair, scanning, text, busy: loaded && feed.scanBusy };
+  }
+
+  function renderPetScanButton(st) {
+    if (!st.pair) return "";
+    const busy = st.busy ? "disabled" : "";
+    return st.scanning
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-stop" data-kind="pets" ${busy}><span>停止</span></button>`
+      : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-scan" data-kind="pets" ${busy || !st.setup.petReady ? "disabled" : ""}><span>全库重扫</span></button>`;
+  }
+
+  // 云相册设置只保留一条「宠物识别维护」；相册与宠物/人物的对应改在各相册的智能规则里设置。
   function renderSubjectSettingsCard() {
     const bound = isCurrentAccountBackupReady();
     const feed = state.subjectFeed;
-    const loaded = subjectFeedCurrent(feed) && feed.loaded;
-    const busy = loaded && feed.scanBusy ? "disabled" : "";
+    const st = petScanState(feed);
     let rows = "";
     if (!bound) {
-      rows = `<div class="subject-note">家人共享宠物 · 未绑定 Immich</div>`;
-    } else if (!loaded) {
+      rows = `<div class="subject-note">未绑定 Immich</div>`;
+    } else if (!st.loaded) {
       rows = `<div class="subject-note">${feed && feed.error ? esc(feed.error) : "正在读取…"}</div>`;
     } else {
-      const setup = feed.setup;
-      const row = (kind) => {
-        const pair = setup.pairs.find((p) => p.kind === kind);
-        const lane = feed.lanes[`${kind}:add`];
-        const s = lane && lane.status;
-        const scanning = !!s && s.state === "scanning";
-        const names = pair ? pair.albums.map((id) => (setup.albums.find((a) => a.id === id) || { name: "相册不可用" }).name).join(" · ") : "";
-        const statusText = !pair
-          ? kind === "pets" && !setup.petReady ? "宠物模型未就绪" : "未设置"
-          : scanning
-          ? `${subjectScanMode(s)}识别中${s.total ? ` ${Number(s.processed) || 0}/${Number(s.total) || 0}` : "…"}`
-          : !s || s.state === "idle"
-          ? "未扫描"
-          : s.state === "error"
-          ? "上次扫描未完成"
-          : "已识别";
-        const scanBtn = pair
-          ? scanning
-            ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-stop" data-kind="${kind}" ${busy}><span>停止</span></button>`
-            : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-scan" data-kind="${kind}" ${busy || (kind === "pets" && !setup.petReady) ? "disabled" : ""}><span>${kind === "pets" ? "全库重扫" : "重扫"}</span></button>`
-          : "";
-        return `<div class="subject-settings-row">
+      const names = st.setup.pets.map((p) => p.name).filter(Boolean).join(" · ");
+      const summary = names && st.setup.petReady && !st.scanning ? `${names} · ${st.text}` : st.text;
+      rows = `<div class="subject-settings-row">
           <div class="subject-settings-info">
-            <strong>${kind === "pets" ? "宠物相册" : "人物相册"}</strong>
-            <span title="${esc(names)}">${esc(names && !scanning ? `${names} · ${statusText}` : statusText)}</span>
+            <strong>宠物识别维护</strong>
+            <span title="${esc(summary)}">${esc(summary)}</span>
           </div>
-          <div class="subject-settings-actions">${scanBtn}<button type="button" class="btn btn-secondary btn-sm" data-action="subject-setup-open" data-kind="${kind}" ${busy}><span>${pair ? "设置" : "绑定"}</span></button></div>
+          <div class="subject-settings-actions">${renderPetScanButton(st)}<button type="button" class="btn btn-secondary btn-sm" data-action="subject-setup-open" data-kind="pets" ${st.busy ? "disabled" : ""}><span>管理</span></button></div>
         </div>`;
-      };
       const familyLanes = Object.values(feed.lanes).filter((lane) => lane.kind === "family");
       const anyFamilyScanning = familyLanes.some((lane) => lane.status && lane.status.state === "scanning");
-      const familyRows = setup.shared
+      const busy = st.busy ? "disabled" : "";
+      rows += st.setup.shared
         .map((p) => {
           const lane = familyLanes.find((l) => l.source === p.source);
           const s = lane && lane.status;
@@ -15309,10 +15716,10 @@
           const stamp = s && s.scannedAt ? new Date(s.scannedAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "";
           const note = !canAdd ? "仅查看权限，需编辑权限才能加入" : scanning ? (s.queued ? "等待扫描" : `${subjectScanMode(s)}识别中`)
             : failed ? "扫描失败，可重试" : s && s.state === "ready" ? `已自动同步${stamp ? ` · 上次扫描 ${stamp}` : ""}`
-            : !setup.petReady ? "宠物模型未就绪" : "打开探索后自动同步";
+            : !st.setup.petReady ? "宠物模型未就绪" : "打开探索后自动同步";
           const familyBtn = scanning
             ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-stop" data-kind="family" data-source="${esc(p.source)}" ${busy}><span>停止</span></button>`
-            : !canAdd ? "" : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || anyFamilyScanning || !setup.petReady ? "disabled" : ""}><span>全库重扫</span></button>`;
+            : !canAdd ? "" : `<button type="button" class="btn btn-secondary btn-sm" data-action="subject-family-scan" data-source="${esc(p.source)}" ${busy || anyFamilyScanning || !st.setup.petReady ? "disabled" : ""}><span>全库重扫</span></button>`;
           return `<div class="subject-settings-row">
             <div class="subject-settings-info">
               <strong>家人共享宠物</strong>
@@ -15323,10 +15730,9 @@
           </div>`;
         })
         .join("");
-      rows = row("pets") + row("people") + familyRows;
     }
     return `<section class="settings-account-card subject-settings-card">
-      <div class="subject-settings-title">${icon("sparkles", 15)}<span>宠物与人物相册</span></div>
+      <div class="subject-settings-title">${icon("paw", 15)}<span>宠物识别</span></div>
       ${rows}
     </section>`;
   }
@@ -15334,30 +15740,67 @@
   function renderSubjectSetupModal() {
     const m = state.subjectSetup;
     if (!subjectSetupCurrent(m)) return "";
-    const pets = m.kind === "pets";
     const disabled = m.busy || m.loading ? "disabled" : "";
-    const select = (field, i, options) => `<select aria-label="${field === "albums" ? "相册" : "人物"}${i + 1}" class="form-input" data-subject-field="${field}" data-slot="${i}" ${disabled}>
-      <option value="">选择${field === "albums" ? "相册" : "人物"}</option>
-      ${options.map((o) => `<option value="${esc(o.id)}" ${m.draft[field][i] === o.id ? "selected" : ""}>${esc(o.name)}${o.shared ? "（共享）" : ""}</option>`).join("")}</select>`;
+    const st = petScanState(state.subjectFeed);
     let body;
-    if (m.loading) {
-      body = `<div class="photo-state-box" role="status"><div class="spinner"></div>正在读取相册…</div>`;
-    } else if (m.error && !m.albums.length) {
-      body = `<div class="photo-state-box" role="alert"><p>${esc(m.error)}</p><button type="button" class="btn btn-secondary" data-action="subject-setup-retry" data-kind="${m.kind}">重新加载</button></div>`;
+    if (m.loading && !m.loaded) {
+      body = `<div class="photo-state-box" role="status"><div class="spinner"></div>正在读取宠物…</div>`;
+    } else if (m.error && !m.loaded) {
+      body = `<div class="photo-state-box" role="alert"><p>${esc(m.error)}</p><button type="button" class="btn btn-secondary" data-action="subject-setup-retry" data-kind="pets">重新加载</button></div>`;
     } else {
-      const blocked = !m.ready || m.albums.length < 2 || (!pets && m.people.length < 2);
-      body = `<p class="subject-note">${pets ? "选两本各含一只猫的相册作为参考。" : "两位已命名人物分别对应各自相册。"}</p>
-        ${!m.ready ? `<p class="subject-warning">宠物模型未就绪，请先配置本机识别服务。</p>` : ""}
-        ${m.albums.length < 2 ? `<p class="subject-note">需要至少两本自己创建的相册。</p>` : ""}
-        ${!pets && m.people.length < 2 ? `<p class="subject-note">请先在「探索」中为至少两位人物命名。</p>` : ""}
+      const albumName = (id) => (m.albums.find((a) => a.id === id) || {}).name || "";
+      const list = m.pets.length
+        ? `<div class="pet-mgr-list">${m.pets
+            .map((p) => {
+              const source = [p.refAlbumId ? (p.refMissing ? "参考相册已不可用" : `参考：${p.refAlbumName || albumName(p.refAlbumId) || "相册"}`) : "", p.sampleCount ? `样图 ${p.sampleCount} 张` : ""]
+                .filter(Boolean).join(" · ");
+              return `<div class="pet-mgr-row">
+                <span class="photo-person-avatar-btn is-static pet-mgr-avatar">${icon("paw", 22)}${p.thumbUrl ? `<img class="pet-rule-photo" src="${esc(p.thumbUrl)}" alt="" loading="lazy" decoding="async" />` : ""}</span>
+                <span class="pet-mgr-info"><strong title="${esc(p.name)}">${esc(p.name)}</strong><span class="${p.refMissing ? "is-warning" : ""}" title="${esc(source)}">${esc(source || "未设置参考")}</span></span>
+                <span class="pet-mgr-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="pet-edit" data-id="${esc(p.id)}" ${disabled}><span>编辑</span></button>
+                  <button type="button" class="btn btn-secondary btn-icon pet-mgr-delete" data-action="pet-delete" data-id="${esc(p.id)}" aria-label="删除" title="删除" ${disabled}>${icon("trash", 16)}</button>
+                </span>
+              </div>`;
+            })
+            .join("")}</div>`
+        : `<p class="subject-note">还没有登记宠物。添加后，任何相册都能在「智能规则」里选「按宠物」。</p>`;
+      const ed = m.editor;
+      const editor = ed
+        ? `<div class="pet-mgr-editor">
+            <div class="form-field">
+              <label class="form-label" for="pet-edit-name">名字</label>
+              <input type="text" class="form-input" id="pet-edit-name" data-pet-field="name" maxlength="20" placeholder="例如：咖喱" value="${esc(ed.name)}" ${disabled} />
+            </div>
+            <div class="form-field">
+              <label class="form-label" for="pet-edit-ref">参考相册</label>
+              <select class="form-input" id="pet-edit-ref" data-pet-field="refAlbumId" ${disabled}>
+                <option value="">${ed.sampleCount ? `不使用（仅用 ${ed.sampleCount} 张样图）` : "选择相册"}</option>
+                ${m.albums.map((a) => `<option value="${esc(a.id)}" ${ed.refAlbumId === a.id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+              </select>
+            </div>
+            <p class="subject-note">参考相册放这只宠物不同日期的清晰单只照片，至少 6 天。</p>
+            <div class="action-grid-2">
+              <button type="button" class="btn btn-secondary" data-action="pet-edit-cancel" ${disabled}><span>取消</span></button>
+              <button type="button" class="btn btn-primary" data-action="pet-save" ${disabled}><span>${m.busy ? "保存中" : "保存"}</span></button>
+            </div>
+          </div>`
+        : `<button type="button" class="btn btn-secondary pet-mgr-add" data-action="pet-edit" data-id="" ${disabled || m.pets.length >= 12 ? "disabled" : ""}>${icon("plus", 15)}<span>添加宠物</span></button>`;
+      const scan = st.loaded
+        ? `<div class="subject-settings-row pet-mgr-scan">
+            <div class="subject-settings-info"><strong>识别状态</strong><span title="${esc(st.text)}">${esc(st.text)}</span></div>
+            <div class="subject-settings-actions">${renderPetScanButton(st)}</div>
+          </div>`
+        : "";
+      body = `${!m.petReady ? `<p class="subject-warning">宠物模型未就绪，请先配置本机识别服务。</p>` : ""}
         ${m.error ? `<p class="subject-warning" role="alert">${esc(m.error)}</p>` : ""}
-        ${[0, 1].map((i) => `<div class="subject-field"><strong>${pets ? "宠物相册" : "人物与相册"} ${i + 1}</strong>${pets ? "" : select("people", i, m.people)}${select("albums", i, m.albums)}</div>`).join("")}
-        <div class="action-grid-2"><button type="button" class="btn btn-secondary" data-action="subject-setup-close" ${disabled}><span>取消</span></button><button type="button" class="btn btn-primary" data-action="subject-save" ${disabled || blocked ? "disabled" : ""}><span>保存设置</span></button></div>
-        ${m.pair ? `<button type="button" class="btn btn-ghost btn-sm" data-action="subject-disable" ${disabled}><span>停用整理</span></button>` : ""}`;
+        ${scan}
+        ${list}
+        ${editor}`;
     }
-    return `<div class="modal-backdrop" data-action="subject-setup-backdrop"><div class="modal-card narrow subject-dialog" data-modal-id="subject-setup-${m.kind}" role="dialog" aria-modal="true" aria-label="${pets ? "宠物相册" : "人物相册"}设置">
+    return `<div class="modal-backdrop" data-action="subject-setup-backdrop"><div class="modal-card narrow subject-dialog" data-modal-id="pet-manager" role="dialog" aria-modal="true" aria-label="宠物识别维护">
       <div class="modal-header">
-        <h2 class="modal-title">${pets ? "宠物相册" : "人物相册"}</h2>
+        <h2 class="modal-title">宠物识别维护</h2>
         <button type="button" class="btn btn-ghost btn-icon" data-action="subject-setup-close" aria-label="关闭" title="关闭">${icon("x", 18)}</button>
       </div>
       <div class="modal-body">${body}</div></div></div>`;
@@ -20484,14 +20927,15 @@
     const english = /^en\b/i.test(document.documentElement.lang);
     const close = english ? "Close" : "关闭";
     const title = english ? "Smart rules" : "智能规则";
+    const editable = !m.loading && !m.loadFailed && !m.pet && m.form;
     return `
       <div class="modal-backdrop" data-action="close-photo-smart-rule-backdrop">
-        <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="${english ? title : "相册智能归类规则"}">
+        <div class="modal-card narrow rule-dialog" data-modal-id="smart-rule" role="dialog" aria-modal="true" aria-label="${english ? title : "相册智能规则"}">
           <div class="modal-header">
             <h2 class="modal-title smart-rule-title">${icon("sparkles", 17)}<span>${title}${m.pet || m.loading || m.loadFailed ? "" : ` · ${esc(m.albumName)}`}</span></h2>
             <button type="button" class="btn btn-ghost btn-icon" data-action="close-photo-smart-rule" aria-label="${close}" title="${close}">${icon("x", 18)}</button>
           </div>
-          <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <div class="modal-body rule-dialog-body">
             ${
               m.loading
                 ? `<div class="photo-state-box" style="padding:18px"><div class="spinner"></div></div>`
@@ -20501,33 +20945,12 @@
                      <button type="button" class="btn btn-secondary btn-sm" data-action="photo-open-smart-rule" data-album-id="${esc(m.albumId)}" data-album-name="${esc(m.albumName)}">${english ? "Retry" : "重新加载"}</button>
                    </div>`
                 : m.pet ? renderPetRule(m.pet, english)
-                : m.managed ? `<p class="subject-note">${english ? "Changes require confirmation." : "确认后才会调整照片归属。"}</p>`
-                : `<div class="form-field">
-                     <label class="form-label" for="photo-sr-mode">自动匹配方式</label>
-                     <select class="form-input" id="photo-sr-mode">
-                       <option value="auto" ${m.matchMode === "auto" ? "selected" : ""}>智能自动（旅拍按行程日期 / 长期相册按以图搜图）</option>
-                       <option value="date_range" ${m.matchMode === "date_range" ? "selected" : ""}>同行程日期匹配（适合跨设备导入旅游照片）</option>
-                       <option value="visual" ${m.matchMode === "visual" ? "selected" : ""}>以图搜图 + 语义关键词（适合主题相册）</option>
-                       <option value="off" ${m.matchMode === "off" ? "selected" : ""}>关闭此相册的智能推荐</option>
-                     </select>
-                   </div>
-                   <div class="form-field">
-                     <label class="form-label" for="photo-sr-keywords">辅助语义关键词（可选，英文准度更高）</label>
-                     <input type="text" class="form-input" id="photo-sr-keywords" placeholder="例如：orange white cat（留空则自动用相册代表图以图搜图）" value="${esc(m.keywords || "")}" />
-                   </div>
-                   <label class="toggle-row">
-                     <div>
-                       <div class="toggle-title">后台自动加入匹配的新照片</div>
-                       <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">开启后无需手动确认；若已共享给家人，新照片会自动同步给家人</div>
-                     </div>
-                     <span class="switch-ctrl">
-                       <input type="checkbox" class="switch-input" id="photo-sr-autoadd" ${m.autoAdd ? "checked" : ""} />
-                       <span class="switch-track" aria-hidden="true"></span>
-                     </span>
-                   </label>
-                   <button type="button" class="btn btn-primary" data-action="photo-save-smart-rule" ${m.busy ? "disabled" : ""}>${m.busy ? "保存中…" : "保存规则"}</button>`
+                : renderRuleForm(m.form, "edit")
             }
           </div>
+          ${editable ? `<div class="modal-footer rule-dialog-footer is-single">
+            <button type="button" class="btn btn-primary" data-action="photo-save-smart-rule" ${m.busy ? "disabled" : ""}><span>${m.busy ? "保存中…" : "保存规则"}</span></button>
+          </div>` : ""}
         </div>
       </div>
     `;
@@ -21112,6 +21535,7 @@
           renderPhotoAlbumMembersModal() +
           renderPhotoPersonMergeModal() +
           renderPhotoSmartRuleModal() +
+          renderPhotoAlbumCreateModal() +
           renderPhotoAlbumTagModal() +
           renderSubjectSetupModal() +
           renderSubjectPreviewModal() +
@@ -21606,8 +22030,23 @@
       openSubjectSetup(el.dataset.kind);
     } else if (action === "subject-setup-close" || (action === "subject-setup-backdrop" && e.target === el)) {
       if (!state.subjectSetup || !state.subjectSetup.busy) closeSubjectSetup();
-    } else if (action === "subject-save" || action === "subject-disable") {
-      saveSubjectSetup(state.subjectSetup, action === "subject-disable");
+    } else if (action === "pet-edit") {
+      editPet(state.subjectSetup, el.dataset.id || "");
+    } else if (action === "pet-edit-cancel") {
+      if (subjectSetupCurrent(state.subjectSetup) && !state.subjectSetup.busy) {
+        state.subjectSetup.editor = null;
+        render();
+      }
+    } else if (action === "pet-save") {
+      savePet(state.subjectSetup);
+    } else if (action === "pet-delete") {
+      deletePet(state.subjectSetup, el.dataset.id || "");
+    } else if (action === "rule-type" || action === "rule-pick" || action === "rule-multi" || action === "rule-reload-subjects") {
+      handleRuleAction(action, el);
+    } else if (action === "album-create-submit") {
+      submitAlbumCreate();
+    } else if (action === "close-album-create" || (action === "close-album-create-backdrop" && e.target === el)) {
+      closeAlbumCreateModal();
     } else if (action === "subject-scan" || action === "subject-stop") {
       runSubjectScan(el.dataset.kind, action === "subject-stop" ? "stop" : "scan", el.dataset.source);
     } else if (action === "subject-family-scan") {
@@ -23262,12 +23701,17 @@
     }
   });
 
+  document.addEventListener("input", (e) => {
+    if (e.target && e.target.dataset && e.target.dataset.ruleField) handleRuleField(e.target, true);
+  });
+
   document.addEventListener("change", (e) => {
-    const field = e.target.dataset && e.target.dataset.subjectField;
-    if ((field === "albums" || field === "people") && subjectSetupCurrent(state.subjectSetup)) {
-      state.subjectSetup.draft[field][Number(e.target.dataset.slot)] = e.target.value;
+    const petField = e.target.dataset && e.target.dataset.petField;
+    if (petField && subjectSetupCurrent(state.subjectSetup) && state.subjectSetup.editor) {
+      state.subjectSetup.editor[petField] = e.target.value;
       return;
     }
+    if (e.target.dataset && e.target.dataset.ruleField && handleRuleField(e.target, false)) return;
     const catEl = e.target.closest("[data-action='set-cat']");
     if (catEl) {
       const id = catEl.getAttribute("data-id");
