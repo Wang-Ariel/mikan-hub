@@ -396,6 +396,160 @@ async function maybeSaveGuardScreenshot(page, fileName) {
 }
 
 /**
+ * Modal sheet scroll invariant (all `.modal-card` dialogs): the card is a fixed flex column that never scrolls;
+ * `.modal-header` is an opaque band pinned to the top and only `.modal-body` scrolls beneath it. Scrolling the
+ * body by `scrollBy` px with the mouse wheel must leave the header where it was, never let body content appear
+ * above it (the mobile grabber gap) or behind it (translucent header), and still reach the body's last element.
+ */
+async function assertModalPinnedHeaderScroll(page, cardSel, label, { scrollBy = 200, beforeShot = "", afterShot = "" } = {}) {
+  const probe = (sel) =>
+    page.evaluate((cardSel) => {
+      const card = document.querySelector(cardSel);
+      if (!card) return { missing: true };
+      const header = card.querySelector(":scope > .modal-header");
+      const body = card.querySelector(":scope > .modal-body");
+      const strays = Array.from(card.children)
+        .filter((el) => !/(^|\s)modal-(header|body|footer)(\s|$)/.test(el.className))
+        .map((el) => `<${el.tagName.toLowerCase()}.${String(el.className).trim().split(/\s+/).join(".")}>`);
+      const cr = card.getBoundingClientRect();
+      const hr = header ? header.getBoundingClientRect() : null;
+      const br = body ? body.getBoundingClientRect() : null;
+      // Probe every point of the band from the card's top edge to the header's bottom edge: nothing there may belong
+      // to the scrolling body (it would be visible in the grabber gap or under the header).
+      const leaks = [];
+      if (hr) {
+        for (let y = Math.ceil(cr.top) + 1; y < Math.floor(hr.bottom); y += 2) {
+          for (const x of [cr.left + 24, cr.left + cr.width / 2, cr.right - 24]) {
+            const hit = document.elementFromPoint(x, y);
+            if (hit && body && body.contains(hit)) leaks.push(`${Math.round(x)},${y}:${hit.tagName.toLowerCase()}`);
+          }
+        }
+      }
+      const bg = header ? getComputedStyle(header).backgroundColor : "";
+      // Effective opacity of the header band: its own opacity times every ancestor's up to (and including) the card.
+      let opacity = 1;
+      for (let el = header; el && el !== card.parentElement; el = el.parentElement) opacity *= Number(getComputedStyle(el).opacity);
+      const alpha = /rgba\(/.test(bg) ? Number(bg.replace(/^.*,\s*([\d.]+)\)$/, "$1")) : bg && bg !== "transparent" ? 1 : 0;
+      const last = body ? body.lastElementChild : null;
+      const lr = last ? last.getBoundingClientRect() : null;
+      return {
+        strays,
+        hasHeader: Boolean(header),
+        hasBody: Boolean(body),
+        cardOverflowY: getComputedStyle(card).overflowY,
+        cardScrollTop: card.scrollTop,
+        bodyScrollTop: body ? body.scrollTop : -1,
+        bodyMaxScroll: body ? body.scrollHeight - body.clientHeight : -1,
+        cardTop: cr.top,
+        cardBottom: cr.bottom,
+        headerTop: hr ? hr.top : null,
+        headerBottom: hr ? hr.bottom : null,
+        bodyTop: br ? br.top : null,
+        bodyBottom: br ? br.bottom : null,
+        headerAlpha: alpha,
+        headerBg: bg,
+        headerOpacity: opacity,
+        leaks: leaks.slice(0, 6),
+        lastBottom: lr ? lr.bottom : null,
+        vh: window.innerHeight,
+      };
+    }, sel);
+
+  const before = await probe(cardSel);
+  assert.ok(!before.missing, `[${label}] modal ${cardSel} not found`);
+  assert.deepEqual(before.strays, [], `[${label}] every .modal-card child must be .modal-header / .modal-body / .modal-footer`);
+  assert.ok(before.hasHeader && before.hasBody, `[${label}] modal must have .modal-header and .modal-body`);
+  assert.equal(before.cardOverflowY, "hidden", `[${label}] .modal-card must not be a scroll container (overflow-y=${before.cardOverflowY})`);
+  assert.equal(before.headerAlpha, 1, `[${label}] .modal-header background must be opaque before scrolling, got ${before.headerBg}`);
+  assert.equal(before.headerOpacity, 1, `[${label}] .modal-header must be fully opaque (opacity) before scrolling, got ${before.headerOpacity}`);
+  assert.ok(before.bodyMaxScroll >= scrollBy, `[${label}] fixture body must overflow by >= ${scrollBy}px to exercise scrolling (max ${before.bodyMaxScroll})`);
+  if (beforeShot) await maybeSaveGuardScreenshot(page, beforeShot);
+
+  const box = await page.locator(cardSel).boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.6);
+  await page.mouse.wheel(0, scrollBy);
+  await page.waitForFunction(
+    ({ cardSel, scrollBy }) => {
+      const card = document.querySelector(cardSel);
+      const body = card && card.querySelector(":scope > .modal-body");
+      return Boolean(card && ((body && body.scrollTop >= scrollBy - 1) || card.scrollTop >= scrollBy - 1));
+    },
+    { cardSel, scrollBy },
+    { timeout: 3000 }
+  ).catch(() => {});
+  const after = await probe(cardSel);
+  if (afterShot) await maybeSaveGuardScreenshot(page, afterShot);
+  assert.equal(after.cardScrollTop, 0, `[${label}] wheel must scroll .modal-body, not the card (card.scrollTop=${after.cardScrollTop})`);
+  assert.ok(Math.abs(after.bodyScrollTop - scrollBy) <= 1, `[${label}] .modal-body must scroll by ${scrollBy}px, got ${after.bodyScrollTop}`);
+  assert.ok(Math.abs(after.headerTop - before.headerTop) <= 0.5, `[${label}] .modal-header must stay pinned (top ${before.headerTop} -> ${after.headerTop})`);
+  assert.ok(after.headerTop >= after.cardTop - 0.5, `[${label}] .modal-header must stay inside the card`);
+  assert.ok(after.bodyTop >= after.headerBottom - 0.5, `[${label}] .modal-body viewport must start below the header (${after.bodyTop} < ${after.headerBottom})`);
+  assert.deepEqual(after.leaks, [], `[${label}] scrolled body content must never show above or behind .modal-header`);
+  assert.equal(after.headerAlpha, 1, `[${label}] .modal-header background must stay opaque after scrolling, got ${after.headerBg}`);
+  assert.equal(after.headerOpacity, 1, `[${label}] .modal-header must stay fully opaque (opacity) after scrolling, got ${after.headerOpacity}`);
+
+  await page.locator(`${cardSel} > .modal-body`).evaluate((el) => (el.scrollTop = el.scrollHeight));
+  const end = await probe(cardSel);
+  assert.ok(end.bodyScrollTop >= end.bodyMaxScroll - 1, `[${label}] .modal-body must scroll to its end`);
+  assert.ok(end.lastBottom <= end.bodyBottom + 1 && end.lastBottom <= end.vh + 1, `[${label}] last body element must be reachable inside the sheet (${end.lastBottom} > ${end.bodyBottom}/${end.vh})`);
+  assert.ok(end.cardBottom <= end.vh + 1, `[${label}] modal sheet must stay inside the viewport`);
+  assert.equal(end.cardScrollTop, 0, `[${label}] card must still not scroll after scrolling body to the end`);
+  await page.locator(`${cardSel} > .modal-body`).evaluate((el) => (el.scrollTop = 0));
+}
+
+/**
+ * Long modal titles (unbroken Latin runs from album / share names) must wrap or ellipsize inside the header and
+ * never push the header's close button out of the card: the button stays fully inside the card and the viewport,
+ * is the topmost element at its centre (clickable), and no header child overflows the card horizontally.
+ */
+async function assertModalCloseButtonVisible(page, cardSel, closeSel, label) {
+  const r = await page.evaluate(
+    ({ cardSel, closeSel }) => {
+      const card = document.querySelector(cardSel);
+      const header = card && card.querySelector(":scope > .modal-header");
+      const btn = card && card.querySelector(closeSel);
+      if (!btn) return { missing: true };
+      const cr = card.getBoundingClientRect();
+      const br = btn.getBoundingClientRect();
+      const title = header.querySelector(".modal-title");
+      const tr = title.getBoundingClientRect();
+      const textEl = title.querySelector(":scope > span") || title;
+      const lineHeight = parseFloat(getComputedStyle(textEl).lineHeight) || parseFloat(getComputedStyle(textEl).fontSize) * 1.4; // "normal" ≈ 1.2–1.35em
+      const hs = getComputedStyle(header);
+      const headerChrome = parseFloat(hs.paddingTop) + parseFloat(hs.paddingBottom) + parseFloat(hs.borderTopWidth) + parseFloat(hs.borderBottomWidth);
+      const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+      return {
+        card: { left: cr.left, right: cr.right },
+        btn: { left: br.left, right: br.right, top: br.top, bottom: br.bottom, width: br.width, height: br.height },
+        titleRight: tr.right,
+        titleHeight: tr.height,
+        headerHeight: header.getBoundingClientRect().height,
+        lineHeight,
+        headerChrome,
+        titleOverflow: title.scrollWidth - title.clientWidth,
+        headerOverflow: header.scrollWidth - header.clientWidth,
+        hitIsButton: Boolean(hit && btn.contains(hit)),
+        vw: innerWidth,
+        vh: innerHeight,
+      };
+    },
+    { cardSel, closeSel }
+  );
+  assert.ok(!r.missing, `[${label}] close button ${closeSel} not found`);
+  assert.ok(r.btn.width >= 32 && r.btn.height >= 32, `[${label}] close button must keep its tap size: ${JSON.stringify(r.btn)}`);
+  assert.ok(
+    r.btn.left >= r.card.left - 0.5 && r.btn.right <= r.card.right + 0.5 && r.btn.right <= r.vw + 0.5 && r.btn.top >= 0 && r.btn.bottom <= r.vh,
+    `[${label}] close button must sit fully inside the card and viewport: ${JSON.stringify(r)}`
+  );
+  assert.ok(r.titleRight <= r.btn.left + 0.5, `[${label}] title must end before the close button: ${JSON.stringify(r)}`);
+  assert.ok(r.headerOverflow <= 0 && r.titleOverflow <= 1, `[${label}] header/title must not overflow horizontally: ${JSON.stringify(r)}`);
+  assert.equal(r.hitIsButton, true, `[${label}] close button must be the topmost element at its centre (clickable)`);
+  // At most 3 title lines: a long name must not grow the pinned header and eat the body's height.
+  assert.ok(r.titleHeight <= 3 * r.lineHeight + 1, `[${label}] title must clamp to 3 lines: ${JSON.stringify(r)}`);
+  assert.ok(r.headerHeight <= Math.max(3 * r.lineHeight, r.btn.height) + r.headerChrome + 1, `[${label}] header height must stay bounded: ${JSON.stringify(r)}`);
+}
+
+/**
  * Click an action that may live inside a "⋯ 更多" overflow menu (UI_PATTERNS §6): if the item is not
  * visible, open its owning `.action-more` menu first, then click the now-visible menu item.
  */
@@ -1241,6 +1395,90 @@ async function runUniversalUiGuardrailsSuite() {
     }
     console.log("  [PASS] [UI Guard] 390px core pages & modals geometric health (home, share modal, albums, album detail, smart organize + dock)");
   }
+
+  // 1b. Modal sheets: pinned opaque header, only .modal-body scrolls (390 light/dark + 1280 desktop)
+  for (const vp of [
+    { tag: "light-390", width: 390, height: 844, colorScheme: "light" },
+    { tag: "dark-390", width: 390, height: 844, colorScheme: "dark" },
+    { tag: "desktop-1280", width: 1280, height: 800, colorScheme: "light" },
+  ]) {
+    const mobile = vp.width < 760;
+    const bctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, hasTouch: mobile, colorScheme: vp.colorScheme });
+    await mockAvatars(bctx);
+    await bctx.addCookies([ownerCookieObj]);
+    const page = await bctx.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
+    });
+    try {
+      await page.goto(`${ctx.baseUrl}/#tab=photos`, { waitUntil: "networkidle" });
+      await page.click('[data-action="open-photos-settings"]');
+      const sel = '.modal-card[data-modal-id="photos-settings"]';
+      await page.waitForSelector(`${sel} .photos-panel`);
+      // The desktop sheet is taller than the fixture's settings content; cap it so the body has to scroll.
+      if (!mobile) await page.addStyleTag({ content: `${sel} { max-height: 420px; }` });
+      await assertGeometricHealth(page, `${vp.tag} Photos settings modal`);
+      await assertModalPinnedHeaderScroll(page, sel, `${vp.tag} Photos settings modal`, {
+        scrollBy: 200,
+        beforeShot: `modal-photos-settings-${vp.tag}-top.png`,
+        afterShot: `modal-photos-settings-${vp.tag}-scrolled-200.png`,
+      });
+      await page.click('[data-action="close-photos-settings"]');
+      await page.waitForFunction(() => !document.querySelector('.modal-card[data-modal-id="photos-settings"]'));
+
+      // Long unbroken share title (album/share names are user data) must not push the header close button out.
+      const LONG_SHARE_TITLE = "UltraLongUnbrokenShareTitleRegressionFixture0123456789ABCDEFGHIJ.zip";
+      await page.route(/\/api\/family\/shares\/[^/?]+(\?.*)?$/, async (route) => {
+        const res = await route.fetch();
+        const data = await res.json();
+        if (data && data.item) data.item.name = LONG_SHARE_TITLE;
+        await route.fulfill({ response: res, json: data });
+      });
+      await page.goto(`${ctx.baseUrl}/#tab=store`, { waitUntil: "networkidle" });
+      await page.locator('.store-card [data-action="open-detail"]').first().click();
+      const detailSel = '.modal-card[data-modal-id="detail"]';
+      await page.waitForSelector(`${detailSel} .detail-content`);
+      assert.equal((await page.textContent(`${detailSel} .modal-title`)).trim(), LONG_SHARE_TITLE);
+      await assertModalCloseButtonVisible(page, detailSel, '[data-action="close-detail"]', `${vp.tag} long-title share detail`);
+      await assertGeometricHealth(page, `${vp.tag} long-title share detail`);
+      await maybeSaveGuardScreenshot(page, `modal-long-title-detail-${vp.tag}.png`);
+      await page.click(`${detailSel} [data-action="close-detail"]`);
+      await page.waitForFunction(() => !document.querySelector('.modal-card[data-modal-id="detail"]'));
+      await page.unroute(/\/api\/family\/shares\/[^/?]+(\?.*)?$/);
+
+      // Icon titles (inline-flex <h2> with icon + <span>): a 200-char public-link description used as the QR title.
+      const LONG_LINK_TITLE = ("家庭旅行公开链接描述" + "UltraLongUnbrokenPublicLinkDescriptionFixture").repeat(4).slice(0, 200);
+      await page.route("**/api/family/photos/shared-links*", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            links: [
+              { id: "link-long-1", key: "long-key-1", type: "ALBUM", description: LONG_LINK_TITLE, assetCount: 2, url: "https://photos.example.test/share/long-key-1", expiresAt: null, hasPassword: false },
+            ],
+          }),
+        })
+      );
+      await page.goto(`${ctx.baseUrl}/#tab=photos`, { waitUntil: "networkidle" });
+      await page.click('.photos-subnav-btn[data-sub="shared"]');
+      await clickMenuItem(page, '[data-action="photo-open-link-qr"]');
+      const qrSel = '.modal-card[aria-label="公开链接二维码"]';
+      await page.waitForSelector(qrSel);
+      assert.equal((await page.textContent(`${qrSel} .modal-title`)).trim(), LONG_LINK_TITLE);
+      await assertModalCloseButtonVisible(page, qrSel, '[data-action="close-photo-qr"]', `${vp.tag} long icon-title QR`);
+      await assertGeometricHealth(page, `${vp.tag} long icon-title QR`);
+      await maybeSaveGuardScreenshot(page, `modal-long-icon-title-qr-${vp.tag}.png`);
+      await page.click(`${qrSel} [data-action="close-photo-qr"]`);
+      await page.waitForFunction((sel) => !document.querySelector(sel), qrSel);
+      await page.unroute("**/api/family/photos/shared-links*");
+      assert.deepEqual(errors, [], `Unexpected JS/console errors in ${vp.tag} modal scroll guard: ${errors.join("; ")}`);
+    } finally {
+      await bctx.close();
+    }
+  }
+  console.log("  [PASS] [UI Guard] Modal sheets pin an opaque header, scroll only .modal-body, and keep the close button visible under long titles (390 light/dark, 1280)");
 
   // 2. Extreme Long Album Name & Filename Regression Fixture (390x844)
   {
@@ -5067,11 +5305,12 @@ try {
       if (mc) {
         mc.setAttribute("data-sentinel-modal", "alive");
         mc.style.maxHeight = "300px";
-        mc.style.overflowAnchor = "none";
-        mc.scrollTop = 120;
+        const mb = mc.querySelector(":scope > .modal-body");
+        mb.style.overflowAnchor = "none";
+        mb.scrollTop = 120;
       }
     });
-    const detailScrollBefore = await page.evaluate(() => document.querySelector('.modal-card[data-modal-id="detail"]').scrollTop);
+    const detailScrollBefore = await page.evaluate(() => document.querySelector('.modal-card[data-modal-id="detail"] > .modal-body').scrollTop);
     assert.equal(detailScrollBefore, 120, `P0-06: Detail modal scrollTop should start at 120, got ${detailScrollBefore}`);
     await page.evaluate(() => {
       document.querySelector('[data-action="preview-file"][data-file="file-md-1"]').click();
@@ -5081,7 +5320,7 @@ try {
       const mc = document.querySelector('.modal-card[data-modal-id="detail"]');
       return {
         sameNode: Boolean(mc && mc.getAttribute("data-sentinel-modal") === "alive"),
-        scrollTop: mc ? mc.scrollTop : -1,
+        scrollTop: mc ? mc.querySelector(":scope > .modal-body").scrollTop : -1,
       };
     });
     assert.equal(detailAfterPreview.sameNode, true, "P0-06: Switching detail preview must update #detail-stage-slot in-place without rebuilding modal");
@@ -5090,10 +5329,10 @@ try {
     // Stacked modals: open QR modal over Detail modal, scroll BOTH, trigger render() via send-item-notify, verify BOTH scrollTop values preserved!
     await page.locator('.modal-card[data-modal-id="detail"] [data-action="open-qr"]').first().click();
     await page.waitForSelector('.modal-card[data-modal-id="qr"] .qr-box img');
-    await page.addStyleTag({ content: '.modal-card[data-modal-id="detail"], .modal-card[data-modal-id="qr"] { max-height: 220px !important; overflow-y: auto !important; }' });
+    await page.addStyleTag({ content: '.modal-card[data-modal-id="detail"], .modal-card[data-modal-id="qr"] { max-height: 220px !important; }' });
     const stackedBefore = await page.evaluate(() => {
-      const d = document.querySelector('.modal-card[data-modal-id="detail"]');
-      const q = document.querySelector('.modal-card[data-modal-id="qr"]');
+      const d = document.querySelector('.modal-card[data-modal-id="detail"] > .modal-body');
+      const q = document.querySelector('.modal-card[data-modal-id="qr"] > .modal-body');
       d.scrollTop = 95;
       q.scrollTop = 65;
       return { detailTop: d.scrollTop, qrTop: q.scrollTop };
@@ -5107,8 +5346,8 @@ try {
     });
     await page.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("设备"));
     const stackedAfter = await page.evaluate(() => {
-      const d = document.querySelector('.modal-card[data-modal-id="detail"]');
-      const q = document.querySelector('.modal-card[data-modal-id="qr"]');
+      const d = document.querySelector('.modal-card[data-modal-id="detail"] > .modal-body');
+      const q = document.querySelector('.modal-card[data-modal-id="qr"] > .modal-body');
       return { detailTop: d ? d.scrollTop : -1, qrTop: q ? q.scrollTop : -1 };
     });
     assert.equal(stackedAfter.detailTop, stackedBefore.detailTop, `P0-06: Underlying detail modal scrollTop must be preserved across stacked render()`);

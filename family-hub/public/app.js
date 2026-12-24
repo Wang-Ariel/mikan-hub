@@ -19856,7 +19856,7 @@
             <h2 class="modal-title">${esc(item.name)}</h2>
             <button class="btn btn-ghost btn-icon" data-action="close-detail" aria-label="关闭">${icon("x", 18)}</button>
           </div>
-          ${renderDetailBody(item, false)}
+          <div class="modal-body is-flush">${renderDetailBody(item, false)}</div>
         </div>
       </div>
     `;
@@ -21042,16 +21042,14 @@
       return;
     }
 
-    // Preserve scroll positions for ALL stacked modals by modal identity across render() (P0-06)
+    // Preserve scroll positions for ALL stacked modals by modal identity across render() (P0-06).
+    // Only .modal-body scrolls; the card itself is a fixed flex column with a pinned header.
     const prevModalScrolls = new Map();
     document.querySelectorAll(".modal-card[data-modal-id]").forEach((card) => {
       const mid = card.getAttribute("data-modal-id");
-      if (!mid) return;
-      const body = card.querySelector(".modal-body");
-      prevModalScrolls.set(mid, {
-        cardTop: card.scrollTop || 0,
-        bodyTop: body ? body.scrollTop || 0 : 0,
-      });
+      const body = card.querySelector(":scope > .modal-body");
+      if (!mid || !body) return;
+      prevModalScrolls.set(mid, body.scrollTop || 0);
     });
     const prevPills = document.querySelector(".filter-pills");
     const prevPillsScrollLeft = prevPills ? prevPills.scrollLeft : 0;
@@ -21109,11 +21107,9 @@
 
     document.querySelectorAll(".modal-card[data-modal-id]").forEach((card) => {
       const mid = card.getAttribute("data-modal-id");
-      const saved = mid && prevModalScrolls.get(mid);
-      if (!saved) return;
-      if (saved.cardTop > 0) card.scrollTop = saved.cardTop;
-      const body = card.querySelector(".modal-body");
-      if (body && saved.bodyTop > 0) body.scrollTop = saved.bodyTop;
+      const saved = mid ? prevModalScrolls.get(mid) : 0;
+      const body = saved > 0 && card.querySelector(":scope > .modal-body");
+      if (body) body.scrollTop = saved;
     });
     const nextPills = document.querySelector(".filter-pills");
     if (nextPills && prevPillsScrollLeft > 0) {

@@ -504,7 +504,10 @@ try {
       return p.width > 0 && p.height > 0 && Math.abs(p.left + p.right - a.left - a.right) < 1 &&
         Math.abs(p.top + p.bottom - a.top - a.bottom) < 1;
     }), "无图时爪印应在圆形头像正中心");
-    assert.ok(await page.$eval(".modal-card", el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight));
+    assert.ok(await page.$eval(".modal-card", el => {
+      const body = el.querySelector(":scope > .modal-body");
+      return el.scrollWidth <= el.clientWidth && body.scrollWidth <= body.clientWidth && el.getBoundingClientRect().bottom <= innerHeight;
+    }));
     await close();
     A.dog.albumName = "Pet album";
     await openRule();
