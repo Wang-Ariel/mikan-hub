@@ -1535,12 +1535,16 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
   z-index: 115;
 }
 
+/* The card is a fixed-height flex column that never scrolls itself: the header (and footer) stay put as opaque
+ * bands and only .modal-body scrolls between them, so scrolled content can never slide above or show through
+ * the header — including the mobile sheet's grabber gap above it. */
 .modal-card {
   width: 100%;
   max-width: 760px;
   max-height: 90vh;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: var(--surface);
   border-radius: 24px;
   border: 1px solid var(--border);
@@ -1558,11 +1562,8 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  position: sticky;
-  top: 0;
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(10px);
-  z-index: 2;
+  flex-shrink: 0;
+  background: var(--surface);
 }
 
 .modal-title {
@@ -1572,7 +1573,21 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
 }
 
 .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 18px 20px 22px;
+}
+
+/* Flex bodies (inline column layouts) must not squash cards with overflow: hidden now that the body is height-capped. */
+.modal-body > * {
+  flex-shrink: 0;
+}
+
+/* Body whose content brings its own padding (share detail stage + content). */
+.modal-body.is-flush {
+  padding: 0;
 }
 
 /* Share Detail */
@@ -1740,13 +1755,10 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
 }
 
 .modal-footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
+  flex-shrink: 0;
   padding: 12px 20px calc(12px + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(10px);
+  background: var(--surface);
   display: flex;
   justify-content: flex-end;
   gap: 10px;
@@ -2446,6 +2458,9 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
   }
   .modal-body {
     padding-bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+  }
+  .modal-body.is-flush {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   .bottom-nav {
     display: grid;

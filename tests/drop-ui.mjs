@@ -975,13 +975,14 @@ try {
   async function modalHealthy(page, label) {
     const r = await page.evaluate(() => {
       const card = document.querySelector("#drop-sc-modal .modal-card");
+      const body = card.querySelector(".modal-body");
       const rect = card.getBoundingClientRect();
       const doc = document.documentElement;
       const clipped = [...card.querySelectorAll(".btn")].filter((b) => {
         const br = b.getBoundingClientRect();
         return br.width > 0 && (br.height < 34 || br.right > rect.right + 0.5 || br.left < rect.left - 0.5 || b.scrollWidth > b.clientWidth + 1);
       }).map((b) => b.textContent.trim());
-      return { overflow: doc.scrollWidth - doc.clientWidth, inner: card.scrollWidth - card.clientWidth, clipped, left: rect.left, right: rect.right, vw: innerWidth };
+      return { overflow: doc.scrollWidth - doc.clientWidth, inner: Math.max(card.scrollWidth - card.clientWidth, body.scrollWidth - body.clientWidth), clipped, left: rect.left, right: rect.right, vw: innerWidth };
     });
     assert.ok(r.overflow <= 0 && r.inner <= 0, `${label}: overflow ${r.overflow}/${r.inner}`);
     assert.deepEqual(r.clipped, [], `${label}: clipped buttons`);
@@ -1040,10 +1041,11 @@ try {
     // 一屏看完：390×844 底部弹层无需滚动，3 步和折叠入口全在视口内
     const fit = await phone.evaluate(() => {
       const card = document.querySelector("#drop-sc-modal .modal-card");
+      const body = card.querySelector(".modal-body");
       const summary = card.querySelector(".drop-sc-summary").getBoundingClientRect();
-      return { scroll: card.scrollHeight - card.clientHeight, summaryBottom: summary.bottom, vh: innerHeight };
+      return { scroll: body.scrollHeight - body.clientHeight, cardScroll: card.scrollHeight - card.clientHeight, summaryBottom: summary.bottom, vh: innerHeight };
     });
-    assert.ok(fit.scroll <= 1 && fit.summaryBottom <= fit.vh, `一屏看完：${JSON.stringify(fit)}`);
+    assert.ok(fit.scroll <= 1 && fit.cardScroll <= 1 && fit.summaryBottom <= fit.vh, `一屏看完：${JSON.stringify(fit)}`);
     await modalHealthy(phone, "shortcut modal empty");
     await shot(phone, "drop-shortcut-modal-empty-390.png");
 
@@ -1064,9 +1066,9 @@ try {
     assert.ok(await modal.locator(".drop-sc-mac").isVisible());
     assert.equal(await modal.locator(".drop-sc-mac.is-current").count(), 0);
     await modalHealthy(phone, "shortcut modal manual");
-    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await modal.locator(".modal-body").evaluate((el) => (el.scrollTop = el.scrollHeight));
     await shot(phone, "drop-shortcut-modal-manual-390.png");
-    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = 0));
+    await modal.locator(".modal-body").evaluate((el) => (el.scrollTop = 0));
 
     // 生成并复制：同一次点击里明文直接进剪贴板，且能调用 /targets；重绘后高级步骤保持展开
     await modal.locator('[data-op="sc-create"]').click();
@@ -1294,13 +1296,35 @@ try {
     await modal.locator('[data-op="sc-create"]').waitFor();
     await modal.locator('[data-op="sc-create"]').click();
     await dark.locator("#drop-sc-token").waitFor();
+    // 有默认模板时高级步骤默认折叠、首屏放得下；展开后才有足够的滚动余量来验证标题栏不动
+    await modal.locator("details#drop-sc-manual summary").click();
+    await modal.locator(".drop-sc-steps").waitFor();
     const colors = await dark.evaluate(() => {
       const card = document.querySelector("#drop-sc-modal .modal-card");
       const title = document.querySelector("#drop-sc-title");
-      return { card: getComputedStyle(card).backgroundColor, title: getComputedStyle(title).color };
+      const header = card.querySelector(".modal-header");
+      const body = card.querySelector(".modal-body");
+      const headTop = header.getBoundingClientRect().top;
+      const room = body.scrollHeight - body.clientHeight;
+      body.scrollTop = 200;
+      const scrolled = { card: card.scrollTop, body: body.scrollTop, headMoved: header.getBoundingClientRect().top - headTop };
+      body.scrollTop = 0;
+      return {
+        room,
+        card: getComputedStyle(card).backgroundColor,
+        title: getComputedStyle(title).color,
+        header: getComputedStyle(header).backgroundColor,
+        cardOverflow: getComputedStyle(card).overflowY,
+        scrolled,
+      };
     });
     assert.equal(colors.card, "rgb(23, 26, 33)");
     assert.equal(colors.title, "rgb(229, 231, 235)");
+    // 暗色下标题栏同样是不透明实色，只有 .modal-body 滚动、标题栏不动
+    assert.equal(colors.header, "rgb(23, 26, 33)");
+    assert.equal(colors.cardOverflow, "hidden");
+    assert.ok(colors.room >= 200, `展开高级步骤后应有滚动余量（${colors.room}）`);
+    assert.deepEqual(colors.scrolled, { card: 0, body: 200, headMoved: 0 });
     await modalHealthy(dark, "shortcut modal dark");
     await dark.locator("#drop-toast").waitFor({ state: "hidden", timeout: 5000 });
     await shot(dark, "drop-shortcut-modal-dark-390.png");
@@ -1336,7 +1360,8 @@ try {
     assert.equal(await modal.locator("details#drop-sc-manual .drop-sc-mac").count(), 0, "Mac 上提示不重复");
     const fit = await mac.evaluate(() => {
       const card = document.querySelector("#drop-sc-modal .modal-card");
-      return card.scrollHeight - card.clientHeight;
+      const body = card.querySelector(".modal-body");
+      return Math.max(card.scrollHeight - card.clientHeight, body.scrollHeight - body.clientHeight);
     });
     assert.ok(fit <= 1, `desktop one screen (${fit})`);
     await modalHealthy(mac, "shortcut modal mac empty");
@@ -1348,7 +1373,7 @@ try {
     await modal.locator("details#drop-sc-manual summary").click();
     await modal.locator(".drop-sc-steps").waitFor();
     await modalHealthy(mac, "shortcut modal mac manual");
-    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await modal.locator(".modal-body").evaluate((el) => (el.scrollTop = el.scrollHeight));
     await shot(mac, "drop-shortcut-modal-manual-1280.png");
     await mac.keyboard.press("Escape");
     await modal.waitFor({ state: "detached" });
@@ -1560,7 +1585,6 @@ try {
     assert.equal(await tip.locator("p").count(), 2);
     await modalHealthy(mac, "shortcut modal mac");
     await shot(mac, "drop-mac-shortcut-modal-1280.png");
-    await modal.locator(".modal-card").evaluate((el) => (el.scrollTop = el.scrollHeight));
     await modal.locator(".modal-body").evaluate((el) => (el.scrollTop = el.scrollHeight));
     await shot(mac, "drop-mac-shortcut-modal-tip-1280.png");
     await mac.keyboard.press("Escape");

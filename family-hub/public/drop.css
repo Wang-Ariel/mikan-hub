@@ -629,10 +629,6 @@
   overflow: hidden;
 }
 
-.drop-sc-card .modal-header {
-  background: var(--surface);
-}
-
 /* 桌面居中弹窗略高一些：Mac 上 3 步 + 访达提示一屏放下 */
 @media (min-width: 761px) {
   .drop-sc-card {
@@ -982,9 +978,6 @@
   }
   .drop-body .modal-backdrop {
     background: rgba(0, 0, 0, 0.6);
-  }
-  .drop-body .modal-header {
-    background: var(--surface);
   }
   .drop-body .modal-card::before {
     background: rgba(226, 232, 240, 0.2);
