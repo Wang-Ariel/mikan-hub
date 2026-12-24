@@ -10146,8 +10146,16 @@ try {
       assert.ok(retryTextB.includes("重试补加 (60)"), `Expected restored pending retry button after pre-207 empty refresh, got: ${retryTextB}`);
 
       const createsBeforeRetryB = createPostCalls.length;
+      // A successful Retry B also fires an UN-awaited loadPhotoRecommendations(true) (GET ?refresh=1) while the card is
+      // removed synchronously. Wait for THAT in-flight response before switching the shared r4RecMode mock below, or a
+      // late request (CI load) is served as "clusterC" and replaces the empty state that (2) starts from.
+      const retryBRecsRefresh = pageR4.waitForResponse((res) => {
+        const u = new URL(res.url());
+        return res.request().method() === "GET" && u.pathname === "/api/family/photos/recommendations" && u.searchParams.get("refresh") === "1";
+      });
       await pageR4.click('.photo-rec-card[data-rec-cluster="2026-09-10..2026-09-12"] [data-action="photo-rec-create-new"]');
       await pageR4.waitForFunction(() => document.querySelectorAll('.photo-rec-card[data-rec-cluster="2026-09-10..2026-09-12"]').length === 0);
+      await (await retryBRecsRefresh).finished();
       assert.equal(createPostCalls.length, createsBeforeRetryB, "Scenario B retry must NOT duplicate POST /albums");
       assert.equal(retryAddCalls.length, 2);
       assert.ok(retryAddCalls[1].url.includes(albumIdB));
@@ -10210,9 +10218,12 @@ try {
         await pageR4.waitForSelector(".photo-rec-refresh-error");
 
         r4RecMode = "clusterA";
+        // Read the URL of THIS retry request (registered before the click): the error bar clears before the request
+        // reaches the route handler, so recUrls[recUrls.length - 1] could still be the previous failed request under load.
+        const skewRetryReq = pageR4.waitForRequest((req) => new URL(req.url()).pathname === "/api/family/photos/recommendations");
         await pageR4.click('.photo-rec-section [data-action="photo-recs-refresh"]');
         await pageR4.waitForFunction(() => !document.querySelector(".photo-rec-refresh-error"));
-        const urlStr = recUrls[recUrls.length - 1] || "";
+        const urlStr = (await skewRetryReq).url();
         const mAge = /[?&]retryAgeMs=(\d+)/.exec(urlStr);
         assert.ok(mAge, `Expected retryAgeMs query param under clock skew ${offsetMs}ms, got: ${urlStr}`);
         const ageVal = Number(mAge[1]);
