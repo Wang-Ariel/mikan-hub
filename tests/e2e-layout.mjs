@@ -8213,11 +8213,34 @@ try {
         await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「小猫」"));
         assert.ok(searchQueriesSeen.includes("海边") && searchQueriesSeen.includes("小猫"), `Live Explore hashchange must dispatch both queries, saw: ${JSON.stringify(searchQueriesSeen)}`);
 
+        // Deterministic replay of the async-render race: a still-running Explore load/search that
+        // re-renders (render() -> persistNavState() -> history.replaceState) between the fragment
+        // navigation commit and the queued hashchange task rewrites location.hash back to the OLD nav
+        // hash. The router MUST route by the hashchange's own newURL, not the clobbered live hash.
+        const setHashThenStaleReplace = (nextHash, staleHash) =>
+          page.evaluate(({ nextHash, staleHash }) => {
+            window.location.hash = nextHash;
+            window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}${staleHash}`);
+          }, { nextHash, staleHash });
+        await setHashThenStaleReplace("#tab=photos&sub=explore&q=日落", "#tab=photos&sub=explore&q=小猫");
+        await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「日落」"));
+        assert.ok(searchQueriesSeen.includes("日落"), `Explore hashchange clobbered by a stale nav replaceState must still dispatch the new query, saw: ${JSON.stringify(searchQueriesSeen)}`);
+
         // Invalid module fragment MUST trigger unified router's invalid-link notice and fall back to store!
         await page.evaluate(() => { window.location.hash = "#tab=invalid_module_xyz"; });
         await page.waitForSelector("#store-results");
         const badHashToast = await page.textContent(".toast");
         assert.ok(badHashToast && badHashToast.includes("无效的跳转链接"), `Invalid live hash fragment must show router notice, got: ${badHashToast}`);
+
+        // Same race on the invalid-module fallback (the flaky CI symptom): the in-flight Explore search re-render
+        // restores "#tab=photos&sub=explore&q=…" before hashchange runs; the router MUST still reject the target and fall back to store.
+        await page.evaluate(() => { window.location.hash = "#tab=photos&sub=explore&q=海边"; });
+        await page.waitForFunction(() => document.body.textContent.includes("AI 搜图「海边」"));
+        await page.evaluate(() => document.querySelector(".toast")?.remove());
+        await setHashThenStaleReplace("#tab=invalid_module_xyz", "#tab=photos&sub=explore&q=海边");
+        await page.waitForSelector("#store-results");
+        const clobberedBadHashToast = await page.textContent(".toast");
+        assert.ok(clobberedBadHashToast && clobberedBadHashToast.includes("无效的跳转链接"), `Invalid hash clobbered by a stale nav replaceState must still show router notice, got: ${clobberedBadHashToast}`);
         await page.unroute("**/api/family/photos/search");
       }
 

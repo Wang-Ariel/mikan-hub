@@ -23671,9 +23671,23 @@
     }
   });
 
-  window.addEventListener("hashchange", () => {
+  // Route by the fragment this hashchange actually navigated to (event.newURL), not the live
+  // location.hash: an async completion (e.g. a superseded Explore search or list load calling
+  // persistNavState()) can replaceState() the URL back to the old nav hash after the fragment
+  // navigation commits but before this queued event runs, which would silently drop the new target.
+  function getHashChangeTargetHash(event) {
+    const newUrl = event && typeof event.newURL === "string" ? event.newURL : "";
+    if (newUrl) {
+      try {
+        return new URL(newUrl).hash;
+      } catch (_e) {}
+    }
+    return window.location.hash;
+  }
+
+  window.addEventListener("hashchange", (event) => {
     if (BOOT.mode === "share" || pendingHistoryUnwind) return;
-    const rawHash = String(window.location.hash || "").replace(/^#/, "");
+    const rawHash = String(getHashChangeTargetHash(event) || "").replace(/^#/, "");
     if (!rawHash) {
       navigateToDeepLink("/#tab=store", { source: "hashchange" });
       return;
