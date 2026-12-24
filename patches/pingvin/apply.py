@@ -52,8 +52,18 @@ EXTRA_FILES = [
 ]
 
 
+DEFAULT_APP_NAME = "Mikan Hub"
+# Historical brand names (incl. the pre-rename "Orange Hub" from an old .env) are not custom names.
+LEGACY_APP_NAMES = {"family hub", "family file relay", "pingvin share", "orange hub"}
+
+
+def resolve_app_name(app_name) -> str:
+    raw = (app_name or "").strip()
+    return DEFAULT_APP_NAME if not raw or raw.lower() in LEGACY_APP_NAMES else raw
+
+
 def build_patches(app_name: str):
-    safe_name = (app_name or "Mikan Hub").strip() or "Mikan Hub"
+    safe_name = resolve_app_name(app_name)
     name_json = json.dumps(safe_name)
     return [
         (f"{BACKEND}/main.js", f"{BACKEND}/main.js", [

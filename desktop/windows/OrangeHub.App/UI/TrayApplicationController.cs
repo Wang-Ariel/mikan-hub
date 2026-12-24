@@ -27,6 +27,7 @@ public sealed class TrayApplicationController : ApplicationContext
     private readonly ContextMenuStrip _menu;
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _hotkeyNoticeItem;
+    private readonly ToolStripMenuItem _downloadDirItem;
     private readonly ToolStripMenuItem _mainShellItem;
     private readonly ToolStripMenuItem _sendToToggleItem;
     private readonly ToolStripMenuItem _contextMenuToggleItem;
@@ -79,7 +80,8 @@ public sealed class TrayApplicationController : ApplicationContext
 
         _menu.Items.Add("小橘传书：发送剪贴板 (Ctrl+Alt+V)", null, (_, _) => RunOnUi(OpenSendPickerWithClipboard));
         _menu.Items.Add("小橘传书：选择文件发送…", null, (_, _) => RunOnUi(OpenFilePickerAndSend));
-        _menu.Items.Add("打开收件目录 (下载\\MikanHub)", null, (_, _) => OpenDownloadDirectory());
+        _downloadDirItem = new ToolStripMenuItem(DownloadMenuText(), null, (_, _) => OpenDownloadDirectory());
+        _menu.Items.Add(_downloadDirItem);
         _menu.Items.Add(new ToolStripSeparator());
 
         var integrationMenu = new ToolStripMenuItem("系统右键集成（免管理员）");
@@ -140,6 +142,12 @@ public sealed class TrayApplicationController : ApplicationContext
             if (loadResult.Status == ConfigLoadStatus.Corrupted && !string.IsNullOrWhiteSpace(loadResult.WarningMessage))
             {
                 RunOnUi(() => ShowBalloon("Mikan Hub", loadResult.WarningMessage, ToolTipIcon.Warning));
+            }
+
+            // 改名升级：已启用的「发送到」/右键菜单若仍指向旧版 exe，就地改指向当前程序
+            foreach (var warning in SendToIntegrator.RefreshStaleRegistrations())
+            {
+                RunOnUi(() => ShowBalloon("小橘传书", warning, ToolTipIcon.Warning));
             }
 
             // P2-04: Never ignore global hotkey registration conflicts
@@ -255,6 +263,7 @@ public sealed class TrayApplicationController : ApplicationContext
 
         _hotkeyNoticeItem.Visible = !string.IsNullOrWhiteSpace(_hotkeyConflictMessage);
         _hotkeyNoticeItem.Text = _hotkeyConflictMessage ?? string.Empty;
+        _downloadDirItem.Text = DownloadMenuText();
 
         _sendToToggleItem.Text = SendToIntegrator.IsSendToRegistered()
             ? "✓ 已注册「发送到 → 小橘传书」（点击移除）"
@@ -402,6 +411,19 @@ public sealed class TrayApplicationController : ApplicationContext
                 ApplyConnectionState(DropConnectionState.Unauthenticated);
                 ShowBalloon("Mikan Hub", $"退出登录时清理本地凭据文件失败：{ex.Message}", ToolTipIcon.Error);
             });
+        }
+    }
+
+    // 显示实际收件目录：老配置仍可能是 下载\OrangeHub 或自定义目录
+    private string DownloadMenuText()
+    {
+        try
+        {
+            return $"打开收件目录 ({ShellPaths.DescribeDirectory(_configStore.Load().DownloadDirectory)})";
+        }
+        catch
+        {
+            return "打开收件目录";
         }
     }
 

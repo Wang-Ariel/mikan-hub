@@ -680,6 +680,7 @@ with open(lock_path, "a+b") as lock_fp:
         "gitSha": cfg["gitSha"],
         "verifierUserId": cfg.get("verifierUserId", ""),
         "injectVerifyFailure": cfg["injectVerifyFailure"],
+        "appName": ks_cfg.get("APP_NAME", "").strip(),
     }
     pub_cfg_b64 = base64.b64encode(json.dumps(pub_cfg).encode("utf-8")).decode("ascii")
     subprocess.run(["python3", "-B", helper_path, "--config-b64", pub_cfg_b64], check=True)

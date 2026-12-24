@@ -7559,6 +7559,16 @@ print("R3B1_CONCURRENT_GUARD_OK")
       assert.equal(brand.resolveConfigValue("email.inviteSubject", "Orange Hub invite"), "Mikan Hub invite");
       assert.equal(brand.resolveConfigValue("email.shareRecipientsMessage", "Shared securely with Orange Hub"), "Shared securely with Mikan Hub");
       assert.equal(brand.resolveConfigValue("email.inviteSubject", "Orange Hubble invite"), "Orange Hubble invite", "Word-boundary guard must not rewrite unrelated words");
+
+      // An old deployment .env may still say APP_NAME=Orange Hub: that is the legacy default, not a custom brand.
+      for (const [envName, expected] of [["Orange Hub", "Mikan Hub"], ["  family hub ", "Mikan Hub"], ["Our Family Cloud", "Our Family Cloud"]]) {
+        process.env.APP_NAME = envName;
+        delete require.cache[require.resolve(brandModPath)];
+        const b = require(brandModPath);
+        assert.equal(b.CANONICAL_APP_NAME, expected, `brand.js APP_NAME=${JSON.stringify(envName)} -> ${expected}`);
+        assert.equal(b.resolveConfigValue("general.appName", "Orange Hub"), expected);
+        assert.equal(b.resolveConfigValue("email.inviteSubject", "Orange Hub invite"), `${expected} invite`);
+      }
     } finally {
       delete require.cache[require.resolve(brandModPath)];
       if (prevAppName === undefined) delete process.env.APP_NAME;
@@ -7579,6 +7589,19 @@ print("R3B1_CONCURRENT_GUARD_OK")
       assert.ok(uaRe.test(ua), `Android App UA must be recognised: ${ua}`);
     }
     assert.ok(!uaRe.test("Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile Safari/537.36"), "Plain Android browsers must not be treated as the App");
+
+    // The hub itself, started with an un-migrated .env (APP_NAME=Orange Hub), serves the new name everywhere.
+    const legacyEnvCtx = await startFixtureServer({ env: { APP_NAME: "Orange Hub" } });
+    try {
+      const meLegacyEnv = await (await fetch(`${legacyEnvCtx.baseUrl}/api/family/me`, { headers: { Cookie: legacyEnvCtx.ownerCookie } })).json();
+      assert.equal(meLegacyEnv.appName, "Mikan Hub", "APP_NAME=Orange Hub (old .env) must resolve to Mikan Hub");
+      const shell = await (await fetch(`${legacyEnvCtx.baseUrl}/`)).text();
+      assert.ok(shell.includes("Mikan Hub") && !shell.includes("Orange Hub"), "HTML shell must not keep the pre-rename name from an old .env");
+      const manifest = await (await fetch(`${legacyEnvCtx.baseUrl}/manifest.webmanifest`)).text();
+      assert.ok(!manifest.includes("Orange Hub"), "PWA manifest must not keep the pre-rename name from an old .env");
+    } finally {
+      await legacyEnvCtx.stop();
+    }
   });
 
   await test("[Codex R3 M4] Web Push endpoint dedup persists client candidate->real deviceId alias so lost-response DELETE revokes real registration", async () => {
@@ -9556,7 +9579,7 @@ with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
     assert.equal(ownerZipRes.status, 200);
     assert.ok((ownerZipRes.headers.get("cache-control") || "").includes("private"), "desktop-uploader.zip must set private Cache-Control");
     assert.ok((ownerZipRes.headers.get("vary") || "").toLowerCase().includes("cookie"), "desktop-uploader.zip must set Vary: Cookie");
-    assert.match(ownerZipRes.headers.get("content-disposition") || "", /attachment;\s*filename="FamilyHub-PhotoUploader\.zip"/);
+    assert.match(ownerZipRes.headers.get("content-disposition") || "", /attachment;\s*filename="MikanHub-PhotoUploader\.zip"/);
     const ownerZipInfo = inspectZip(Buffer.from(await ownerZipRes.arrayBuffer()));
     assert.deepEqual(ownerZipInfo.names, ["Start_Upload_Here.bat", "upload_here.py", "uploader_config.json", "使用说明.txt"]);
     assert.equal(ownerZipInfo.batHasPy, true);

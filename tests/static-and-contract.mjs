@@ -1005,7 +1005,16 @@ step("Android security hardening invariants (allowBackup=false, B1 WebMessage, B
   assert.ok(read("desktop/windows/OrangeHub.App/OrangeHub.App.csproj").includes("<AssemblyName>MikanHub</AssemblyName>"), "Windows executable is named MikanHub");
   assert.ok(read("scripts/release-android.sh").includes('.strip() or "MikanHub"'), "release-android.sh default APK prefix must be MikanHub");
   const publishHelperPy = read("scripts/android-publish-helper.py");
-  assert.ok(publishHelperPy.includes('os.environ.get("APP_NAME")') && publishHelperPy.includes('or "Mikan Hub"'), "android-publish-helper.py share title must honour APP_NAME and default to Mikan Hub");
+  assert.ok(publishHelperPy.includes('resolve_app_name(cfg.get("appName") or os.environ.get("APP_NAME"))') && publishHelperPy.includes('DEFAULT_APP_NAME = "Mikan Hub"'), "android-publish-helper.py share title must honour the resolved APP_NAME and default to Mikan Hub");
+  assert.ok(read("scripts/release-android.sh").includes('"appName": ks_cfg.get("APP_NAME", "").strip(),'), "release-android.sh must pass the keystore-env APP_NAME to the publish helper");
+  assert.ok(/LEGACY_APP_NAMES\.has\(raw\.toLowerCase\(\)\) \? DEFAULT_APP_NAME : raw/.test(serverJsCheck), "server.js must treat a legacy APP_NAME from an old .env as the default name");
+  assert.ok(gradle.includes('val legacyAppNames = setOf("family hub", "family file relay", "pingvin share", "orange hub")'), "build.gradle.kts must map a legacy APP_NAME to Mikan Hub");
+  assert.ok(read("android/app/src/main/java/org/orangehub/app/DropInbox.kt").includes('private const val NOTIFICATION_TAG = "orange_drop"'), "Drop notification tag stays frozen");
+  assert.ok(serverJsCheck.includes('const ANDROID_APP_SHARE_ID = (process.env.ANDROID_APP_SHARE_ID || "orange-hub-android")'), "Android APK share id default stays frozen");
+  assert.ok(serverJsCheck.includes(': "orangehub";') && gradle.includes('cfg("MOBILE_URL_SCHEME", "orangehub.mobileUrlScheme", "orangehub")') && gradle.includes('"orangehub-notif"'), "Mobile / notification URL schemes stay frozen");
+  for (const f of ["scripts/deploy.sh", "scripts/release-android.sh", "scripts/backup-local.sh"]) {
+    assert.ok(read(f).includes('DEPLOY_DIR="${DEPLOY_DIR:-/opt/orange-hub}"'), `${f} keeps the /opt/orange-hub deploy dir default`);
+  }
   const privacyGuardSrc = read("scripts/privacy-guard.mjs");
   for (const host of ["mikanhub.local", "mikanhub.test", "orangehub.local", "orangehub.test"]) {
     assert.ok(privacyGuardSrc.includes(`"${host}"`), `privacy-guard.mjs must allowlist placeholder ${host}`);

@@ -1,6 +1,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using OrangeHub.Core.Config;
 
 namespace OrangeHub.App.Native;
 
@@ -80,6 +81,76 @@ public static class SendToIntegrator
     public static void UnregisterContextMenu()
     {
         Registry.CurrentUser.DeleteSubKeyTree(ContextMenuKeyPath, throwOnMissingSubKey: false);
+    }
+
+    /// <summary>
+    /// Re-points an existing SendTo shortcut / context-menu entry at the running executable when it still
+    /// targets another one (e.g. OrangeHub.exe before the rename to MikanHub.exe). Only entries the user
+    /// already enabled are touched. Returns user-facing messages for any entry that could not be updated.
+    /// </summary>
+    public static IReadOnlyList<string> RefreshStaleRegistrations(string? executablePath = null)
+    {
+        var failures = new List<string>();
+        string exePath;
+        try
+        {
+            exePath = ResolveExecutablePath(executablePath);
+        }
+        catch (Exception ex)
+        {
+            failures.Add($"无法检查右键集成：{ex.Message}");
+            return failures;
+        }
+
+        try
+        {
+            if (IsSendToRegistered() && ShellPaths.NeedsRefresh(ReadShortcutTarget(GetSendToShortcutPath()), exePath))
+            {
+                RegisterSendTo(exePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            failures.Add($"「发送到 → 小橘传书」仍指向旧版程序，请在托盘菜单里重新注册：{ex.Message}");
+        }
+
+        try
+        {
+            string? command;
+            using (var key = Registry.CurrentUser.OpenSubKey(ContextMenuKeyPath + @"\command", writable: false))
+            {
+                command = key?.GetValue(string.Empty) as string;
+            }
+            if (command is not null && ShellPaths.NeedsRefresh(ShellPaths.ExtractExecutablePath(command), exePath))
+            {
+                RegisterContextMenu(exePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            failures.Add($"右键菜单「通过小橘传书发送」仍指向旧版程序，请在托盘菜单里重新注册：{ex.Message}");
+        }
+
+        return failures;
+    }
+
+    private static string? ReadShortcutTarget(string shortcutPath)
+    {
+        var shellType = Type.GetTypeFromProgID("WScript.Shell")
+            ?? throw new InvalidOperationException("无法初始化 Windows Script Host 组件以读取快捷方式");
+        dynamic? shell = null;
+        dynamic? shortcut = null;
+        try
+        {
+            shell = Activator.CreateInstance(shellType);
+            shortcut = shell!.CreateShortcut(shortcutPath);
+            return (string?)shortcut.TargetPath;
+        }
+        finally
+        {
+            if (shortcut is not null) Marshal.FinalReleaseComObject(shortcut);
+            if (shell is not null) Marshal.FinalReleaseComObject(shell);
+        }
     }
 
     private static string ResolveExecutablePath(string? overridePath)

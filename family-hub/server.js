@@ -174,7 +174,14 @@ const albumMetaStore = albumMeta.createAlbumMetaStore(
 );
 const ARTIFACTS_DIR = process.env.ARTIFACTS_DIR || "/data/artifacts";
 const DEFAULT_APP_URL = (process.env.APP_URL || "http://localhost:3100").replace(/\/+$/, "");
-const CANONICAL_APP_NAME = (process.env.APP_NAME || "Mikan Hub").trim() || "Mikan Hub";
+// 历史品牌名（含改名前的 orange hub）一律视为未配置，回落到当前对外展示名；
+// 旧部署 .env 里残留的 APP_NAME（改名前的 orange hub 等）同理，真正自定义的名称保持不变
+const LEGACY_APP_NAMES = new Set(["family hub", "family file relay", "pingvin share", "orange hub"]);
+const DEFAULT_APP_NAME = "Mikan Hub";
+const CANONICAL_APP_NAME = (() => {
+  const raw = String(process.env.APP_NAME || "").trim();
+  return !raw || LEGACY_APP_NAMES.has(raw.toLowerCase()) ? DEFAULT_APP_NAME : raw;
+})();
 const APP_DESCRIPTION = (process.env.APP_DESCRIPTION || "私密分层文件共享与家庭数字中心").trim() || "私密分层文件共享与家庭数字中心";
 const DEFAULT_LOCALE = (process.env.DEFAULT_LOCALE || "zh-CN").trim() || "zh-CN";
 const MOBILE_URL_SCHEME = /^[a-z][a-z0-9+.-]{1,31}$/.test(String(process.env.MOBILE_URL_SCHEME || "").trim())
@@ -193,8 +200,6 @@ const ARTIFACT_HOST_ENABLED =
   process.env.ENABLE_ARTIFACT_HOST != null && String(process.env.ENABLE_ARTIFACT_HOST).trim() !== ""
     ? String(process.env.ENABLE_ARTIFACT_HOST).trim().toLowerCase() === "true"
     : true;
-// 历史品牌名（含改名前的 orange hub）一律视为未配置，回落到当前对外展示名
-const LEGACY_APP_NAMES = new Set(["family hub", "family file relay", "pingvin share", "orange hub"]);
 const UPLOAD_ATTEMPT_ID_RE = /^[a-zA-Z0-9_-]{12,80}$/;
 const UPLOAD_SESSION_TTL_MS = 30 * 60 * 1000;
 const SHARE_ATTEMPT_MARKER_FILE = ".hub-attempt.json";
@@ -10770,7 +10775,7 @@ app.get("/api/family/photos/desktop-uploader.zip", asyncHandler(async (req, res)
   ]);
 
   res.set("Content-Type", "application/zip");
-  res.set("Content-Disposition", 'attachment; filename="FamilyHub-PhotoUploader.zip"');
+  res.set("Content-Disposition", 'attachment; filename="MikanHub-PhotoUploader.zip"');
   res.set("Content-Length", String(zipBuf.length));
   return res.send(zipBuf);
 }));

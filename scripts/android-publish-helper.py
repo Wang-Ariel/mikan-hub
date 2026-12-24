@@ -825,6 +825,17 @@ def safe_remove_share_file(real_share_dir: str, file_id: str) -> None:
                 pass
 
 
+DEFAULT_APP_NAME = "Mikan Hub"
+# Historical brand names (incl. the pre-rename "Orange Hub") are not custom names.
+LEGACY_APP_NAMES = {"family hub", "family file relay", "pingvin share", "orange hub"}
+
+
+def resolve_app_name(raw) -> str:
+    """Display name for the APK share title; matches family-hub/server.js CANONICAL_APP_NAME."""
+    name = str(raw or "").strip()
+    return DEFAULT_APP_NAME if not name or name.lower() in LEGACY_APP_NAMES else name
+
+
 def resolve_journal_path(cfg: dict) -> str:
     explicit = str(cfg.get("journalFile") or "").strip()
     if explicit:
@@ -1541,7 +1552,7 @@ def publish_release(cfg: dict, *, check_eligibility_only: bool = False, reconcil
 
         # 5. Prepare durable transaction journal BEFORE mutating live Share/File rows
         now_ms = int(time.time() * 1000)
-        app_name = (os.environ.get("APP_NAME") or "").strip() or "Mikan Hub"
+        app_name = resolve_app_name(cfg.get("appName") or os.environ.get("APP_NAME"))
         share_title = f"{app_name} 安卓 App v{ver_name}"
         share_desc = f"{app_name} 安卓客户端 v{ver_name} (versionCode={ver_code}, sha256={expected_sha256})"
 

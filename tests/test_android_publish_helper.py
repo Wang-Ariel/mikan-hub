@@ -74,6 +74,17 @@ class TestAndroidPublishHelperShareViews(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_resolve_app_name_maps_legacy_brand_names_to_mikan_hub(self):
+        for raw in (None, "", "  ", "Orange Hub", "orange hub", " Family Hub ", "Pingvin Share"):
+            self.assertEqual(self.mod.resolve_app_name(raw), "Mikan Hub", repr(raw))
+        self.assertEqual(self.mod.resolve_app_name(" Our Family Cloud "), "Our Family Cloud")
+        apply_path = os.path.join(REPO_ROOT, "patches", "pingvin", "apply.py")
+        spec = importlib.util.spec_from_file_location("pingvin_apply_for_test", apply_path)
+        apply_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(apply_mod)
+        self.assertEqual(apply_mod.resolve_app_name("Orange Hub"), "Mikan Hub")
+        self.assertEqual(apply_mod.resolve_app_name("Our Family Cloud"), "Our Family Cloud")
+
     def test_share_snapshots_match_ignores_views_only(self):
         a = {
             "id": {"t": "text", "v": "family-hub-android"},

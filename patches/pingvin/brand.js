@@ -10,8 +10,12 @@ exports.LEGACY_APP_NAMES = void 0;
 exports.resolveAppName = resolveAppName;
 exports.resolveConfigValue = resolveConfigValue;
 
-const CANONICAL_APP_NAME = (process.env.APP_NAME || "Mikan Hub").trim() || "Mikan Hub";
 const LEGACY_APP_NAMES = new Set(["family hub", "family file relay", "pingvin share", "orange hub"]);
+// A historical name left in APP_NAME (old .env: APP_NAME=Orange Hub) is not a custom brand either.
+const CANONICAL_APP_NAME = (() => {
+    const raw = String(process.env.APP_NAME || "").trim();
+    return !raw || LEGACY_APP_NAMES.has(raw.toLowerCase()) ? "Mikan Hub" : raw;
+})();
 const LEGACY_BRAND_TEXT_RE = /(?:(?<=\\n)|(?<![A-Za-z0-9]))(?:Family\s+Hub|Family\s+File\s+Relay|Pingvin\s+Share|Orange\s+Hub)(?![A-Za-z0-9])(?:\s*\u{1F427})?/giu;
 
 exports.CANONICAL_APP_NAME = CANONICAL_APP_NAME;
