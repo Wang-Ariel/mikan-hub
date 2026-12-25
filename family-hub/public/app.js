@@ -3,7 +3,7 @@
 
   const BOOT = window.__FAMILY_HUB_BOOT__ || { mode: "hub", shareId: null, assetVer: "" };
   const ASSET_VER = BOOT.assetVer ? String(BOOT.assetVer) : "";
-  const APP_NAME = (BOOT && typeof BOOT.appName === "string" && BOOT.appName.trim()) || "Orange Hub";
+  const APP_NAME = (BOOT && typeof BOOT.appName === "string" && BOOT.appName.trim()) || "Mikan Hub";
   const CUSTOM_BRAND_ICON_URL = (BOOT && typeof BOOT.brandIconUrl === "string" ? BOOT.brandIconUrl.trim() : "");
   const IS_IMMICH_ENABLED = !(BOOT.features && BOOT.features.immich === false);
   const DEFAULT_PHOTOS_URL = (BOOT && typeof BOOT.photosUrl === "string" ? BOOT.photosUrl : "").trim();
@@ -37,7 +37,7 @@
     return hasNativeChannel() || Boolean(window.AndroidBridge && typeof window.AndroidBridge[method] === "function");
   }
   const IS_ANDROID_APP =
-    hasNativeChannel() || Boolean(window.AndroidBridge) || /FamilyHubAndroid|OrangeHubAndroid/i.test(navigator.userAgent || "");
+    hasNativeChannel() || Boolean(window.AndroidBridge) || /FamilyHubAndroid|OrangeHubAndroid|MikanHubAndroid/i.test(navigator.userAgent || "");
 
   let nativeReqSeq = 0;
   const nativePending = new Map();
@@ -686,7 +686,7 @@
     state.detailItem = null;
     state.detailError = null;
     state.tab = "store";
-    document.title = "Orange Hub · 家庭共享广场";
+    document.title = `${APP_NAME} · 家庭共享广场`;
     try {
       if (window.history && typeof window.history.replaceState === "function") {
         window.history.replaceState(window.history.state, "", "/#tab=store");
@@ -1800,7 +1800,7 @@
         showToast(data.message || "打包原件失败，请稍后重试");
         return;
       }
-      triggerDirectBrowserDownload(data.downloadUrl, data.fileName || "OrangeHub-Photos.zip");
+      triggerDirectBrowserDownload(data.downloadUrl, data.fileName || "MikanHub-Photos.zip");
       showToast(`已开始打包下载 ${uniqueIds.length} 个原件 (ZIP)`);
     } catch (_e) {
       showToast("网络异常，打包下载失败");
@@ -2880,7 +2880,7 @@
       state.me = {
         authenticated: false,
         user: null,
-        appName: (state.me && state.me.appName) || "Orange Hub",
+        appName: (state.me && state.me.appName) || APP_NAME,
         appUrl: (state.me && state.me.appUrl) || "",
         oauthProviders: (state.me && Array.isArray(state.me.oauthProviders)) ? state.me.oauthProviders : [],
       };
@@ -5724,7 +5724,7 @@
       showToast("识别到外部链接，已复制到剪贴板");
       copyText(text);
     } else {
-      showToast("未识别到 Orange Hub 分享链接");
+      showToast(`未识别到 ${APP_NAME} 分享链接`);
     }
   }
 
@@ -6352,7 +6352,7 @@
     if (hasNativeMethod("downloadAndInstallUpdate")) {
       state.updateProgress = { percent: 0, status: "准备下载安装包…", error: "", downloading: true };
       render();
-      const fileName = latest.fileName || "OrangeHub-latest.apk";
+      const fileName = latest.fileName || "MikanHub-latest.apk";
       const sha256 = typeof latest.sha256 === "string" ? latest.sha256 : "";
       try {
         await callNative("downloadAndInstallUpdate", {
@@ -6966,7 +6966,7 @@
               const parsed = parseSafeDeepLinkTarget(item.target || item.url || "/");
               return {
                 id: Number(item.id || 0),
-                title: String(item.title || "Orange Hub 通知"),
+                title: String(item.title || `${APP_NAME} 通知`),
                 body: String(item.body || ""),
                 target: parsed ? parsed.canonicalTarget : "/",
                 itemType: String(item.itemType || "share"),
@@ -7036,7 +7036,7 @@
               body: JSON.stringify({
                 platform: "android",
                 deviceId: targetAndroidDeviceId,
-                deviceName: "Android · Orange Hub",
+                deviceName: `Android · ${APP_NAME}`,
               }),
             });
             const regData = await regRes.json().catch(() => ({}));
@@ -17382,7 +17382,7 @@
           <div style="display:flex;flex-direction:column;gap:10px;width:100%;min-width:0">
             <div style="display:inline-flex;align-items:center;gap:6px;font-size:13.5px;font-weight:700">${icon("smartphone", 15)}<span>多端批量上传与备份</span></div>
             <div class="settings-account-actions">
-              ${!IS_ANDROID_APP && cfg.backupReady ? `<a class="btn btn-primary btn-sm" href="/api/family/photos/desktop-uploader.zip" download="OrangeHub-PhotoUploader.zip">${icon("download", 14)}<span>电脑递归上传工具</span></a>` : ""}
+              ${!IS_ANDROID_APP && cfg.backupReady ? `<a class="btn btn-primary btn-sm" href="/api/family/photos/desktop-uploader.zip" download="MikanHub-PhotoUploader.zip">${icon("download", 14)}<span>电脑递归上传工具</span></a>` : ""}
               <a class="btn btn-secondary btn-sm" href="/s/${encodeURIComponent(ANDROID_APP_SHARE_ID)}">${icon("download", 14)}<span>下载安卓 App</span></a>
             </div>
             ${statsRowHtml}
@@ -18018,7 +18018,7 @@
       state.shareError = null;
       state.shareUnlocked = data.unlocked !== false;
       initDetailPreview(validatedItem);
-      document.title = `${validatedItem.name} · Orange Hub`;
+      document.title = `${validatedItem.name} · ${APP_NAME}`;
       if (state.shareUnlocked && !validatedItem.previewFileId && validatedItem.cardPreview && validatedItem.cardPreview.fileId) {
         openFilePreview(validatedItem, validatedItem.cardPreview.fileId);
       }
@@ -20259,7 +20259,7 @@
             }
             <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
               ${isRetryable ? `<button class="btn btn-primary" data-action="retry-single-share">${icon("refresh", 15)}<span>点击重试</span></button>` : ""}
-              ${isAuthed ? `<a class="btn ${isRetryable ? "btn-secondary" : "btn-primary"}" href="/">${icon("home", 15)}<span>返回家庭广场</span></a>` : `<a class="btn ${isRetryable ? "btn-secondary" : "btn-primary"}" href="/">登录 Orange Hub</a>`}
+              ${isAuthed ? `<a class="btn ${isRetryable ? "btn-secondary" : "btn-primary"}" href="/">${icon("home", 15)}<span>返回家庭广场</span></a>` : `<a class="btn ${isRetryable ? "btn-secondary" : "btn-primary"}" href="/">登录 Mikan Hub</a>`}
               ${
                 isPrivate && isAuthed
                   ? `<button class="btn btn-secondary" data-action="switch-account">切换账号登录</button>`
@@ -20619,7 +20619,7 @@
             <section class="settings-account-card">
               <div style="font-size:13px;font-weight:700;margin-bottom:10px">账号与高级后台</div>
               <div class="settings-account-actions">
-                ${!IS_ANDROID_APP ? `<a class="btn btn-secondary btn-sm" href="/api/family/photos/desktop-uploader.zip" download="OrangeHub-PhotoUploader.zip">${icon("download", 14)}<span>电脑上传工具</span></a>` : ""}
+                ${!IS_ANDROID_APP ? `<a class="btn btn-secondary btn-sm" href="/api/family/photos/desktop-uploader.zip" download="MikanHub-PhotoUploader.zip">${icon("download", 14)}<span>电脑上传工具</span></a>` : ""}
                 <button type="button" class="btn btn-secondary btn-sm" data-action="open-cloud-photos">${icon("external", 14)}<span>Immich 后台</span></button>
                 ${user.isAdmin ? `<a class="btn btn-secondary btn-sm" href="/admin">${icon("key", 14)}<span>Pingvin 后台</span></a>` : ""}
                 <button type="button" class="btn btn-secondary btn-sm" data-action="switch-account">${icon("users", 14)}<span>切换账号</span></button>
@@ -23471,7 +23471,7 @@
       };
       showConfirmDialog({
         title: "解除云相册绑定",
-        message: "解除后将暂停本账号在 Orange Hub 的云相册浏览与自动备份，不会删除 Immich 中已保存的照片。",
+        message: `解除后将暂停本账号在 ${APP_NAME} 的云相册浏览与自动备份，不会删除 Immich 中已保存的照片。`,
         confirmLabel: "确认解除",
         danger: true,
       }).then((confirmed) => {

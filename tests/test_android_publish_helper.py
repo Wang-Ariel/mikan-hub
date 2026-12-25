@@ -15,8 +15,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HELPER_PATH = REPO_ROOT / "scripts" / "android-publish-helper.py"
 # android/ 源码变更须同步递增 baseVersionCode（PR 门禁），日常小修只升 patch。
-GRADLE_VERSION_NAME = "0.1.3"
-GRADLE_BASE_VERSION_CODE = 4
+GRADLE_VERSION_NAME = "0.1.4"
+GRADLE_BASE_VERSION_CODE = 5
 
 
 def load_helper():
@@ -73,6 +73,17 @@ class TestAndroidPublishHelperShareViews(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
+
+    def test_resolve_app_name_maps_legacy_brand_names_to_mikan_hub(self):
+        for raw in (None, "", "  ", "Orange Hub", "orange hub", " Family Hub ", "Pingvin Share"):
+            self.assertEqual(self.mod.resolve_app_name(raw), "Mikan Hub", repr(raw))
+        self.assertEqual(self.mod.resolve_app_name(" Our Family Cloud "), "Our Family Cloud")
+        apply_path = os.path.join(REPO_ROOT, "patches", "pingvin", "apply.py")
+        spec = importlib.util.spec_from_file_location("pingvin_apply_for_test", apply_path)
+        apply_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(apply_mod)
+        self.assertEqual(apply_mod.resolve_app_name("Orange Hub"), "Mikan Hub")
+        self.assertEqual(apply_mod.resolve_app_name("Our Family Cloud"), "Our Family Cloud")
 
     def test_share_snapshots_match_ignores_views_only(self):
         a = {

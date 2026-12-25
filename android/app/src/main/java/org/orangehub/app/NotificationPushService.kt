@@ -49,7 +49,7 @@ class NotificationPushService : Service() {
 
         val ongoing = NotificationCompat.Builder(this, NotificationHelper.CHANNEL_SERVICE)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Orange Hub 实时通知运行中")
+            .setContentTitle("Mikan Hub 实时通知运行中")
             .setContentText("可在 App「我的 → 消息通知」切换为省电模式")
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setOngoing(true)
@@ -214,7 +214,7 @@ class NotificationPushService : Service() {
             val obj = JSONObject(rawJson)
             val evId = obj.optLong("id", headerId)
             if (evId > 0 && evId <= NotificationPrefs.getLastEventId(this)) return
-            val title = obj.optString("title", "Orange Hub 新分享")
+            val title = obj.optString("title", "Mikan Hub 新分享")
             val body = obj.optString("body", "点击查看详情")
             val target = NotificationDeepLinkValidator.extractTargetFromPayload(obj)
             val tag = obj.optString("tag", "")

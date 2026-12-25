@@ -1,4 +1,4 @@
-# Orange Hub Windows Camera Ingest One-Click Installer
+# Mikan Hub Windows Camera Ingest One-Click Installer
 # Run in PowerShell on your home Windows PC:
 #   powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
 
@@ -29,7 +29,7 @@ Copy-Item -Force (Join-Path $ScriptDir "windows_ingest.py") (Join-Path $AppDir "
 
 if (-not (Test-Path $EnvFile)) {
 @"
-# Orange Hub Windows Camera Ingest Configuration
+# Mikan Hub Windows Camera Ingest Configuration
 IMMICH_URL=https://photos.example.com
 IMMICH_API_KEY=REPLACE_WITH_YOUR_IMMICH_API_KEY
 DEFAULT_ALBUM_NAME=
@@ -55,7 +55,7 @@ $Action = New-ScheduledTaskAction -Execute $pythonExe -Argument "`"$AppDir\windo
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 3650) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
 
-Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description "Auto-uploads camera inbox and SD card photos to Orange Hub Immich" -Force | Out-Null
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description "Auto-uploads camera inbox and SD card photos to Mikan Hub Immich" -Force | Out-Null
 
 Write-Host "==> 4/4 Testing Immich connection..."
 $envText = Get-Content -Raw $EnvFile

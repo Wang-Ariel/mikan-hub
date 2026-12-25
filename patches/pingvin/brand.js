@@ -1,17 +1,22 @@
 "use strict";
-// Unified brand resolution for Pingvin Share (Orange Hub).
+// Unified brand resolution for Pingvin Share (Mikan Hub).
 // Reversible read-only runtime overlay: keeps Pingvin edit page titles,
-// /api/configs, and email sender/templates aligned with Orange Hub even when
-// legacy DB config rows still contain "Family Hub" / "Pingvin Share".
+// /api/configs, and email sender/templates aligned with Mikan Hub even when
+// legacy DB config rows still contain "Family Hub" / "Pingvin Share" / "Orange Hub"
+// (the pre-rename display name).
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.CANONICAL_APP_NAME = void 0;
 exports.LEGACY_APP_NAMES = void 0;
 exports.resolveAppName = resolveAppName;
 exports.resolveConfigValue = resolveConfigValue;
 
-const CANONICAL_APP_NAME = (process.env.APP_NAME || "Orange Hub").trim() || "Orange Hub";
-const LEGACY_APP_NAMES = new Set(["family hub", "family file relay", "pingvin share"]);
-const LEGACY_BRAND_TEXT_RE = /(?:(?<=\\n)|(?<![A-Za-z0-9]))(?:Family\s+Hub|Family\s+File\s+Relay|Pingvin\s+Share)(?![A-Za-z0-9])(?:\s*\u{1F427})?/giu;
+const LEGACY_APP_NAMES = new Set(["family hub", "family file relay", "pingvin share", "orange hub"]);
+// A historical name left in APP_NAME (old .env: APP_NAME=Orange Hub) is not a custom brand either.
+const CANONICAL_APP_NAME = (() => {
+    const raw = String(process.env.APP_NAME || "").trim();
+    return !raw || LEGACY_APP_NAMES.has(raw.toLowerCase()) ? "Mikan Hub" : raw;
+})();
+const LEGACY_BRAND_TEXT_RE = /(?:(?<=\\n)|(?<![A-Za-z0-9]))(?:Family\s+Hub|Family\s+File\s+Relay|Pingvin\s+Share|Orange\s+Hub)(?![A-Za-z0-9])(?:\s*\u{1F427})?/giu;
 
 exports.CANONICAL_APP_NAME = CANONICAL_APP_NAME;
 exports.LEGACY_APP_NAMES = LEGACY_APP_NAMES;

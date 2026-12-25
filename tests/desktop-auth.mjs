@@ -1,7 +1,7 @@
 /**
  * Gate 3: 桌面客户端「浏览器一键登录」（PKCE S256 配对）契约与安全测试（真实 Express 服务、隔离 SQLite 夹具）。
  * start → /desktop-auth 确认页（未登录先登录再回来）→ approve / deny（严格同源 + 一次性表单令牌）→ poll 校验 verifier、
- * 一次性消费并通过标准 Set-Cookie 下发 Orange Hub 会话；覆盖防重放、并发消费、过期、拒绝、跨站与限流等负向用例。
+ * 一次性消费并通过标准 Set-Cookie 下发 Mikan Hub 会话；覆盖防重放、并发消费、过期、拒绝、跨站与限流等负向用例。
  */
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -129,7 +129,7 @@ try {
   });
 
   let approvedSessionCookie = "";
-  await test("确认页：已登录只显示「允许『设备名』登录 Orange Hub？」与两个按钮（设备名转义）；防嵌套 / CSP / no-store；无效配对 410", async () => {
+  await test("确认页：已登录只显示「允许『设备名』登录 Mikan Hub？」与两个按钮（设备名转义）；防嵌套 / CSP / no-store；无效配对 410", async () => {
     const p = await newPair('<img src=x onerror=alert(1)>"&PC');
     const { res, html } = await page(p.pairId, ctx.ownerCookie);
     assert.equal(res.status, 200);
@@ -138,7 +138,7 @@ try {
     assert.match(res.headers.get("content-security-policy") || "", /frame-ancestors 'none'/);
     assert.match(res.headers.get("content-security-policy") || "", /form-action 'self'/);
     assert.ok(!html.includes("<img src=x"), "设备名必须转义");
-    assert.ok(html.includes("允许「&lt;img src=x onerror=alert(1)&gt;&quot;&amp;PC」登录 Orange Hub？"));
+    assert.ok(html.includes("允许「&lt;img src=x onerror=alert(1)&gt;&quot;&amp;PC」登录 Mikan Hub？"));
     assert.equal((html.match(/<button /g) || []).length, 2, "只有两个按钮");
     assert.ok(html.includes(">允许登录</button>") && html.includes(">取消</button>"));
     assert.ok(html.includes('action="/api/desktop/auth/approve"') && html.includes('action="/api/desktop/auth/deny"'));
@@ -163,7 +163,7 @@ try {
     const p = await newPair("客厅电脑");
     const anon = await page(p.pairId);
     assert.equal(anon.res.status, 200);
-    assert.ok(anon.html.includes("请先登录 Orange Hub"));
+    assert.ok(anon.html.includes("请先登录 Mikan Hub"));
     assert.ok(!anon.html.includes('name="csrf"'), "未登录不渲染确认表单");
     assert.equal(setCookies(anon.res).filter(Boolean).length, 0, "确认页不写任何 Cookie（不依赖跨标签共享的回跳记号）");
     assert.match(anon.html, /<meta http-equiv="refresh" content="\d+" \/>/, "未登录时本页自动刷新，等待另一标签页完成登录");
@@ -234,7 +234,7 @@ try {
     const payload = JSON.parse(Buffer.from(approvedSessionCookie.split(".")[1], "base64url").toString("utf8"));
     assert.equal(payload.sub, ctx.owner.id);
     assert.equal(payload.desktopApp, true);
-    // 下发的就是标准 Orange Hub 会话：可直接调用瞬传与家庭 API
+    // 下发的就是标准 Mikan Hub 会话：可直接调用瞬传与家庭 API
     const devs = await fetch(`${base}/api/drop/devices`, { headers: { Cookie: approvedSessionCookie } });
     assert.equal(devs.status, 200);
     assert.equal((await devs.json()).me.id, ctx.owner.id);

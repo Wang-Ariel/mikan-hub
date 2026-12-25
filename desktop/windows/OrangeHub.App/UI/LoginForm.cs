@@ -40,7 +40,7 @@ public sealed class LoginForm : Form
         _demoMode = demoMode;
 
         _windowIcon = TrayIconFactory.CreateStatusIcon(DropConnectionState.Connected);
-        Text = "Orange Hub · 登录授权";
+        Text = "Mikan Hub · 登录授权";
         Icon = _windowIcon;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -57,7 +57,7 @@ public sealed class LoginForm : Form
 
         Controls.Add(new Label
         {
-            Text = "Orange Hub",
+            Text = "Mikan Hub",
             Font = OrangeTheme.UiFont(15f, FontStyle.Bold),
             ForeColor = OrangeTheme.InkPrimary,
             AutoSize = true,
@@ -97,7 +97,7 @@ public sealed class LoginForm : Form
             Size = new Size(376, 28),
             Font = OrangeTheme.UiFont(10f),
             BorderStyle = BorderStyle.FixedSingle,
-            PlaceholderText = "https://orangehub.example.com"
+            PlaceholderText = "https://hub.example.com"
         };
         card.Controls.Add(_serverUrlBox);
 

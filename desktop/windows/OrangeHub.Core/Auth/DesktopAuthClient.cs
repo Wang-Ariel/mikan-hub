@@ -19,7 +19,7 @@ public sealed class DesktopAuthClient
 
     public async Task<DesktopAuthStartResult> StartAsync(string deviceName, CancellationToken ct = default)
     {
-        var baseUri = _http.BaseUri ?? throw new InvalidOperationException("请先配置 Orange Hub 服务器地址");
+        var baseUri = _http.BaseUri ?? throw new InvalidOperationException("请先配置 Mikan Hub 服务器地址");
         var pkce = PkceGenerator.CreateS256();
         var cleanName = string.IsNullOrWhiteSpace(deviceName) ? "Windows 电脑" : deviceName.Trim();
 
@@ -124,7 +124,7 @@ public sealed class DesktopAuthClient
                     $"服务器返回了无法识别的授权状态（status={status ?? "空"}），已拒绝建立登录态，请重试。");
             }
 
-            var baseUri = _http.BaseUri ?? throw new InvalidOperationException("尚未配置 Orange Hub 服务器地址");
+            var baseUri = _http.BaseUri ?? throw new InvalidOperationException("尚未配置 Mikan Hub 服务器地址");
             var freshCookies = ParseResponseSetCookies(resp, baseUri);
             if (freshCookies.Count == 0)
             {

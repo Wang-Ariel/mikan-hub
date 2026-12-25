@@ -248,7 +248,7 @@ class MainActivity : AppCompatActivity() {
     private val notifPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (!granted) {
-                Toast.makeText(this, "请在系统设置中允许 Orange Hub 发送通知", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "请在系统设置中允许 Mikan Hub 发送通知", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "系统通知权限已授权", Toast.LENGTH_SHORT).show()
                 NotificationHelper.syncSchedule(this)
@@ -437,7 +437,7 @@ class MainActivity : AppCompatActivity() {
 
             "downloadAndInstallUpdate" -> {
                 val apkUrl = args.optString("apkUrl", "")
-                val fileName = args.optString("fileName", "OrangeHub-latest.apk")
+                val fileName = args.optString("fileName", "MikanHub-latest.apk")
                 val expectedSha256 = if (args.has("expectedSha256")) args.optString("expectedSha256", "") else null
                 startInAppApkUpdate(apkUrl, fileName, expectedSha256)
                 sendBridgeReply(replyProxy, reqId, true, true)
@@ -1726,7 +1726,7 @@ class MainActivity : AppCompatActivity() {
                 if (!cookie.isNullOrEmpty()) addRequestHeader("Cookie", cookie)
                 addRequestHeader("User-Agent", userAgent)
                 setTitle(fileName)
-                setDescription("Orange Hub 正在下载")
+                setDescription("Mikan Hub 正在下载")
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
                 if (!mimetype.isNullOrBlank()) setMimeType(mimetype)

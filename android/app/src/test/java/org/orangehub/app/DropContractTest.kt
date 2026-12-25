@@ -219,9 +219,9 @@ class DropContractTest {
     )!!
 
     @Test
-    fun savePlanTargetsPublicDownloadsOrangeHub() {
+    fun savePlanTargetsPublicDownloadsMikanHub() {
         val p = DropSavePlanner.plan(fileItem("家庭 账单.pdf"), sdkInt = 34, hasLegacyWritePermission = false)
-        assertEquals(DropSavePlan("OrangeHub", "家庭 账单.pdf", "application/pdf", isImage = false, usePublicDownloads = true), p)
+        assertEquals(DropSavePlan("MikanHub", "家庭 账单.pdf", "application/pdf", isImage = false, usePublicDownloads = true), p)
         val img = DropSavePlanner.plan(fileItem("截图.png", "image/png", "image"), sdkInt = 30, hasLegacyWritePermission = false)
         assertTrue(img.isImage && img.usePublicDownloads)
         assertFalse("SVG 声明为 file 时不按图片入库", DropSavePlanner.plan(fileItem("a.svg", "image/svg+xml"), 34, false).isImage)
@@ -276,7 +276,7 @@ class DropContractTest {
         assertEquals("妈妈（iPhone）发来文字：hi", t.body)
         val f = DropNotificationText.of(fileItem("家庭 账单.pdf"))
         assertEquals("小橘传书", f.title)
-        assertEquals("家人发来文件：家庭 账单.pdf · 10 B · 点按保存到 Download/OrangeHub", f.body)
+        assertEquals("家人发来文件：家庭 账单.pdf · 10 B · 点按保存到 Download/MikanHub", f.body)
         val img = DropNotificationText.of(fileItem("", "image/png", "image"))
         assertTrue(img.body.startsWith("家人发来图片：图片 · "))
     }
@@ -325,15 +325,15 @@ class DropContractTest {
     fun sendSummaryCountsItemsSkippedAfterAuthLoss() {
         assertEquals("已发送 3 项到「书房电脑」", DropSendSummary.message("书房电脑", sent = 3, failures = emptyList(), notSentAfterAuthLoss = 0))
         // failures 只含非登录失效的失败；notSentAfterAuthLoss 含遇到 401 的那一项与其后全部未尝试的条目
-        assertEquals("已发送 1 项，其余 4 项因登录失效未发，请打开 Orange Hub 重新登录", DropSendSummary.message("书房电脑", sent = 1, failures = emptyList(), notSentAfterAuthLoss = 4))
-        assertEquals("登录已失效，5 项均未发出，请打开 Orange Hub 重新登录", DropSendSummary.message("书房电脑", sent = 0, failures = emptyList(), notSentAfterAuthLoss = 5))
+        assertEquals("已发送 1 项，其余 4 项因登录失效未发，请打开 Mikan Hub 重新登录", DropSendSummary.message("书房电脑", sent = 1, failures = emptyList(), notSentAfterAuthLoss = 4))
+        assertEquals("登录已失效，5 项均未发出，请打开 Mikan Hub 重新登录", DropSendSummary.message("书房电脑", sent = 0, failures = emptyList(), notSentAfterAuthLoss = 5))
         // 401 之前已有非登录原因的失败：分开提示，不把先前失败归成登录失效
         assertEquals(
-            "已发送 2 项，失败 1 项：c.bin（超过 50 MB），其余 3 项因登录失效未发，请打开 Orange Hub 重新登录",
+            "已发送 2 项，失败 1 项：c.bin（超过 50 MB），其余 3 项因登录失效未发，请打开 Mikan Hub 重新登录",
             DropSendSummary.message("书房电脑", sent = 2, failures = listOf("c.bin（超过 50 MB）"), notSentAfterAuthLoss = 3)
         )
         assertEquals(
-            "失败 1 项：a（网络异常），其余 2 项因登录失效未发，请打开 Orange Hub 重新登录",
+            "失败 1 项：a（网络异常），其余 2 项因登录失效未发，请打开 Mikan Hub 重新登录",
             DropSendSummary.message("书房电脑", sent = 0, failures = listOf("a（网络异常）"), notSentAfterAuthLoss = 2)
         )
         assertEquals("已发送 2 项，1 项失败：c.bin（超过 50 MB）", DropSendSummary.message("书房电脑", sent = 2, failures = listOf("c.bin（超过 50 MB）"), notSentAfterAuthLoss = 0))
@@ -346,12 +346,12 @@ class DropContractTest {
     fun saveLocationTextMatchesActualDestination() {
         val pub = DropSavePlanner.plan(fileItem("a.pdf"), sdkInt = 34, hasLegacyWritePermission = false)
         val legacy = DropSavePlanner.plan(fileItem("a.pdf"), sdkInt = 28, hasLegacyWritePermission = false)
-        assertEquals("Download/OrangeHub", pub.locationLabel)
-        assertEquals("本应用的下载目录（Android/data/…/files/Download/OrangeHub）", legacy.locationLabel)
-        assertTrue(DropNotificationText.of(fileItem("a.pdf"), pub.locationLabel).body.endsWith("点按保存到 Download/OrangeHub"))
+        assertEquals("Download/MikanHub", pub.locationLabel)
+        assertEquals("本应用的下载目录（Android/data/…/files/Download/MikanHub）", legacy.locationLabel)
+        assertTrue(DropNotificationText.of(fileItem("a.pdf"), pub.locationLabel).body.endsWith("点按保存到 Download/MikanHub"))
         val legacyBody = DropNotificationText.of(fileItem("a.pdf"), legacy.locationLabel).body
-        assertTrue(legacyBody.endsWith("点按保存到本应用的下载目录（Android/data/…/files/Download/OrangeHub）"))
-        assertFalse(legacyBody.contains("点按保存到 Download/OrangeHub"))
+        assertTrue(legacyBody.endsWith("点按保存到本应用的下载目录（Android/data/…/files/Download/MikanHub）"))
+        assertFalse(legacyBody.contains("点按保存到 Download/MikanHub"))
     }
 
     @Test

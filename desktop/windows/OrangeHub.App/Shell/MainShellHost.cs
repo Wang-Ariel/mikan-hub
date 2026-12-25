@@ -5,7 +5,7 @@ using OrangeHub.Core.Shell;
 namespace OrangeHub.App.Shell;
 
 /// <summary>
-/// Concrete Phase 2+ extension host for the full Orange Hub Windows desktop shell.
+/// Concrete Phase 2+ extension host for the full Mikan Hub Windows desktop shell.
 /// Holds the exact OrangeHub.Core config & authenticated HttpClient/CookieContainer so future
 /// modules (system WebView2 main window, local folder auto-backup worker, cloud photos) plug in
 /// cleanly without rewriting authentication or tray infrastructure.
@@ -40,7 +40,7 @@ public sealed class MainShellHost : IMainShellHost
 
     public string MainSurfaceTitle
     {
-        get { lock (_sync) return _mainSurface?.DisplayTitle ?? "打开 Orange Hub 主界面"; }
+        get { lock (_sync) return _mainSurface?.DisplayTitle ?? "打开 Mikan Hub 主界面"; }
     }
 
     public IReadOnlyList<IBackgroundSyncWorker> BackgroundWorkers

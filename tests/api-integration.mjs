@@ -774,7 +774,7 @@ try {
 
     const pushedChunk = await reader.read();
     const sseText = decoder.decode(pushedChunk.value);
-    assert.ok(sseText.includes("event: notification") && sseText.includes("Orange Hub 测试通知"), `Unexpected SSE payload: ${sseText}`);
+    assert.ok(sseText.includes("event: notification") && sseText.includes("Mikan Hub 测试通知"), `Unexpected SSE payload: ${sseText}`);
 
     // [Codex M2] Ownership & platform enforcement + credential-rotation SSE close & queue clear
     // 1. Another account MUST NOT hijack an existing Android deviceId
@@ -7440,12 +7440,12 @@ print("R3B1_CONCURRENT_GUARD_OK")
         await new Promise((r) => setTimeout(r, 100));
       }
 
-      // 1. Verify Issue 8: Pingvin DB general.appName = 'Family Hub' MUST NOT override 'Orange Hub'!
+      // 1. Verify Issue 8: Pingvin DB general.appName = 'Family Hub' MUST NOT override 'Mikan Hub'!
       const meAnon = await (await fetch(`${baseUrl}/api/family/me`)).json();
-      assert.equal(meAnon.appName, "Orange Hub", "Unauthenticated /api/family/me must block stale Pingvin DB general.appName='Family Hub'");
+      assert.equal(meAnon.appName, "Mikan Hub", "Unauthenticated /api/family/me must block stale Pingvin DB general.appName='Family Hub'");
       const htmlRes = await fetch(`${baseUrl}/`);
       const htmlText = await htmlRes.text();
-      assert.ok(htmlText.includes("Orange Hub"), "HTML shell must display Orange Hub");
+      assert.ok(htmlText.includes("Mikan Hub"), "HTML shell must display Mikan Hub");
       assert.ok(!htmlText.includes("Family Hub"), "HTML shell must not display stale Family Hub");
 
       // 2. Verify M2: /poll returns BOTH pre-migration pending Android notifications!
@@ -7497,23 +7497,111 @@ print("R3B1_CONCURRENT_GUARD_OK")
   await test("[Codex R2 Rename] /api/family/me blocks stale Pingvin DB general.appName ('Family File Relay' / 'Family Hub' / 'Pingvin Share')", async () => {
     // ctx.pingvinDbPath fixture sets general.appName = 'Family File Relay'
     const meAnon = await (await fetch(`${ctx.baseUrl}/api/family/me`)).json();
-    assert.equal(meAnon.appName, "Orange Hub", "Unauthenticated /api/family/me must return Orange Hub");
+    assert.equal(meAnon.appName, "Mikan Hub", "Unauthenticated /api/family/me must return Mikan Hub");
     const meAuth = await (await fetch(`${ctx.baseUrl}/api/family/me`, { headers: { Cookie: ctx.ownerCookie } })).json();
-    assert.equal(meAuth.appName, "Orange Hub", "Authenticated /api/family/me must return Orange Hub");
+    assert.equal(meAuth.appName, "Mikan Hub", "Authenticated /api/family/me must return Mikan Hub");
 
-    // Mutate fixture DB to exact production value 'Family Hub' and verify /api/family/me still returns 'Orange Hub'
+    // Mutate fixture DB to exact production value 'Family Hub' and verify /api/family/me still returns 'Mikan Hub'
     const pdb = new DatabaseSync(ctx.pingvinDbPath);
     pdb.prepare("UPDATE Config SET value = 'Family Hub' WHERE category = 'general' AND name = 'appName'").run();
     pdb.close();
     const meProdVal = await (await fetch(`${ctx.baseUrl}/api/family/me`, { headers: { Cookie: ctx.ownerCookie } })).json();
-    assert.equal(meProdVal.appName, "Orange Hub", "Pingvin DB general.appName='Family Hub' must be blocked from overriding Orange Hub");
+    assert.equal(meProdVal.appName, "Mikan Hub", "Pingvin DB general.appName='Family Hub' must be blocked from overriding Mikan Hub");
 
     // Also verify 'Pingvin Share' is blocked
     const pdb2 = new DatabaseSync(ctx.pingvinDbPath);
     pdb2.prepare("UPDATE Config SET value = 'Pingvin Share' WHERE category = 'general' AND name = 'appName'").run();
     pdb2.close();
     const mePingvin = await (await fetch(`${ctx.baseUrl}/api/family/me`)).json();
-    assert.equal(mePingvin.appName, "Orange Hub", "Pingvin DB general.appName='Pingvin Share' must be blocked");
+    assert.equal(mePingvin.appName, "Mikan Hub", "Pingvin DB general.appName='Pingvin Share' must be blocked");
+  });
+
+  await test("[Mikan Hub Rename] live Pingvin DB general.appName = 'Orange Hub' (pre-rename value) maps to 'Mikan Hub'; legacy iOS Shortcut env and OrangeHubAndroid UA stay compatible", async () => {
+    const require = (await import("node:module")).default.createRequire(import.meta.url);
+    const setPingvinAppName = (value) => {
+      const pdb = new DatabaseSync(ctx.pingvinDbPath);
+      try {
+        pdb.prepare("UPDATE Config SET value = ? WHERE category = 'general' AND name = 'appName'").run(value);
+      } finally {
+        pdb.close();
+      }
+    };
+    try {
+      for (const legacy of ["Orange Hub", "orange hub", "  ORANGE HUB  "]) {
+        setPingvinAppName(legacy);
+        const meAnon = await (await fetch(`${ctx.baseUrl}/api/family/me`)).json();
+        assert.equal(meAnon.appName, "Mikan Hub", `Unauthenticated /api/family/me must map legacy Pingvin appName ${JSON.stringify(legacy)} -> Mikan Hub`);
+        const meAuth = await (await fetch(`${ctx.baseUrl}/api/family/me`, { headers: { Cookie: ctx.ownerCookie } })).json();
+        assert.equal(meAuth.appName, "Mikan Hub", `Authenticated /api/family/me must map legacy Pingvin appName ${JSON.stringify(legacy)} -> Mikan Hub`);
+      }
+      const htmlText = await (await fetch(`${ctx.baseUrl}/`)).text();
+      assert.ok(htmlText.includes("Mikan Hub"), "HTML shell must display Mikan Hub");
+      assert.ok(!htmlText.includes("Orange Hub"), "HTML shell must not display the pre-rename Orange Hub name");
+
+      // A genuinely custom display name in Pingvin DB is still honoured (only legacy names are remapped).
+      setPingvinAppName("Our Family Cloud");
+      const meCustom = await (await fetch(`${ctx.baseUrl}/api/family/me`)).json();
+      assert.equal(meCustom.appName, "Our Family Cloud", "Custom Pingvin appName must not be overridden");
+    } finally {
+      setPingvinAppName("Pingvin Share");
+    }
+
+    // Pingvin runtime brand overlay maps the pre-rename name in appName and email templates too.
+    const brandModPath = path.join(REPO_ROOT, "patches/pingvin/brand.js");
+    const prevAppName = process.env.APP_NAME;
+    delete process.env.APP_NAME;
+    delete require.cache[require.resolve(brandModPath)];
+    try {
+      const brand = require(brandModPath);
+      assert.equal(brand.CANONICAL_APP_NAME, "Mikan Hub");
+      assert.ok(brand.LEGACY_APP_NAMES.has("orange hub"), "brand.js LEGACY_APP_NAMES must include the pre-rename 'orange hub'");
+      assert.equal(brand.resolveConfigValue("general.appName", "Orange Hub"), "Mikan Hub");
+      assert.equal(brand.resolveConfigValue("email.inviteSubject", "Orange Hub invite"), "Mikan Hub invite");
+      assert.equal(brand.resolveConfigValue("email.shareRecipientsMessage", "Shared securely with Orange Hub"), "Shared securely with Mikan Hub");
+      assert.equal(brand.resolveConfigValue("email.inviteSubject", "Orange Hubble invite"), "Orange Hubble invite", "Word-boundary guard must not rewrite unrelated words");
+
+      // An old deployment .env may still say APP_NAME=Orange Hub: that is the legacy default, not a custom brand.
+      for (const [envName, expected] of [["Orange Hub", "Mikan Hub"], ["  family hub ", "Mikan Hub"], ["Our Family Cloud", "Our Family Cloud"]]) {
+        process.env.APP_NAME = envName;
+        delete require.cache[require.resolve(brandModPath)];
+        const b = require(brandModPath);
+        assert.equal(b.CANONICAL_APP_NAME, expected, `brand.js APP_NAME=${JSON.stringify(envName)} -> ${expected}`);
+        assert.equal(b.resolveConfigValue("general.appName", "Orange Hub"), expected);
+        assert.equal(b.resolveConfigValue("email.inviteSubject", "Orange Hub invite"), `${expected} invite`);
+      }
+    } finally {
+      delete require.cache[require.resolve(brandModPath)];
+      if (prevAppName === undefined) delete process.env.APP_NAME;
+      else process.env.APP_NAME = prevAppName;
+    }
+
+    // Legacy iOS Shortcut env name keeps working.
+    const dropShortcut = require(path.join(REPO_ROOT, "family-hub/drop-shortcut.js"));
+    const legacyUrl = "https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef";
+    assert.equal(dropShortcut.icloudShortcutUrl({ ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL: legacyUrl }), legacyUrl, "ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL must stay supported");
+
+    // Web UI still recognises every historical Android App UA token, plus the new one.
+    const appJs = fs.readFileSync(path.join(REPO_ROOT, "family-hub/public/app.js"), "utf8");
+    const uaMatch = appJs.match(/\/(FamilyHubAndroid\|[A-Za-z|]+)\/i\.test\(navigator\.userAgent/);
+    assert.ok(uaMatch, "app.js must keep the Android App UA detection regex");
+    const uaRe = new RegExp(uaMatch[1], "i");
+    for (const ua of ["Mozilla/5.0 (Linux; Android 14) FamilyHubAndroid/0.1.4", "Mozilla/5.0 (Linux; Android 14) OrangeHubAndroid/0.1.3", "Mozilla/5.0 (Linux; Android 14) MikanHubAndroid/0.1.4"]) {
+      assert.ok(uaRe.test(ua), `Android App UA must be recognised: ${ua}`);
+    }
+    assert.ok(!uaRe.test("Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile Safari/537.36"), "Plain Android browsers must not be treated as the App");
+
+    // The hub itself, started with an un-migrated .env (APP_NAME=Orange Hub), serves the new name everywhere.
+    const legacyEnvCtx = await startFixtureServer({ env: { APP_NAME: "Orange Hub" } });
+    try {
+      const meLegacyEnv = await (await fetch(`${legacyEnvCtx.baseUrl}/api/family/me`, { headers: { Cookie: legacyEnvCtx.ownerCookie } })).json();
+      assert.equal(meLegacyEnv.appName, "Mikan Hub", "APP_NAME=Orange Hub (old .env) must resolve to Mikan Hub");
+      const shell = await (await fetch(`${legacyEnvCtx.baseUrl}/`)).text();
+      assert.ok(shell.includes("Mikan Hub") && !shell.includes("Orange Hub"), "HTML shell must not keep the pre-rename name from an old .env");
+      const manifest = await (await fetch(`${legacyEnvCtx.baseUrl}/manifest.webmanifest`)).text();
+      assert.ok(!manifest.includes("Orange Hub"), "PWA manifest must not keep the pre-rename name from an old .env");
+    } finally {
+      await legacyEnvCtx.stop();
+    }
   });
 
   await test("[Codex R3 M4] Web Push endpoint dedup persists client candidate->real deviceId alias so lost-response DELETE revokes real registration", async () => {
@@ -7578,7 +7666,7 @@ print("R3B1_CONCURRENT_GUARD_OK")
     assert.equal(delAgain.deleted, false);
   });
 
-  await test("[Codex R3 Rename-Closure] Pingvin patched ConfigService unifies Orange Hub across edit page title, /api/configs, SMTP disabled guard, and isolated email transport", async () => {
+  await test("[Codex R3 Rename-Closure] Pingvin patched ConfigService unifies Mikan Hub across edit page title, /api/configs, SMTP disabled guard, and isolated email transport", async () => {
     const brandMod = vm.runInNewContext(
       `(function(){ const exports = {}; const module = { exports }; ${fs.readFileSync(
         path.join(REPO_ROOT, "patches", "pingvin", "brand.js"),
@@ -7673,7 +7761,7 @@ print("R3B1_CONCURRENT_GUARD_OK")
         "--output-dir",
         path.join(tmpCfgRoot, "out"),
         "--app-name",
-        "Orange Hub",
+        "Mikan Hub",
         "--only",
         cfgRel,
       ],
@@ -7699,17 +7787,17 @@ print("R3B1_CONCURRENT_GUARD_OK")
       { category: "email", name: "inviteMessage", type: "text", value: null, defaultValue: "You were invited to Pingvin Share: {url}\\n\\nPingvin Share 🐧", secret: true, locked: false, order: 7 },
     ];
 
-    // 1. Legacy DB config ("Family Hub" & "Pingvin Share") resolves to "Orange Hub" on BOTH get() and list() (edit page /api/configs)
-    for (const legacyVal of ["Family Hub", "Family File Relay", "Pingvin Share", null]) {
+    // 1. Legacy DB config ("Family Hub" / "Pingvin Share" / pre-rename "Orange Hub") resolves to "Mikan Hub" on BOTH get() and list() (edit page /api/configs)
+    for (const legacyVal of ["Family Hub", "Family File Relay", "Pingvin Share", "Orange Hub", "  orange hub  ", null]) {
       const cfg = new PatchedConfigService(makeVars(false, legacyVal), {});
-      assert.equal(cfg.get("general.appName"), "Orange Hub", `Patched ConfigService.get must map legacy '${legacyVal}' -> Orange Hub`);
+      assert.equal(cfg.get("general.appName"), "Mikan Hub", `Patched ConfigService.get must map legacy '${legacyVal}' -> Mikan Hub`);
       const publicList = await cfg.list();
       const appNameEntry = publicList.find((e) => e.key === "general.appName");
-      assert.equal(appNameEntry.value, "Orange Hub", `GET /api/configs list() must serve Orange Hub for legacy '${legacyVal}'`);
+      assert.equal(appNameEntry.value, "Mikan Hub", `GET /api/configs list() must serve Mikan Hub for legacy '${legacyVal}'`);
       // Exact Pingvin edit.js title formula: `${e} - ${r.get("general.appName")}`
       const editPageTitle = `Edit demo-share - ${appNameEntry.value}`;
-      assert.equal(editPageTitle, "Edit demo-share - Orange Hub");
-      assert.ok(!editPageTitle.includes("Family Hub") && !editPageTitle.includes("Pingvin Share"));
+      assert.equal(editPageTitle, "Edit demo-share - Mikan Hub");
+      assert.ok(!editPageTitle.includes("Family Hub") && !editPageTitle.includes("Pingvin Share") && !editPageTitle.includes("Orange Hub"));
     }
 
     // 2. Rollback verification: unmodified orig/config.service.js still reads raw DB value
@@ -7770,7 +7858,7 @@ print("R3B1_CONCURRENT_GUARD_OK")
     await assert.rejects(() => offHarness.sendShareRecipients("member@example.com", "demo"), /Email service disabled/);
     assert.equal(offHarness.sentMessages.length, 0, "SMTP disabled must send zero emails");
 
-    // 3b. SMTP enabled under legacy DB ("Family Hub" + default "Pingvin Share" templates) -> ALL sender & templates use "Orange Hub"!
+    // 3b. SMTP enabled under legacy DB ("Family Hub" + default "Pingvin Share" templates) -> ALL sender & templates use "Mikan Hub"!
     const cfgOn = new PatchedConfigService(makeVars(true, "Family Hub"), {});
     const onHarness = await runEmailHarness(cfgOn);
     await onHarness.sendShareRecipients("member@example.com", "demo-share");
@@ -7778,13 +7866,13 @@ print("R3B1_CONCURRENT_GUARD_OK")
     await onHarness.sendTestMail("admin@example.com");
     assert.equal(onHarness.sentMessages.length, 4);
     for (const m of onHarness.sentMessages) {
-      assert.equal(m.from, '"Orange Hub" <noreply@example.com>', `Email sender must be Orange Hub, got ${m.from}`);
+      assert.equal(m.from, '"Mikan Hub" <noreply@example.com>', `Email sender must be Mikan Hub, got ${m.from}`);
       assert.ok(!/Family\s+Hub|Pingvin\s+Share|Family\s+File\s+Relay/i.test(m.subject), `Email subject leaked legacy brand: ${m.subject}`);
       assert.ok(!/Family\s+Hub|Pingvin\s+Share|Family\s+File\s+Relay/i.test(m.text), `Email body leaked legacy brand: ${m.text}`);
     }
-    assert.ok(onHarness.sentMessages[0].text.includes("Orange Hub"), "Share recipient template must contain Orange Hub");
-    assert.ok(onHarness.sentMessages[1].subject.includes("Orange Hub"), "Reset password subject must contain Orange Hub");
-    assert.ok(onHarness.sentMessages[2].subject.includes("Orange Hub"), "Invite subject must contain Orange Hub");
+    assert.ok(onHarness.sentMessages[0].text.includes("Mikan Hub"), "Share recipient template must contain Mikan Hub");
+    assert.ok(onHarness.sentMessages[1].subject.includes("Mikan Hub"), "Reset password subject must contain Mikan Hub");
+    assert.ok(onHarness.sentMessages[2].subject.includes("Mikan Hub"), "Invite subject must contain Mikan Hub");
   });
 
   function renderPatchedPingvinShareService() {
@@ -9491,7 +9579,7 @@ with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
     assert.equal(ownerZipRes.status, 200);
     assert.ok((ownerZipRes.headers.get("cache-control") || "").includes("private"), "desktop-uploader.zip must set private Cache-Control");
     assert.ok((ownerZipRes.headers.get("vary") || "").toLowerCase().includes("cookie"), "desktop-uploader.zip must set Vary: Cookie");
-    assert.match(ownerZipRes.headers.get("content-disposition") || "", /attachment;\s*filename="FamilyHub-PhotoUploader\.zip"/);
+    assert.match(ownerZipRes.headers.get("content-disposition") || "", /attachment;\s*filename="MikanHub-PhotoUploader\.zip"/);
     const ownerZipInfo = inspectZip(Buffer.from(await ownerZipRes.arrayBuffer()));
     assert.deepEqual(ownerZipInfo.names, ["Start_Upload_Here.bat", "upload_here.py", "uploader_config.json", "使用说明.txt"]);
     assert.equal(ownerZipInfo.batHasPy, true);

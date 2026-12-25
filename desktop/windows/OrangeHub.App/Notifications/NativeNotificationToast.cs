@@ -4,6 +4,7 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Windows.Forms;
 using OrangeHub.App.UI;
+using OrangeHub.Core.Config;
 using OrangeHub.Core.Drop;
 
 namespace OrangeHub.App.Notifications;
@@ -125,7 +126,7 @@ public sealed class NativeNotificationToast : Form
         }
         else if (!string.IsNullOrWhiteSpace(notification.LocalFilePath))
         {
-            _subtitleLabel.Text = $"已保存到 下载\\OrangeHub · {FormatSize(notification.Item.Size)}";
+            _subtitleLabel.Text = $"已保存到 {ShellPaths.DescribeDirectory(Path.GetDirectoryName(notification.LocalFilePath))} · {FormatSize(notification.Item.Size)}";
             bodyLabel.Text = Path.GetFileName(notification.LocalFilePath);
             _primaryBtn.Text = "打开文件";
             _primaryBtn.Click += (_, _) => OpenFileAndClose();

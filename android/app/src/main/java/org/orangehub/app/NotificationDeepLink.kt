@@ -869,7 +869,7 @@ object NotificationDeepLinkDispatcher {
      * 1. The live JS `window` is NOT the previous document (`window[DOC_TOKEN_SYM] !== previousDocToken`),
      *    returning `'previous_document'` when the old document is still visible so recovery does
      *    not prematurely stamp the old document OR disable recovery for the real replacement commit;
-     * 2. The committed document is a genuine Orange Hub app document on `expectedOrigin`
+     * 2. The committed document is a genuine Mikan Hub app document on `expectedOrigin`
      *    (never `chrome-error://`, never off-origin, and never a generic proxy/HTTP 4xx/5xx page).
      */
     fun buildHealthyHubDocumentProbeScript(

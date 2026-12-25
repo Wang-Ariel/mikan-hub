@@ -123,7 +123,7 @@ object NotificationHelper {
 
         val notification = NotificationCompat.Builder(ctx, CHANNEL_SHARES)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(title.ifBlank { "Orange Hub 新分享" })
+            .setContentTitle(title.ifBlank { "Mikan Hub 新分享" })
             .setContentText(body.ifBlank { "点击查看详情" })
             .setStyle(NotificationCompat.BigTextStyle().bigText(body.ifBlank { "点击查看详情" }))
             .setPriority(NotificationCompat.PRIORITY_HIGH)

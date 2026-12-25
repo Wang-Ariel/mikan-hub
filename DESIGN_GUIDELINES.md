@@ -1,4 +1,4 @@
-# Orange Hub Frontend Design Guidelines
+# Mikan Hub Frontend Design Guidelines
 
 All Web & Android WebView UI work in `family-hub/` **must** comply with these rules, grounded in **Vercel Web Interface Guidelines**, **Apple Human Interface Guidelines (HIG)**, **Material Design 3**, and **Nielsen's Usability Heuristics**.
 

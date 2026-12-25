@@ -1206,7 +1206,7 @@ async function runUniversalUiGuardrailsSuite() {
       assert.equal(
         brandImgNetworkRequests.length,
         0,
-        `Default Orange Hub topbar brand icon must trigger 0 network image requests; got: ${brandImgNetworkRequests.join(", ")}`
+        `Default Mikan Hub topbar brand icon must trigger 0 network image requests; got: ${brandImgNetworkRequests.join(", ")}`
       );
       const brandInitial = await page.evaluate(() => {
         const img = document.querySelector(".brand-mark-img");
@@ -5119,11 +5119,11 @@ try {
     await bctx.close();
   }
 
-  // === Scenario 9: Batch 1 v2.3.2 Regression Suite (Orange Hub + P0-01~P0-12 + M3 + M4) ===
+  // === Scenario 9: Batch 1 v2.3.2 Regression Suite (Mikan Hub + P0-01~P0-12 + M3 + M4) ===
   {
     const urlObj = new URL(ctx.baseUrl);
 
-    // 9A: Orange Hub rebrand + P0-01 draft guard + P0-02 Web history popstate + P0-03 maxSize & abort + P0-06 local DOM updates + P0-07 scanner leak + P0-08/P0-09/P0-10/P0-11
+    // 9A: Mikan Hub rebrand + P0-01 draft guard + P0-02 Web history popstate + P0-03 maxSize & abort + P0-06 local DOM updates + P0-07 scanner leak + P0-08/P0-09/P0-10/P0-11
     const bctxWeb = await browser.newContext({ viewport: { width: 390, height: 844 } });
     await mockAvatars(bctxWeb);
     await bctxWeb.addCookies([
@@ -5210,8 +5210,8 @@ try {
     await page.waitForSelector(".brand-title");
 
     // Brand rename check
-    assert.equal((await page.textContent(".brand-title")).trim(), "Orange Hub", "Topbar brand must display Orange Hub");
-    assert.ok((await page.title()).includes("Orange Hub"), `Document title must contain Orange Hub, got: ${await page.title()}`);
+    assert.equal((await page.textContent(".brand-title")).trim(), "Mikan Hub", "Topbar brand must display Mikan Hub");
+    assert.ok((await page.title()).includes("Mikan Hub"), `Document title must contain Mikan Hub, got: ${await page.title()}`);
 
     // P0-10: Force-assert .stage-badges & .stage-img exist, z-index > img z-index, and badge is actually painted above photo cover
     await page.waitForFunction(() => {
@@ -7130,7 +7130,7 @@ try {
       await route.fulfill({
         status: 201,
         contentType: "application/json",
-        body: JSON.stringify({ ok: true, deviceId: "and-m4-race-99", deviceToken: "tok-m4", platform: "android", deviceName: "Android · Orange Hub" }),
+        body: JSON.stringify({ ok: true, deviceId: "and-m4-race-99", deviceToken: "tok-m4", platform: "android", deviceName: "Android · Mikan Hub" }),
       });
     });
     await pageM4.route("**/api/family/notifications/devices/and-m4-race-99", async (route) => {
@@ -8087,7 +8087,7 @@ try {
       await bctxFwd.close();
     }
 
-    console.log("  [PASS] [v2.3.2 Batch 1] Orange Hub brand, P0-01~P0-12, M3 & M4 E2E regression tests verified");
+    console.log("  [PASS] [v2.3.2 Batch 1] Mikan Hub brand, P0-01~P0-12, M3 & M4 E2E regression tests verified");
   }
 
   // === Scenario 10: Pure-Web Hotfix E2E (Deep-Link Router, SW Notification Click, Cloud Photos Minimalist First-Screen & 390px APK Wrapping) ===
@@ -8890,7 +8890,7 @@ try {
     // 10D. Cloud Photos desktop-visible vs Android WebView-hidden uploader gating + 390px mobile APK detail long sha256 wrapping (0 overflow)
     {
       const injectedToken = "verylongunbrokentokenwithoutspaces1234567890";
-      const longShaDesc = `Orange Hub v2.3.4 正式版安装包 sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_${injectedToken}`;
+      const longShaDesc = `Mikan Hub v2.3.4 正式版安装包 sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_${injectedToken}`;
 
       const bctxMob = await browser.newContext({
         viewport: { width: 390, height: 844 },

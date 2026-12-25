@@ -2,9 +2,9 @@
 
 // 桌面客户端「浏览器一键登录」（PKCE S256 配对）：Windows 原生客户端与未来完整桌面端共用，全程零手动令牌。
 // 1) 客户端 POST /api/desktop/auth/start 携带 codeChallenge，拿到 5 分钟内有效的一次性 pairId 与确认页地址；
-// 2) 用户在已登录 Orange Hub 的浏览器打开 /desktop-auth?pair=…，只需点「允许登录」或「取消」（同源 + 一次性表单令牌）；
+// 2) 用户在已登录 Mikan Hub 的浏览器打开 /desktop-auth?pair=…，只需点「允许登录」或「取消」（同源 + 一次性表单令牌）；
 // 3) 客户端 POST /api/desktop/auth/poll 携带 codeVerifier，校验 base64url(sha256(verifier)) === challenge 且已允许后，
-//    一次性消费配对并通过标准 Set-Cookie 下发 Orange Hub 登录会话（与网页登录同一会话，天然可调用全部 API）。
+//    一次性消费配对并通过标准 Set-Cookie 下发 Mikan Hub 登录会话（与网页登录同一会话，天然可调用全部 API）。
 const crypto = require("node:crypto");
 
 const PAIR_TTL_MS = 5 * 60 * 1000;
@@ -115,7 +115,7 @@ function install(app, deps) {
   const getAuthUser = deps.auth;
   const issueSession = deps.issueSession;
   const wrap = deps.wrap;
-  const appName = String(deps.appName || "Orange Hub");
+  const appName = String(deps.appName || "Mikan Hub");
   let started = false;
 
   function db() {
@@ -287,30 +287,30 @@ function install(app, deps) {
       // 不写任何 Cookie、不在首页做回跳：「去登录」在新标签打开正常登录（与其他标签页的登录互不干扰），
       // 本页无脚本自动刷新，登录完成后（会话 Cookie 共享）下一次刷新即显示确认按钮
       return sendPage(res, 200, {
-        title: "请先登录 Orange Hub",
+        title: "请先登录 Mikan Hub",
         lines: [
-          { text: `请在新打开的标签页登录 Orange Hub，完成后本页会自动刷新，再确认是否允许「${row.device_name}」登录。` },
+          { text: `请在新打开的标签页登录 Mikan Hub，完成后本页会自动刷新，再确认是否允许「${row.device_name}」登录。` },
         ],
         actions: `<div class="actions"><a class="btn primary" href="/" target="_blank" rel="noopener">去登录</a></div>`,
         refreshSeconds: ANON_REFRESH_SECONDS,
       });
     }
     const lines = [
-      { text: `将以「${user.displayName}」的身份登录，之后该设备可使用你的 Orange Hub 全部功能。`, cls: "ok" },
+      { text: `将以「${user.displayName}」的身份登录，之后该设备可使用你的 Mikan Hub 全部功能。`, cls: "ok" },
       { text: "只有在你刚刚亲自从这台电脑发起登录时才点「允许登录」。" },
     ];
     const ipHash = hashIp(clientIp(req));
     if (row.initiator_ip && ipHash && row.initiator_ip !== ipHash) {
       lines.push({ text: "注意：该登录请求来自与当前浏览器不同的网络。如果不是你本人发起，请点「取消」。", cls: "warn" });
     }
-    return sendPage(res, 200, { title: `允许「${row.device_name}」登录 Orange Hub？`, lines, actions: confirmForms(row) });
+    return sendPage(res, 200, { title: `允许「${row.device_name}」登录 Mikan Hub？`, lines, actions: confirmForms(row) });
   });
 
   function decide(decision) {
     return wrap(async (req, res) => {
       const form = await readSmallForm(req);
       const user = getAuthUser(req);
-      if (!user) return sendPage(res, 401, { title: "请先登录 Orange Hub", lines: [{ text: "登录状态已失效，请重新打开桌面端发起登录。" }] });
+      if (!user) return sendPage(res, 401, { title: "请先登录 Mikan Hub", lines: [{ text: "登录状态已失效，请重新打开桌面端发起登录。" }] });
       if (!strictSameOrigin(req)) return sendPage(res, 403, { title: "请求来源不受信任", lines: [{ text: "请直接在确认页面上点击按钮。" }] });
       const row = getPair(form.pair);
       if (!row || publicStatus(row) !== "pending") return expiredPage(res);

@@ -1,6 +1,6 @@
-# Orange Hub Windows Desktop Client (Phase 1: Foundation + 「小橘传书」)
+# Mikan Hub Windows Desktop Client (Phase 1: Foundation + 「小橘传书」)
 
-Lightweight native Windows client for Orange Hub built with **.NET 8 (`net8.0-windows`) WinForms + double-buffered GDI+**, featuring **「小橘传书」** (cross-device instant drop) and an extensible `MainShellHost` foundation for the full desktop app (~345 KB framework-dependent single-file `.exe`).
+Lightweight native Windows client for Mikan Hub built with **.NET 8 (`net8.0-windows`) WinForms + double-buffered GDI+**, featuring **「小橘传书」** (cross-device instant drop) and an extensible `MainShellHost` foundation for the full desktop app (~345 KB framework-dependent single-file `.exe`).
 
 ## Toolchain & Runtime Requirements
 

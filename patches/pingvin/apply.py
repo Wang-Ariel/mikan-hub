@@ -52,8 +52,18 @@ EXTRA_FILES = [
 ]
 
 
+DEFAULT_APP_NAME = "Mikan Hub"
+# Historical brand names (incl. the pre-rename "Orange Hub" from an old .env) are not custom names.
+LEGACY_APP_NAMES = {"family hub", "family file relay", "pingvin share", "orange hub"}
+
+
+def resolve_app_name(app_name) -> str:
+    raw = (app_name or "").strip()
+    return DEFAULT_APP_NAME if not raw or raw.lower() in LEGACY_APP_NAMES else raw
+
+
 def build_patches(app_name: str):
-    safe_name = (app_name or "Orange Hub").strip() or "Orange Hub"
+    safe_name = resolve_app_name(app_name)
     name_json = json.dumps(safe_name)
     return [
         (f"{BACKEND}/main.js", f"{BACKEND}/main.js", [
@@ -76,7 +86,7 @@ def build_patches(app_name: str):
         ]),
         # Hardened OAuth state: one httpOnly/secure/10-min cookie per issued state (no single-slot
         # overwrite on double starts), exact match + immediate consumption in OAuthGuard, and a
-        # rejected state returns to the Orange Hub home instead of Pingvin's /error page.
+        # rejected state returns to the Mikan Hub home instead of Pingvin's /error page.
         (f"{BACKEND}/oauth/oauth.controller.js", f"{BACKEND}/oauth/oauth.controller.js", [
             ("        response.cookie(`oauth_${provider}_state`, state, { sameSite: \"lax\" });\n",
              "        require(\"../oauthState\").issue(response, provider, state, Boolean(this.config.get(\"general.secureCookies\")));\n"),
@@ -330,7 +340,7 @@ def build_patches(app_name: str):
         ]),
         (f"{FRONTEND}/public/sw.js", f"{FRONTEND}/public/sw.js", [
             (os.path.basename(APP_CHUNK), os.path.basename(APP_CHUNK_NEW)),
-            # Drop /img/* (logo, favicon, PWA icons) from precache so custom Orange Hub icons
+            # Drop /img/* (logo, favicon, PWA icons) from precache so custom Mikan Hub icons
             # are not shadowed by the cached upstream penguin.
             (SW_IMG_PRECACHE, ""),
         ]),
@@ -349,7 +359,7 @@ def resolve_under(root: str, container_path: str) -> str:
 def apply_tree(
     input_dir: str,
     output_dir: str,
-    app_name: str = "Orange Hub",
+    app_name: str = "Mikan Hub",
     verify_hashes: bool = False,
     copy_extras: bool = False,
     only=None,
@@ -403,10 +413,10 @@ def apply_tree(
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Apply Orange Hub patches to Pingvin Share files (pure-file, Docker-free).")
+    parser = argparse.ArgumentParser(description="Apply Mikan Hub patches to Pingvin Share files (pure-file, Docker-free).")
     parser.add_argument("--input-dir", required=True, help="Root directory containing upstream /opt/app/... files (use / inside Docker).")
     parser.add_argument("--output-dir", default=None, help="Target root directory for patched files (defaults to --input-dir for in-place patching).")
-    parser.add_argument("--app-name", default=os.environ.get("APP_NAME", "Orange Hub"), help="Canonical brand name for manifest.json.")
+    parser.add_argument("--app-name", default=os.environ.get("APP_NAME", "Mikan Hub"), help="Canonical brand name for manifest.json.")
     parser.add_argument("--verify-hashes", action="store_true", help="Verify exact SHA-256 digests against pinned Pingvin Share 1.13.0 files.")
     parser.add_argument("--copy-extras", action="store_true", help="Copy avatars.js, brand.js, oauthState.js, and uploadAttempt.js into output backend dir.")
     parser.add_argument("--only", default="", help="Optional comma-separated subset of container paths to patch (for isolated tests).")

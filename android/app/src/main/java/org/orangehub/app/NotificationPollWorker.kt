@@ -75,7 +75,7 @@ class NotificationPollWorker(
                     val ev = arr.optJSONObject(i) ?: continue
                     val evId = ev.optLong("id", 0L)
                     if (evId > 0 && evId <= NotificationPrefs.getLastEventId(ctx)) continue
-                    val title = ev.optString("title", "Orange Hub 新分享")
+                    val title = ev.optString("title", "Mikan Hub 新分享")
                     val body = ev.optString("body", "点击查看详情")
                     val target = NotificationDeepLinkValidator.extractTargetFromPayload(ev)
                     val tag = ev.optString("tag", "")

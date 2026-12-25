@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-Orange Hub Camera Ingest Daemon for Windows (Idle Home PC / Mini PC)
+Mikan Hub Camera Ingest Daemon for Windows (Idle Home PC / Mini PC)
 
 Works seamlessly with:
   1. Camera Utility Inbox (Wi-Fi): your camera utility auto-downloads into INBOX_DIR ->
@@ -194,7 +194,7 @@ def main() -> int:
     default_env = base_local / "OrangeHubCameraIngest" / "config.env"
     if legacy_env.is_file() and not default_env.is_file():
         default_env = legacy_env
-    parser = argparse.ArgumentParser(description="Orange Hub Windows Camera Ingest Watcher")
+    parser = argparse.ArgumentParser(description="Mikan Hub Windows Camera Ingest Watcher")
     parser.add_argument("--env", default=str(default_env), help="Path to config.env")
     parser.add_argument("--self-test", action="store_true", help="Verify Immich connection and exit")
     parser.add_argument("--once", action="store_true", help="Scan inbox & removable drives once and exit")

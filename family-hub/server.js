@@ -174,7 +174,14 @@ const albumMetaStore = albumMeta.createAlbumMetaStore(
 );
 const ARTIFACTS_DIR = process.env.ARTIFACTS_DIR || "/data/artifacts";
 const DEFAULT_APP_URL = (process.env.APP_URL || "http://localhost:3100").replace(/\/+$/, "");
-const CANONICAL_APP_NAME = (process.env.APP_NAME || "Orange Hub").trim() || "Orange Hub";
+// 历史品牌名（含改名前的 orange hub）一律视为未配置，回落到当前对外展示名；
+// 旧部署 .env 里残留的 APP_NAME（改名前的 orange hub 等）同理，真正自定义的名称保持不变
+const LEGACY_APP_NAMES = new Set(["family hub", "family file relay", "pingvin share", "orange hub"]);
+const DEFAULT_APP_NAME = "Mikan Hub";
+const CANONICAL_APP_NAME = (() => {
+  const raw = String(process.env.APP_NAME || "").trim();
+  return !raw || LEGACY_APP_NAMES.has(raw.toLowerCase()) ? DEFAULT_APP_NAME : raw;
+})();
 const APP_DESCRIPTION = (process.env.APP_DESCRIPTION || "私密分层文件共享与家庭数字中心").trim() || "私密分层文件共享与家庭数字中心";
 const DEFAULT_LOCALE = (process.env.DEFAULT_LOCALE || "zh-CN").trim() || "zh-CN";
 const MOBILE_URL_SCHEME = /^[a-z][a-z0-9+.-]{1,31}$/.test(String(process.env.MOBILE_URL_SCHEME || "").trim())
@@ -186,14 +193,13 @@ const VAPID_SUBJECT = (() => {
   if (/^(mailto:|https:\/\/)/i.test(raw)) return raw;
   const acme = String(process.env.ACME_EMAIL || "").trim();
   if (acme && acme.includes("@")) return `mailto:${acme}`;
-  return "mailto:admin@orangehub.local";
+  return "mailto:admin@mikanhub.local";
 })();
 const ANDROID_APP_SHARE_ID = (process.env.ANDROID_APP_SHARE_ID || "orange-hub-android").trim() || "orange-hub-android";
 const ARTIFACT_HOST_ENABLED =
   process.env.ENABLE_ARTIFACT_HOST != null && String(process.env.ENABLE_ARTIFACT_HOST).trim() !== ""
     ? String(process.env.ENABLE_ARTIFACT_HOST).trim().toLowerCase() === "true"
     : true;
-const LEGACY_APP_NAMES = new Set(["family hub", "family file relay", "pingvin share"]);
 const UPLOAD_ATTEMPT_ID_RE = /^[a-zA-Z0-9_-]{12,80}$/;
 const UPLOAD_SESSION_TTL_MS = 30 * 60 * 1000;
 const SHARE_ATTEMPT_MARKER_FILE = ".hub-attempt.json";
@@ -882,7 +888,7 @@ function recordNotificationInbox(recipientUserIds, entry) {
         String(entry.visibility || "private"),
         String(entry.itemType || "share"),
         String(entry.itemId || ""),
-        String(entry.title || "Orange Hub 通知"),
+        String(entry.title || `${CANONICAL_APP_NAME} 通知`),
         String(entry.body || ""),
         safeTarget,
         String(entry.tag || "family-hub"),
@@ -1685,7 +1691,7 @@ function enrichShare(share, files, creator, user, visRow, likesInfo, appUrl, inc
     pinned: Boolean(visRow && visRow.pinned),
     isOwner,
     creator: !user
-      ? { id: "", displayName: "Orange Hub", email: "", avatarUrl: null, isMe: false }
+      ? { id: "", displayName: CANONICAL_APP_NAME, email: "", avatarUrl: null, isMe: false }
       : creator
       ? {
           id: creator.id,
@@ -6297,7 +6303,7 @@ app.post("/api/family/photos/download-archive", asyncHandler(async (req, res) =>
     String(now.getHours()).padStart(2, "0"),
     String(now.getMinutes()).padStart(2, "0"),
   ].join("");
-  const fileName = `OrangeHub-Photos-${stamp}-${assetIds.length}items.zip`;
+  const fileName = `MikanHub-Photos-${stamp}-${assetIds.length}items.zip`;
   photoArchiveTickets.set(ticket, {
     userId: String(user.id),
     immichUserId: String(row.immich_user_id || "").trim(),
@@ -10769,7 +10775,7 @@ app.get("/api/family/photos/desktop-uploader.zip", asyncHandler(async (req, res)
   ]);
 
   res.set("Content-Type", "application/zip");
-  res.set("Content-Disposition", 'attachment; filename="FamilyHub-PhotoUploader.zip"');
+  res.set("Content-Disposition", 'attachment; filename="MikanHub-PhotoUploader.zip"');
   res.set("Content-Length", String(zipBuf.length));
   return res.send(zipBuf);
 }));
@@ -13958,7 +13964,7 @@ app.post("/api/family/notifications/send", async (req, res) => {
       return res.status(403).json({ statusCode: 403, error: "admin_required", message: "仅管理员可发送系统或云相册广播通知" });
     }
     visibility = body.visibility === "family" ? "family" : "private";
-    notifTitle = String(body.title || (itemType === "photos" ? "云相册动态" : "Orange Hub 通知")).trim().slice(0, 80);
+    notifTitle = String(body.title || (itemType === "photos" ? "云相册动态" : `${CANONICAL_APP_NAME} 通知`)).trim().slice(0, 80);
     notifBody = String(body.body || "点击查看详情").trim().slice(0, 160);
     targetUrl = explicitTargetValidated || (itemType === "photos" ? "/#tab=photos" : "/#tab=store");
     notifTag = `fh-${itemType}-${itemId || Date.now()}`;
@@ -14107,7 +14113,7 @@ app.post("/api/family/notifications/test", async (req, res) => {
     return res.status(404).json({ statusCode: 404, message: "当前设备尚未开启通知" });
   }
   const tag = `fh-test-${Date.now()}`;
-  const title = "Orange Hub 测试通知";
+  const title = `${CANONICAL_APP_NAME} 测试通知`;
   const bodyText = `已向 ${dev.device_name} 发送系统原生通知，一切正常`;
   let testShareCreatedAt = null;
   const testTargetShareId = parseInboxTargetResource(canonicalTarget).shareId;
@@ -14550,7 +14556,7 @@ app.get(["/", "/family", "/family/*", "/store", "/store/*"], (req, res) => {
   }
   return res.type("html").send(
     renderHtmlShell({
-      title: "Orange Hub · 家庭共享广场",
+      title: `${CANONICAL_APP_NAME} · 家庭共享广场`,
       mode: "hub",
       shareId: null,
       authFlowId,
@@ -14567,7 +14573,7 @@ app.get(["/s/:id", "/share/:id"], (req, res) => {
   }
   return res
     .type("html")
-    .send(renderHtmlShell({ title: "Orange Hub · 分享详情", mode: "share", shareId }));
+    .send(renderHtmlShell({ title: `${CANONICAL_APP_NAME} · 分享详情`, mode: "share", shareId }));
 });
 
 app.use((err, _req, res, _next) => {

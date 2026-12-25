@@ -420,7 +420,7 @@ object DropInboxFilter {
     }
 }
 
-/** 保存到系统公共目录 Download/OrangeHub/ 的落盘规划。 */
+/** 保存到系统公共目录 Download/MikanHub/ 的落盘规划。 */
 data class DropSavePlan(
     val subDir: String,
     val fileName: String,
@@ -434,7 +434,7 @@ data class DropSavePlan(
 }
 
 object DropSavePlanner {
-    const val SUB_DIR = "OrangeHub"
+    const val SUB_DIR = "MikanHub"
     private val UNSAFE = Regex("[\\\\/:*?\"<>|\\u0000-\\u001f\\u007f]")
     private val MIME_RE = Regex("^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$")
 
@@ -451,8 +451,8 @@ object DropSavePlanner {
     }
 
     /**
-     * Android 10+ 直接写入公共 Download/OrangeHub/（无需存储权限）；Android 8–9 仅在已有写存储权限时写公共目录，
-     * 否则退回应用专属的 Download/OrangeHub/，保证一定能落盘。
+     * Android 10+ 直接写入公共 Download/MikanHub/（无需存储权限）；Android 8–9 仅在已有写存储权限时写公共目录，
+     * 否则退回应用专属的 Download/MikanHub/，保证一定能落盘。
      */
     fun plan(item: DropIncoming, sdkInt: Int, hasLegacyWritePermission: Boolean): DropSavePlan {
         val mime = item.mimeType.lowercase(Locale.ROOT).takeIf { MIME_RE.matches(it) } ?: "application/octet-stream"
@@ -549,7 +549,7 @@ object DropCreated {
 
 /** P2-2：批量发送结果汇总；中途登录失效时如实写明其余未发的条数。 */
 object DropSendSummary {
-    fun message(title: String, sent: Int, failures: List<String>, notSentAfterAuthLoss: Int, appName: String = "Orange Hub"): String {
+    fun message(title: String, sent: Int, failures: List<String>, notSentAfterAuthLoss: Int, appName: String = "Mikan Hub"): String {
         if (notSentAfterAuthLoss > 0) {
             // failures 只含 401 之前非登录原因的失败，单独列出，不归成登录失效
             val parts = ArrayList<String>(3)

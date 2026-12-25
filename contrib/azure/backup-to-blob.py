@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Optional Azure Blob Storage daily backup for Orange Hub.
+"""Optional Azure Blob Storage daily backup for Mikan Hub.
 
-Backs up Pingvin SQLite snapshot, Orange Hub SQLite snapshot, optional Immich
+Backs up Pingvin SQLite snapshot, Mikan Hub SQLite snapshot, optional Immich
 PostgreSQL dump, configs, Caddy fragment directories (caddy-conf.d,
 caddy-site-addons), and uploads using the VM's System-Assigned Managed Identity.
 
@@ -9,7 +9,7 @@ Required environment variable:
   BACKUP_STORAGE_ACCOUNT  — target Azure Storage Account name
 Optional environment variables:
   BACKUP_CONTAINER        — target container (default: backups)
-  DEPLOY_DIR              — Orange Hub deployment directory (default: /opt/orange-hub)
+  DEPLOY_DIR              — Mikan Hub deployment directory (default: /opt/orange-hub)
   ALBUM_META_PATH         — optional host path to album-meta.json (default: ${DEPLOY_DIR}/data/family-hub/album-meta.json)
   BACKUP_AGE_RECIPIENT    — age public key for application-layer encryption before upload
   BACKUP_GPG_RECIPIENT    — GPG recipient key ID/fingerprint for application-layer encryption

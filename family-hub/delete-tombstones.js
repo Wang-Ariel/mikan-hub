@@ -1,6 +1,6 @@
 'use strict';
 
-// 删除防回传：按 Orange Hub 用户隔离记录经本站删除的照片内容指纹（SHA-1）。
+// 删除防回传：按 Mikan Hub 用户隔离记录经本站删除的照片内容指纹（SHA-1）。
 // 指纹只用于备份端查重跳过，绝不跨用户共享，也不返回请求之外的任何记录。
 
 const crypto = require('node:crypto');

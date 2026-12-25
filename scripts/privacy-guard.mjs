@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Orange Hub Gate 1 Community Privacy & Supply-Chain Guard (Zero-Secret).
+ * Mikan Hub Gate 1 Community Privacy & Supply-Chain Guard (Zero-Secret).
  *
  * Scans ALL tracked files (or Git index blobs with --staged) including tests/,
  * package-lock.json, paths, and symlinks against generic public rules PRIV-01..PRIV-06:
@@ -30,6 +30,8 @@ const ALLOWED_EMAIL_DOMAINS = new Set([
   "example.com",
   "example.org",
   "example.net",
+  "mikanhub.local",
+  "mikanhub.test",
   "orangehub.local",
   "orangehub.test",
 ]);

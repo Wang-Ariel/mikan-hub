@@ -95,7 +95,7 @@ class DeletedChecksumGateTest {
     fun restoreOrClearRevisionRevalidatesAndAllowsUploadOnSecondRound() {
         val photo = Item("IMG_0001.jpg", sha1("photo"))
         val t0 = 1_700_000_000_000L
-        // Round 1: hub says the photo was deleted in Orange Hub at tombstoneRev 5 -> skipped & marked locally.
+        // Round 1: hub says the photo was deleted in Mikan Hub at tombstoneRev 5 -> skipped & marked locally.
         val round1 = DeletedChecksumGate.interpret(200, body(listOf(photo.sha1Hex), 5), listOf(photo.sha1Hex))
         round1 as DeletedChecksumGate.BatchResult.Ok
         val (blocked1, _) = DeletedChecksumGate.partition(listOf(photo), round1.deleted) { it.sha1Hex }

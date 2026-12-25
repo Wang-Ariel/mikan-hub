@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build signed Orange Hub Android Release APK on a remote build host and atomically
+# Build signed Mikan Hub Android Release APK on a remote build host and atomically
 # publish it to the admin-owned Pingvin Share with:
 #   - Safe data-only SSH parameter passing (base64 JSON, zero remote shell interpolation)
 #   - Canonical path validation & fresh per-release staging directory (never destructive rm -rf on unverified paths)
@@ -239,7 +239,7 @@ if ! [[ "$CONFIG_B64" =~ ^[A-Za-z0-9+/=]+$ ]]; then
   exit 1
 fi
 
-echo "=== Orange Hub Android Release ==="
+echo "=== Mikan Hub Android Release ==="
 echo "  Target host : ${SSH_TARGET}"
 if [ -n "$LOCAL_VER_OFFSET" ] || [ -n "$LOCAL_VER_OVERRIDE" ]; then
   echo "  Version     : v${VERSION_NAME} (baseVersionCode=${BASE_VERSION_CODE}, localEffectiveVersionCode=${LOCAL_EFF_VERSION_CODE})"
@@ -436,7 +436,7 @@ effective_share_id = ks_share_id or arg_share_id
 if not effective_share_id:
     raise SystemExit("ERROR: ANDROID_APP_SHARE_ID must be configured")
 
-apk_prefix = ks_cfg.get("APK_FILENAME_PREFIX", "").strip() or "OrangeHub"
+apk_prefix = ks_cfg.get("APK_FILENAME_PREFIX", "").strip() or "MikanHub"
 hub_base_host = ks_cfg.get("HUB_BASE_HOST", "").strip().lower()
 if not hub_base_host:
     raise SystemExit("ERROR: HUB_BASE_HOST must be set in keystore env to pin the production relay origin")
@@ -680,6 +680,7 @@ with open(lock_path, "a+b") as lock_fp:
         "gitSha": cfg["gitSha"],
         "verifierUserId": cfg.get("verifierUserId", ""),
         "injectVerifyFailure": cfg["injectVerifyFailure"],
+        "appName": ks_cfg.get("APP_NAME", "").strip(),
     }
     pub_cfg_b64 = base64.b64encode(json.dumps(pub_cfg).encode("utf-8")).decode("ascii")
     subprocess.run(["python3", "-B", helper_path, "--config-b64", pub_cfg_b64], check=True)

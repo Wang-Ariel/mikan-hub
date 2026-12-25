@@ -488,7 +488,7 @@ public sealed class SendPickerForm : Form
         {
             _targetsFlow.Controls.Add(new Label
             {
-                Text = "暂时没有其他已登记的设备或家人，请在手机或另一台电脑登录 Orange Hub。",
+                Text = "暂时没有其他已登记的设备或家人，请在手机或另一台电脑登录 Mikan Hub。",
                 Font = OrangeTheme.UiFont(8.8f),
                 ForeColor = OrangeTheme.InkSecondary,
                 Size = new Size(cardWidth, 44),

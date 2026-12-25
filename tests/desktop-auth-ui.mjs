@@ -94,7 +94,7 @@ try {
     const p = await newPair("书房的 Windows 电脑");
     const { context, page } = await newPage(vp, "");
     await page.goto(`${base}${p.authorizeUrl}`);
-    assert.equal(await page.locator("h1").textContent(), "请先登录 Orange Hub");
+    assert.equal(await page.locator("h1").textContent(), "请先登录 Mikan Hub");
     await assertHealthy(page, vp, "anon-390");
     await shot(page, "desktop-auth-login-first-390.png");
     assert.equal((await context.cookies()).length, 0, "确认页不写任何 Cookie");
@@ -111,7 +111,7 @@ try {
     await tab.goto(`${base}/`);
     assert.equal(new URL(tab.url()).pathname, "/", "登录标签页留在首页");
     // 原确认页无脚本自动刷新，出现「允许登录」
-    await page.locator("h1", { hasText: "允许「书房的 Windows 电脑」登录 Orange Hub？" }).waitFor({ timeout: 12000 });
+    await page.locator("h1", { hasText: "允许「书房的 Windows 电脑」登录 Mikan Hub？" }).waitFor({ timeout: 12000 });
     assert.equal(new URL(page.url()).pathname, "/desktop-auth");
     assert.deepEqual((await page.locator("button").allTextContents()).map((t) => t.trim()), ["取消", "允许登录"]);
     await context.close();
@@ -126,7 +126,7 @@ try {
       const { context, page } = await newPage(vp, ctx.ownerCookie);
       await page.goto(`${base}${p.authorizeUrl}`);
       const title = await page.locator("h1").textContent();
-      assert.equal(title, "允许「一个名字特别特别长的家庭书房 Windows 台式电脑（二楼）」登录 Orange Hub？");
+      assert.equal(title, "允许「一个名字特别特别长的家庭书房 Windows 台式电脑（二楼）」登录 Mikan Hub？");
       const buttons = await page.locator("button").allTextContents();
       assert.deepEqual(buttons.map((t) => t.trim()), ["取消", "允许登录"]);
       assert.equal(await page.locator("script").count(), 0);

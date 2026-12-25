@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Gate 6: Live post-deploy smoke test for Orange Hub (core + enabled optional modules)
+# Gate 6: Live post-deploy smoke test for Mikan Hub (core + enabled optional modules)
 #
 # Required:
-#   RELAY_URL            — Canonical HTTPS origin of Orange Hub (e.g. https://hub.example.com)
+#   RELAY_URL            — Canonical HTTPS origin of Mikan Hub (e.g. https://hub.example.com)
 # Optional (condition-gated):
 #   ENABLE_IMMICH        — "true" to require Immich cloud photos probes (default: auto if PHOTOS_URL set)
 #   PHOTOS_URL           — Immich HTTPS origin (required when ENABLE_IMMICH=true)
@@ -30,7 +30,7 @@ fi
 
 echo "=== Gate 6: Post-Deploy Live Smoke Test ==="
 
-# 1. Orange Hub health
+# 1. Mikan Hub health
 HEALTH="$(curl -fsS --max-time 15 "${RELAY}/api/family/health")"
 echo "$HEALTH" | grep -q '"ok":true' || { echo "FAIL: health check: $HEALTH" >&2; exit 1; }
 echo "  [PASS] Hub /api/family/health OK"

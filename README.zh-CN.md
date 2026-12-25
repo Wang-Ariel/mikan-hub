@@ -1,7 +1,7 @@
-<h1 align="center">Orange Hub</h1>
+<h1 align="center">Mikan Hub</h1>
 <p align="center"><strong>在自己的服务器上分享文件、发布旅行手册，和家人一起整理相册。</strong></p>
 <p align="center">
-  <a href="https://github.com/Wang-Ariel/orange-hub/actions/workflows/ci.yml"><img alt="主分支持续集成" src="https://github.com/Wang-Ariel/orange-hub/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/Wang-Ariel/mikan-hub/actions/workflows/ci.yml"><img alt="主分支持续集成" src="https://github.com/Wang-Ariel/mikan-hub/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="MIT 许可" src="https://img.shields.io/badge/License-MIT-23765f"></a>
   <a href="docker-compose.yml"><img alt="Docker Compose v2" src="https://img.shields.io/badge/Docker-Compose%20v2-1769aa"></a>
   <a href="android/"><img alt="Android 8 及以上" src="https://img.shields.io/badge/Android-8%2B-356745"></a>
@@ -47,8 +47,8 @@
 准备好 DNS 和 Docker 后，核心配置约需 3 分钟；镜像下载、构建和证书签发另计。准备一台装有 Git、Bash、Docker Engine 和 Compose v2 的 Linux 主机。将域名解析到主机。Caddy 对外提供 HTTPS 需要 TCP 80/443。**启动前先在网络入口限制只有管理员能访问网页**，同时允许证书验证。首个账号将获得管理员权限，完成初始化前不要公开注册入口。在可写的安装目录中，以有 Docker 权限的用户执行：
 
 ```bash
-git clone https://github.com/Wang-Ariel/orange-hub.git orange-hub
-cd orange-hub
+git clone https://github.com/Wang-Ariel/mikan-hub.git mikan-hub
+cd mikan-hub
 cp .env.example .env
 chmod 600 .env
 ```
@@ -168,7 +168,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 `MOBILE_URL_SCHEME` 要与服务端一致。`WebViewCompat` 桥接限定在门户来源。登录并绑定 Immich 后，授予媒体访问权限，在备份设置里选择目录、Wi-Fi 和充电条件，由 WorkManager 调度后台上传。授予通知权限后可用原生 SSE 实时通知或定期轮询。
 
-**小橘传书。** 登录后 App 会在后台静默登记本机，无需打开任何网页。在任意 App 里点 **分享 → 小橘传书**，会弹出原生底部面板，按「我的设备 / 家人设备 / 家人」分组（还没有设备的家人也能选）。另有三个不经过分享菜单的 Android 原生入口：下拉快捷开关「小橘传书」、长按图标的「传剪贴板」快捷方式（可固定到桌面或三星侧屏）、系统选字浮窗里的「小橘传书」（`PROCESS_TEXT`，只读不改原文）。快捷开关与快捷方式在透明面板拿到窗口焦点后才读取剪贴板（Android 10+ 规则），发送前一律先预览并点 **发送 / 取消** 确认：被标记为敏感的内容隐藏预览，超过 10 万字明确提示截断，剪贴板入口只收文字、链接和图片，其他文件会写明原因拒绝。点一下即可发送文字、链接或文件，单个文件不超过 50 MB，24 小时后自动清除，只有收发双方可见。收到条目时弹「小橘传书」系统通知：**复制** 把文字写入剪贴板，**保存** 把文件下载到 `Download/OrangeHub/`。iPhone / iPad 在 **我的 → ⚙ → 小橘传书**（仅 iOS / iPadOS Safari 显示）打开极简 `/drop` PWA，添加到主屏幕即可收件。原生客户端与桌面端用登录会话 Cookie 调用 `/api/drop/*`（实时事件 `/api/drop/events?deviceId=…`，下载 `/api/drop/items/:id/file`）。桌面端登录全程无需令牌：带 PKCE S256 `codeChallenge` 调用 `POST /api/desktop/auth/start`，在已登录的浏览器打开返回的 `/desktop-auth?pair=…` 并点 **允许登录**，再带 `codeVerifier` 调用 `POST /api/desktop/auth/poll`，即可一次性拿到标准登录会话 Cookie。
+**小橘传书。** 登录后 App 会在后台静默登记本机，无需打开任何网页。在任意 App 里点 **分享 → 小橘传书**，会弹出原生底部面板，按「我的设备 / 家人设备 / 家人」分组（还没有设备的家人也能选）。另有三个不经过分享菜单的 Android 原生入口：下拉快捷开关「小橘传书」、长按图标的「传剪贴板」快捷方式（可固定到桌面或三星侧屏）、系统选字浮窗里的「小橘传书」（`PROCESS_TEXT`，只读不改原文）。快捷开关与快捷方式在透明面板拿到窗口焦点后才读取剪贴板（Android 10+ 规则），发送前一律先预览并点 **发送 / 取消** 确认：被标记为敏感的内容隐藏预览，超过 10 万字明确提示截断，剪贴板入口只收文字、链接和图片，其他文件会写明原因拒绝。点一下即可发送文字、链接或文件，单个文件不超过 50 MB，24 小时后自动清除，只有收发双方可见。收到条目时弹「小橘传书」系统通知：**复制** 把文字写入剪贴板，**保存** 把文件下载到 `Download/MikanHub/`。iPhone / iPad 在 **我的 → ⚙ → 小橘传书**（仅 iOS / iPadOS Safari 显示）打开极简 `/drop` PWA，添加到主屏幕即可收件。原生客户端与桌面端用登录会话 Cookie 调用 `/api/drop/*`（实时事件 `/api/drop/events?deviceId=…`，下载 `/api/drop/items/:id/file`）。桌面端登录全程无需令牌：带 PKCE S256 `codeChallenge` 调用 `POST /api/desktop/auth/start`，在已登录的浏览器打开返回的 `/desktop-auth?pair=…` 并点 **允许登录**，再带 `codeVerifier` 调用 `POST /api/desktop/auth/poll`，即可一次性拿到标准登录会话 Cookie。
 
 **小橘传书锁屏通知与 iPhone 分享菜单。** 从主屏幕打开的 `/drop`（iOS 16.4+）或支持 Web Push 的浏览器里，点 **锁屏通知 → 开启** 即可订阅；之后新内容会弹「小橘传书」通知（发送方 + 简短预览，点开回到 `/drop`）。普通 iOS Safari 里只提示先「添加到主屏幕」。Web Push 只用 `node:crypto` 实现（RFC 8291 `aes128gcm` + RFC 8292 VAPID）：首次启动在 Hub 数据目录（与 `family-hub.db` 同目录）生成 P-256 VAPID 密钥（`drop-vapid-keys.json`，权限 `0600`），重启不变，无需配置任何密钥。可选覆盖：`DROP_VAPID_PUBLIC_KEY` / `DROP_VAPID_PRIVATE_KEY`（base64url；无效时显式记录日志并停用推送，绝不静默换钥）、`DROP_VAPID_SUBJECT`（`mailto:` 或 `https://` 联系方式；未设置时依次使用 `VAPID_SUBJECT`、`DROP_PUBLIC_ORIGIN` / `PUBLIC_BASE_URL` / `APP_ORIGIN` / `APP_URL` / `APP_DOMAIN` 推导出的公开 `https://` 地址——Apple 会校验该字段——最后才用占位）与 `DROP_PUSH_ENABLED=false`。订阅只接受 Apple / FCM / Mozilla / WNS 等标准推送服务的 HTTPS 地址，拒绝私网地址。`/drop` 里的 **iPhone 分享菜单** 为每位成员签发一把只能发送的专属密钥（只显示一次、哈希存储、可随时停用、绑定当前设备），配合 iOS 快捷指令：`GET /api/drop/shortcut/targets` 返回扁平的 `labels` 列表与 `byLabel`（标签 → 固定目标编号，重名设备带固定短后缀），快捷指令应把编号作为 `target` 传给发送接口；`POST /api/drop/shortcut/send` 支持 JSON（`target`、`text`、`url`）、表单（`file`、`target`）或原始文件请求体（`X-Drop-Target`、`X-Drop-Filename`），返回 `{ ok, id, targetLabel, message }`。该密钥只对这两个端点有效。弹窗首屏只有 3 步：复制 **服务地址**、生成 **专属密钥**（生成即自动复制），点 **一键添加「小橘传书」快捷指令**，导入时按提示依次粘贴这两项并点完成，即可在系统「分享」菜单中使用（直接运行快捷指令则发送剪贴板）。该按钮默认打开内置的开源通用模板 `https://www.icloud.com/shortcuts/2e0f98106369451ab1f65b9917c94e91`：导入时只询问上述两项，不含任何域名、密钥或个人信息，自部署无需配置即可一键添加。设置 `DROP_SHORTCUT_ICLOUD_URL`（旧名 `ORANGE_HUB_IOS_SHORTCUT_ICLOUD_URL`）为自己的 `https://www.icloud.com/shortcuts/…` 链接即可替换，设为 `off` / `none` / `disabled` 则隐藏按钮；其他取值一律拒绝（隐藏按钮并记录警告），绝不回落到默认模板。原来的手动 5 步收在弹窗底部默认折叠的 **想自己手动搭建？** 里。Mac 上设置页同样显示小橘传书卡片，Safari 里点 **文件 → 添加到程序坞** 即可开启桌面通知；同一条快捷指令勾上「用作快速操作 → 访达与服务菜单」后可在访达右键发送文件，也可设全局快捷键发送剪贴板。
 
@@ -200,7 +200,7 @@ flowchart LR
     C["第一层 · 主站"] --> S["第二层 · 站内扩展"]
     V["第三层 · 独立虚拟主机"]
   end
-  C -->|门户与接口| H["Orange Hub · Express + SQLite"]
+  C -->|门户与接口| H["Mikan Hub · Express + SQLite"]
   C -->|登录与文件| P["Pingvin Share"]
   H -->|内部接口| P
   S -.->|/a/*| F["Artifact Host · 可选"]
@@ -237,8 +237,8 @@ bash scripts/ci-local.sh
 
 推送前评估 Web 和 Android 两端影响，遵循[设计规范](DESIGN_GUIDELINES.md)和[工程指南](AGENTS.md)。**自动部署默认关闭**。只有符合条件的 `main` 推送，且设置 `vars.ENABLE_AUTO_CD == 'true'` 并配置部署主机后才会触发。[部署程序](scripts/ci-deploy-to-vm.py)使用 `VM_SSH_KEY`、固定主机密钥 `VM_SSH_KNOWN_HOSTS`、主机独占锁、候选版本验证和回滚机制。
 
-正式签名密钥库仅保存在构建主机，不要提交到 Git 或 CI Secrets。[Android 构建](android/app/build.gradle.kts)当前为 `0.1.3`、`baseVersionCode = 4`，`android/` 有改动时须递增 `baseVersionCode`。需延续既有升级序号时，在构建环境或发布主机的 `.keystore-v2.env` 中设置非负整数 `ANDROID_VERSION_CODE_OFFSET`，或用正整数 `ANDROID_VERSION_CODE_OVERRIDE` 优先覆盖。
+正式签名密钥库仅保存在构建主机，不要提交到 Git 或 CI Secrets。[Android 构建](android/app/build.gradle.kts)当前为 `0.1.4`、`baseVersionCode = 5`，`android/` 有改动时须递增 `baseVersionCode`。需延续既有升级序号时，在构建环境或发布主机的 `.keystore-v2.env` 中设置非负整数 `ANDROID_VERSION_CODE_OFFSET`，或用正整数 `ANDROID_VERSION_CODE_OVERRIDE` 优先覆盖。
 
 ## 开源许可
 
-Orange Hub 采用 [MIT 许可](LICENSE)。上游组件仍适用各自的许可：[Pingvin Share](https://github.com/stonith404/pingvin-share)（BSD-2-Clause）、[Caddy](https://github.com/caddyserver/caddy)（Apache-2.0）和可选的 [Immich](https://github.com/immich-app/immich)（AGPL-3.0）。再分发前请另行核对模型许可。
+Mikan Hub 采用 [MIT 许可](LICENSE)。上游组件仍适用各自的许可：[Pingvin Share](https://github.com/stonith404/pingvin-share)（BSD-2-Clause）、[Caddy](https://github.com/caddyserver/caddy)（Apache-2.0）和可选的 [Immich](https://github.com/immich-app/immich)（AGPL-3.0）。再分发前请另行核对模型许可。

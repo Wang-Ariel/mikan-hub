@@ -2,7 +2,7 @@
 
 // 小橘传书（Orange Drop，跨设备瞬传）：家人之间「选设备 / 选家人」秒传文字、截图与文件（AirDrop / LocalSend 式体验）。
 // 原生契约 /api/drop/*（Android App、Windows 客户端与未来完整桌面端），外加专供 iPhone 主屏幕收件的极简 PWA /drop。
-// - 鉴权完全复用 Orange Hub 登录态 Cookie，不签发任何令牌；所有写操作校验同源。
+// - 鉴权完全复用 Mikan Hub 登录态 Cookie，不签发任何令牌；所有写操作校验同源。
 // - 设备：原生客户端启动后静默登记（drop_devices，按 user_id + device_id 隔离），有活跃 SSE 即为在线。
 // - 定向：每条记录绑定 from_user/from_device 与 to_user（to_device 为空表示发给该成员名下任意设备），
 //   只有发件人与目标接收人可见、可下载、可删除。
@@ -16,7 +16,7 @@ const { once } = require("node:events");
 const dropPush = require("./drop-push");
 const dropShortcut = require("./drop-shortcut");
 
-// 对外展示名（PWA 标题 / 主屏幕名称）；主 App 与桌面登录确认页仍叫 Orange Hub
+// 对外展示名（PWA 标题 / 主屏幕名称）；主 App 与桌面登录确认页仍叫 Mikan Hub
 const DROP_BRAND = "小橘传书";
 const HARD_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const DEFAULT_TOTAL_QUOTA_BYTES = 500 * 1024 * 1024;
@@ -563,7 +563,7 @@ function install(app, deps) {
     `);
   }
 
-  // ---------- 认证：只认 Orange Hub 登录态 ----------
+  // ---------- 认证：只认 Mikan Hub 登录态 ----------
   function requireUser(req, res) {
     const u = getAuthUser(req);
     if (!u) {
@@ -1371,7 +1371,7 @@ function install(app, deps) {
 
   function renderDropPage() {
     const assetVer = encodeURIComponent(String(deps.assetVer || ""));
-    const appName = String(deps.appName || "Orange Hub");
+    const appName = String(deps.appName || "Mikan Hub");
     const icon = deps.iconHref || `/assets/family/icons/icon-192.png?v=${assetVer}`;
     const boot = JSON.stringify({
       appName,

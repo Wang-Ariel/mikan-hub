@@ -32,7 +32,7 @@ services:
       dockerfile: Dockerfile.pingvin
       args:
         PINGVIN_IMAGE: ${PINGVIN_IMAGE:-stonith404/pingvin-share@sha256:6bf2bcd3043ee68cb61264f0857511ccf7f212fdb984382b7f2d491635184ad6}
-        APP_NAME: ${APP_NAME:-Orange Hub}
+        APP_NAME: ${APP_NAME:-Mikan Hub}
     container_name: home-pingvin-share
     restart: unless-stopped
     environment:
@@ -57,7 +57,7 @@ services:
       - HUB_DB_PATH=/data/hub/family-hub.db
       - ARTIFACTS_DIR=/data/artifacts
       - APP_URL=${APP_URL:?APP_URL is required}
-      - APP_NAME=${APP_NAME:-Orange Hub}
+      - APP_NAME=${APP_NAME:-Mikan Hub}
       - APP_DESCRIPTION=${APP_DESCRIPTION:-Private file sharing, hosted pages, and cloud photo hub}
       - DEFAULT_LOCALE=${DEFAULT_LOCALE:-zh-CN}
       - BRAND_ICON_PATH=${BRAND_ICON_PATH:-}
