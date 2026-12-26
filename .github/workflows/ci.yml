@@ -228,6 +228,7 @@ jobs:
             node vision-picker.mjs
             node sw-thumb-cache.mjs
             node delete-tombstones.mjs
+            node preview-images.mjs
           ) > "$LANE_A_LOG" 2>&1 &
           LANE_A_PID=$!
 
@@ -280,6 +281,7 @@ jobs:
             node album-organize-ui.mjs
             node album-review-ui.mjs
             node album-rules-ui.mjs
+            node preview-images-ui.mjs
             node drop-ui.mjs
             node desktop-auth-ui.mjs
             node oauth-login-ui.mjs

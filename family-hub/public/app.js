@@ -18205,6 +18205,7 @@
       error: "",
       data: null,
       sheetIdx: 0,
+      imageCtx: f.previewType === "markdown" ? { shareId: item.id, files: item.files.slice() } : null,
     };
     if (!updateDetailStageDom(item)) render();
     try {
@@ -18229,18 +18230,79 @@
     }
   }
 
-  function renderSafeMarkdown(md) {
-    const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+  const MD_RASTER_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|avif|bmp)$/i;
+
+  // Markdown 图片地址白名单：http(s) 外链原样（规范化后）保留；相对路径只映射到同一分享里的栅格图片文件，
+  // 走同源受鉴权的文件地址。javascript:/vbscript:/data:/协议相对 // 等一律返回空串（不渲染）。
+  function resolveMarkdownImageSrc(rawUrl, ctx) {
+    const raw = String(rawUrl || "").trim();
+    if (!raw || raw.length > 2048 || /[\u0000-\u001f\u007f\s"'<>`\\]/.test(raw)) return "";
+    if (/^https?:\/\//i.test(raw)) {
+      try {
+        const u = new URL(raw);
+        if ((u.protocol !== "https:" && u.protocol !== "http:") || !u.hostname || u.username || u.password) return "";
+        return u.href;
+      } catch {
+        return "";
+      }
+    }
+    if (raw.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(raw)) return "";
+    if (!ctx || !ctx.shareId || !Array.isArray(ctx.files)) return "";
+    let rel = raw.split(/[?#]/)[0].replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
+    try {
+      rel = decodeURIComponent(rel);
+    } catch {
+      return "";
+    }
+    if (!rel || rel.split("/").some((seg) => seg === "..")) return "";
+    const base = rel.split("/").pop();
+    const images = ctx.files.filter(
+      (f) => f && f.id && f.previewType === "image" && MD_RASTER_IMAGE_EXT_RE.test(String(f.name || ""))
+    );
+    const lower = (s) => String(s || "").toLowerCase();
+    const hit =
+      images.find((f) => f.name === rel) ||
+      images.find((f) => f.name === base) ||
+      images.find((f) => lower(f.name) === lower(rel)) ||
+      images.find((f) => lower(f.name) === lower(base));
+    return hit ? fileUrl(ctx.shareId, hit.id, false) : "";
+  }
+
+  function renderSafeMarkdown(md, imageCtx) {
+    const lines = String(md || "").replace(/\u0000/g, "").replace(/\r\n/g, "\n").split("\n");
     const out = [];
     let inCode = false;
     let codeBuf = [];
     let inList = false;
 
-    const inlineFmt = (s) =>
-      esc(s)
-        .replace(/`([^`]+)`/g, "<code>$1</code>")
+    // 行内代码与图片先在原始文本里换成 \u0000 占位符，转义与其余行内格式处理完再还原：
+    // 代码里的 ![x](y) / [x](y) 保持字面；[![alt](img)](link) 能嵌套；占位符永远进不了属性值（链接地址排除 \u0000）。
+    const inlineFmt = (s) => {
+      const slots = [];
+      const slot = (html) => {
+        slots.push(html);
+        return `\u0000${slots.length - 1}\u0000`;
+      };
+      const withSlots = String(s)
+        .split(/(`[^`]+`)/)
+        .map((seg, idx) =>
+          idx % 2 === 1
+            ? slot(`<code>${esc(seg.slice(1, -1))}</code>`)
+            : seg.replace(/!\[([^\]]*)\]\(\s*([^\s()<>]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g, (full, alt, url) => {
+                const src = resolveMarkdownImageSrc(url, imageCtx);
+                return slot(
+                  src
+                    ? `<img class="preview-md-img" src="${esc(src)}" alt="${esc(alt)}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
+                    : `<span class="preview-md-img-blocked">[图片：${esc(alt || "未显示")}]</span>`
+                );
+              })
+        )
+        .join("");
+      return esc(withSlots)
         .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+        .replace(/\u0000(\d+)\u0000/g, (_, idx) => slots[Number(idx)] || "");
+    };
 
     const closeList = () => {
       if (inList) {
@@ -18366,7 +18428,7 @@
       return `
         <div class="detail-stage rich-preview">
           ${headBar}
-          <div class="preview-doc">${renderSafeMarkdown(dp.data.text)}</div>
+          <div class="preview-doc">${renderSafeMarkdown(dp.data.text, dp.imageCtx)}</div>
           ${dp.data.truncated ? `<div class="preview-trunc">仅展示前 512 KB，完整内容请下载查看</div>` : ""}
         </div>
       `;
@@ -19736,6 +19798,8 @@
           : item.artifactKind === "markdown"
           ? `Markdown 网页 · ${formatBytes(item.totalSize)}`
           : `交互 HTML 网页 · ${formatBytes(item.totalSize)}`;
+      // 缩略图 iframe 只开 allow-same-origin（绝不同时开 allow-scripts，否则可自行移除沙箱）：
+      // 保留同源上下文，受鉴权 /a/* 页里的相对路径图片才会带上 SameSite=Lax 登录 Cookie 正常加载。
       const skipLegacyAndroidIframe = typeof window.AndroidBridge !== "undefined";
       visualHtml = skipLegacyAndroidIframe
         ? `
@@ -19753,7 +19817,7 @@
             <span style="font-size:12px;font-weight:600">${esc(kindLabel)}</span>
           </div>
           <div class="stage-web-frame">
-            <iframe class="stage-web-iframe" data-preview-src="${esc(item.openPath)}" title="${esc(item.name)}" tabindex="-1" sandbox="allow-scripts" scrolling="no"></iframe>
+            <iframe class="stage-web-iframe" data-preview-src="${esc(item.openPath)}" title="${esc(item.name)}" tabindex="-1" sandbox="allow-same-origin" scrolling="no"></iframe>
           </div>
           <div class="stage-web-shield"></div>
         </div>`;

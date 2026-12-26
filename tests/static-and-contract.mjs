@@ -1314,7 +1314,7 @@ step("Cache Phase 1 R4 contracts: SW strict EOF/pre-put fence & >10MiB zero-leak
   // Anti-orphan: the cache-perf & delete-tombstone suites must run in both remote CI and the local lane.
   const ciYml = read(".github/workflows/ci.yml");
   const ciLocal = read("scripts/ci-local.sh");
-  for (const suite of ["sw-thumb-cache.mjs", "delete-tombstones.mjs"]) {
+  for (const suite of ["sw-thumb-cache.mjs", "delete-tombstones.mjs", "preview-images.mjs", "preview-images-ui.mjs"]) {
     assert.ok(fs.existsSync(path.join(ROOT, "tests", suite)), `Missing test suite tests/${suite}`);
     assert.ok(ciYml.includes(`node ${suite}`) && ciLocal.includes(`node ${suite}`), `tests/${suite} must be wired into ci.yml and scripts/ci-local.sh`);
   }

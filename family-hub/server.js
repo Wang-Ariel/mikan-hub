@@ -291,10 +291,75 @@ function resolveAuthorizedShareFile(req, shareId, fileId) {
   return { status: 200, fileRow, diskPath, ext: getExt(fileRow.name) };
 }
 
+// DOCX 预览只放行 mammoth 内嵌的栅格图片（data:image/png|jpeg|gif|webp;base64），
+// 并按文件头魔数复核真实格式；SVG、外链（像素追踪 / SSRF）、畸形 data URI 一律丢弃。
+const DOCX_IMG_MAX_B64_CHARS = 8 * 1024 * 1024;
+const DOCX_IMG_TOTAL_B64_CHARS = 32 * 1024 * 1024;
+const DOCX_IMG_MAX_COUNT = 300;
+const DOCX_IMG_DATA_URI_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/]+={0,2})$/i;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function sniffDocxRasterType(b64) {
+  const head = Buffer.from(b64.slice(0, 24), "base64");
+  if (head.length >= 8 && head.subarray(0, 8).equals(PNG_MAGIC)) return "png";
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return "jpeg";
+  const ascii = head.toString("latin1");
+  if (ascii.startsWith("GIF87a") || ascii.startsWith("GIF89a")) return "gif";
+  if (ascii.startsWith("RIFF") && ascii.slice(8, 12) === "WEBP") return "webp";
+  return "";
+}
+
+// 按 HTML 语义解析属性（同名取第一个），避免 alt="… src='…'" 之类把值里的文字当成属性。
+function parseHtmlAttrs(attrs) {
+  const out = new Map();
+  const re = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = re.exec(String(attrs || "")))) {
+    const name = m[1].toLowerCase();
+    if (out.has(name)) continue;
+    const quoted = m[2] !== undefined || m[3] !== undefined;
+    out.set(name, { value: m[2] ?? m[3] ?? m[4] ?? "", quoted });
+  }
+  return out;
+}
+
+function sanitizeDocxImageTag(attrs, budget) {
+  const parsed = parseHtmlAttrs(attrs);
+  const src = parsed.get("src");
+  if (!src || !src.quoted) return "";
+  const m = DOCX_IMG_DATA_URI_RE.exec(src.value);
+  if (!m) return "";
+  const b64 = m[1];
+  if (b64.length % 4 !== 0 || b64.length > DOCX_IMG_MAX_B64_CHARS) return "";
+  if (budget.count >= DOCX_IMG_MAX_COUNT || budget.chars + b64.length > DOCX_IMG_TOTAL_B64_CHARS) return "";
+  const kind = sniffDocxRasterType(b64);
+  if (!kind) return "";
+  budget.count += 1;
+  budget.chars += b64.length;
+  const alt = (parsed.has("alt") ? parsed.get("alt").value : "")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .slice(0, 300)
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/`/g, "&#96;");
+  return `<img src="data:image/${kind};base64,${b64}" alt="${alt}" loading="lazy" decoding="async" />`;
+}
+
 function sanitizeDocxHtml(html) {
-  let clean = String(html || "");
+  let clean = String(html || "").replace(/\u0000/g, "");
   clean = clean.replace(/<(script|style|iframe|object|embed|form|input|button|meta|link|base)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
   clean = clean.replace(/<(script|style|iframe|object|embed|form|input|button|meta|link|base)\b[^>]*\/?>/gi, "");
+  // 先把 <img> 换成占位符；只有通过白名单的，最后才还原成重新拼出的安全标签。
+  const safeImages = [];
+  const imgBudget = { count: 0, chars: 0 };
+  clean = clean.replace(/<img\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi, (full, attrs) => {
+    const tag = sanitizeDocxImageTag(attrs, imgBudget);
+    if (!tag) return "";
+    safeImages.push(tag);
+    return `\u0000DOCXIMG${safeImages.length - 1}\u0000`;
+  });
   clean = clean.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
   clean = clean.replace(/\b(href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data):[^"]*"|'\s*(?:javascript|vbscript|data):[^']*')/gi, '$1="#"');
   // Strip any remaining non-allowlisted tags while keeping their text content
@@ -321,7 +386,7 @@ function sanitizeDocxHtml(html) {
     }
     return tag === "br" || tag === "hr" ? `<${tag} />` : `<${tag}>`;
   });
-  return clean;
+  return clean.replace(/\u0000DOCXIMG(\d+)\u0000/g, (_, idx) => safeImages[Number(idx)] || "");
 }
 
 function parseCsvRows(text, delimiter, maxRows, maxCols) {

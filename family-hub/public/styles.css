@@ -3206,6 +3206,16 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
   border: 1px solid #e2e8f0;
   padding: 5px 8px;
 }
+.preview-doc img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  vertical-align: middle;
+}
+.preview-md-img-blocked {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
 .preview-table-wrap {
   width: 100%;
   max-width: 100%;

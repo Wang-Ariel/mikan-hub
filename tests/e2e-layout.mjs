@@ -4134,11 +4134,11 @@ try {
         badgeRect &&
           frameRect &&
           frameRect.top >= badgeRect.bottom - 2 &&
-          sandboxAttr.includes("allow-scripts") &&
-          !sandboxAttr.includes("allow-same-origin")
+          sandboxAttr.trim() === "allow-same-origin" &&
+          !sandboxAttr.includes("allow-scripts")
       );
     });
-    assert.ok(hardenedWebOverlapOk, "Hardened v2.3.1 Web preview frame must start below .stage-badges and isolate iframe without allow-same-origin");
+    assert.ok(hardenedWebOverlapOk, "Hardened v2.3.1 Web preview frame must start below .stage-badges and sandbox the iframe as allow-same-origin only (never with allow-scripts)");
 
     // In Mine tab when already up-to-date, personal shares appear cleanly without buried settings; Settings sheet holds Version & Notifications
     await page.click('[data-action="nav-mine"]');
