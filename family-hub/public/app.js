@@ -191,6 +191,7 @@
     play: '<polygon points="6 3 20 12 6 21 6 3"/>',
     audioLines: '<path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/>',
     chevronDown: '<path d="m6 9 6 6 6-6"/>',
+    chevronRight: '<path d="m9 18 6-6-6-6"/>',
     sliders: '<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
     logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>',
     bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
@@ -1410,6 +1411,7 @@
     detailActiveImg: null,
     detailActiveState: null,
     detailPreview: null,
+    detailFolderOpen: {},
     qrItem: null,
     scannerOpen: false,
     scannerError: "",
@@ -5061,34 +5063,353 @@
     render();
   }
 
-  function addUploadFiles(incoming) {
+  // === Folder uploads: keep each file's relative path as its share file name ===
+  // Mirror of family-hub/share-paths.js normalizeShareRelPath (tests/share-folder.mjs checks parity).
+  const SHARE_REL_PATH_MAX_LENGTH = 1024;
+  const SHARE_REL_PATH_MAX_SEGMENT = 255;
+  const SHARE_REL_PATH_MAX_DEPTH = 32;
+  // eslint-disable-next-line no-control-regex
+  const SHARE_REL_PATH_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+
+  function normalizeShareRelPath(raw) {
+    if (typeof raw !== "string" || raw.length === 0) return { ok: false, error: "empty" };
+    if (raw.length > SHARE_REL_PATH_MAX_LENGTH) return { ok: false, error: "too_long" };
+    if (SHARE_REL_PATH_CONTROL_RE.test(raw)) return { ok: false, error: "control_char" };
+    if (raw.includes("\\")) return { ok: false, error: "backslash" };
+    if (raw.startsWith("/")) return { ok: false, error: "absolute" };
+    const segments = raw.split("/");
+    if (segments.length > SHARE_REL_PATH_MAX_DEPTH) return { ok: false, error: "too_deep" };
+    for (const seg of segments) {
+      if (!seg) return { ok: false, error: "empty_segment" };
+      if (seg === "." || seg === "..") return { ok: false, error: "dot_segment" };
+      if (seg.length > SHARE_REL_PATH_MAX_SEGMENT) return { ok: false, error: "segment_too_long" };
+    }
+    if (segments.length > 1 && /^[A-Za-z]:$/.test(segments[0])) return { ok: false, error: "drive_letter" };
+    const base = segments[segments.length - 1];
+    return { ok: true, path: segments.join("/"), segments, dir: segments.slice(0, -1).join("/"), base };
+  }
+
+  // OS metadata that never belongs in a shared folder.
+  const UPLOAD_JUNK_FILES = new Set(["desktop.ini", "thumbs.db", "ehthumbs.db", "ehthumbs_vista.db", ".ds_store", ".localized", "icon\r"]);
+  const UPLOAD_JUNK_DIRS = new Set(["__macosx", ".spotlight-v100", ".trashes", ".fseventsd", ".temporaryitems", "$recycle.bin", "system volume information"]);
+  const MAX_FOLDER_UPLOAD_FILES = 5000;
+  const FOLDER_SCAN_CONCURRENCY = 8;
+  const SHARE_UPLOAD_CONCURRENCY = 3;
+
+  function isJunkUploadPath(segments) {
+    const base = String(segments[segments.length - 1] || "").toLowerCase();
+    if (UPLOAD_JUNK_FILES.has(base) || base.startsWith("._")) return true;
+    return segments.slice(0, -1).some((s) => UPLOAD_JUNK_DIRS.has(String(s).toLowerCase()));
+  }
+
+  // File objects are immutable, so the (possibly de-duplicated) share path lives beside them.
+  const uploadRelPaths = new WeakMap();
+
+  function getUploadRelPath(file) {
+    return (file && uploadRelPaths.get(file)) || (file && file.name) || "";
+  }
+
+  function supportsFolderPicker() {
+    // The Android app's WebView file chooser cannot pick directories.
+    if (IS_ANDROID_APP) return false;
+    try {
+      return "webkitdirectory" in document.createElement("input");
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  // Plain (non-folder) files keep working even with odd names: make the leaf a safe single segment.
+  function sanitizeUploadLeafName(name) {
+    // eslint-disable-next-line no-control-regex
+    let leaf = String(name || "").normalize("NFC").replace(/[\u0000-\u001f\u007f\\\/]/g, "_");
+    if (!leaf || leaf === "." || leaf === "..") leaf = "file";
+    if (leaf.length > SHARE_REL_PATH_MAX_SEGMENT) {
+      const [stem, ext] = splitUploadName(leaf);
+      const keepExt = ext.length < 32 ? ext : "";
+      leaf = stem.slice(0, SHARE_REL_PATH_MAX_SEGMENT - keepExt.length) + keepExt;
+    }
+    return leaf;
+  }
+
+  function splitUploadName(name) {
+    const dot = name.lastIndexOf(".");
+    return dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+  }
+
+  // Taken keys are lower-cased: ZIP extraction on Windows/macOS is case-insensitive.
+  function collectTakenUploadPaths(files) {
+    const takenFiles = new Set();
+    const takenDirs = new Set();
+    for (const f of files) {
+      const segs = getUploadRelPath(f).split("/");
+      takenFiles.add(segs.join("/").toLowerCase());
+      for (let i = 1; i < segs.length; i++) takenDirs.add(segs.slice(0, i).join("/").toLowerCase());
+    }
+    return { takenFiles, takenDirs };
+  }
+
+  function uniqueUploadName(parent, name, isTaken) {
+    const prefix = parent ? parent + "/" : "";
+    if (!isTaken(prefix + name)) return name;
+    const [stem, ext] = splitUploadName(name);
+    for (let n = 2; n < 10000; n++) {
+      const candidate = `${stem} (${n})${ext}`;
+      if (!isTaken(prefix + candidate)) return candidate;
+    }
+    return `${stem} (${Date.now()})${ext}`;
+  }
+
+  // entries: [{ file, relPath }] where relPath is "Folder/sub/a.txt" for folder items, "" for plain files.
+  // Returns accepted [{ file, path }] with junk dropped, paths validated and collisions renamed "name (2).ext".
+  function planUploadEntries(entries, existingFiles, opts) {
+    const flatten = Boolean(opts && opts.flatten);
+    const { takenFiles, takenDirs } = collectTakenUploadPaths(existingFiles);
+    const isTakenAny = (p) => takenFiles.has(p.toLowerCase()) || takenDirs.has(p.toLowerCase());
+    const rootRename = new Map();
+    const accepted = [];
+    let junk = 0;
+    let invalid = 0;
+    for (const entry of entries) {
+      const file = entry && entry.file;
+      if (!file) continue;
+      const rawRel = String(entry.relPath || "").replace(/^\/+/, "");
+      const fromFolder = rawRel.includes("/");
+      if (fromFolder && isJunkUploadPath(rawRel.split("/"))) {
+        junk++;
+        continue;
+      }
+      const rel = fromFolder && !flatten ? rawRel.normalize("NFC") : sanitizeUploadLeafName(file.name);
+      const norm = normalizeShareRelPath(rel);
+      if (!norm.ok) {
+        invalid++;
+        continue;
+      }
+      let segs = norm.segments.slice();
+      if (segs.length > 1) {
+        // A folder added twice (or clashing with a file of the same name) becomes "Folder (2)".
+        const rootKey = segs[0];
+        if (!rootRename.has(rootKey)) {
+          rootRename.set(rootKey, uniqueUploadName("", rootKey, isTakenAny));
+        }
+        segs[0] = rootRename.get(rootKey);
+        const parent = segs.slice(0, -1).join("/");
+        segs[segs.length - 1] = uniqueUploadName(parent, segs[segs.length - 1], isTakenAny);
+      } else {
+        segs = [uniqueUploadName("", segs[0], isTakenAny)];
+      }
+      const finalPath = segs.join("/");
+      takenFiles.add(finalPath.toLowerCase());
+      for (let i = 1; i < segs.length; i++) takenDirs.add(segs.slice(0, i).join("/").toLowerCase());
+      accepted.push({ file, path: finalPath });
+    }
+    return { accepted, junk, invalid };
+  }
+
+  function readFileEntry(entry) {
+    return new Promise((resolve) => {
+      try {
+        entry.file((f) => resolve(f), () => resolve(null));
+      } catch (_e) {
+        resolve(null);
+      }
+    });
+  }
+
+  async function readAllDirectoryEntries(dirEntry) {
+    const reader = dirEntry.createReader();
+    const out = [];
+    // readEntries returns at most ~100 entries per call; keep reading until it yields an empty batch.
+    for (;;) {
+      const batch = await new Promise((resolve) => {
+        try {
+          reader.readEntries((list) => resolve(Array.from(list || [])), () => resolve([]));
+        } catch (_e) {
+          resolve([]);
+        }
+      });
+      if (!batch.length) break;
+      out.push(...batch);
+    }
+    return out;
+  }
+
+  // Walks dropped files/folders (DataTransferItem.webkitGetAsEntry) breadth-first with a bounded
+  // number of in-flight reads so very large folders do not freeze the page.
+  async function collectDroppedUploadEntries(dataTransfer) {
+    const items = Array.from((dataTransfer && dataTransfer.items) || []);
+    const roots = items
+      .filter((it) => it && it.kind === "file" && typeof it.webkitGetAsEntry === "function")
+      .map((it) => it.webkitGetAsEntry())
+      .filter(Boolean);
+    if (!roots.length || !roots.some((e) => e.isDirectory)) {
+      const plain = Array.from((dataTransfer && dataTransfer.files) || []).map((file) => ({ file, relPath: "" }));
+      return { entries: plain, hadFolder: false, truncated: false, emptyFolders: 0 };
+    }
+    const entries = [];
+    const queue = roots.map((entry) => ({ entry, isRoot: true }));
+    let truncated = false;
+    let emptyFolders = 0;
+    while (queue.length && !truncated) {
+      const wave = queue.splice(0, FOLDER_SCAN_CONCURRENCY);
+      await Promise.all(
+        wave.map(async ({ entry, isRoot }) => {
+          if (entry.isDirectory) {
+            if (UPLOAD_JUNK_DIRS.has(String(entry.name || "").toLowerCase())) return;
+            const children = await readAllDirectoryEntries(entry);
+            if (!children.length) emptyFolders++;
+            for (const child of children) queue.push({ entry: child, isRoot: false });
+          } else if (entry.isFile) {
+            if (entries.length >= MAX_FOLDER_UPLOAD_FILES) {
+              truncated = true;
+              return;
+            }
+            const file = await readFileEntry(entry);
+            if (!file) return;
+            const relPath = isRoot ? "" : String(entry.fullPath || "").replace(/^\/+/, "");
+            entries.push({ file, relPath });
+          }
+        })
+      );
+    }
+    entries.sort((a, b) => (a.relPath || a.file.name).localeCompare(b.relPath || b.file.name));
+    return { entries, hadFolder: true, truncated, emptyFolders };
+  }
+
+  function addUploadEntries(entries, info) {
     if (state.uploadBusy) return false;
-    const arr = Array.from(incoming || []);
-    if (!arr.length) return false;
-    let toAdd = arr;
-    if (state.uploadTarget === "photos") {
-      const kept = arr.filter(isMediaUploadFile);
-      if (kept.length < arr.length) {
+    const list = Array.from(entries || []);
+    const meta = info || {};
+    if (!list.length) {
+      if (meta.hadFolder) showToast("文件夹是空的");
+      return false;
+    }
+    const isPhotos = state.uploadTarget === "photos";
+    let candidates = list;
+    if (isPhotos) {
+      const kept = list.filter((e) => e && e.file && isMediaUploadFile(e.file));
+      if (kept.length < list.length) {
         showToast("云相册仅支持图片或视频，已忽略其他文件");
       }
       if (!kept.length) return false;
-      toAdd = kept;
-    } else {
+      candidates = kept;
+    }
+    const plan = planUploadEntries(candidates, state.uploadFiles, { flatten: isPhotos });
+    if (!plan.accepted.length) {
+      showToast(plan.invalid ? "文件名不合法，未能添加" : "没有可上传的文件");
+      return false;
+    }
+    if (state.uploadFiles.length + plan.accepted.length > MAX_FOLDER_UPLOAD_FILES) {
+      showToast(`单次最多上传 ${MAX_FOLDER_UPLOAD_FILES} 个文件`);
+      return false;
+    }
+    if (!isPhotos) {
       const maxBytes = getMaxUploadBytes();
       if (maxBytes > 0) {
         const curBytes = state.uploadFiles.reduce((acc, f) => acc + Number(f.size || 0), 0);
-        const addBytes = toAdd.reduce((acc, f) => acc + Number(f.size || 0), 0);
+        const addBytes = plan.accepted.reduce((acc, e) => acc + Number(e.file.size || 0), 0);
         if (curBytes + addBytes > maxBytes) {
           showToast(`文件总大小超过单次上传上限（${formatBytes(maxBytes)}）`);
           return false;
         }
       }
     }
-    state.uploadFiles = state.uploadFiles.concat(toAdd);
+    for (const e of plan.accepted) {
+      if (e.path !== e.file.name) uploadRelPaths.set(e.file, e.path);
+      else uploadRelPaths.delete(e.file);
+    }
+    state.uploadFiles = state.uploadFiles.concat(plan.accepted.map((e) => e.file));
     state.uploadStatus = "";
     state.uploadProgress = 0;
+    const skipped = [];
+    if (plan.junk) skipped.push(`${plan.junk} 个系统文件`);
+    if (plan.invalid) skipped.push(`${plan.invalid} 个名称不合法的文件`);
+    if (meta.truncated) showToast(`文件过多，仅添加前 ${MAX_FOLDER_UPLOAD_FILES} 个`);
+    else if (skipped.length) showToast(`已跳过 ${skipped.join("、")}`);
     render();
     return true;
+  }
+
+  async function addDroppedUploadItems(dataTransfer) {
+    if (state.uploadBusy) return false;
+    const scanned = await collectDroppedUploadEntries(dataTransfer);
+    return addUploadEntries(scanned.entries, scanned);
+  }
+
+  // Groups the draft into top-level folders (one row each) and plain files, keeping draft order.
+  function groupUploadDraft(files) {
+    const rows = [];
+    const folders = new Map();
+    files.forEach((f, idx) => {
+      const rel = getUploadRelPath(f);
+      const slash = rel.indexOf("/");
+      if (slash < 0) {
+        rows.push({ kind: "file", file: f, name: rel, idx });
+        return;
+      }
+      const root = rel.slice(0, slash);
+      let g = folders.get(root);
+      if (!g) {
+        g = { kind: "folder", name: root, count: 0, size: 0 };
+        folders.set(root, g);
+        rows.push(g);
+      }
+      g.count++;
+      g.size += Number(f.size || 0);
+    });
+    return rows;
+  }
+
+  // Builds a directory tree from share files whose names are safe relative paths.
+  // Returns null for flat shares so they keep the classic file list.
+  function buildShareFileTree(files) {
+    const root = { name: "", path: "", dirs: new Map(), files: [], count: 0, size: 0 };
+    let hasDirs = false;
+    for (const f of files || []) {
+      const norm = normalizeShareRelPath(String(f.path || f.name || ""));
+      const segs = norm.ok ? norm.segments : [String(f.name || "")];
+      let node = root;
+      node.count++;
+      node.size += Number(f.size || 0);
+      for (let i = 0; i < segs.length - 1; i++) {
+        hasDirs = true;
+        const key = segs[i];
+        if (!node.dirs.has(key)) {
+          const p = node.path ? `${node.path}/${key}` : key;
+          node.dirs.set(key, { name: key, path: p, dirs: new Map(), files: [], count: 0, size: 0 });
+        }
+        node = node.dirs.get(key);
+        node.count++;
+        node.size += Number(f.size || 0);
+      }
+      node.files.push(Object.assign({}, f, { baseName: segs[segs.length - 1] }));
+    }
+    return hasDirs ? root : null;
+  }
+
+  function shareFolderSummary(item) {
+    if (!item || item.itemType === "artifact" || !Array.isArray(item.files)) return null;
+    const tree = buildShareFileTree(item.files);
+    if (!tree) return null;
+    const roots = Array.from(tree.dirs.keys());
+    return { tree, rootName: roots.length === 1 && tree.files.length === 0 ? roots[0] : "", folderCount: roots.length };
+  }
+
+  function isShareFolderOpen(shareId, folderPath, depth) {
+    const v = state.detailFolderOpen[`${shareId}::${folderPath}`];
+    return typeof v === "boolean" ? v : depth === 0;
+  }
+
+  // Files from <input> (incl. webkitdirectory, which fills webkitRelativePath) or native shares.
+  function addUploadFiles(incoming) {
+    if (state.uploadBusy) return false;
+    const arr = Array.from(incoming || []);
+    if (!arr.length) return false;
+    const hadFolder = arr.some((f) => String((f && f.webkitRelativePath) || "").includes("/"));
+    return addUploadEntries(
+      arr.map((file) => ({ file, relPath: String((file && file.webkitRelativePath) || "") })),
+      { hadFolder }
+    );
   }
 
   function fileEmoji(name) {
@@ -19023,7 +19344,14 @@
         recipients: [],
         security: {},
       };
-      if (name) createPayload.name = name;
+      // An untitled single-folder upload is named after the folder (Pingvin accepts 3-30 chars).
+      const folderRoots = groupUploadDraft(state.uploadFiles).filter((r) => r.kind === "folder");
+      const autoName =
+        !name && folderRoots.length === 1 && folderRoots[0].count === state.uploadFiles.length
+          ? folderRoots[0].name.slice(0, 30)
+          : "";
+      const shareName = name || (autoName.length >= 3 ? autoName : "");
+      if (shareName) createPayload.name = shareName;
       if (state.uploadDesc.trim()) createPayload.description = state.uploadDesc.trim().slice(0, 512);
 
       // P0-03: Single server-serialized draft creation proxy — reserves session, forwards POST /api/shares
@@ -19055,26 +19383,32 @@
       const chunkSize = (state.me && state.me.chunkSize) || 20000000;
       const totalBytes = totalBytesRaw || 1;
       let uploadedBytes = 0;
+      const uploadList = state.uploadFiles.slice();
+      let nextFileIdx = 0;
+      let doneFiles = 0;
+      let firstUploadError = null;
+      // Files go up a few at a time (chunks of one file stay sequential, as Pingvin requires), so
+      // folders with many small files finish quickly; the first failure stops the remaining workers.
+      const filesCtrl = new AbortController();
+      const onOuterAbort = () => filesCtrl.abort();
+      ctrl.signal.addEventListener("abort", onOuterAbort);
 
-      for (let fi = 0; fi < state.uploadFiles.length; fi++) {
-        if (ctrl.signal.aborted) {
-          throw new DOMException("Upload aborted by user", "AbortError");
-        }
-        const file = state.uploadFiles[fi];
+      const uploadOneFile = async (file) => {
+        const uploadName = getUploadRelPath(file);
         const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
         let fileId = "";
         for (let ci = 0; ci < totalChunks; ci++) {
-          if (ctrl.signal.aborted) {
+          if (filesCtrl.signal.aborted) {
             throw new DOMException("Upload aborted by user", "AbortError");
           }
           const start = ci * chunkSize;
           const end = Math.min(file.size, start + chunkSize);
           const blob = file.slice(start, end);
-          state.uploadStatus = `正在上传 (${fi + 1}/${state.uploadFiles.length})：${file.name}`;
+          state.uploadStatus = `正在上传 (${Math.min(doneFiles + 1, uploadList.length)}/${uploadList.length})：${file.name}`;
           updateUploadProgressDom();
 
           const q = new URLSearchParams({
-            name: file.name,
+            name: uploadName,
             chunkIndex: String(ci),
             totalChunks: String(totalChunks),
           });
@@ -19084,7 +19418,7 @@
             method: "POST",
             headers: { "Content-Type": "application/octet-stream" },
             body: blob,
-            signal: ctrl.signal,
+            signal: filesCtrl.signal,
             timeoutMs: 120000,
           });
           if (!upRes.ok) {
@@ -19098,7 +19432,31 @@
           state.uploadProgress = Math.min(88, Math.round(5 + (uploadedBytes / totalBytes) * 83));
           updateUploadProgressDom();
         }
+        doneFiles++;
+      };
+
+      const uploadWorker = async () => {
+        while (!firstUploadError && !filesCtrl.signal.aborted && nextFileIdx < uploadList.length) {
+          const file = uploadList[nextFileIdx++];
+          try {
+            await uploadOneFile(file);
+          } catch (err) {
+            if (!firstUploadError) firstUploadError = err;
+            filesCtrl.abort();
+          }
+        }
+      };
+
+      try {
+        const workerCount = Math.max(1, Math.min(SHARE_UPLOAD_CONCURRENCY, uploadList.length));
+        await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
+      } finally {
+        ctrl.signal.removeEventListener("abort", onOuterAbort);
       }
+      if (ctrl.signal.aborted) {
+        throw new DOMException("Upload aborted by user", "AbortError");
+      }
+      if (firstUploadError) throw firstUploadError;
 
       if (ctrl.signal.aborted) {
         throw new DOMException("Upload aborted by user", "AbortError");
@@ -19175,7 +19533,7 @@
         const origin = (window.location && window.location.origin) || "";
         doneItem = {
           id: rawId,
-          name: name || (state.uploadFiles[0] && state.uploadFiles[0].name) || rawId,
+          name: shareName || (state.uploadFiles[0] && state.uploadFiles[0].name) || rawId,
           visibility: state.uploadVisibility,
           shareUrl: `${origin}/s/${encodeURIComponent(rawId)}`,
           qrSvgUrl: `/api/family/shares/${encodeURIComponent(rawId)}/qr.svg`,
@@ -19768,11 +20126,12 @@
     } else if (item.cardPreview) {
       visualHtml = renderRichCardPreview(item.cardPreview);
     } else {
-      const stageIco = item.files && item.files.some((f) => f.isApk) ? "smartphone" : cat.icon;
+      const cardFolder = shareFolderSummary(item);
+      const stageIco = cardFolder ? "folder" : item.files && item.files.some((f) => f.isApk) ? "smartphone" : cat.icon;
       visualHtml = `
         <div class="stage-placeholder">
           <div class="stage-icon-big">${icon(stageIco, 30)}</div>
-          <span style="font-size:12px;font-weight:600">${item.fileCount} 个文件 · ${formatBytes(item.totalSize)}</span>
+          <span style="font-size:12px;font-weight:600">${cardFolder ? "文件夹 · " : ""}${item.fileCount} 个文件 · ${formatBytes(item.totalSize)}</span>
         </div>`;
     }
 
@@ -19819,7 +20178,9 @@
     const descText =
       item.description ||
       (item.pet && item.pet.description) ||
-      (isArtifact ? `/a/${item.slug}/ · v${item.revision || 1}` : `${item.fileCount} 个文件 · 共 ${formatBytes(item.totalSize)}`);
+      (isArtifact
+        ? `/a/${item.slug}/ · v${item.revision || 1}`
+        : `${shareFolderSummary(item) ? "文件夹 · " : ""}${item.fileCount} 个文件 · 共 ${formatBytes(item.totalSize)}`);
 
     const openLinkAttr = IS_ANDROID_APP ? "" : ' target="_blank" rel="noopener"';
     const hasPreviewable = isArtifact || Boolean(item.previewFileId) || Boolean(item.cardPreview);
@@ -20151,18 +20512,16 @@
         </div>`
       : "";
 
-    const filesHtml = (item.files || [])
-      .map(
-        (f) => `
-          <div class="file-row">
+    const renderFileRow = (f, label, depth) => `
+          <div class="file-row${depth === null ? "" : " file-tree-row"}"${depth === null ? "" : ` style="--tree-depth:${Math.min(depth, 4)}"`}>
             <div class="file-info">
               ${
                 f.isImage
-                  ? `<img class="file-thumb" src="${esc(fileUrl(item.id, f.id, false))}" alt="${esc(f.name)}" loading="lazy" />`
-                  : `<div class="file-icon-box">${fileEmoji(f.name)}</div>`
+                  ? `<img class="file-thumb" src="${esc(fileUrl(item.id, f.id, false))}" alt="${esc(label)}" loading="lazy" />`
+                  : `<div class="file-icon-box">${fileEmoji(label)}</div>`
               }
               <div style="min-width:0">
-                <div class="file-name" title="${esc(f.name)}">${esc(f.name)}</div>
+                <div class="file-name" title="${esc(f.name)}">${esc(label)}</div>
                 <div class="file-size">${formatBytes(f.size)}</div>
               </div>
             </div>
@@ -20174,13 +20533,47 @@
               }
               <a class="btn btn-secondary btn-sm" href="${esc(fileUrl(item.id, f.id, true))}" download>${icon("download", 14)}<span>下载</span></a>
             </div>
-          </div>`
-      )
-      .join("");
+          </div>`;
 
-    const apkFile = (item.files || []).find((f) => f.isApk);
+    // Folder shares render a collapsible tree (top level open by default); flat shares keep the plain list.
+    const folderInfo = shareFolderSummary(item);
+    const byLocale = (a, b) => a.localeCompare(b, "zh-Hans-CN", { numeric: true, sensitivity: "base" });
+    const renderTreeNode = (node, depth) => {
+      const dirs = Array.from(node.dirs.values()).sort((a, b) => byLocale(a.name, b.name));
+      const files = node.files.slice().sort((a, b) => byLocale(a.baseName, b.baseName));
+      return (
+        dirs
+          .map((d) => {
+            const open = isShareFolderOpen(item.id, d.path, depth);
+            return `
+          <button type="button" class="file-row file-folder-row" style="--tree-depth:${Math.min(depth, 4)}" data-action="toggle-share-folder" data-id="${esc(item.id)}" data-folder="${esc(d.path)}" data-depth="${depth}" aria-expanded="${open ? "true" : "false"}">
+            <span class="file-info">
+              <span class="file-folder-chevron">${icon(open ? "chevronDown" : "chevronRight", 16)}</span>
+              <span class="file-icon-box">${icon("folder", 18)}</span>
+              <span style="min-width:0">
+                <span class="file-name" title="${esc(d.path)}">${esc(d.name)}</span>
+                <span class="file-size">${d.count} 个文件 · ${formatBytes(d.size)}</span>
+              </span>
+            </span>
+          </button>
+          ${open ? renderTreeNode(d, depth + 1) : ""}`;
+          })
+          .join("") + files.map((f) => renderFileRow(f, f.baseName, depth)).join("")
+      );
+    };
+    const filesHtml = folderInfo
+      ? renderTreeNode(folderInfo.tree, 0)
+      : (item.files || []).map((f) => renderFileRow(f, f.name, null)).join("");
+
+    const apkFile = folderInfo ? null : (item.files || []).find((f) => f.isApk);
     const primaryDownload = apkFile
       ? { href: fileUrl(item.id, apkFile.id, true), label: "下载安装", meta: `Android 安装包 · ${formatBytes(apkFile.size)}` }
+      : folderInfo && (item.isZipReady || item.fileCount > 1)
+      ? {
+          href: zipUrl(item.id),
+          label: "打包下载",
+          meta: `${folderInfo.rootName ? `文件夹「${folderInfo.rootName}」` : `${folderInfo.folderCount} 个文件夹`} · ${item.fileCount} 个文件 · ${formatBytes(item.totalSize)} · ZIP 保留目录`,
+        }
       : item.isZipReady || item.fileCount > 1
       ? { href: zipUrl(item.id), label: "打包下载", meta: `全部 ${item.fileCount} 个文件 · ${formatBytes(item.totalSize)}` }
       : item.files && item.files[0]
@@ -21178,16 +21571,26 @@
 
     const filesSummary =
       state.uploadFiles.length > 0
-        ? `<div class="file-list" style="margin-top:10px;max-height:150px;overflow-y:auto">${state.uploadFiles
-            .map(
-              (f, idx) => `
+        ? `<div class="file-list" style="margin-top:10px;max-height:150px;overflow-y:auto">${groupUploadDraft(state.uploadFiles)
+            .map((row) =>
+              row.kind === "folder"
+                ? `
+                <div class="file-row upload-folder-row" style="padding:8px 12px">
+                  <div class="file-info">
+                    <span style="color:var(--text-secondary)">${icon("folder", 18)}</span>
+                    <span class="file-name" title="${esc(row.name)}">${esc(row.name)}</span>
+                    <span class="file-size">(${row.count} 个文件 · ${formatBytes(row.size)})</span>
+                  </div>
+                  <button class="btn btn-ghost btn-sm" data-action="remove-upload-folder" data-folder="${esc(row.name)}" ${state.uploadBusy ? "disabled" : ""}>移除</button>
+                </div>`
+                : `
                 <div class="file-row" style="padding:8px 12px">
                   <div class="file-info">
-                    <span style="color:var(--text-secondary)">${fileEmoji(f.name)}</span>
-                    <span class="file-name">${esc(f.name)}</span>
-                    <span class="file-size">(${formatBytes(f.size)})</span>
+                    <span style="color:var(--text-secondary)">${fileEmoji(row.name)}</span>
+                    <span class="file-name">${esc(row.name)}</span>
+                    <span class="file-size">(${formatBytes(row.file.size)})</span>
                   </div>
-                  <button class="btn btn-ghost btn-sm" data-action="remove-upload-file" data-idx="${idx}" ${state.uploadBusy ? "disabled" : ""}>移除</button>
+                  <button class="btn btn-ghost btn-sm" data-action="remove-upload-file" data-idx="${row.idx}" ${state.uploadBusy ? "disabled" : ""}>移除</button>
                 </div>`
             )
             .join("")}</div>`
@@ -21195,6 +21598,7 @@
 
     const isPhotos = state.uploadTarget === "photos";
     const busyAttr = state.uploadBusy ? "disabled" : "";
+    const canPickFolder = !isPhotos && supportsFolderPicker();
 
     const relayFormHtml = `
             <div class="form-group">
@@ -21232,8 +21636,14 @@
               <label class="form-label">选择文件</label>
               <div class="dropzone ${state.uploadBusy ? "is-disabled" : ""}" id="upload-dropzone" aria-disabled="${state.uploadBusy ? "true" : "false"}">
                 <input type="file" id="upload-file-input" multiple style="display:none" ${busyAttr} />
+                ${canPickFolder ? `<input type="file" id="upload-folder-input" webkitdirectory multiple style="display:none" ${busyAttr} />` : ""}
                 <div style="margin-bottom:6px;color:var(--text-secondary)">${icon("folder", 26)}</div>
                 <div style="font-size:14px;font-weight:600">${state.uploadBusy ? "上传中，已锁定文件列表" : "点击选择文件"}</div>
+                ${
+                  canPickFolder && !state.uploadBusy
+                    ? `<div class="dropzone-sub">也可拖入文件夹，或<button type="button" class="dropzone-link" data-action="pick-upload-folder">选择文件夹</button></div>`
+                    : ""
+                }
               </div>
               ${filesSummary}
             </div>
@@ -21644,8 +22054,11 @@
     const dz = document.getElementById("upload-dropzone");
     const fi = document.getElementById("upload-file-input");
     if (dz && fi) {
+      const folderInput = document.getElementById("upload-folder-input");
       dz.addEventListener("click", (e) => {
-        if (state.uploadBusy || e.target === fi) return;
+        if (state.uploadBusy || e.target === fi || e.target === folderInput) return;
+        // The "选择文件夹" link is handled by the data-action dispatcher.
+        if (e.target && e.target.closest && e.target.closest('[data-action="pick-upload-folder"]')) return;
         fi.click();
       });
       dz.addEventListener("dragover", (e) => {
@@ -21658,8 +22071,9 @@
         if (state.uploadBusy) return;
         e.preventDefault();
         dz.classList.remove("dragover");
-        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-          addUploadFiles(e.dataTransfer.files);
+        if (e.dataTransfer && ((e.dataTransfer.items && e.dataTransfer.items.length) || (e.dataTransfer.files && e.dataTransfer.files.length))) {
+          // Folder entries must be resolved synchronously inside the drop handler; the walk itself is async.
+          addDroppedUploadItems(e.dataTransfer).catch(() => showToast("读取拖入的文件夹失败，请重试"));
         }
       });
       fi.addEventListener("change", (e) => {
@@ -21669,6 +22083,15 @@
           e.target.value = "";
         }
       });
+      if (folderInput) {
+        folderInput.addEventListener("change", (e) => {
+          if (state.uploadBusy) return;
+          const picked = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = "";
+          if (picked.length) addUploadFiles(picked);
+          else showToast("文件夹是空的");
+        });
+      }
     }
     const qrFile = document.getElementById("qr-image-input");
     if (qrFile) {
@@ -23670,6 +24093,36 @@
       pruneStaleImportedSharedBatches();
       state.uploadStatus = "";
       state.uploadProgress = 0;
+      render();
+    } else if (action === "pick-upload-folder") {
+      if (state.uploadBusy) return;
+      const folderInput = document.getElementById("upload-folder-input");
+      if (folderInput) folderInput.click();
+    } else if (action === "remove-upload-folder") {
+      if (state.uploadBusy) return;
+      const root = el.getAttribute("data-folder") || "";
+      const prefix = root + "/";
+      const kept = [];
+      for (const f of state.uploadFiles) {
+        if (root && getUploadRelPath(f).startsWith(prefix)) {
+          recordDraftFileOutcome(f, "discarded");
+        } else {
+          kept.push(f);
+        }
+      }
+      state.uploadFiles = kept;
+      markCurrentDraftBatchesCommitted();
+      pruneStaleImportedSharedBatches();
+      state.uploadStatus = "";
+      state.uploadProgress = 0;
+      render();
+    } else if (action === "toggle-share-folder") {
+      const shareId = el.getAttribute("data-id") || "";
+      const folderPath = el.getAttribute("data-folder") || "";
+      const depth = parseInt(el.getAttribute("data-depth"), 10) || 0;
+      if (!shareId || !folderPath) return;
+      const open = isShareFolderOpen(shareId, folderPath, depth);
+      state.detailFolderOpen = Object.assign({}, state.detailFolderOpen, { [`${shareId}::${folderPath}`]: !open });
       render();
     } else if (action === "submit-upload") {
       if (state.uploadTarget === "photos") {

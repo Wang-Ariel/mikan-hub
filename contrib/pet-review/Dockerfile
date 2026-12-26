@@ -10,6 +10,7 @@ COPY family-hub/server.js family-hub/album-review.js family-hub/family-share.js 
 COPY family-hub/desktop-uploader ./desktop-uploader
 COPY family-hub/public ./public
 COPY family-hub/drop-relay.js family-hub/drop-push.js family-hub/drop-shortcut.js family-hub/desktop-auth.js ./
+COPY family-hub/share-paths.js ./
 COPY contrib/pet-review/worker.py contrib/pet-review/recognition.py contrib/pet-review/features.py /opt/pet-review/
 ENV PET_PYTHON=/opt/pet-env/bin/python PET_REVIEW_DIR=/opt/pet-review PET_MODEL_DIR=/models
 EXPOSE 3100

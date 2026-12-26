@@ -34,6 +34,8 @@ const DIRECT_UI_FILES = new Set([
   "family-hub/drop-shortcut.js",
   "tests/desktop-auth-ui.mjs",
   "tests/oauth-login-ui.mjs",
+  "tests/share-folder-ui.mjs",
+  "family-hub/share-paths.js",
   "family-hub/desktop-auth.js",
   "tests/ui-static-guard.mjs",
   "tests/package.json",

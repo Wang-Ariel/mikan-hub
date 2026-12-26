@@ -1893,6 +1893,119 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
   color: var(--text-muted);
 }
 
+/* Folder shares: collapsible directory tree inside the file list */
+.file-folder-row {
+  padding-left: calc(14px + var(--tree-depth, 0) * 16px);
+}
+
+/* Files line up with the icons of sibling folders (past the 22px chevron slot) */
+.file-tree-row {
+  padding-left: calc(36px + var(--tree-depth, 0) * 16px);
+}
+
+.file-folder-row {
+  width: 100%;
+  min-height: 61px;
+  justify-content: flex-start;
+  border-top: 0;
+  border-left: 0;
+  border-right: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease;
+}
+
+.file-folder-row:hover {
+  background: var(--surface-soft);
+}
+
+.file-folder-row:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.file-folder-row .file-name,
+.file-folder-row .file-size {
+  display: block;
+}
+
+.file-tree-row .file-size,
+.file-folder-row .file-size {
+  white-space: nowrap;
+}
+
+/* Phones: shallower indent (capped at two steps) and tighter rows keep deep file names readable */
+@media (max-width: 760px) {
+  .file-folder-row {
+    gap: 8px;
+    padding-left: calc(10px + min(var(--tree-depth, 0), 2) * 8px);
+  }
+
+  .file-folder-row .file-info {
+    gap: 8px;
+  }
+
+  .file-folder-chevron {
+    margin-right: -6px;
+  }
+
+  .file-folder-chevron .ico {
+    width: 14px;
+    height: 14px;
+  }
+
+  /* 10px row inset + 16px chevron slot, so file icons still line up with sibling folders */
+  .file-tree-row {
+    gap: 8px;
+    padding-right: 10px;
+    padding-left: calc(26px + min(var(--tree-depth, 0), 2) * 8px);
+  }
+
+  .file-tree-row .file-info {
+    gap: 8px;
+  }
+
+  .file-tree-row .file-thumb,
+  .file-tree-row .file-icon-box,
+  .file-folder-row .file-icon-box {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+.file-folder-chevron {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-right: -4px;
+  color: var(--text-muted);
+}
+
+.dropzone-sub {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.dropzone-link {
+  /* Inline text link with a taller invisible hit area */
+  padding: 10px 4px;
+  margin: -10px 0;
+  border: 0;
+  background: none;
+  color: var(--primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.dropzone-link:hover {
+  text-decoration: underline;
+}
+
 /* QR Modal & Scanner */
 .qr-box {
   background: #fff;
