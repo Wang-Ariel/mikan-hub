@@ -242,6 +242,8 @@ try {
     }, spec);
   const folderRowNames = () => page.locator(".upload-folder-row .file-name").allInnerTexts();
   const openUpload = async () => {
+    // Full reload so a previous draft (and its leave-draft prompt) never carries over.
+    await page.goto("about:blank");
     await page.goto(`${proxy.url}/#tab=store`);
     await page.click('.topbar .topbar-upload-btn[data-action="open-upload"]');
     await page.waitForSelector("#upload-dropzone");
@@ -382,6 +384,66 @@ try {
   await cp.waitForSelector(`a.detail-primary-btn[href$="/files/zip"]`, { timeout: 15000 });
   await clockCtx.close();
   ok("P1-3（E2E）：ZIP 一直未就绪时 90 秒后显示「打包超时」与「重新检查」，重试后轮询到就绪即恢复「打包下载」");
+
+  // ---------- 二轮复审回归（桌面） ----------
+  // P1-B：扫描进行中 / 部分读取确认框未关闭时，新的拖入与选目录被拦截，不覆盖上一批的确认回调
+  await openUpload();
+  await dropTree(page, [{ dir: true, path: "第一批", delay: 500, children: Array.from({ length: 4 }, (_, i) => ({ path: `第一批/a${i}.txt` })) }]);
+  await page.waitForFunction(() => (document.getElementById("upload-dropzone")?.textContent || "").includes("正在读取文件夹"));
+  await dropTree(page, [{ dir: true, path: "第二批", children: [{ path: "第二批/b.txt" }] }]);
+  await page.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("正在读取或确认上一批文件夹，请稍候"));
+  await page.waitForFunction(() => document.querySelectorAll(".upload-folder-row").length === 1, null, { timeout: 15000 });
+  assert.deepEqual(await folderRowNames(), ["第一批"], "the blocked second drop is not merged in");
+  await dropTree(page, [
+    { dir: true, path: "第三批", children: [{ path: "第三批/ok.txt" }, { path: "第三批/坏.txt", fail: true }] },
+  ]);
+  await page.waitForSelector('.modal-card[data-modal-id="confirm"]');
+  await dropTree(page, [{ dir: true, path: "第四批", children: [{ path: "第四批/c.txt" }, { path: "第四批/坏.txt", fail: true }] }]);
+  await page.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("正在读取或确认上一批文件夹"));
+  assert.match(await page.locator('.modal-card[data-modal-id="confirm"]').innerText(), /第三批\/坏\.txt/, "the open dialog still belongs to the first batch");
+  const pickBlocked = await page.locator('[data-action="pick-upload-folder"]').count();
+  if (pickBlocked) {
+    await page.evaluate(() => document.querySelector('[data-action="pick-upload-folder"]').click());
+    await page.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("正在读取或确认上一批文件夹"));
+  }
+  await page.click('.modal-card[data-modal-id="confirm"] [data-action="confirm-dialog-ok"]');
+  await page.waitForFunction(() => document.querySelectorAll(".upload-folder-row").length === 2);
+  assert.deepEqual(await folderRowNames(), ["第一批", "第三批"]);
+  ok("P1-B（E2E）：读取中或部分失败确认框打开时，新的拖入 / 选目录被拦截并提示「正在读取或确认上一批文件夹，请稍候」，确认框回调不被覆盖");
+
+  // P1-A：混拖（文件夹 + 无 entry 的条目）——无 entry 时回退 getAsFile，二者皆空计入失败确认
+  await openUpload();
+  await page.evaluate(() => {
+    const kids = [{ isFile: true, isDirectory: false, name: "a.txt", fullPath: "/混拖/a.txt", file: (ok) => ok(new File(["a"], "a.txt")) }];
+    const dir = { isFile: false, isDirectory: true, name: "混拖", fullPath: "/混拖", createReader: () => { let p = 0; return { readEntries: (ok) => { const b = kids.slice(p, p + 5); p += 5; setTimeout(() => ok(b), 0); } }; } };
+    const items = [
+      { kind: "file", webkitGetAsEntry: () => dir },
+      { kind: "file", type: "text/plain", webkitGetAsEntry: () => null, getAsFile: () => new File(["n"], "便签.txt") },
+      { kind: "file", type: "application/x-virtual", webkitGetAsEntry: () => null, getAsFile: () => null },
+    ];
+    const ev = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "dataTransfer", { value: { items, files: [] } });
+    document.getElementById("upload-dropzone").dispatchEvent(ev);
+  });
+  await page.waitForSelector('.modal-card[data-modal-id="confirm"]');
+  assert.match(await page.locator('.modal-card[data-modal-id="confirm"]').innerText(), /有 1 项无法读取[\s\S]*其余 2 个文件/);
+  await page.click('.modal-card[data-modal-id="confirm"] [data-action="confirm-dialog-ok"]');
+  await page.waitForFunction(() => document.querySelectorAll('.upload-folder-row').length === 1 && document.querySelectorAll('[data-action="remove-upload-file"]').length === 1);
+  ok("P1-A（E2E）：文件夹与无 entry 条目混拖时，便签.txt 经 getAsFile 回退入列，取不到的条目进入失败确认，零静默漏项");
+
+  // P2：网络异常 / 超时的失败提示同样带完整相对路径
+  await page.route("**/api/shares/*/files?*", (route) => {
+    const name = new URL(route.request().url()).searchParams.get("name") || "";
+    if (name.includes("坏")) return route.abort("failed");
+    return route.continue();
+  });
+  await openUpload();
+  await dropTree(page, [{ dir: true, path: "网络测试", children: [{ path: "网络测试/子/坏.txt" }] }]);
+  await page.waitForSelector(".upload-folder-row");
+  await page.click('[data-action="submit-upload"]');
+  await page.waitForFunction(() => (document.querySelector("#upload-progress-slot")?.textContent || "").includes("上传 网络测试/子/坏.txt 失败（网络异常）"), null, { timeout: 20000 });
+  await page.unroute("**/api/shares/*/files?*");
+  ok("P2（E2E）：分块上传遇到网络异常时，错误提示显示完整相对路径「网络测试/子/坏.txt」");
 
   // ---------- 手机 390×844：独立页 + 首页卡片 ----------
   const mob = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: "block" });

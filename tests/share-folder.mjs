@@ -48,7 +48,7 @@ function loadAppFolderHelpers() {
     slice("  // === Folder uploads: keep each file's relative path", "  async function addDroppedUploadItems(") +
     slice("  // Groups the draft into top-level folders", "  function isShareFolderOpen(") +
     "\n({ normalizeShareRelPath, planUploadEntries, groupUploadDraft, buildShareFileTree, shareFolderSummary, uploadRelPaths, getUploadRelPath, sanitizeUploadLeafName, isJunkUploadPath," +
-    " scanDropRoots: typeof scanDropRoots === 'function' ? scanDropRoots : null, addUploadEntries, MAX_FOLDER_UPLOAD_FILES });";
+    " scanDropRoots: typeof scanDropRoots === 'function' ? scanDropRoots : null, captureDropRoots: typeof captureDropRoots === 'function' ? captureDropRoots : null, addUploadEntries, MAX_FOLDER_UPLOAD_FILES });";
   return vm.runInNewContext(code, appSandbox);
 }
 const app = loadAppFolderHelpers();
@@ -322,6 +322,68 @@ const INVALID = [
   assert.equal(atScan.overLimit, false, "system files do not count towards the cap");
   assert.equal(atScan.entries.length, 20);
   ok("P1-6：5000 上限只计有效文件夹文件（不含系统文件、不含平铺文件），平铺多选与云相册不受限；超限整批拒绝且提示一致");
+}
+
+// ---------- 二轮复审 P1-A / P1-C 回归 ----------
+{
+  const F = (name, size = 1) => ({ name, size });
+  const fileEntry = (full) => ({
+    isFile: true, isDirectory: false, name: full.split("/").pop(), fullPath: "/" + full,
+    file: (okCb) => okCb(F(full.split("/").pop())),
+  });
+  const dirEntry = (full, children) => ({
+    isFile: false, isDirectory: true, name: full.split("/").pop(), fullPath: "/" + full,
+    createReader: () => {
+      let pos = 0;
+      return { readEntries: (okCb) => { const b = children.slice(pos, pos + 50); pos += 50; setTimeout(() => okCb(b), 0); } };
+    },
+  });
+
+  // P1-A：webkitGetAsEntry() 为 null 的条目回退 getAsFile()，两者都失败则计入 failures
+  assert.equal(typeof app.captureDropRoots, "function");
+  const loose = F("便签.txt");
+  const dt = {
+    items: [
+      { kind: "file", webkitGetAsEntry: () => dirEntry("相册", [fileEntry("相册/a.jpg")]) },
+      { kind: "file", type: "text/plain", webkitGetAsEntry: () => null, getAsFile: () => loose },
+      { kind: "file", type: "application/x-virtual", webkitGetAsEntry: () => null, getAsFile: () => null },
+      { kind: "string", webkitGetAsEntry: () => null, getAsFile: () => null },
+    ],
+    files: [],
+  };
+  const cap = app.captureDropRoots(dt);
+  assert.equal(cap.roots.length, 1);
+  assert.equal(cap.looseFiles.length, 1);
+  assert.deepEqual(J(cap.failures), ["无法读取的拖入项（application/x-virtual）"]);
+  assert.equal(cap.hasFolder, true);
+  const capScan = await app.scanDropRoots(cap, { budget: 100 });
+  assert.deepEqual(J(capScan.entries.map((e) => e.relPath || e.file.name)).sort(), ["便签.txt", "相册/a.jpg"].sort());
+  assert.deepEqual(J(capScan.failures), ["无法读取的拖入项（application/x-virtual）"], "unreadable items reach the confirmation");
+  ok("P1-A：混拖时 webkitGetAsEntry() 为空的条目回退 getAsFile() 入列，两者都取不到的计入失败清单触发确认，不再静默丢失");
+
+  // P1-C：计数只算有效条目（超深 / 非法路径不计），云相册（展平）豁免 5000 上限
+  const MAX = app.MAX_FOLDER_UPLOAD_FILES;
+  const tooDeep = Array.from({ length: 33 }, (_, i) => `d${i}`).join("/") + "/x.txt";
+  const exact = dirEntry("根", Array.from({ length: 20 }, (_, i) => fileEntry(`根/f${i}.txt`)).concat([fileEntry("根/" + tooDeep)]));
+  const exactScan = await app.scanDropRoots({ roots: [exact], looseFiles: [], failures: [], plainFiles: [], hasFolder: true }, { budget: 20 });
+  assert.equal(exactScan.overLimit, false, "an invalid (too deep) path must not count towards the cap");
+  const S = appSandbox.state;
+  S.uploadFiles = [];
+  S.uploadTarget = "relay";
+  assert.equal(app.addUploadEntries(exactScan.entries, { hadFolder: true }), true);
+  assert.equal(S.uploadFiles.length, 20, "picker and drop count the same valid files");
+  const big = dirEntry("相机", Array.from({ length: MAX + 1 }, (_, i) => fileEntry(`相机/p${i}.jpg`)));
+  const photoScan = await app.scanDropRoots({ roots: [big], looseFiles: [], failures: [], plainFiles: [], hasFolder: true }, { budget: Infinity });
+  assert.equal(photoScan.overLimit, false, "Cloud Photos (flattened) is exempt from the folder cap");
+  assert.equal(photoScan.entries.length, MAX + 1);
+  S.uploadFiles = [];
+  S.uploadTarget = "photos";
+  assert.equal(app.addUploadEntries(photoScan.entries, { hadFolder: true }), true);
+  assert.equal(S.uploadFiles.length, MAX + 1);
+  S.uploadTarget = "relay";
+  const relayScan = await app.scanDropRoots({ roots: [big], looseFiles: [], failures: [], plainFiles: [], hasFolder: true }, { budget: MAX });
+  assert.equal(relayScan.overLimit, true, "file shares keep the folder cap");
+  ok("P1-C：拖拽与选择器统一只按有效文件夹文件计数（预算内有效文件 + 1 个超深路径不再整批被拒）；云相册展平上传豁免 5000 上限，文件分享仍受限");
 }
 
 // ---------- 目录树 ----------

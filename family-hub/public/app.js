@@ -5336,14 +5336,36 @@
   }
 
   // Must run synchronously inside the drop handler: entries are only reachable during the event.
+  // Every dropped item is accounted for: an entry, else the item's File (some sources, e.g. virtual
+  // files dragged from other apps, have no entry), else a reported failure — never silently dropped.
   function captureDropRoots(dataTransfer) {
     const items = Array.from((dataTransfer && dataTransfer.items) || []);
-    const roots = items
-      .filter((it) => it && it.kind === "file" && typeof it.webkitGetAsEntry === "function")
-      .map((it) => it.webkitGetAsEntry())
-      .filter(Boolean);
+    const roots = [];
+    const looseFiles = [];
+    const failures = [];
+    for (const it of items) {
+      if (!it || it.kind !== "file") continue;
+      let entry = null;
+      try {
+        entry = typeof it.webkitGetAsEntry === "function" ? it.webkitGetAsEntry() : null;
+      } catch (_e) {
+        entry = null;
+      }
+      if (entry) {
+        roots.push(entry);
+        continue;
+      }
+      let file = null;
+      try {
+        file = typeof it.getAsFile === "function" ? it.getAsFile() : null;
+      } catch (_e) {
+        file = null;
+      }
+      if (file) looseFiles.push(file);
+      else failures.push(it.type ? `无法读取的拖入项（${it.type}）` : "无法读取的拖入项");
+    }
     const plainFiles = Array.from((dataTransfer && dataTransfer.files) || []);
-    return { roots, plainFiles, hasFolder: roots.some((e) => e && e.isDirectory) };
+    return { roots, looseFiles, failures, plainFiles, hasFolder: roots.some((e) => e && e.isDirectory) };
   }
 
   // Two phases: (1) list the dropped folders breadth-first with bounded concurrency, skipping system
@@ -5351,12 +5373,12 @@
   // sorted order. Read errors are collected, never swallowed.
   async function scanDropRoots(captured, opts) {
     const o = opts || {};
-    const budget = Number.isFinite(o.budget) ? o.budget : MAX_FOLDER_UPLOAD_FILES;
+    const budget = typeof o.budget === "number" && !Number.isNaN(o.budget) ? o.budget : MAX_FOLDER_UPLOAD_FILES;
     if (!captured.hasFolder) {
       return { entries: captured.plainFiles.map((file) => ({ file, relPath: "" })), hadFolder: false, failures: [], junk: 0, emptyFolders: 0, overLimit: false };
     }
     const fileEntries = [];
-    const failures = [];
+    const failures = (captured.failures || []).slice();
     let junk = 0;
     let emptyFolders = 0;
     let folderFiles = 0;
@@ -5380,7 +5402,8 @@
               return;
             }
             fileEntries.push({ entry, relPath, sourceId });
-            if (relPath) {
+            // Count like the planner does: only folder files whose path is valid (system files excluded).
+            if (relPath && normalizeShareRelPath(relPath.normalize("NFC")).ok) {
               folderFiles++;
               if (folderFiles > budget) overLimit = true;
             }
@@ -5403,6 +5426,7 @@
         else entries.push({ file: r.file, relPath: fe.relPath, sourceId: fe.sourceId });
       });
     }
+    for (const file of captured.looseFiles || []) entries.push({ file, relPath: "" });
     return { entries, hadFolder: true, failures, junk, emptyFolders, overLimit: false, folderFiles };
   }
 
@@ -5474,6 +5498,18 @@
     return false;
   }
 
+  const DROP_PARTIAL_CONFIRM = "drop-partial-read";
+
+  // A new folder must wait while another one is still being read or its partial-read dialog is open;
+  // otherwise the second batch could replace the first one's confirmation and lose its files.
+  function isFolderIntakeBusy() {
+    return isUploadScanning() || Boolean(state.confirmDialog && state.confirmDialog.kind === DROP_PARTIAL_CONFIRM);
+  }
+
+  function folderIntakeBusyMessage() {
+    return "正在读取或确认上一批文件夹，请稍候";
+  }
+
   function updateUploadScanDom() {
     const el = document.getElementById("upload-scan-count");
     if (el) el.textContent = state.uploadScanFound ? `已发现 ${state.uploadScanFound} 个文件` : "";
@@ -5483,13 +5519,23 @@
   // draft (uploadDraftGen changes) or a switched target discards the result; submit waits for the scan.
   async function addDroppedUploadItems(dataTransfer) {
     if (state.uploadBusy) return false;
+    if (isFolderIntakeBusy()) {
+      showToast(folderIntakeBusyMessage());
+      return false;
+    }
     const captured = captureDropRoots(dataTransfer);
     if (!captured.hasFolder) {
-      return addUploadEntries(captured.plainFiles.map((file) => ({ file, relPath: "" })), {});
+      const plain = captured.plainFiles.length ? captured.plainFiles : captured.looseFiles;
+      if (captured.failures.length) {
+        showToast(`有 ${captured.failures.length} 项无法读取（如「${captured.failures[0]}」），请重新拖入或改用选择文件`);
+        if (!plain.length) return false;
+      }
+      return addUploadEntries(plain.map((file) => ({ file, relPath: "" })), {});
     }
     const gen = uploadDraftGen;
     const target = state.uploadTarget;
-    const budget = MAX_FOLDER_UPLOAD_FILES - (target === "photos" ? 0 : countFolderUploadFiles(state.uploadFiles));
+    // Cloud Photos uploads are flattened, so (like its plain multi-select) the folder cap does not apply.
+    const budget = target === "photos" ? Infinity : MAX_FOLDER_UPLOAD_FILES - countFolderUploadFiles(state.uploadFiles);
     const scanToken = {};
     activeUploadScans.set(scanToken, gen);
     state.uploadScanFound = 0;
@@ -5533,6 +5579,7 @@
         return false;
       }
       openConfirmDialog({
+        kind: DROP_PARTIAL_CONFIRM,
         title: "部分文件读取失败",
         message: `有 ${scanned.failures.length} 项无法读取（如「${sample}」）。可以只添加其余 ${scanned.entries.length} 个文件，或取消后重新拖入。`,
         cancelLabel: "取消",
@@ -19688,18 +19735,27 @@
           });
           if (fileId) q.set("id", fileId);
 
-          const upRes = await apiFetch(`/api/shares/${encodeURIComponent(rawId)}/files?${q.toString()}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/octet-stream" },
-            body: blob,
-            signal: filesCtrl.signal,
-            timeoutMs: 120000,
-          });
+          let upRes;
+          let upData;
+          try {
+            upRes = await apiFetch(`/api/shares/${encodeURIComponent(rawId)}/files?${q.toString()}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/octet-stream" },
+              body: blob,
+              signal: filesCtrl.signal,
+              timeoutMs: 120000,
+            });
+            if (upRes.ok) upData = await upRes.json();
+          } catch (err) {
+            // Aborts (user or a sibling worker's failure) pass through unchanged.
+            if (filesCtrl.signal.aborted || (err && err.name === "AbortError")) throw err;
+            const reason = err && err.name === "TimeoutError" ? "请求超时" : "网络异常";
+            throw new Error(`上传 ${uploadName} 失败（${reason}）`);
+          }
           if (!upRes.ok) {
             if (typeof upRes.__cleanupSignal === "function") upRes.__cleanupSignal();
             throw new Error(`上传 ${uploadName} 失败 (HTTP ${upRes.status})`);
           }
-          const upData = await upRes.json();
           if (upData && upData.id) fileId = upData.id;
 
           uploadedBytes += end - start;
@@ -22380,6 +22436,10 @@
           if (state.uploadBusy) return;
           const picked = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = "";
+          if (isFolderIntakeBusy()) {
+            showToast(folderIntakeBusyMessage());
+            return;
+          }
           if (picked.length) addUploadFiles(picked);
           else showToast("文件夹是空的");
         });
@@ -24392,6 +24452,10 @@
       render();
     } else if (action === "pick-upload-folder") {
       if (state.uploadBusy) return;
+      if (isFolderIntakeBusy()) {
+        showToast(folderIntakeBusyMessage());
+        return;
+      }
       const folderInput = document.getElementById("upload-folder-input");
       if (folderInput) folderInput.click();
     } else if (action === "remove-upload-folder") {
