@@ -830,6 +830,11 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
   opacity: 0;
 }
 
+/* 无脚本时空白的托管页（纯 JS 挂载点）：保留默认回退卡片，不显示白屏缩略图 */
+.stage-web-thumb.is-blank .stage-web-frame {
+  visibility: hidden;
+}
+
 .stage-web-shield {
   position: absolute;
   inset: 0;
@@ -3215,6 +3220,24 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
 .preview-md-img-blocked {
   color: var(--text-muted);
   font-size: 12.5px;
+}
+.preview-img-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--primary-border);
+  border-radius: 10px;
+  background: var(--primary-soft);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.preview-img-notice .ico {
+  flex: none;
+  margin-top: 2px;
+  color: var(--primary);
 }
 .preview-table-wrap {
   width: 100%;

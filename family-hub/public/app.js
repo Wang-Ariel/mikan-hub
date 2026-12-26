@@ -18255,17 +18255,68 @@
       return "";
     }
     if (!rel || rel.split("/").some((seg) => seg === "..")) return "";
-    const base = rel.split("/").pop();
     const images = ctx.files.filter(
       (f) => f && f.id && f.previewType === "image" && MD_RASTER_IMAGE_EXT_RE.test(String(f.name || ""))
     );
     const lower = (s) => String(s || "").toLowerCase();
-    const hit =
-      images.find((f) => f.name === rel) ||
-      images.find((f) => f.name === base) ||
-      images.find((f) => lower(f.name) === lower(rel)) ||
-      images.find((f) => lower(f.name) === lower(base));
-    return hit ? fileUrl(ctx.shareId, hit.id, false) : "";
+    const baseOf = (s) => String(s || "").split("/").pop();
+    const base = baseOf(rel);
+    // 逐级匹配：精确路径 → 忽略大小写路径 → 文件名 → 忽略大小写文件名。每一级都必须恰好一个候选；
+    // 同一级出现多个（如 a/fig.png 与 b/fig.png、Fig.png 与 FIG.png）即视为歧义，按未解析处理，绝不取第一个。
+    const tiers = [
+      (f) => f.name === rel,
+      (f) => lower(f.name) === lower(rel),
+      (f) => baseOf(f.name) === base,
+      (f) => lower(baseOf(f.name)) === lower(base),
+    ];
+    for (const match of tiers) {
+      const matches = images.filter(match);
+      if (matches.length === 1) return fileUrl(ctx.shareId, matches[0].id, false);
+      if (matches.length > 1) return "";
+    }
+    return "";
+  }
+
+  const MD_INLINE_SCAN_LIMIT = 2048;
+
+  // 从 str[open]（"[" 或 "("）起找配对的闭合符号，支持多层嵌套；超出扫描窗口或不配对返回 -1。
+  function findMarkdownClose(str, open, openCh, closeCh) {
+    let depth = 0;
+    const end = Math.min(str.length, open + MD_INLINE_SCAN_LIMIT);
+    for (let i = open; i < end; i++) {
+      const c = str[i];
+      if (c === openCh) depth += 1;
+      else if (c === closeCh) {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  // 解析 (url "title") 目标：括号可多层配对，例如 photo(1).jpg、https://example.com/trip_(day1)；
+  // 地址自身括号也必须配对，否则返回 null（调用方保留原文，不丢任何字符）。
+  function parseMarkdownTarget(str, open) {
+    const close = findMarkdownClose(str, open, "(", ")");
+    if (close < 0) return null;
+    const m = str.slice(open + 1, close).trim().match(/^(\S+)(?:\s+(?:"[^"]*"|'[^']*'))?$/);
+    if (!m) return null;
+    let depth = 0;
+    for (const c of m[1]) {
+      if (c === "(") depth += 1;
+      else if (c === ")" && --depth < 0) return null;
+    }
+    return depth === 0 ? { url: m[1], end: close } : null;
+  }
+
+  function isSafeMarkdownLinkHref(url) {
+    if (!/^https?:\/\//i.test(url) || url.length > 2048 || /[\u0000-\u001f\u007f\s"'<>`\\]/.test(url)) return false;
+    try {
+      const u = new URL(url);
+      return (u.protocol === "https:" || u.protocol === "http:") && Boolean(u.hostname);
+    } catch {
+      return false;
+    }
   }
 
   function renderSafeMarkdown(md, imageCtx) {
@@ -18275,32 +18326,56 @@
     let codeBuf = [];
     let inList = false;
 
-    // 行内代码与图片先在原始文本里换成 \u0000 占位符，转义与其余行内格式处理完再还原：
-    // 代码里的 ![x](y) / [x](y) 保持字面；[![alt](img)](link) 能嵌套；占位符永远进不了属性值（链接地址排除 \u0000）。
-    const inlineFmt = (s) => {
+    // 在原始文本上顺序扫描：行内代码、图片、链接各自生成安全 HTML 放进 \u0000 占位符，其余文本转义并处理加粗后再还原。
+    // 代码里的 ![x](y) / [x](y) 保持字面；[![alt](img)](link) 可嵌套；括号按层配对；解析失败的片段原样保留。
+    // 输入里的 \u0000 已在入口剔除，占位符无法伪造，也永远进不了属性值。
+    const imageHtml = (alt, url) => {
+      const src = resolveMarkdownImageSrc(url, imageCtx);
+      return src
+        ? `<img class="preview-md-img" src="${esc(src)}" alt="${esc(alt)}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
+        : `<span class="preview-md-img-blocked">[图片：${esc(alt || "未显示")}]</span>`;
+    };
+    const inlineFmt = (s, allowLinks = true) => {
+      const text = String(s);
       const slots = [];
+      let buf = "";
       const slot = (html) => {
         slots.push(html);
-        return `\u0000${slots.length - 1}\u0000`;
+        buf += `\u0000${slots.length - 1}\u0000`;
       };
-      const withSlots = String(s)
-        .split(/(`[^`]+`)/)
-        .map((seg, idx) =>
-          idx % 2 === 1
-            ? slot(`<code>${esc(seg.slice(1, -1))}</code>`)
-            : seg.replace(/!\[([^\]]*)\]\(\s*([^\s()<>]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g, (full, alt, url) => {
-                const src = resolveMarkdownImageSrc(url, imageCtx);
-                return slot(
-                  src
-                    ? `<img class="preview-md-img" src="${esc(src)}" alt="${esc(alt)}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
-                    : `<span class="preview-md-img-blocked">[图片：${esc(alt || "未显示")}]</span>`
-                );
-              })
-        )
-        .join("");
-      return esc(withSlots)
+      for (let i = 0; i < text.length; ) {
+        const c = text[i];
+        if (c === "`") {
+          const j = text.indexOf("`", i + 1);
+          if (j > i + 1) {
+            slot(`<code>${esc(text.slice(i + 1, j))}</code>`);
+            i = j + 1;
+            continue;
+          }
+        }
+        if (c === "!" && text[i + 1] === "[") {
+          const close = findMarkdownClose(text, i + 1, "[", "]");
+          const target = close > 0 && text[close + 1] === "(" ? parseMarkdownTarget(text, close + 1) : null;
+          if (target) {
+            slot(imageHtml(text.slice(i + 2, close), target.url));
+            i = target.end + 1;
+            continue;
+          }
+        }
+        if (c === "[" && allowLinks) {
+          const close = findMarkdownClose(text, i, "[", "]");
+          const target = close > i + 1 && text[close + 1] === "(" ? parseMarkdownTarget(text, close + 1) : null;
+          if (target && isSafeMarkdownLinkHref(target.url)) {
+            slot(`<a href="${esc(target.url)}" target="_blank" rel="noopener noreferrer">${inlineFmt(text.slice(i + 1, close), false)}</a>`);
+            i = target.end + 1;
+            continue;
+          }
+        }
+        buf += c;
+        i += 1;
+      }
+      return esc(buf)
         .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
         .replace(/\u0000(\d+)\u0000/g, (_, idx) => slots[Number(idx)] || "");
     };
 
@@ -18374,6 +18449,17 @@
       </div>
       ${truncated ? `<div class="preview-trunc">仅展示前 300 行，完整内容请下载查看</div>` : ""}
     `;
+  }
+
+  // DOCX 里因大小 / 数量上限或格式不支持而未内嵌的图片必须明确告知，绝不静默留空。
+  function renderDocxImageNotice(data) {
+    const omitted = Math.max(0, Math.floor(Number(data && data.omittedImages) || 0));
+    const blocked = Math.max(0, Math.floor(Number(data && data.blockedImages) || 0));
+    const lines = [];
+    if (omitted > 0) lines.push(`另有 ${omitted} 张图片过大或超出数量上限，未内嵌预览，可下载原文件查看`);
+    if (blocked > 0) lines.push(`${blocked} 张图片格式不支持在线预览（如 SVG、EMF），可下载原文件查看`);
+    if (!lines.length) return "";
+    return `<div class="preview-img-notice" role="status">${icon("info", 14)}<span>${lines.map(esc).join("；")}</span></div>`;
   }
 
   function renderRichPreviewStage(dp) {
@@ -18454,6 +18540,7 @@
       return `
         <div class="detail-stage rich-preview">
           ${headBar}
+          ${renderDocxImageNotice(dp.data)}
           <div class="preview-doc">${dp.data.html || "<p>空文档</p>"}</div>
         </div>
       `;
@@ -19591,9 +19678,35 @@
     wrap.dataset.webMounted = "1";
     applyWebThumbScale(wrap);
     iframe.addEventListener("load", () => {
-      wrap.classList.add("loaded");
+      // 缩略图沙箱不执行脚本：纯 JS 渲染的页面只剩空挂载点，此时保留默认回退卡片，避免白屏。
+      if (webThumbHasVisibleContent(iframe)) wrap.classList.add("loaded");
+      else wrap.classList.add("is-blank");
     }, { once: true });
     iframe.setAttribute("src", src);
+  }
+
+  // 同源（allow-same-origin）下可读 contentDocument：有可见文字，或已加载的非空图片 / SVG / canvas / 视频等实质内容才算渲染成功。
+  // 读不到文档（跨源跳转等）或不是 HTML（如鉴权失败的 JSON）一律按空白处理。
+  function webThumbHasVisibleContent(iframe) {
+    let doc = null;
+    try {
+      doc = iframe.contentDocument;
+    } catch {
+      return false;
+    }
+    if (!doc || !doc.body || !/html/i.test(String(doc.contentType || ""))) return false;
+    if (String(doc.body.innerText || "").replace(/\s+/g, "").length > 0) return true;
+    const media = doc.body.querySelectorAll("img, svg, canvas, video, picture, object, embed, input, textarea, select, button");
+    for (let i = 0; i < media.length; i++) {
+      const el = media[i];
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "img" && !(el.complete && el.naturalWidth > 0)) continue;
+      if (tag === "video" && !(el.poster || el.readyState > 0)) continue;
+      return true;
+    }
+    return false;
   }
 
   async function renderPdfCardThumb(wrap) {

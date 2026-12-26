@@ -131,6 +131,30 @@ await check("No iframe anywhere combines allow-scripts with allow-same-origin (s
   }
 });
 
+await check("Web card thumbnail keeps the fallback card when the no-script page renders nothing (pure JS mount point)", () => {
+  const mount = sliceBetween(appJs, ["function mountWebCardThumb("], "\n  }\n", "mountWebCardThumb");
+  assert.match(mount, /if \(webThumbHasVisibleContent\(iframe\)\) wrap\.classList\.add\("loaded"\);\s*else wrap\.classList\.add\("is-blank"\);/, "load handler must gate .loaded on real content");
+  const fn = sliceBetween(appJs, ["function webThumbHasVisibleContent("], "\n  }\n", "webThumbHasVisibleContent") + "\n  }\n";
+  const sandbox = { module: { exports: {} } };
+  vm.runInNewContext(`${fn}\nmodule.exports = { webThumbHasVisibleContent };`, sandbox);
+  const has = sandbox.module.exports.webThumbHasVisibleContent;
+  const rect = (w, h) => () => ({ width: w, height: h });
+  const el = (tagName, extra = {}) => ({ tagName, getBoundingClientRect: rect(200, 120), ...extra });
+  const frame = (doc) => ({ contentDocument: doc });
+  const htmlDoc = (innerText, media = []) => ({ contentType: "text/html", body: { innerText, querySelectorAll: () => media } });
+  assert.equal(has(frame(htmlDoc("三亚旅行手册"))), true, "visible text");
+  assert.equal(has(frame(htmlDoc(" \n\t ", [el("IMG", { complete: true, naturalWidth: 96 })]))), true, "loaded image");
+  assert.equal(has(frame(htmlDoc("", [el("CANVAS")]))), true, "sized canvas");
+  assert.equal(has(frame(htmlDoc("  \n "))), false, "empty <div id=app> mount point");
+  assert.equal(has(frame(htmlDoc("", [el("IMG", { complete: true, naturalWidth: 0 })]))), false, "broken image only");
+  assert.equal(has(frame(htmlDoc("", [{ tagName: "SVG", getBoundingClientRect: rect(0, 0) }]))), false, "zero-size svg");
+  assert.equal(has(frame({ contentType: "application/json", body: { innerText: '{"error":"auth_required"}', querySelectorAll: () => [] } })), false, "non-HTML (auth error JSON)");
+  assert.equal(has(frame(null)), false, "inaccessible document");
+  assert.equal(has({ get contentDocument() { throw new Error("SecurityError"); } }), false, "cross-origin access throws");
+  const css = stylesCss.match(/\.stage-web-thumb\.is-blank \.stage-web-frame\s*\{([^}]*)\}/);
+  assert.ok(css && /visibility:\s*hidden/.test(css[1]), "blank thumbnail frame must stay hidden");
+});
+
 // ========== 2. Markdown 预览图片 ==========
 const shareCtx = {
   shareId: "share-md-1",
@@ -225,6 +249,74 @@ await check("Markdown relative images need a share context (no context => not re
   assert.ok(html.includes("preview-md-img-blocked"), html);
 });
 
+await check("Markdown relative images never guess between ambiguous same-name / case-only candidates", () => {
+  const ctx = {
+    shareId: "share-amb-1",
+    files: [
+      { id: "f-a-fig", name: "a/fig.png", previewType: "image" },
+      { id: "f-b-fig", name: "b/fig.png", previewType: "image" },
+      { id: "f-Up", name: "Fig2.png", previewType: "image" },
+      { id: "f-UP", name: "FIG2.png", previewType: "image" },
+      { id: "f-solo", name: "photos/Beach.PNG", previewType: "image" },
+    ],
+  };
+  const srcOf = (md) => imgTags(renderSafeMarkdown(md, ctx)).map((t) => attrOf(t, "src"));
+  // 精确路径优先，即使文件名有重名
+  assert.deepEqual(srcOf("![a](a/fig.png)"), ["/api/shares/share-amb-1/files/f-a-fig?download=false"]);
+  assert.deepEqual(srcOf("![b](./b/fig.png)"), ["/api/shares/share-amb-1/files/f-b-fig?download=false"]);
+  assert.deepEqual(srcOf("![x](Fig2.png)"), ["/api/shares/share-amb-1/files/f-Up?download=false"]);
+  // 仅文件名 / 仅大小写不同且候选不唯一：未解析，绝不取第一个
+  assert.deepEqual(srcOf("![x](fig.png)"), [], "basename fallback with 2 candidates must not resolve");
+  assert.deepEqual(srcOf("![x](c/fig.png)"), [], "different folder + ambiguous basename must not resolve");
+  assert.deepEqual(srcOf("![x](fig2.png)"), [], "case-insensitive fallback with 2 candidates must not resolve");
+  assert.ok(renderSafeMarkdown("![歧义](fig.png)", ctx).includes("[图片：歧义]"));
+  // 唯一候选时回退仍然可用
+  assert.deepEqual(srcOf("![x](beach.png)"), ["/api/shares/share-amb-1/files/f-solo?download=false"]);
+  assert.deepEqual(srcOf("![x](PHOTOS/beach.png)"), ["/api/shares/share-amb-1/files/f-solo?download=false"]);
+});
+
+await check("Markdown image/link targets support balanced (nested) parentheses", () => {
+  const ctx = {
+    shareId: "share-paren-1",
+    files: [
+      { id: "f-p1", name: "photo(1).jpg", previewType: "image" },
+      { id: "f-p2", name: "fig.png", previewType: "image" },
+      { id: "f-p3", name: "plan (v2) (final).png", previewType: "image" },
+    ],
+  };
+  let html = renderSafeMarkdown("![照片](photo(1).jpg) 之后", ctx);
+  assert.deepEqual(imgTags(html).map((t) => attrOf(t, "src")), ["/api/shares/share-paren-1/files/f-p1?download=false"], html);
+  assert.ok(html.endsWith(" 之后</p>"), html);
+  html = renderSafeMarkdown("[![地图](fig.png)](https://example.com/trip_(day1)) 完", ctx);
+  assert.match(html, /<a href="https:\/\/example\.com\/trip_\(day1\)" target="_blank" rel="noopener noreferrer"><img class="preview-md-img" src="\/api\/shares\/share-paren-1\/files\/f-p2\?download=false"[^>]*><\/a> 完<\/p>$/, html);
+  html = renderSafeMarkdown("![v](plan%20(v2)%20(final).png) [w](https://en.example.org/wiki/A_(b_(c)))", ctx);
+  assert.equal(attrOf(imgTags(html)[0], "src"), "/api/shares/share-paren-1/files/f-p3?download=false", html);
+  assert.ok(html.includes('<a href="https://en.example.org/wiki/A_(b_(c))"'), html);
+  html = renderSafeMarkdown('![t](https://img.example.com/x_(1).png "标题 (说明)")', ctx);
+  assert.equal(attrOf(imgTags(html)[0], "src"), "https://img.example.com/x_(1).png", html);
+  assertNoXss(html);
+});
+
+await check("Markdown keeps the full original text when brackets / parentheses do not pair up", () => {
+  const ctx = { shareId: "s", files: [{ id: "f1", name: "photo(1).jpg", previewType: "image" }] };
+  const cases = [
+    ["![照片](photo(1).jpg", "![照片](photo(1).jpg"],
+    ["![照片](photo(1.jpg)", "![照片](photo(1.jpg)"],
+    ["[链接](https://example.com/a_(b", "[链接](https://example.com/a_(b"],
+    ["[未闭合 ![x](photo(1).jpg) 尾巴", "[未闭合 "],
+    ["(see [a](https://example.com/x)) 末尾)", "(see "],
+  ];
+  for (const [md, prefix] of cases) {
+    const html = renderSafeMarkdown(md, ctx);
+    const text = html.replace(/<img[^>]*>/g, "").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&");
+    assert.ok(text.startsWith(prefix), `prefix lost for ${md}: ${html}`);
+    assert.ok(text.endsWith(md.slice(-2)), `trailing characters lost for ${md}: ${html}`);
+    assertNoXss(html);
+  }
+  assert.equal(renderSafeMarkdown("![照片](photo(1).jpg", ctx), "<p>![照片](photo(1).jpg</p>");
+  assert.ok(renderSafeMarkdown("(see [a](https://example.com/x)) 末尾)", ctx).endsWith('<a href="https://example.com/x" target="_blank" rel="noopener noreferrer">a</a>) 末尾)</p>'));
+});
+
 // ========== 3. DOCX 预览内嵌图片 ==========
 await check("DOCX keeps png/jpeg/gif/webp base64 images with only src/alt (+lazy) attributes", () => {
   const html = sanitizeDocxHtml(
@@ -297,12 +389,76 @@ await check(`DOCX rejects ${DOCX_ATTACKS.length} SVG / external / malformed / ha
   }
 });
 
-await check("DOCX image limits: oversize single image and per-document count are capped", () => {
-  const big = "A".repeat(8 * 1024 * 1024 + 4);
-  const bigHtml = sanitizeDocxHtml(`<img src="data:image/png;base64,iVBORw0KGgo${big}">`);
-  assert.equal(imgTags(bigHtml).length, 0, "oversize image must be dropped");
-  const many = sanitizeDocxHtml(Array.from({ length: 320 }, () => `<img src="${VALID}">`).join(""));
+// 合法、4 字节对齐的大图样本：PNG 文件头 + 填充，确保只会被大小上限拦截，而不是被对齐 / 魔数检查拦截。
+const bigPngB64 = (decodedBytes) => Buffer.concat([PNG, Buffer.alloc(decodedBytes - PNG.length)]).toString("base64");
+const MB = 1024 * 1024;
+
+await check("DOCX single-image cap: an aligned, valid 8 MB+ PNG is omitted by the size limit and counted (not silently dropped)", () => {
+  const b64 = bigPngB64(Math.ceil((8 * MB) / 4) * 3 + 3);
+  assert.equal(b64.length % 4, 0, "oversize sample must be 4-char aligned");
+  assert.ok(b64.length > 8 * MB, `oversize sample must exceed 8 MB of base64 (${b64.length})`);
+  assert.match(`data:image/png;base64,${b64}`, /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/, "oversize sample must be well-formed base64");
+  const stats = {};
+  const html = sanitizeDocxHtml(`<p>前</p><img src="data:image/png;base64,${b64}"><img src="${VALID}"><p>后</p>`, stats);
+  assert.equal(imgTags(html).length, 1, "only the small image is kept");
+  assert.deepEqual({ ...stats }, { keptImages: 1, omittedImages: 1, blockedImages: 0 });
+  // 恰好 8 MB 的图片仍可内嵌（上限是 >8 MB 才省略）
+  const edge = bigPngB64((8 * MB) / 4 * 3);
+  assert.equal(edge.length, 8 * MB);
+  const edgeStats = {};
+  assert.equal(imgTags(sanitizeDocxHtml(`<img src="data:image/png;base64,${edge}">`, edgeStats)).length, 1, "an exactly-8 MB image is kept");
+  assert.equal(edgeStats.omittedImages, 0);
+});
+
+await check("DOCX cumulative cap: images beyond 32 MB total are omitted and counted, smaller later images still fit", () => {
+  const seven = bigPngB64(Math.floor((7 * MB) / 4) * 3);
+  assert.ok(seven.length <= 8 * MB && seven.length % 4 === 0);
+  const stats = {};
+  const html = sanitizeDocxHtml(
+    Array.from({ length: 5 }, () => `<img src="data:image/png;base64,${seven}">`).join("") + `<img src="${VALID}">`,
+    stats
+  );
+  assert.equal(imgTags(html).length, 5, "4 × 7 MB fit under 32 MB, the 5th is omitted, the small one still fits");
+  assert.deepEqual({ ...stats }, { keptImages: 5, omittedImages: 1, blockedImages: 0 });
+});
+
+await check("DOCX count cap: at most 300 images are inlined and the other 20 are reported as omitted", () => {
+  const stats = {};
+  const many = sanitizeDocxHtml(Array.from({ length: 320 }, () => `<img src="${VALID}">`).join(""), stats);
   assert.equal(imgTags(many).length, 300, "image count must be capped at 300");
+  assert.deepEqual({ ...stats }, { keptImages: 300, omittedImages: 20, blockedImages: 0 });
+});
+
+await check("DOCX unsupported/unsafe images are counted as blocked (SVG, external, malformed)", () => {
+  const stats = {};
+  sanitizeDocxHtml(
+    `<img src="data:image/svg+xml;base64,${SVG_B64}"><img src="https://tracker.example/p.png"><img src="data:image/png;base64,@@"><img src="data:image/x-emf;base64,AQAAAA=="><img src="${VALID}">`,
+    stats
+  );
+  assert.deepEqual({ ...stats }, { keptImages: 1, omittedImages: 0, blockedImages: 4 });
+});
+
+await check("DOCX preview API returns omittedImages / blockedImages next to the sanitized html", () => {
+  const route = serverJs.slice(serverJs.indexOf('if (previewType === "docx") {'), serverJs.indexOf('if (previewType === "xlsx") {'));
+  assert.match(route, /sanitizeDocxHtml\(result\.value \|\| "", imageStats\)/);
+  assert.match(route, /omittedImages: imageStats\.omittedImages/);
+  assert.match(route, /blockedImages: imageStats\.blockedImages/);
+});
+
+await check("DOCX preview shows a clear notice when images were omitted or blocked (never silently blank)", () => {
+  const fn = sliceBetween(appJs, ["function renderDocxImageNotice("], "\n  }\n", "renderDocxImageNotice") + "\n  }\n";
+  const escFn = sliceBetween(appJs, ["function esc(str) {"], "\n  }\n", "esc") + "\n  }\n";
+  const sandbox = { module: { exports: {} }, icon: () => "<svg></svg>" };
+  vm.runInNewContext(`${escFn}\n${fn}\nmodule.exports = { renderDocxImageNotice };`, sandbox);
+  const notice = sandbox.module.exports.renderDocxImageNotice;
+  assert.equal(notice({ html: "<p>x</p>" }), "");
+  assert.equal(notice({ omittedImages: 0, blockedImages: 0 }), "");
+  const both = notice({ omittedImages: 3, blockedImages: 2 });
+  assert.match(both, /class="preview-img-notice" role="status"/);
+  assert.ok(both.includes("另有 3 张图片过大或超出数量上限，未内嵌预览，可下载原文件查看"), both);
+  assert.ok(both.includes("2 张图片格式不支持在线预览"), both);
+  assert.ok(!notice({ omittedImages: "<img src=x onerror=alert(1)>" }).includes("<img"), "notice must not echo untrusted markup");
+  assert.match(appJs, /\$\{renderDocxImageNotice\(dp\.data\)\}\s*<div class="preview-doc">/, "notice must render above the DOCX preview body");
 });
 
 await check("DOCX legacy sanitizer behaviour preserved (scripts removed, unsafe hrefs neutralised, tables kept)", () => {

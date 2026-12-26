@@ -323,17 +323,28 @@ function parseHtmlAttrs(attrs) {
   return out;
 }
 
+// 返回安全标签或空串；被丢弃的图片计入 budget：格式不支持 / 不安全记 blocked，
+// 合法但超出单张 8 MB、累计 32 MB 或 300 张上限的记 omitted，前端据此提示，绝不静默留空。
 function sanitizeDocxImageTag(attrs, budget) {
+  const blocked = () => {
+    budget.blocked += 1;
+    return "";
+  };
+  const omitted = () => {
+    budget.omitted += 1;
+    return "";
+  };
   const parsed = parseHtmlAttrs(attrs);
   const src = parsed.get("src");
-  if (!src || !src.quoted) return "";
+  if (!src || !src.quoted) return blocked();
   const m = DOCX_IMG_DATA_URI_RE.exec(src.value);
-  if (!m) return "";
+  if (!m) return blocked();
   const b64 = m[1];
-  if (b64.length % 4 !== 0 || b64.length > DOCX_IMG_MAX_B64_CHARS) return "";
-  if (budget.count >= DOCX_IMG_MAX_COUNT || budget.chars + b64.length > DOCX_IMG_TOTAL_B64_CHARS) return "";
+  if (b64.length % 4 !== 0) return blocked();
   const kind = sniffDocxRasterType(b64);
-  if (!kind) return "";
+  if (!kind) return blocked();
+  if (b64.length > DOCX_IMG_MAX_B64_CHARS) return omitted();
+  if (budget.count >= DOCX_IMG_MAX_COUNT || budget.chars + b64.length > DOCX_IMG_TOTAL_B64_CHARS) return omitted();
   budget.count += 1;
   budget.chars += b64.length;
   const alt = (parsed.has("alt") ? parsed.get("alt").value : "")
@@ -347,13 +358,14 @@ function sanitizeDocxImageTag(attrs, budget) {
   return `<img src="data:image/${kind};base64,${b64}" alt="${alt}" loading="lazy" decoding="async" />`;
 }
 
-function sanitizeDocxHtml(html) {
+// stats（可选）回填 { keptImages, omittedImages, blockedImages }。
+function sanitizeDocxHtml(html, stats) {
   let clean = String(html || "").replace(/\u0000/g, "");
   clean = clean.replace(/<(script|style|iframe|object|embed|form|input|button|meta|link|base)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
   clean = clean.replace(/<(script|style|iframe|object|embed|form|input|button|meta|link|base)\b[^>]*\/?>/gi, "");
   // 先把 <img> 换成占位符；只有通过白名单的，最后才还原成重新拼出的安全标签。
   const safeImages = [];
-  const imgBudget = { count: 0, chars: 0 };
+  const imgBudget = { count: 0, chars: 0, omitted: 0, blocked: 0 };
   clean = clean.replace(/<img\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi, (full, attrs) => {
     const tag = sanitizeDocxImageTag(attrs, imgBudget);
     if (!tag) return "";
@@ -386,6 +398,11 @@ function sanitizeDocxHtml(html) {
     }
     return tag === "br" || tag === "hr" ? `<${tag} />` : `<${tag}>`;
   });
+  if (stats && typeof stats === "object") {
+    stats.keptImages = safeImages.length;
+    stats.omittedImages = imgBudget.omitted;
+    stats.blockedImages = imgBudget.blocked;
+  }
   return clean.replace(/\u0000DOCXIMG(\d+)\u0000/g, (_, idx) => safeImages[Number(idx)] || "");
 }
 
@@ -12212,10 +12229,14 @@ app.get("/api/family/shares/:id/preview/:fileId", async (req, res) => {
         return res.status(413).json({ statusCode: 413, error: "file_too_large", message: "文档超过 25 MB，请直接下载查看" });
       }
       const result = await mammoth.convertToHtml({ path: diskPath });
+      const imageStats = {};
+      const html = sanitizeDocxHtml(result.value || "", imageStats);
       return res.json({
         type: "docx",
         name: fileRow.name,
-        html: sanitizeDocxHtml(result.value || ""),
+        html,
+        omittedImages: imageStats.omittedImages,
+        blockedImages: imageStats.blockedImages,
       });
     }
 

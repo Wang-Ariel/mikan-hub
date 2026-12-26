@@ -24,7 +24,12 @@ const FILES = {
   md: { id: "file-md-img-1", name: "trip-notes.md" },
   docx: { id: "file-docx-img-1", name: "trip-plan.docx" },
   png: { id: "file-png-beach-1", name: "beach.png" },
+  paren: { id: "file-png-paren-1", name: "photo(1).png" },
+  dupA: { id: "file-png-dup-a", name: "Fig2.png" },
+  dupB: { id: "file-png-dup-b", name: "FIG2.png" },
 };
+// 纯 JS 渲染的托管页：无脚本时只剩空挂载点，缩略图必须保留默认回退卡片而不是白屏。
+const JS_APP_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>JS 应用</title></head><body><div id="app"></div><script>document.getElementById("app").textContent = "只有执行脚本才会出现";</script></body></html>`;
 
 const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><rect width="96" height="96" rx="22" fill="#ea580c"/><circle cx="48" cy="50" r="24" fill="#fff7ed"/><path d="M48 20c6 0 10 4 10 8-4-2-7-2-10-2s-6 0-10 2c0-4 4-8 10-8z" fill="#059669"/></svg>`;
 const QR_PNG = makeScenePng(240, 240, 1);
@@ -45,7 +50,11 @@ const MD_TEXT = [
   "",
   "![沙滩合照](./photos/beach.png)",
   "",
-  "[![行程徽章](https://img.example.com/badge.png)](https://example.com/trip)",
+  "[![行程徽章](https://img.example.com/badge.png)](https://example.com/trip_(day1))",
+  "",
+  "带括号的文件名：![第一天](photo(1).png)",
+  "",
+  "同名仅大小写不同、无法确定是哪张：![歧义](fig2.png)",
   "",
   "危险图片会被拦截：![伪装](data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+) ![追踪](//evil.example/p.png)",
   "",
@@ -76,12 +85,21 @@ const docxBuf = makeDocx([
   { image: makeScenePng(1400, 800, 1), ext: "png", alt: "行程路线图" },
   { text: "下面这张 SVG 应被安全丢弃：" },
   { image: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>'), ext: "svg", alt: "svg" },
+  { text: "下面这张超过 8 MB 的图片不内嵌，由顶部提示说明：" },
+  { image: Buffer.concat([makeScenePng(64, 64), Buffer.alloc(6.5 * 1024 * 1024)]), ext: "png", alt: "超大原图" },
   { text: "完" },
 ]);
 {
   const shareDir = path.join(ctx.uploadsDir, SHARE_ID);
   fs.mkdirSync(shareDir, { recursive: true });
-  const contents = { md: Buffer.from(MD_TEXT, "utf8"), docx: docxBuf, png: beachPng };
+  const contents = {
+    md: Buffer.from(MD_TEXT, "utf8"),
+    docx: docxBuf,
+    png: beachPng,
+    paren: makeScenePng(800, 450, 1),
+    dupA: makeScenePng(320, 180),
+    dupB: makeScenePng(320, 180, 2),
+  };
   const pdb = new DatabaseSync(ctx.pingvinDbPath);
   const createdAt = Date.now() - 200;
   pdb.prepare("INSERT INTO Share (id, createdAt, name, description, creatorId, expiration, uploadLocked, isZipReady, views) VALUES (?, ?, ?, ?, ?, 0, 1, 0, 0)")
@@ -96,6 +114,15 @@ const docxBuf = makeDocx([
   hdb.prepare("INSERT INTO share_visibility VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
     .run(SHARE_ID, "family", "doc", 0, Date.now(), ctx.owner.id, String(createdAt), ctx.owner.id, "");
   hdb.close();
+  // 第二个家庭可见托管网页：纯 JS 挂载点（夹具的 ARTIFACTS_DIR 与 Pingvin 数据库同在临时目录下）
+  const siteDir = path.join(path.dirname(ctx.pingvinDbPath), "artifacts", "sites", "js-app");
+  fs.mkdirSync(path.join(siteDir, "files"), { recursive: true });
+  const now = new Date().toISOString();
+  fs.writeFileSync(
+    path.join(siteDir, "meta.json"),
+    JSON.stringify({ slug: "js-app", kind: "html", title: "纯脚本小游戏", description: "无脚本时为空白挂载点", access: "family", owner: "",
+      entrypoint: "index.html", raw: false, fileCount: 1, totalBytes: 512, revision: 1, createdAt: now, updatedAt: now })
+  );
 }
 
 // ---- Caddy 式前置同源代理 ----
@@ -115,6 +142,7 @@ function serveArtifact(req, res, pathname) {
     res.end(body);
   };
   if (!authed) return send(401, "application/json", JSON.stringify({ statusCode: 401, error: "auth_required" }));
+  if (pathname === "/a/js-app/" || pathname === "/a/js-app/index.html") return send(200, "text/html; charset=utf-8", JS_APP_HTML);
   const m = pathname.match(/^\/a\/(sanya-guide|sanya-guide-control)\/(.*)$/);
   if (!m) return send(404, "text/plain", "not found");
   if (m[2] === "" || m[2] === "index.html") return send(200, "text/html; charset=utf-8", ARTIFACT_HTML);
@@ -202,15 +230,22 @@ async function newContext(viewport, label) {
   );
   const page = await bctx.newPage();
   const errors = [];
+  const sandboxBlocked = [];
   const unauthorized = [];
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
   page.on("console", (msg) => {
-    if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    if (msg.type() !== "error") return;
+    // 浏览器对缩略图沙箱拦截 /a/* 页内脚本的固定提示：这是预期行为（证明脚本没执行），单独记录并断言，不算应用报错。
+    if (/^Blocked script execution in '[^']*\/a\/[^']*' because the document's frame is sandboxed and the 'allow-scripts' permission is not set\.$/.test(msg.text())) {
+      sandboxBlocked.push(msg.text());
+      return;
+    }
+    errors.push(`console.error: ${msg.text()}`);
   });
   page.on("response", (r) => {
     if (r.status() === 401) unauthorized.push(r.url());
   });
-  return { bctx, page, errors, unauthorized, externalImgRequests, label };
+  return { bctx, page, errors, sandboxBlocked, unauthorized, externalImgRequests, label };
 }
 
 async function assertNoOverflow(page, label) {
@@ -292,12 +327,12 @@ for (const { label, viewport } of VIEWPORTS) {
   // ① 网页卡片缩略图：受鉴权 /a/* 相对路径图片
   artifactLog.length = 0;
   await page.goto(BASE + "/", { waitUntil: "networkidle" });
-  const card = page.locator('.card-stage.is-web[data-id="art:sanya-guide"], .card-stage.is-web').first();
+  const card = page.locator('.card-stage.is-web[data-id="artifact:sanya-guide"]');
   await card.scrollIntoViewIfNeeded();
-  await page.waitForSelector(".stage-web-thumb.loaded .stage-web-iframe", { timeout: 15000 });
+  await page.waitForSelector('.card-stage.is-web[data-id="artifact:sanya-guide"] .stage-web-thumb.loaded .stage-web-iframe', { timeout: 15000 });
   const thumb = await page.waitForFunction(
     () => {
-      const iframe = document.querySelector(".card-stage.is-web .stage-web-iframe");
+      const iframe = document.querySelector('.card-stage.is-web[data-id="artifact:sanya-guide"] .stage-web-iframe');
       const doc = iframe && iframe.contentDocument;
       if (!doc) return null;
       const imgs = Array.from(doc.querySelectorAll("img"));
@@ -325,19 +360,52 @@ for (const { label, viewport } of VIEWPORTS) {
   await card.screenshot({ path: path.join(SHOT_DIR, `${label}-web-card.png`) });
   ok(`[${label}] Web card thumbnail: sandbox=allow-same-origin, /a/* relative images ${t.imgs.map((i) => `${i.id} ${i.nw}×${i.nh}`).join(", ")} loaded with cookie (0×401)`);
 
+  // ①b 纯 JS 挂载点页面：无脚本时空白 → 保留默认回退卡片（图标 + 类型文案），不出现白屏缩略图
+  const jsCard = page.locator('.card-stage.is-web[data-id="artifact:js-app"]');
+  await jsCard.scrollIntoViewIfNeeded();
+  await page.waitForSelector('.card-stage.is-web[data-id="artifact:js-app"] .stage-web-thumb.is-blank', { timeout: 15000 });
+  const blank = await jsCard.evaluate((el) => {
+    const wrap = el.querySelector(".stage-web-thumb");
+    const fb = el.querySelector(".stage-web-fallback");
+    const frame = el.querySelector(".stage-web-frame");
+    const iframe = el.querySelector(".stage-web-iframe");
+    const doc = iframe.contentDocument;
+    return {
+      loaded: wrap.classList.contains("loaded"),
+      fallbackOpacity: getComputedStyle(fb).opacity,
+      fallbackText: fb.textContent.trim(),
+      fallbackIcon: Boolean(fb.querySelector("svg")),
+      frameVisibility: getComputedStyle(frame).visibility,
+      sandbox: iframe.getAttribute("sandbox"),
+      scriptRan: doc.getElementById("app").textContent,
+      openLink: Boolean(el.closest(".store-card, .card")?.querySelector('a[href="/a/js-app/"]')),
+    };
+  });
+  assert.equal(blank.loaded, false, `[${label}] blank JS page must not be marked loaded`);
+  assert.equal(blank.fallbackOpacity, "1", `[${label}] fallback card must stay fully visible`);
+  assert.ok(blank.fallbackIcon && /交互 HTML 网页/.test(blank.fallbackText), `[${label}] fallback keeps icon + kind label: ${blank.fallbackText}`);
+  assert.equal(blank.frameVisibility, "hidden", `[${label}] blank iframe frame must stay hidden`);
+  assert.equal(blank.sandbox, "allow-same-origin");
+  assert.equal(blank.scriptRan, "", `[${label}] scripts must never run in the thumbnail sandbox`);
+  assert.ok(blank.openLink, `[${label}] the standalone open link for the JS page must remain`);
+  await page.waitForTimeout(300);
+  await jsCard.screenshot({ path: path.join(SHOT_DIR, `${label}-web-card-js-blank-fallback.png`) });
+  ok(`[${label}] Pure-JS mount point page: thumbnail keeps the fallback card (no white screen), scripts not executed, open link intact`);
+
   // ② Markdown 预览
   await page.goto(`${BASE}/s/${SHARE_ID}`, { waitUntil: "networkidle" });
   await page.waitForSelector(`[data-action="preview-file"][data-file="${FILES.md.id}"]`);
   await page.click(`[data-action="preview-file"][data-file="${FILES.md.id}"]`);
   await page.waitForSelector(".preview-doc h1");
-  const mdGeo = await checkPreviewImages(page, `${label} markdown`, 3);
+  const mdGeo = await checkPreviewImages(page, `${label} markdown`, 4);
   const mdInfo = await page.evaluate(() => {
     const doc = document.querySelector(".preview-doc");
     return {
       srcs: Array.from(doc.querySelectorAll("img")).map((i) => i.getAttribute("src")),
       lazy: Array.from(doc.querySelectorAll("img")).every((i) => i.loading === "lazy" && i.referrerPolicy === "no-referrer"),
-      linked: Boolean(doc.querySelector('a[href="https://example.com/trip"] > img')),
+      linked: Boolean(doc.querySelector('a[href="https://example.com/trip_(day1)"] > img')),
       blocked: Array.from(doc.querySelectorAll(".preview-md-img-blocked")).map((e) => e.textContent),
+      text: doc.textContent,
       html: doc.innerHTML,
     };
   });
@@ -345,16 +413,19 @@ for (const { label, viewport } of VIEWPORTS) {
     "https://img.example.com/sunset.png",
     `/api/shares/${SHARE_ID}/files/${FILES.png.id}?download=false`,
     "https://img.example.com/badge.png",
+    `/api/shares/${SHARE_ID}/files/${FILES.paren.id}?download=false`,
   ]);
   assert.ok(mdInfo.lazy, "markdown images must be lazy + no-referrer");
-  assert.ok(mdInfo.linked, "linked image must nest inside <a>");
-  assert.deepEqual(mdInfo.blocked, ["[图片：伪装]", "[图片：追踪]"]);
+  assert.ok(mdInfo.linked, "linked image with a parenthesised link target must nest inside <a>");
+  assert.deepEqual(mdInfo.blocked, ["[图片：歧义]", "[图片：伪装]", "[图片：追踪]"]);
+  assert.ok(!mdInfo.srcs.some((src) => src.includes(FILES.dupA.id) || src.includes(FILES.dupB.id)), "ambiguous Fig2.png / FIG2.png must not be guessed");
+  assert.ok(!/\)\)|photo\(1\)\.png\)/.test(mdInfo.text), `no stray parenthesis left in the rendered text: ${mdInfo.text}`);
   assert.ok(!/evil\.example|svg\+xml/.test(mdInfo.html), "blocked image URLs must not reach the DOM");
   assert.ok(s.externalImgRequests.length >= 2 && s.externalImgRequests.every((r) => r.referer === ""), `external images must be requested without Referer: ${JSON.stringify(s.externalImgRequests)}`);
   assert.ok(shareFileLog.some((e) => e.path.endsWith(`/${FILES.png.id}`) && e.status === 200), "relative share image must pass forward_auth with the login cookie");
   await assertNoOverflow(page, `${label} markdown`);
   await shotPreview(page, `${label}-markdown`);
-  ok(`[${label}] Markdown preview: 3 images rendered (${mdGeo.imgs.map((i) => `${i.w}×${i.h}`).join(", ")}), 2 dangerous images blocked, no overflow`);
+  ok(`[${label}] Markdown preview: 4 images rendered incl. photo(1).png & trip_(day1) link (${mdGeo.imgs.map((i) => `${i.w}×${i.h}`).join(", ")}), ambiguous + 2 dangerous images blocked, no overflow`);
 
   // ③ DOCX 预览
   await page.click(`[data-action="preview-file"][data-file="${FILES.docx.id}"]`);
@@ -369,12 +440,25 @@ for (const { label, viewport } of VIEWPORTS) {
   assert.equal(docxInfo.alt, "行程路线图");
   assert.deepEqual(docxInfo.attrs, ["alt", "decoding", "loading", "src"]);
   assert.ok(!/svg\+xml|<svg|onload/i.test(docxInfo.html), "DOCX SVG must be dropped");
+  const notice = await page.evaluate(() => {
+    const n = document.querySelector(".detail-stage.rich-preview .preview-img-notice");
+    const doc = document.querySelector(".preview-doc");
+    if (!n) return null;
+    const nr = n.getBoundingClientRect();
+    return { text: n.textContent.trim(), role: n.getAttribute("role"), above: nr.bottom <= doc.getBoundingClientRect().top + 1, w: nr.width, h: nr.height, right: nr.right, vw: window.innerWidth };
+  });
+  assert.ok(notice, `[${label}] DOCX omitted-image notice missing`);
+  assert.equal(notice.role, "status");
+  assert.ok(notice.text.includes("另有 1 张图片过大或超出数量上限，未内嵌预览，可下载原文件查看"), notice.text);
+  assert.ok(notice.text.includes("1 张图片格式不支持在线预览"), notice.text);
+  assert.ok(notice.above && notice.w > 0 && notice.h > 0 && notice.right <= notice.vw, `[${label}] notice must sit above the preview body without overflow: ${JSON.stringify(notice)}`);
   await assertNoOverflow(page, `${label} docx`);
   await shotPreview(page, `${label}-docx`);
-  ok(`[${label}] DOCX preview: embedded PNG rendered (${docxGeo.imgs.map((i) => `${i.nw}px → ${i.w}×${i.h}`).join(", ")}), SVG dropped, no overflow`);
+  ok(`[${label}] DOCX preview: embedded PNG rendered (${docxGeo.imgs.map((i) => `${i.nw}px → ${i.w}×${i.h}`).join(", ")}), SVG dropped, 8 MB+ image reported by notice "${notice.text}", no overflow`);
 
   assert.deepEqual(s.unauthorized, [], `[${label}] unexpected 401 responses: ${s.unauthorized.join(", ")}`);
   assert.deepEqual(s.errors, [], `[${label}] console/page errors: ${s.errors.join("; ")}`);
+  assert.ok(s.sandboxBlocked.length >= 1 && s.sandboxBlocked.every((m) => m.includes("/a/js-app/")), `[${label}] only the JS page's script should be blocked by the sandbox: ${s.sandboxBlocked.join("; ")}`);
   ok(`[${label}] zero 401 responses and zero console errors`);
   await s.bctx.close();
 }
