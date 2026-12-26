@@ -2159,7 +2159,8 @@ export async function startFixtureServer(opts = {}) {
   const apkVersionCode = 4;
 
   const insShare = pdb.prepare(
-    "INSERT INTO Share (id, createdAt, name, description, creatorId, expiration, uploadLocked, isZipReady, views) VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?)"
+    // Seeded shares were completed long ago, so Pingvin has already built their ZIPs.
+    "INSERT INTO Share (id, createdAt, name, description, creatorId, expiration, uploadLocked, isZipReady, views) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)"
   );
   insShare.run(
     "family-hub-android",
@@ -2280,6 +2281,8 @@ export async function startFixtureServer(opts = {}) {
   let pingvinDeleteHook = null;
   let pingvinDeleteFilesHook = null;
   let pingvinReclaimPhaseHook = null;
+  // Pingvin builds archive.zip after /complete returns; tests can stretch (ms) or stall (null) that window.
+  let pingvinZipDelayMs = 0;
   const mockPingvinServer = http.createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
@@ -2691,11 +2694,20 @@ export async function startFixtureServer(opts = {}) {
           pdb.prepare("UPDATE Share SET uploadLocked = 1 WHERE id = ?").run(shareId);
           if (files.length > 1) {
             const shareDir = path.join(uploadsDir, shareId);
-            const zip = buildZipArchive(
-              files.map((f) => ({ name: f.name, data: fs.readFileSync(path.join(shareDir, f.id)) }))
-            );
-            fs.writeFileSync(path.join(shareDir, "archive.zip"), zip);
-            pdb.prepare("UPDATE Share SET isZipReady = 1 WHERE id = ?").run(shareId);
+            const buildZip = () => {
+              const zip = buildZipArchive(
+                files.map((f) => ({ name: f.name, data: fs.readFileSync(path.join(shareDir, f.id)) }))
+              );
+              fs.writeFileSync(path.join(shareDir, "archive.zip"), zip);
+              const wdb = new DatabaseSync(pingvinDbPath);
+              try {
+                wdb.prepare("UPDATE Share SET isZipReady = 1 WHERE id = ?").run(shareId);
+              } finally {
+                wdb.close();
+              }
+            };
+            if (pingvinZipDelayMs === 0) buildZip();
+            else if (pingvinZipDelayMs !== null) setTimeout(buildZip, pingvinZipDelayMs);
           }
           res.writeHead(202, { "Content-Type": "application/json" });
           return res.end(JSON.stringify({ id: shareId }));
@@ -2775,6 +2787,9 @@ export async function startFixtureServer(opts = {}) {
     createCalls: pingvinCreateCalls,
     deleteCalls: pingvinDeleteCalls,
     uploadedFiles: pingvinUploadedFiles,
+    setZipDelay(ms) {
+      pingvinZipDelayMs = ms === null ? null : Math.max(0, Number(ms) || 0);
+    },
     setCreateHook(fn) {
       pingvinCreateHook = fn || null;
     },

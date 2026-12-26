@@ -1412,6 +1412,7 @@
     detailActiveState: null,
     detailPreview: null,
     detailFolderOpen: {},
+    uploadScanFound: 0,
     qrItem: null,
     scannerOpen: false,
     scannerError: "",
@@ -5092,6 +5093,8 @@
   // OS metadata that never belongs in a shared folder.
   const UPLOAD_JUNK_FILES = new Set(["desktop.ini", "thumbs.db", "ehthumbs.db", "ehthumbs_vista.db", ".ds_store", ".localized", "icon\r"]);
   const UPLOAD_JUNK_DIRS = new Set(["__macosx", ".spotlight-v100", ".trashes", ".fseventsd", ".temporaryitems", "$recycle.bin", "system volume information"]);
+  // Only folder uploads are capped (counted as valid, non-system files); plain files and Cloud Photos keep
+  // their previous, uncapped behaviour.
   const MAX_FOLDER_UPLOAD_FILES = 5000;
   const FOLDER_SCAN_CONCURRENCY = 8;
   const SHARE_UPLOAD_CONCURRENCY = 3;
@@ -5109,6 +5112,12 @@
     return (file && uploadRelPaths.get(file)) || (file && file.name) || "";
   }
 
+  function countFolderUploadFiles(files) {
+    let n = 0;
+    for (const f of files || []) if (getUploadRelPath(f).includes("/")) n++;
+    return n;
+  }
+
   function supportsFolderPicker() {
     // The Android app's WebView file chooser cannot pick directories.
     if (IS_ANDROID_APP) return false;
@@ -5119,6 +5128,13 @@
     }
   }
 
+  // Cuts to at most n UTF-16 units without leaving half of a surrogate pair behind.
+  function sliceUploadName(s, n) {
+    let out = String(s).slice(0, Math.max(0, n));
+    if (/[\ud800-\udbff]$/.test(out)) out = out.slice(0, -1);
+    return out;
+  }
+
   // Plain (non-folder) files keep working even with odd names: make the leaf a safe single segment.
   function sanitizeUploadLeafName(name) {
     // eslint-disable-next-line no-control-regex
@@ -5127,7 +5143,7 @@
     if (leaf.length > SHARE_REL_PATH_MAX_SEGMENT) {
       const [stem, ext] = splitUploadName(leaf);
       const keepExt = ext.length < 32 ? ext : "";
-      leaf = stem.slice(0, SHARE_REL_PATH_MAX_SEGMENT - keepExt.length) + keepExt;
+      leaf = sliceUploadName(keepExt ? stem : leaf, SHARE_REL_PATH_MAX_SEGMENT - keepExt.length) + keepExt;
     }
     return leaf;
   }
@@ -5137,143 +5153,257 @@
     return dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
   }
 
-  // Taken keys are lower-cased: ZIP extraction on Windows/macOS is case-insensitive.
-  function collectTakenUploadPaths(files) {
-    const takenFiles = new Set();
-    const takenDirs = new Set();
-    for (const f of files) {
-      const segs = getUploadRelPath(f).split("/");
-      takenFiles.add(segs.join("/").toLowerCase());
-      for (let i = 1; i < segs.length; i++) takenDirs.add(segs.slice(0, i).join("/").toLowerCase());
+  // Picks `name`, or "name (2).ext", "name (3).ext"… for the first one that is free, never longer than
+  // maxLen: the stem is shortened to make room for the suffix and the extension is kept. null = no room.
+  function uniqueUploadName(name, isTaken, maxLen, isDir) {
+    const limit = Math.min(SHARE_REL_PATH_MAX_SEGMENT, Math.floor(maxLen));
+    if (!(limit >= 1)) return null;
+    const [stem0, ext0] = isDir ? [name, ""] : splitUploadName(name);
+    const ext = ext0.length < 32 ? ext0 : "";
+    const stem = ext ? stem0 : name;
+    const fit = (suffix) => {
+      const keepExt = ext.length + suffix.length < limit ? ext : "";
+      const body = sliceUploadName(keepExt ? stem : stem + ext, limit - suffix.length - keepExt.length);
+      return body && body !== "." && body !== ".." ? body + suffix + keepExt : null;
+    };
+    const first = name.length <= limit ? name : fit("");
+    if (first && !isTaken(first)) return first;
+    for (let n = 2; n < 100000; n++) {
+      const candidate = fit(` (${n})`);
+      if (!candidate) return null;
+      if (!isTaken(candidate)) return candidate;
     }
-    return { takenFiles, takenDirs };
+    return null;
   }
 
-  function uniqueUploadName(parent, name, isTaken) {
-    const prefix = parent ? parent + "/" : "";
-    if (!isTaken(prefix + name)) return name;
-    const [stem, ext] = splitUploadName(name);
-    for (let n = 2; n < 10000; n++) {
-      const candidate = `${stem} (${n})${ext}`;
-      if (!isTaken(prefix + candidate)) return candidate;
-    }
-    return `${stem} (${Date.now()})${ext}`;
+  // Case-insensitive name tree of the draft (ZIP extraction on Windows/macOS is case-insensitive).
+  function newUploadTreeNode() {
+    return { files: new Set(), dirs: new Map() };
   }
 
-  // entries: [{ file, relPath }] where relPath is "Folder/sub/a.txt" for folder items, "" for plain files.
-  // Returns accepted [{ file, path }] with junk dropped, paths validated and collisions renamed "name (2).ext".
+  function addPathToUploadTree(root, segs) {
+    let node = root;
+    for (let i = 0; i < segs.length - 1; i++) {
+      const key = segs[i].toLowerCase();
+      if (!node.dirs.has(key)) node.dirs.set(key, newUploadTreeNode());
+      node = node.dirs.get(key);
+    }
+    node.files.add(segs[segs.length - 1].toLowerCase());
+  }
+
+  const uploadNameTaken = (node) => (n) => node.files.has(n.toLowerCase()) || node.dirs.has(n.toLowerCase());
+
+  // entries: [{ file, relPath, sourceId }] — relPath "Folder/sub/a.txt" for folder items ("" for plain
+  // files); sourceId tells apart two different folders that share a name (each picked / dropped root).
+  // Returns accepted [{ file, path }]: junk dropped, every final path re-validated, clashes renamed.
+  // Deterministic: sources, then directories (before files, shallow first) and files are resolved in
+  // sorted order, so the result never depends on traversal order.
   function planUploadEntries(entries, existingFiles, opts) {
     const flatten = Boolean(opts && opts.flatten);
-    const { takenFiles, takenDirs } = collectTakenUploadPaths(existingFiles);
-    const isTakenAny = (p) => takenFiles.has(p.toLowerCase()) || takenDirs.has(p.toLowerCase());
-    const rootRename = new Map();
-    const accepted = [];
+    const root = newUploadTreeNode();
+    for (const f of existingFiles || []) addPathToUploadTree(root, getUploadRelPath(f).split("/"));
+    const items = [];
     let junk = 0;
     let invalid = 0;
-    for (const entry of entries) {
+    (entries || []).forEach((entry, order) => {
       const file = entry && entry.file;
-      if (!file) continue;
+      if (!file) return;
       const rawRel = String(entry.relPath || "").replace(/^\/+/, "");
-      const fromFolder = rawRel.includes("/");
-      if (fromFolder && isJunkUploadPath(rawRel.split("/"))) {
+      if (rawRel.includes("/") && isJunkUploadPath(rawRel.split("/"))) {
         junk++;
-        continue;
+        return;
       }
-      const rel = fromFolder && !flatten ? rawRel.normalize("NFC") : sanitizeUploadLeafName(file.name);
-      const norm = normalizeShareRelPath(rel);
+      const fromFolder = rawRel.includes("/") && !flatten;
+      const norm = normalizeShareRelPath(fromFolder ? rawRel.normalize("NFC") : sanitizeUploadLeafName(file.name));
       if (!norm.ok) {
         invalid++;
+        return;
+      }
+      const source = fromFolder ? `s:${entry.sourceId === undefined || entry.sourceId === null ? "" : entry.sourceId}` : "";
+      items.push({ file, segs: norm.segments, path: norm.path, source, rawRel, order });
+    });
+    const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+    items.sort(
+      (a, b) =>
+        cmp(a.source, b.source) ||
+        cmp(a.path.toLowerCase(), b.path.toLowerCase()) ||
+        cmp(a.path, b.path) ||
+        cmp(a.rawRel, b.rawRel) ||
+        a.order - b.order
+    );
+    const accepted = [];
+    const accept = (item, finalPath, parentNode, leaf) => {
+      if (!normalizeShareRelPath(finalPath).ok) {
+        invalid++;
+        return;
+      }
+      parentNode.files.add(leaf.toLowerCase());
+      accepted.push({ file: item.file, path: finalPath, order: item.order });
+    };
+    const sources = new Map();
+    for (const it of items) {
+      if (!sources.has(it.source)) sources.set(it.source, []);
+      sources.get(it.source).push(it);
+    }
+    for (const [source, group] of sources) {
+      if (!source) {
+        for (const it of group) {
+          const leaf = uniqueUploadName(it.segs[0], uploadNameTaken(root), SHARE_REL_PATH_MAX_LENGTH, false);
+          if (leaf) accept(it, leaf, root, leaf);
+          else invalid++;
+        }
         continue;
       }
-      let segs = norm.segments.slice();
-      if (segs.length > 1) {
-        // A folder added twice (or clashing with a file of the same name) becomes "Folder (2)".
-        const rootKey = segs[0];
-        if (!rootRename.has(rootKey)) {
-          rootRename.set(rootKey, uniqueUploadName("", rootKey, isTakenAny));
-        }
-        segs[0] = rootRename.get(rootKey);
-        const parent = segs.slice(0, -1).join("/");
-        segs[segs.length - 1] = uniqueUploadName(parent, segs[segs.length - 1], isTakenAny);
-      } else {
-        segs = [uniqueUploadName("", segs[0], isTakenAny)];
+      // Directories of this source claim their names first; a file clashing with a directory is renamed.
+      const dirMap = new Map([["", { node: root, path: "" }]]);
+      const dirPaths = new Set();
+      for (const it of group) {
+        for (let i = 1; i < it.segs.length; i++) dirPaths.add(it.segs.slice(0, i).join("/"));
       }
-      const finalPath = segs.join("/");
-      takenFiles.add(finalPath.toLowerCase());
-      for (let i = 1; i < segs.length; i++) takenDirs.add(segs.slice(0, i).join("/").toLowerCase());
-      accepted.push({ file, path: finalPath });
+      const sortedDirs = Array.from(dirPaths).sort(
+        (a, b) => a.split("/").length - b.split("/").length || cmp(a.toLowerCase(), b.toLowerCase()) || cmp(a, b)
+      );
+      for (const dp of sortedDirs) {
+        const cut = dp.lastIndexOf("/");
+        const parent = dirMap.get(cut < 0 ? "" : dp.slice(0, cut));
+        if (!parent) {
+          dirMap.set(dp, null);
+          continue;
+        }
+        const prefixLen = parent.path ? parent.path.length + 1 : 0;
+        // Leave room for at least "/x" below this directory.
+        const name = uniqueUploadName(dp.slice(cut + 1), uploadNameTaken(parent.node), SHARE_REL_PATH_MAX_LENGTH - prefixLen - 2, true);
+        if (!name) {
+          dirMap.set(dp, null);
+          continue;
+        }
+        const node = newUploadTreeNode();
+        parent.node.dirs.set(name.toLowerCase(), node);
+        dirMap.set(dp, { node, path: parent.path ? `${parent.path}/${name}` : name });
+      }
+      for (const it of group) {
+        const parent = dirMap.get(it.segs.slice(0, -1).join("/"));
+        if (!parent) {
+          invalid++;
+          continue;
+        }
+        const leaf = uniqueUploadName(it.segs[it.segs.length - 1], uploadNameTaken(parent.node), SHARE_REL_PATH_MAX_LENGTH - parent.path.length - 1, false);
+        if (leaf) accept(it, `${parent.path}/${leaf}`, parent.node, leaf);
+        else invalid++;
+      }
     }
-    return { accepted, junk, invalid };
+    // Names are resolved in sorted order, but the draft keeps the caller's order (e.g. selection order).
+    accepted.sort((a, b) => a.order - b.order);
+    return { accepted: accepted.map((e) => ({ file: e.file, path: e.path })), junk, invalid };
   }
 
+  // Each callback-style read reports failures explicitly so nothing is dropped silently.
   function readFileEntry(entry) {
     return new Promise((resolve) => {
       try {
-        entry.file((f) => resolve(f), () => resolve(null));
+        entry.file(
+          (f) => resolve(f ? { file: f } : { error: true }),
+          () => resolve({ error: true })
+        );
       } catch (_e) {
-        resolve(null);
+        resolve({ error: true });
       }
     });
   }
 
   async function readAllDirectoryEntries(dirEntry) {
-    const reader = dirEntry.createReader();
     const out = [];
-    // readEntries returns at most ~100 entries per call; keep reading until it yields an empty batch.
+    let reader;
+    try {
+      reader = dirEntry.createReader();
+    } catch (_e) {
+      return { entries: out, error: true };
+    }
+    // readEntries returns at most ~100 entries per call; an empty batch is the normal end of the listing.
     for (;;) {
       const batch = await new Promise((resolve) => {
         try {
-          reader.readEntries((list) => resolve(Array.from(list || [])), () => resolve([]));
+          reader.readEntries((list) => resolve(Array.from(list || [])), () => resolve(null));
         } catch (_e) {
-          resolve([]);
+          resolve(null);
         }
       });
+      if (batch === null) return { entries: out, error: true };
       if (!batch.length) break;
       out.push(...batch);
     }
-    return out;
+    return { entries: out, error: false };
   }
 
-  // Walks dropped files/folders (DataTransferItem.webkitGetAsEntry) breadth-first with a bounded
-  // number of in-flight reads so very large folders do not freeze the page.
-  async function collectDroppedUploadEntries(dataTransfer) {
+  // Must run synchronously inside the drop handler: entries are only reachable during the event.
+  function captureDropRoots(dataTransfer) {
     const items = Array.from((dataTransfer && dataTransfer.items) || []);
     const roots = items
       .filter((it) => it && it.kind === "file" && typeof it.webkitGetAsEntry === "function")
       .map((it) => it.webkitGetAsEntry())
       .filter(Boolean);
-    if (!roots.length || !roots.some((e) => e.isDirectory)) {
-      const plain = Array.from((dataTransfer && dataTransfer.files) || []).map((file) => ({ file, relPath: "" }));
-      return { entries: plain, hadFolder: false, truncated: false, emptyFolders: 0 };
+    const plainFiles = Array.from((dataTransfer && dataTransfer.files) || []);
+    return { roots, plainFiles, hasFolder: roots.some((e) => e && e.isDirectory) };
+  }
+
+  // Two phases: (1) list the dropped folders breadth-first with bounded concurrency, skipping system
+  // folders/files and stopping as soon as the folder budget is exceeded; (2) open the File objects in
+  // sorted order. Read errors are collected, never swallowed.
+  async function scanDropRoots(captured, opts) {
+    const o = opts || {};
+    const budget = Number.isFinite(o.budget) ? o.budget : MAX_FOLDER_UPLOAD_FILES;
+    if (!captured.hasFolder) {
+      return { entries: captured.plainFiles.map((file) => ({ file, relPath: "" })), hadFolder: false, failures: [], junk: 0, emptyFolders: 0, overLimit: false };
     }
-    const entries = [];
-    const queue = roots.map((entry) => ({ entry, isRoot: true }));
-    let truncated = false;
+    const fileEntries = [];
+    const failures = [];
+    let junk = 0;
     let emptyFolders = 0;
-    while (queue.length && !truncated) {
+    let folderFiles = 0;
+    let overLimit = false;
+    const queue = captured.roots.map((entry, sourceId) => ({ entry, sourceId, isRoot: true }));
+    while (queue.length && !overLimit) {
       const wave = queue.splice(0, FOLDER_SCAN_CONCURRENCY);
       await Promise.all(
-        wave.map(async ({ entry, isRoot }) => {
+        wave.map(async ({ entry, sourceId, isRoot }) => {
+          const rel = String(entry.fullPath || entry.name || "").replace(/^\/+/, "");
           if (entry.isDirectory) {
             if (UPLOAD_JUNK_DIRS.has(String(entry.name || "").toLowerCase())) return;
-            const children = await readAllDirectoryEntries(entry);
-            if (!children.length) emptyFolders++;
-            for (const child of children) queue.push({ entry: child, isRoot: false });
+            const listed = await readAllDirectoryEntries(entry);
+            if (listed.error) failures.push(rel || String(entry.name || ""));
+            else if (!listed.entries.length) emptyFolders++;
+            for (const child of listed.entries) queue.push({ entry: child, sourceId, isRoot: false });
           } else if (entry.isFile) {
-            if (entries.length >= MAX_FOLDER_UPLOAD_FILES) {
-              truncated = true;
+            const relPath = isRoot ? "" : rel;
+            if (relPath && isJunkUploadPath(relPath.split("/"))) {
+              junk++;
               return;
             }
-            const file = await readFileEntry(entry);
-            if (!file) return;
-            const relPath = isRoot ? "" : String(entry.fullPath || "").replace(/^\/+/, "");
-            entries.push({ file, relPath });
+            fileEntries.push({ entry, relPath, sourceId });
+            if (relPath) {
+              folderFiles++;
+              if (folderFiles > budget) overLimit = true;
+            }
           }
         })
       );
+      if (typeof o.onProgress === "function") o.onProgress(folderFiles);
     }
-    entries.sort((a, b) => (a.relPath || a.file.name).localeCompare(b.relPath || b.file.name));
-    return { entries, hadFolder: true, truncated, emptyFolders };
+    if (overLimit) {
+      return { entries: [], hadFolder: true, failures, junk, emptyFolders, overLimit: true, folderFiles };
+    }
+    fileEntries.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : a.sourceId - b.sourceId));
+    const entries = [];
+    for (let i = 0; i < fileEntries.length; i += FOLDER_SCAN_CONCURRENCY) {
+      const chunk = fileEntries.slice(i, i + FOLDER_SCAN_CONCURRENCY);
+      const read = await Promise.all(chunk.map((fe) => readFileEntry(fe.entry)));
+      read.forEach((r, k) => {
+        const fe = chunk[k];
+        if (r.error) failures.push(fe.relPath || String(fe.entry.name || ""));
+        else entries.push({ file: r.file, relPath: fe.relPath, sourceId: fe.sourceId });
+      });
+    }
+    return { entries, hadFolder: true, failures, junk, emptyFolders, overLimit: false, folderFiles };
   }
 
   function addUploadEntries(entries, info) {
@@ -5281,7 +5411,7 @@
     const list = Array.from(entries || []);
     const meta = info || {};
     if (!list.length) {
-      if (meta.hadFolder) showToast("文件夹是空的");
+      if (meta.hadFolder) showToast(meta.junk ? `只有系统文件，已跳过 ${meta.junk} 个` : "文件夹是空的");
       return false;
     }
     const isPhotos = state.uploadTarget === "photos";
@@ -5295,12 +5425,14 @@
       candidates = kept;
     }
     const plan = planUploadEntries(candidates, state.uploadFiles, { flatten: isPhotos });
+    const junk = plan.junk + Number(meta.junk || 0);
     if (!plan.accepted.length) {
-      showToast(plan.invalid ? "文件名不合法，未能添加" : "没有可上传的文件");
+      showToast(plan.invalid ? "文件名不合法，未能添加" : junk ? `只有系统文件，已跳过 ${junk} 个` : "没有可上传的文件");
       return false;
     }
-    if (state.uploadFiles.length + plan.accepted.length > MAX_FOLDER_UPLOAD_FILES) {
-      showToast(`单次最多上传 ${MAX_FOLDER_UPLOAD_FILES} 个文件`);
+    const addFolderFiles = plan.accepted.filter((e) => e.path.includes("/")).length;
+    if (addFolderFiles && countFolderUploadFiles(state.uploadFiles) + addFolderFiles > MAX_FOLDER_UPLOAD_FILES) {
+      showToast(folderLimitMessage());
       return false;
     }
     if (!isPhotos) {
@@ -5322,18 +5454,100 @@
     state.uploadStatus = "";
     state.uploadProgress = 0;
     const skipped = [];
-    if (plan.junk) skipped.push(`${plan.junk} 个系统文件`);
+    if (junk) skipped.push(`${junk} 个系统文件`);
     if (plan.invalid) skipped.push(`${plan.invalid} 个名称不合法的文件`);
-    if (meta.truncated) showToast(`文件过多，仅添加前 ${MAX_FOLDER_UPLOAD_FILES} 个`);
-    else if (skipped.length) showToast(`已跳过 ${skipped.join("、")}`);
+    if (Number(meta.emptyFolders || 0)) skipped.push(`${meta.emptyFolders} 个空文件夹`);
+    if (skipped.length) showToast(`已跳过 ${skipped.join("、")}`);
     render();
     return true;
   }
 
+  function folderLimitMessage() {
+    return `文件夹最多上传 ${MAX_FOLDER_UPLOAD_FILES} 个文件（不含系统文件），请分批上传`;
+  }
+
+  // Folder scans in flight, each bound to the draft generation it was started for.
+  const activeUploadScans = new Map();
+
+  function isUploadScanning() {
+    for (const g of activeUploadScans.values()) if (g === uploadDraftGen) return true;
+    return false;
+  }
+
+  function updateUploadScanDom() {
+    const el = document.getElementById("upload-scan-count");
+    if (el) el.textContent = state.uploadScanFound ? `已发现 ${state.uploadScanFound} 个文件` : "";
+  }
+
+  // Scans a dropped folder for the draft that was open when it was dropped. A closed / reset / submitted
+  // draft (uploadDraftGen changes) or a switched target discards the result; submit waits for the scan.
   async function addDroppedUploadItems(dataTransfer) {
     if (state.uploadBusy) return false;
-    const scanned = await collectDroppedUploadEntries(dataTransfer);
-    return addUploadEntries(scanned.entries, scanned);
+    const captured = captureDropRoots(dataTransfer);
+    if (!captured.hasFolder) {
+      return addUploadEntries(captured.plainFiles.map((file) => ({ file, relPath: "" })), {});
+    }
+    const gen = uploadDraftGen;
+    const target = state.uploadTarget;
+    const budget = MAX_FOLDER_UPLOAD_FILES - (target === "photos" ? 0 : countFolderUploadFiles(state.uploadFiles));
+    const scanToken = {};
+    activeUploadScans.set(scanToken, gen);
+    state.uploadScanFound = 0;
+    render();
+    let scanned = null;
+    try {
+      scanned = await scanDropRoots(captured, {
+        budget,
+        onProgress: (n) => {
+          if (gen !== uploadDraftGen) return;
+          state.uploadScanFound = n;
+          updateUploadScanDom();
+        },
+      });
+    } catch (_e) {
+      scanned = null;
+    } finally {
+      activeUploadScans.delete(scanToken);
+    }
+    // Leave the "reading folder" state right away; adding (or not) re-renders again below.
+    if (state.uploadOpen) render();
+    const isCurrentDraft = () =>
+      gen === uploadDraftGen && state.uploadOpen && !state.uploadBusy && !state.uploadDoneItem && !state.uploadPhotoDone && state.uploadTarget === target;
+    if (!isCurrentDraft()) {
+      // Dropped into a draft that no longer exists: never leak these files into a new draft.
+      return false;
+    }
+    if (!scanned) {
+      showToast("读取拖入的文件夹失败，请重试");
+      return false;
+    }
+    if (scanned.overLimit) {
+      showToast(folderLimitMessage());
+      return false;
+    }
+    const meta = { hadFolder: true, junk: scanned.junk, emptyFolders: scanned.emptyFolders };
+    if (scanned.failures.length) {
+      const sample = scanned.failures[0];
+      if (!scanned.entries.length) {
+        showToast(`读取失败（${scanned.failures.length} 项，如「${sample}」），未添加任何文件，请重试`);
+        return false;
+      }
+      openConfirmDialog({
+        title: "部分文件读取失败",
+        message: `有 ${scanned.failures.length} 项无法读取（如「${sample}」）。可以只添加其余 ${scanned.entries.length} 个文件，或取消后重新拖入。`,
+        cancelLabel: "取消",
+        confirmLabel: "仅添加可读文件",
+        onConfirm: () => {
+          if (!isCurrentDraft()) {
+            showToast("上传草稿已变化，未添加文件");
+            return;
+          }
+          addUploadEntries(scanned.entries, meta);
+        },
+      });
+      return false;
+    }
+    return addUploadEntries(scanned.entries, meta);
   }
 
   // Groups the draft into top-level folders (one row each) and plain files, keeping draft order.
@@ -5393,6 +5607,58 @@
     if (!tree) return null;
     const roots = Array.from(tree.dirs.keys());
     return { tree, rootName: roots.length === 1 && tree.files.length === 0 ? roots[0] : "", folderCount: roots.length };
+  }
+
+  // Polls the share until Pingvin reports isZipReady; one poll per share, stops when the detail closes.
+  const ZIP_READY_POLL_MS = 1500;
+  const ZIP_READY_TIMEOUT_MS = 90000;
+  const zipReadyPolls = new Map();
+
+  function zipReadyWaitState(shareId) {
+    const poll = zipReadyPolls.get(shareId);
+    if (poll && poll.timedOut) return "timeout";
+    if (!poll) setTimeout(() => startZipReadyPoll(shareId), 0);
+    return "pending";
+  }
+
+  function startZipReadyPoll(shareId) {
+    if (zipReadyPolls.has(shareId)) return;
+    const poll = { startedAt: Date.now(), timedOut: false };
+    zipReadyPolls.set(shareId, poll);
+    const tick = async () => {
+      if (zipReadyPolls.get(shareId) !== poll) return;
+      const cur = state.detailItem;
+      if (!cur || cur.id !== shareId || cur.isZipReady) {
+        zipReadyPolls.delete(shareId);
+        return;
+      }
+      let ready = false;
+      try {
+        const res = await apiFetch(`/api/family/shares/${encodeURIComponent(shareId)}`, { timeoutMs: 10000 });
+        if (res.ok) {
+          const d = await res.json();
+          ready = Boolean(d && d.item && d.item.isZipReady);
+        } else if (typeof res.__cleanupSignal === "function") {
+          res.__cleanupSignal();
+        }
+      } catch (_e) {}
+      if (zipReadyPolls.get(shareId) !== poll) return;
+      if (ready) {
+        zipReadyPolls.delete(shareId);
+        if (state.detailItem && state.detailItem.id === shareId) {
+          state.detailItem = Object.assign({}, state.detailItem, { isZipReady: true });
+          render();
+        }
+        return;
+      }
+      if (Date.now() - poll.startedAt >= ZIP_READY_TIMEOUT_MS) {
+        poll.timedOut = true;
+        if (state.detailItem && state.detailItem.id === shareId) render();
+        return;
+      }
+      setTimeout(tick, ZIP_READY_POLL_MS);
+    };
+    setTimeout(tick, ZIP_READY_POLL_MS);
   }
 
   function isShareFolderOpen(shareId, folderPath, depth) {
@@ -19149,6 +19415,10 @@
 
   async function performPhotosUpload() {
     if (state.uploadBusy || !state.uploadFiles.length) return;
+    if (isUploadScanning()) {
+      showToast("正在读取文件夹，请稍候");
+      return;
+    }
     const ctrl = new AbortController();
     uploadAbortController = ctrl;
     uploadAbortedByUser = false;
@@ -19283,6 +19553,10 @@
 
   async function performUpload() {
     if (state.uploadBusy) return;
+    if (isUploadScanning()) {
+      showToast("正在读取文件夹，请稍候");
+      return;
+    }
     if (!state.uploadFiles.length) {
       showToast("请先选择至少一个文件");
       return;
@@ -19404,7 +19678,7 @@
           const start = ci * chunkSize;
           const end = Math.min(file.size, start + chunkSize);
           const blob = file.slice(start, end);
-          state.uploadStatus = `正在上传 (${Math.min(doneFiles + 1, uploadList.length)}/${uploadList.length})：${file.name}`;
+          state.uploadStatus = `正在上传 (${Math.min(doneFiles + 1, uploadList.length)}/${uploadList.length})：${uploadName}`;
           updateUploadProgressDom();
 
           const q = new URLSearchParams({
@@ -19423,7 +19697,7 @@
           });
           if (!upRes.ok) {
             if (typeof upRes.__cleanupSignal === "function") upRes.__cleanupSignal();
-            throw new Error(`上传 ${file.name} 失败 (HTTP ${upRes.status})`);
+            throw new Error(`上传 ${uploadName} 失败 (HTTP ${upRes.status})`);
           }
           const upData = await upRes.json();
           if (upData && upData.id) fileId = upData.id;
@@ -20573,13 +20847,27 @@
           href: zipUrl(item.id),
           label: "打包下载",
           meta: `${folderInfo.rootName ? `文件夹「${folderInfo.rootName}」` : `${folderInfo.folderCount} 个文件夹`} · ${item.fileCount} 个文件 · ${formatBytes(item.totalSize)} · ZIP 保留目录`,
+          isZip: true,
         }
       : item.isZipReady || item.fileCount > 1
-      ? { href: zipUrl(item.id), label: "打包下载", meta: `全部 ${item.fileCount} 个文件 · ${formatBytes(item.totalSize)}` }
+      ? { href: zipUrl(item.id), label: "打包下载", meta: `全部 ${item.fileCount} 个文件 · ${formatBytes(item.totalSize)}`, isZip: true }
       : item.files && item.files[0]
       ? { href: fileUrl(item.id, item.files[0].id, true), label: "下载文件", meta: formatBytes(item.totalSize) }
       : null;
-    const primaryDownloadBtn = primaryDownload
+    // Pingvin builds archive.zip asynchronously after /complete and only then sets isZipReady:
+    // until then the ZIP link would fail, so show a disabled "preparing" button and poll.
+    const zipWait = primaryDownload && primaryDownload.isZip && !item.isZipReady ? zipReadyWaitState(item.id) : "";
+    const primaryDownloadBtn = zipWait === "timeout"
+      ? `<div class="detail-primary-action">
+           <button type="button" class="btn btn-primary detail-primary-btn" data-action="retry-zip-ready" data-id="${esc(item.id)}">${icon("refresh", 16)}<span>重新检查</span></button>
+           <div class="detail-primary-meta zip-wait-meta" role="status">打包超时，可先逐个下载文件，稍后再试</div>
+         </div>`
+      : zipWait
+      ? `<div class="detail-primary-action">
+           <button type="button" class="btn btn-primary detail-primary-btn is-loading" disabled aria-busy="true"><span class="btn-spinner" aria-hidden="true"></span><span>打包准备中…</span></button>
+           <div class="detail-primary-meta zip-wait-meta" role="status">正在生成 ZIP，完成后即可下载</div>
+         </div>`
+      : primaryDownload
       ? `<div class="detail-primary-action">
            <a class="btn btn-primary detail-primary-btn" href="${esc(primaryDownload.href)}" download>${icon("download", 16)}<span>${esc(primaryDownload.label)}</span></a>
            <div class="detail-primary-meta">${esc(primaryDownload.meta)}</div>
@@ -21599,6 +21887,7 @@
     const isPhotos = state.uploadTarget === "photos";
     const busyAttr = state.uploadBusy ? "disabled" : "";
     const canPickFolder = !isPhotos && supportsFolderPicker();
+    const scanning = isUploadScanning();
 
     const relayFormHtml = `
             <div class="form-group">
@@ -21638,9 +21927,11 @@
                 <input type="file" id="upload-file-input" multiple style="display:none" ${busyAttr} />
                 ${canPickFolder ? `<input type="file" id="upload-folder-input" webkitdirectory multiple style="display:none" ${busyAttr} />` : ""}
                 <div style="margin-bottom:6px;color:var(--text-secondary)">${icon("folder", 26)}</div>
-                <div style="font-size:14px;font-weight:600">${state.uploadBusy ? "上传中，已锁定文件列表" : "点击选择文件"}</div>
+                <div style="font-size:14px;font-weight:600">${state.uploadBusy ? "上传中，已锁定文件列表" : scanning ? "正在读取文件夹…" : "点击选择文件"}</div>
                 ${
-                  canPickFolder && !state.uploadBusy
+                  scanning
+                    ? `<div class="dropzone-sub upload-scan-status" role="status" aria-live="polite" id="upload-scan-count">${state.uploadScanFound ? `已发现 ${state.uploadScanFound} 个文件` : ""}</div>`
+                    : canPickFolder && !state.uploadBusy
                     ? `<div class="dropzone-sub">也可拖入文件夹，或<button type="button" class="dropzone-link" data-action="pick-upload-folder">选择文件夹</button></div>`
                     : ""
                 }
@@ -21701,7 +21992,8 @@
               <div class="dropzone ${state.uploadBusy ? "is-disabled" : ""}" id="upload-dropzone" aria-disabled="${state.uploadBusy ? "true" : "false"}">
                 <input type="file" id="upload-file-input" accept="image/*,video/*" multiple style="display:none" ${busyAttr} />
                 <div style="margin-bottom:6px;color:var(--text-secondary)">${icon("image", 26)}</div>
-                <div style="font-size:14px;font-weight:600">${state.uploadBusy ? "上传中，已锁定文件列表" : "点击选择照片 / 视频"}</div>
+                <div style="font-size:14px;font-weight:600">${state.uploadBusy ? "上传中，已锁定文件列表" : scanning ? "正在读取文件夹…" : "点击选择照片 / 视频"}</div>
+                ${scanning ? `<div class="dropzone-sub upload-scan-status" role="status" aria-live="polite" id="upload-scan-count">${state.uploadScanFound ? `已发现 ${state.uploadScanFound} 个文件` : ""}</div>` : ""}
               </div>
               ${filesSummary}
             </div>
@@ -21770,8 +22062,8 @@
                   : `<button type="button" class="btn btn-secondary" disabled>已提交，收尾中…</button>`
                 : `<button type="button" class="btn btn-secondary" data-action="close-upload">取消</button>`
             }
-            <button type="button" class="btn btn-primary" data-action="submit-upload" ${state.uploadBusy || !state.uploadFiles.length ? "disabled" : ""}>
-              ${state.uploadBusy ? (state.uploadAbortable ? "上传中…" : "正在收尾…") : isPhotos ? (state.uploadFiles.length ? `上传到云相册 (${state.uploadFiles.length})` : "上传到云相册") : (state.uploadFiles.length ? `确认上传 (${state.uploadFiles.length})` : "确认上传")}
+            <button type="button" class="btn btn-primary" data-action="submit-upload" ${state.uploadBusy || scanning || !state.uploadFiles.length ? "disabled" : ""}>
+              ${state.uploadBusy ? (state.uploadAbortable ? "上传中…" : "正在收尾…") : scanning ? "读取中…" : isPhotos ? (state.uploadFiles.length ? `上传到云相册 (${state.uploadFiles.length})` : "上传到云相册") : (state.uploadFiles.length ? `确认上传 (${state.uploadFiles.length})` : "确认上传")}
             </button>
           </div>
         </div>
@@ -24012,6 +24304,10 @@
       }
     } else if (action === "pick-upload-target") {
       if (state.uploadBusy) return;
+      if (isUploadScanning()) {
+        showToast("正在读取文件夹，请稍候");
+        return;
+      }
       const target = el.getAttribute("data-target") === "photos" ? "photos" : "relay";
       state.uploadTarget = target;
       if (target === "photos" && state.uploadFiles.length) {
@@ -24115,6 +24411,10 @@
       pruneStaleImportedSharedBatches();
       state.uploadStatus = "";
       state.uploadProgress = 0;
+      render();
+    } else if (action === "retry-zip-ready") {
+      const shareId = el.getAttribute("data-id") || "";
+      zipReadyPolls.delete(shareId);
       render();
     } else if (action === "toggle-share-folder") {
       const shareId = el.getAttribute("data-id") || "";

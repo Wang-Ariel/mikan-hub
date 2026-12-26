@@ -20,8 +20,24 @@ const ok = (label) => {
 };
 
 // ---------- app.js 中的同名纯函数（vm 抽取） ----------
+// SHARE_FOLDER_APP_JS lets the same suite run against an older app.js (red-before-fix evidence).
+const APP_JS = process.env.SHARE_FOLDER_APP_JS || path.join(ROOT, "family-hub/public/app.js");
+const appSandbox = {
+  IS_ANDROID_APP: false,
+  document: { createElement: () => ({}) },
+  Date,
+  state: { uploadBusy: false, uploadTarget: "relay", uploadFiles: [], uploadStatus: "", uploadProgress: 0 },
+  toasts: [],
+  showToast(msg) {
+    appSandbox.toasts.push(msg);
+  },
+  render() {},
+  isMediaUploadFile: (f) => /\.(jpe?g|png|mp4)$/i.test(String((f && f.name) || "")),
+  getMaxUploadBytes: () => 0,
+  formatBytes: (n) => `${n} B`,
+};
 function loadAppFolderHelpers() {
-  const src = fs.readFileSync(path.join(ROOT, "family-hub/public/app.js"), "utf8");
+  const src = fs.readFileSync(APP_JS, "utf8");
   const slice = (from, to) => {
     const a = src.indexOf(from);
     const b = src.indexOf(to, a);
@@ -29,14 +45,11 @@ function loadAppFolderHelpers() {
     return src.slice(a, b);
   };
   const code =
-    slice("  // === Folder uploads: keep each file's relative path", "  function readFileEntry(") +
+    slice("  // === Folder uploads: keep each file's relative path", "  async function addDroppedUploadItems(") +
     slice("  // Groups the draft into top-level folders", "  function isShareFolderOpen(") +
-    "\n({ normalizeShareRelPath, planUploadEntries, groupUploadDraft, buildShareFileTree, shareFolderSummary, uploadRelPaths, getUploadRelPath, sanitizeUploadLeafName, isJunkUploadPath });";
-  return vm.runInNewContext(code, {
-    IS_ANDROID_APP: false,
-    document: { createElement: () => ({}) },
-    Date,
-  });
+    "\n({ normalizeShareRelPath, planUploadEntries, groupUploadDraft, buildShareFileTree, shareFolderSummary, uploadRelPaths, getUploadRelPath, sanitizeUploadLeafName, isJunkUploadPath," +
+    " scanDropRoots: typeof scanDropRoots === 'function' ? scanDropRoots : null, addUploadEntries, MAX_FOLDER_UPLOAD_FILES });";
+  return vm.runInNewContext(code, appSandbox);
 }
 const app = loadAppFolderHelpers();
 // vm results live in another realm: compare them as plain JSON.
@@ -148,13 +161,13 @@ const INVALID = [
     existing,
     {}
   );
-  assert.deepEqual(J(plan2.accepted.map((e) => e.path)), ["旅行 (2)/a.txt", "旅行 (2)/sub/b.txt", "README (2).md", "README (3).md"]);
+  assert.deepEqual(J(plan2.accepted.map((e) => e.path)).sort(), ["README (2).md", "README (3).md", "旅行 (2)/a.txt", "旅行 (2)/sub/b.txt"]);
   ok("重名处理：与已有文件同名的文件夹整体改名「旅行 (2)」，同名文件（大小写不敏感）依次改名 (2)/(3)");
 
   const dupFolder = app.planUploadEntries([{ file: mk("a.txt"), relPath: "A/a.txt" }, { file: mk("A.TXT"), relPath: "A/A.TXT" }], [], {});
-  assert.deepEqual(J(dupFolder.accepted.map((e) => e.path)), ["A/a.txt", "A/A (2).TXT"]);
+  assert.deepEqual(J(dupFolder.accepted.map((e) => e.path)).sort(), ["A/A.TXT", "A/a (2).txt"]);
   const flat = app.planUploadEntries([{ file: mk("p.jpg"), relPath: "相册/2026/p.jpg" }, { file: mk("p.jpg"), relPath: "相册/2025/p.jpg" }], [], { flatten: true });
-  assert.deepEqual(J(flat.accepted.map((e) => e.path)), ["p.jpg", "p (2).jpg"]);
+  assert.deepEqual(J(flat.accepted.map((e) => e.path)).sort(), ["p (2).jpg", "p.jpg"]);
   assert.equal(app.sanitizeUploadLeafName("a\\b/c\u0001.txt"), "a_b_c_.txt");
   assert.equal(app.sanitizeUploadLeafName(".."), "file");
   assert.equal(app.sanitizeUploadLeafName("x".repeat(300) + ".pdf").length, 255);
@@ -170,6 +183,145 @@ const INVALID = [
     [["folder", "旅行", 2], ["file", "3", 2], ["folder", "工作", 1]]
   );
   ok("上传草稿按顶层文件夹聚合为一行（文件数 / 大小），平铺文件保持逐个展示");
+}
+
+// ---------- 复审 P1 回归：长度上限、同名根目录、大小写冲突、读取失败、上限隔离 ----------
+{
+  const mk = (name, size = 3) => ({ name, size });
+  const paths = (plan) => J(plan.accepted.map((e) => e.path));
+  const serverOk = (p) => sharePaths.normalizeShareRelPath(p).ok;
+
+  // P1-4：重命名后缀不得把文件名 / 全路径顶出上限
+  const long255 = "名".repeat(251) + ".txt";
+  const p4a = app.planUploadEntries([{ file: mk(long255) }, { file: mk(long255) }], [], {});
+  const p4aPaths = paths(p4a);
+  assert.equal(p4aPaths.length, 2, "both long-named files are kept");
+  assert.ok(p4aPaths.every((p) => p.length <= 255 && serverOk(p)), `renamed leaf stays within 255: ${p4aPaths.map((p) => p.length)}`);
+  assert.ok(p4aPaths.some((p) => p.endsWith(" (2).txt")), "suffix keeps the extension");
+  const deepDir = Array.from({ length: 4 }, (_, i) => `${i}`.repeat(250)).join("/");
+  const nearLimit = `${deepDir}/${"f".repeat(1024 - deepDir.length - 1 - 4)}.txt`;
+  assert.equal(nearLimit.length, 1024);
+  const p4b = app.planUploadEntries(
+    [{ file: mk("x.txt"), relPath: nearLimit, sourceId: 0 }],
+    [Object.assign(mk("y.txt"))],
+    {}
+  );
+  assert.ok(paths(p4b).every(serverOk));
+  const existingNear = mk("near.txt");
+  app.uploadRelPaths.set(existingNear, nearLimit);
+  const p4c = app.planUploadEntries([{ file: mk("x.txt"), relPath: nearLimit, sourceId: 0 }], [existingNear], {});
+  const p4cPaths = paths(p4c);
+  assert.ok(p4cPaths.every((p) => p.length <= 1024 && serverOk(p)), `path at the 1024 limit renames without overflow: ${p4cPaths.map((p) => p.length)}`);
+  ok("P1-4：255 字符文件名与 1024 字符全路径追加「 (2)」后仍不超限（截断主体、保留扩展名），且全部通过服务端校验");
+
+  // P1-5：同批两个不同位置的同名根目录不得合并；文件 / 目录大小写冲突确定性消解
+  const twoRoots = app.planUploadEntries(
+    [
+      { file: mk("a.txt"), relPath: "资料/a.txt", sourceId: 0 },
+      { file: mk("a.txt"), relPath: "资料/a.txt", sourceId: 1 },
+      { file: mk("b.txt"), relPath: "资料/sub/b.txt", sourceId: 1 },
+    ],
+    [],
+    {}
+  );
+  assert.deepEqual(paths(twoRoots).sort(), ["资料 (2)/a.txt", "资料 (2)/sub/b.txt", "资料/a.txt"]);
+  const caseEntries = [
+    { file: mk("Report"), relPath: "Root/Report", sourceId: 0 },
+    { file: mk("x.txt"), relPath: "Root/report/x.txt", sourceId: 0 },
+    { file: mk("y.txt"), relPath: "Root/REPORT/y.txt", sourceId: 0 },
+  ];
+  const fwd = paths(app.planUploadEntries(caseEntries, [], {})).sort();
+  const rev = paths(app.planUploadEntries(caseEntries.slice().reverse(), [], {})).sort();
+  assert.deepEqual(fwd, rev, "result must not depend on traversal order");
+  const lowerFiles = new Set(fwd.map((p) => p.toLowerCase()));
+  for (const p of fwd) {
+    const segs = p.split("/");
+    for (let i = 1; i < segs.length; i++) {
+      assert.ok(!lowerFiles.has(segs.slice(0, i).join("/").toLowerCase()), `file/dir clash survives: ${p}`);
+    }
+  }
+  assert.equal(new Set(fwd.map((p) => p.toLowerCase())).size, fwd.length, "no case-insensitive duplicates");
+  assert.ok(!fwd.includes("Root/Report") && fwd.some((x) => /^Root\/Report \(\d\)$/.test(x)), `file yields to the directories: ${fwd}`);
+  assert.deepEqual(
+    paths(app.planUploadEntries([{ file: mk("ok.jpg") }, { file: mk("fail.jpg") }, { file: mk("b.txt"), relPath: "D/b.txt" }, { file: mk("a.txt"), relPath: "D/a.txt" }], [], {})),
+    ["ok.jpg", "fail.jpg", "D/b.txt", "D/a.txt"],
+    "accepted entries keep the caller's order (selection / native share order)"
+  );
+  ok("P1-5：同批两个同名根目录分别保留（「资料」「资料 (2)」）；Root/Report 文件与 Root/report/ 目录大小写冲突按确定规则消解，与遍历顺序无关");
+
+  // P1-1：readEntries / entry.file 失败必须显式上报，不能当作正常结束静默漏文件
+  assert.equal(typeof app.scanDropRoots, "function", "scanDropRoots reports read failures (missing before the fix)");
+  const F = (name, size = 1) => ({ name, size });
+  const fileEntry = (full, opts = {}) => ({
+    isFile: true, isDirectory: false, name: full.split("/").pop(), fullPath: "/" + full,
+    file: (ok, fail) => (opts.fail ? fail(new Error("NotReadableError")) : ok(F(full.split("/").pop()))),
+  });
+  const dirEntry = (full, children, opts = {}) => ({
+    isFile: false, isDirectory: true, name: full.split("/").pop(), fullPath: "/" + full,
+    createReader: () => {
+      let pos = 0;
+      return {
+        readEntries: (ok, fail) => {
+          if (opts.failAt !== undefined && pos >= opts.failAt) return fail(new Error("SecurityError"));
+          const batch = children.slice(pos, pos + 2);
+          pos += 2;
+          setTimeout(() => ok(batch), 0);
+        },
+      };
+    },
+  });
+  const brokenTree = dirEntry("旅行", [
+    fileEntry("旅行/a.txt"),
+    fileEntry("旅行/b.txt", { fail: true }),
+    dirEntry("旅行/坏目录", [fileEntry("旅行/坏目录/x.txt"), fileEntry("旅行/坏目录/y.txt"), fileEntry("旅行/坏目录/z.txt")], { failAt: 2 }),
+    dirEntry("旅行/空", []),
+    fileEntry("旅行/.DS_Store"),
+  ]);
+  const scanned = await app.scanDropRoots({ roots: [brokenTree], plainFiles: [], hasFolder: true }, { budget: 100 });
+  assert.deepEqual(J(scanned.failures).sort(), ["旅行/b.txt", "旅行/坏目录"].sort());
+  assert.deepEqual(J(scanned.entries.map((e) => e.relPath)).sort(), ["旅行/a.txt", "旅行/坏目录/x.txt", "旅行/坏目录/y.txt"]);
+  assert.equal(scanned.junk, 1);
+  assert.equal(scanned.emptyFolders, 1);
+  ok("P1-1：readEntries 报错与 entry.file 报错分别记录失败路径（不再当作「读完」），可读文件、垃圾文件、空目录计数准确");
+
+  // P1-6：5000 上限只约束文件夹文件，且按有效文件计数；平铺上传与云相册不受影响
+  const S = appSandbox.state;
+  const reset = (target) => {
+    S.uploadFiles = [];
+    S.uploadTarget = target;
+    appSandbox.toasts.length = 0;
+  };
+  const MAX = app.MAX_FOLDER_UPLOAD_FILES;
+  reset("relay");
+  assert.equal(app.addUploadEntries(Array.from({ length: MAX + 200 }, (_, i) => ({ file: mk(`f${i}.txt`), relPath: "" })), {}), true);
+  assert.equal(S.uploadFiles.length, MAX + 200, "plain multi-select is not capped");
+  reset("photos");
+  assert.equal(app.addUploadEntries(Array.from({ length: MAX + 200 }, (_, i) => ({ file: mk(`p${i}.jpg`), relPath: "" })), {}), true);
+  assert.equal(S.uploadFiles.length, MAX + 200, "Cloud Photos picks are not capped");
+  reset("relay");
+  S.uploadFiles = Array.from({ length: 30 }, (_, i) => mk(`x${i}.txt`));
+  const folderOk = Array.from({ length: MAX }, (_, i) => ({ file: mk(`a${i}.txt`), relPath: `大文件夹/a${i}.txt` }));
+  const junkMix = Array.from({ length: 50 }, (_, i) => ({ file: mk(".DS_Store"), relPath: `大文件夹/d${i}/.DS_Store` }));
+  assert.equal(app.addUploadEntries(folderOk.concat(junkMix), { hadFolder: true }), true, "exactly MAX valid folder files (+ junk, + existing plain files) fit");
+  assert.equal(S.uploadFiles.length, 30 + MAX);
+  const before = S.uploadFiles.length;
+  assert.equal(app.addUploadEntries([{ file: mk("z.txt"), relPath: "另一个/z.txt" }], { hadFolder: true }), false);
+  assert.equal(S.uploadFiles.length, before, "over the folder cap adds nothing");
+  assert.match(appSandbox.toasts.at(-1), /文件夹最多上传 5000 个文件（不含系统文件）/);
+  assert.equal(app.addUploadEntries([{ file: mk("plain.txt"), relPath: "" }], {}), true, "plain files still fit after a full folder");
+  const overScan = await app.scanDropRoots(
+    { roots: [dirEntry("巨型", Array.from({ length: MAX + 1 }, (_, i) => fileEntry(`巨型/f${i}.txt`)).concat([fileEntry("巨型/Thumbs.db")]))], plainFiles: [], hasFolder: true },
+    { budget: MAX }
+  );
+  assert.equal(overScan.overLimit, true);
+  assert.equal(overScan.entries.length, 0, "an over-limit folder is rejected as a whole, never silently truncated");
+  const atScan = await app.scanDropRoots(
+    { roots: [dirEntry("刚好", Array.from({ length: 20 }, (_, i) => fileEntry(`刚好/f${i}.txt`)).concat([fileEntry("刚好/Thumbs.db")]))], plainFiles: [], hasFolder: true },
+    { budget: 20 }
+  );
+  assert.equal(atScan.overLimit, false, "system files do not count towards the cap");
+  assert.equal(atScan.entries.length, 20);
+  ok("P1-6：5000 上限只计有效文件夹文件（不含系统文件、不含平铺文件），平铺多选与云相册不受限；超限整批拒绝且提示一致");
 }
 
 // ---------- 目录树 ----------
@@ -313,13 +465,31 @@ try {
   assert.equal((await fetch(`${proxy.url}/api/shares/${sid}/files/zip`)).status, 401, "family visibility still needs sign-in");
   ok("权限边界：private 文件夹分享对他人 403、匿名 401（详情/单文件/ZIP 一致），他人无法往别人的分享追加文件；family 登录可读");
 
+  // public：匿名可读详情、单文件与 ZIP（ZIP 目录完整），但匿名仍不能写入
+  const setPublic = await fetch(`${proxy.url}/api/family/shares/${sid}/settings`, {
+    method: "PUT",
+    headers: { Cookie: ctx.ownerCookie, "Content-Type": "application/json" },
+    body: JSON.stringify({ visibility: "public" }),
+  });
+  assert.equal(setPublic.status, 200);
+  const anonDetail = await fetch(`${proxy.url}/api/family/shares/${sid}`);
+  assert.equal(anonDetail.status, 200, "public folder share detail is readable anonymously");
+  assert.deepEqual((await anonDetail.json()).item.files.map((f) => f.path).sort(), Object.keys(sample).sort());
+  const anonFile = await fetch(`${proxy.url}/api/shares/${sid}/files/${one.id}?download=true`);
+  assert.equal(anonFile.status, 200);
+  assert.equal(Buffer.from(await anonFile.arrayBuffer()).toString("utf8"), "G1234 北京-上海");
+  const anonZip = await fetch(`${proxy.url}/api/shares/${sid}/files/zip`);
+  assert.equal(anonZip.status, 200, "public folder ZIP is readable anonymously");
+  assert.deepEqual(readZipArchive(Buffer.from(await anonZip.arrayBuffer())).map((e) => e.name).sort(), Object.keys(sample).sort());
+  assert.equal((await uploadFile(sid, "", "旅行相册/匿名.txt", Buffer.from("x"))).status, 401, "public read never grants anonymous writes");
+  ok("public：匿名可读文件夹分享详情、单文件与整包 ZIP（目录完整），匿名写入仍 401");
+
   // 4. 向后兼容：既有平铺分享不变
   const flatRes = await fetch(`${proxy.url}/api/family/shares/sample-pack`, { headers: { Cookie: ctx.ownerCookie } });
-  if (flatRes.status === 200) {
-    const flat = (await flatRes.json()).item;
-    assert.ok(flat.files.length > 0);
-    assert.ok(flat.files.every((f) => f.path === f.name && !f.name.includes("/")), "flat share files keep path === name");
-  }
+  assert.equal(flatRes.status, 200, "seeded flat share must stay readable");
+  const flat = (await flatRes.json()).item;
+  assert.ok(flat.files.length > 0);
+  assert.ok(flat.files.every((f) => f.path === f.name && !f.name.includes("/")), "flat share files keep path === name");
   const flatSid = `flat-${Date.now().toString(36)}`;
   const flatAttempt = await createDraft(flatSid, ctx.ownerCookie);
   assert.equal((await uploadFile(flatSid, ctx.ownerCookie, "报告 v2 (final).pdf", Buffer.from("%PDF-1.4"))).status, 201);
@@ -343,6 +513,31 @@ try {
   assert.equal(legacy.files.find((f) => f.name === "旧\\数据.txt").path, null);
   assert.equal(app.buildShareFileTree(legacy.files), null);
   ok("存量异常文件名：服务端 path=null，客户端目录树退回平铺，零报错");
+
+  // 6. P1-3：Pingvin 在 /complete 之后异步生成 archive.zip，isZipReady 先 false 后 true
+  ctx.mockPingvin.setZipDelay(1500);
+  try {
+    const zsid = `zipwait-${Date.now().toString(36)}`;
+    const zAttempt = await createDraft(zsid, ctx.ownerCookie);
+    assert.equal((await uploadFile(zsid, ctx.ownerCookie, "资料/一.txt", Buffer.from("1"))).status, 201);
+    assert.equal((await uploadFile(zsid, ctx.ownerCookie, "资料/二.txt", Buffer.from("2"))).status, 201);
+    await finish(zsid, ctx.ownerCookie, zAttempt, "private");
+    const early = (await (await fetch(`${proxy.url}/api/family/shares/${zsid}`, { headers: { Cookie: ctx.ownerCookie } })).json()).item;
+    assert.equal(early.isZipReady, false, "right after /complete the ZIP is not ready yet");
+    assert.notEqual((await fetch(`${proxy.url}/api/shares/${zsid}/files/zip`, { headers: { Cookie: ctx.ownerCookie } })).status, 200, "ZIP download fails while preparing");
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      ready = (await (await fetch(`${proxy.url}/api/family/shares/${zsid}`, { headers: { Cookie: ctx.ownerCookie } })).json()).item.isZipReady;
+    }
+    assert.equal(ready, true, "isZipReady flips once Pingvin finished the archive");
+    const zr = await fetch(`${proxy.url}/api/shares/${zsid}/files/zip`, { headers: { Cookie: ctx.ownerCookie } });
+    assert.equal(zr.status, 200);
+    assert.deepEqual(readZipArchive(Buffer.from(await zr.arrayBuffer())).map((e) => e.name).sort(), ["资料/一.txt", "资料/二.txt"]);
+  } finally {
+    ctx.mockPingvin.setZipDelay(0);
+  }
+  ok("P1-3：模拟上游按 Pingvin 时序异步生成 ZIP——/complete 后 isZipReady=false 且 ZIP 不可下载，就绪后翻转为 true 并可完整下载");
 } finally {
   await proxy.close();
   await ctx.stop();

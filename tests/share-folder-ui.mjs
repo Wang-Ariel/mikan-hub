@@ -202,6 +202,187 @@ try {
   assert.equal(await page.locator(".file-folder-row, .file-tree-row").count(), 0, "flat share keeps the classic list");
   ok("平铺分享：独立页仍为原文件列表，无目录行");
 
+  // ---------- 复审 P1 回归（桌面） ----------
+  // Fake webkitGetAsEntry trees: { dir: true, path, children, delay, failRead } / { path, fail }.
+  const dropTree = (pg, spec) =>
+    pg.evaluate((roots) => {
+      const mkFile = (p) => new File([`content of ${p}`], p.split("/").pop());
+      const build = (n) =>
+        n.dir
+          ? {
+              isFile: false,
+              isDirectory: true,
+              name: n.path.split("/").pop(),
+              fullPath: "/" + n.path,
+              createReader: () => {
+                let pos = 0;
+                const kids = n.children.map(build);
+                return {
+                  readEntries: (okCb, failCb) => {
+                    if (n.failRead && pos > 0) return setTimeout(() => failCb(new Error("SecurityError")), n.delay || 0);
+                    const batch = kids.slice(pos, pos + 2);
+                    pos += 2;
+                    setTimeout(() => okCb(batch), n.delay || 0);
+                  },
+                };
+              },
+            }
+          : {
+              isFile: true,
+              isDirectory: false,
+              name: n.path.split("/").pop(),
+              fullPath: "/" + n.path,
+              file: (okCb, failCb) => (n.fail ? failCb(new Error("NotReadableError")) : okCb(mkFile(n.path))),
+            };
+      const built = roots.map(build);
+      const dt = { items: built.map((r) => ({ kind: "file", webkitGetAsEntry: () => r })), files: [] };
+      const ev = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "dataTransfer", { value: dt });
+      document.getElementById("upload-dropzone").dispatchEvent(ev);
+    }, spec);
+  const folderRowNames = () => page.locator(".upload-folder-row .file-name").allInnerTexts();
+  const openUpload = async () => {
+    await page.goto(`${proxy.url}/#tab=store`);
+    await page.click('.topbar .topbar-upload-btn[data-action="open-upload"]');
+    await page.waitForSelector("#upload-dropzone");
+  };
+
+  // P1-5：同一次拖入两个不同位置、同名的根目录 -> 两行，不合并
+  await openUpload();
+  await dropTree(page, [
+    { dir: true, path: "资料", children: [{ path: "资料/甲.txt" }, { dir: true, path: "资料/子", children: [{ path: "资料/子/乙.txt" }] }] },
+    { dir: true, path: "资料", children: [{ path: "资料/甲.txt" }] },
+  ]);
+  await page.waitForFunction(() => document.querySelectorAll(".upload-folder-row").length === 2);
+  assert.deepEqual(await folderRowNames(), ["资料", "资料 (2)"]);
+  assert.match(await page.locator(".upload-folder-row").nth(0).innerText(), /2 个文件/);
+  assert.match(await page.locator(".upload-folder-row").nth(1).innerText(), /1 个文件/);
+  ok("P1-5（E2E）：同一次拖入两个同名根目录分别成行「资料」「资料 (2)」，不再静默合并");
+
+  // P1-1：读取失败 -> 明确提示并需确认，取消则一个都不加
+  const brokenSpec = [
+    {
+      dir: true,
+      path: "相机导出",
+      children: [{ path: "相机导出/a.jpg" }, { path: "相机导出/b.jpg", fail: true }, { dir: true, path: "相机导出/受限", failRead: true, children: [{ path: "相机导出/受限/c.jpg" }, { path: "相机导出/受限/d.jpg" }, { path: "相机导出/受限/e.jpg" }] }],
+    },
+  ];
+  await dropTree(page, brokenSpec);
+  await page.waitForSelector('.modal-card[data-modal-id="confirm"]');
+  const dlgText = await page.locator('.modal-card[data-modal-id="confirm"]').innerText();
+  assert.match(dlgText, /部分文件读取失败/);
+  assert.match(dlgText, /有 2 项无法读取/);
+  assert.match(dlgText, /其余 3 个文件/);
+  await page.screenshot({ path: path.join(shotDir, "08-desktop-partial-read-confirm.png") });
+  await page.click('.modal-card[data-modal-id="confirm"] [data-action="confirm-dialog-cancel"]');
+  await page.waitForSelector('.modal-card[data-modal-id="confirm"]', { state: "detached" });
+  assert.deepEqual(await folderRowNames(), ["资料", "资料 (2)"], "cancel adds nothing");
+  await dropTree(page, brokenSpec);
+  await page.waitForSelector('.modal-card[data-modal-id="confirm"]');
+  await page.click('.modal-card[data-modal-id="confirm"] [data-action="confirm-dialog-ok"]');
+  await page.waitForFunction(() => document.querySelectorAll(".upload-folder-row").length === 3);
+  assert.match(await page.locator(".upload-folder-row").nth(2).innerText(), /相机导出[\s\S]*3 个文件/);
+  await dropTree(page, [{ dir: true, path: "全坏", children: [{ path: "全坏/x.txt", fail: true }] }]);
+  await page.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("未添加任何文件"));
+  assert.equal(await page.locator(".upload-folder-row").count(), 3);
+  ok("P1-1（E2E）：读取失败的文件 / 目录弹窗列明数量，取消则零入队，确认才只加可读文件；全部失败时明确报错不入队");
+
+  // P1-2：扫描中禁用提交并显示状态；关闭草稿后旧扫描结果不得混入新草稿
+  const slowSpec = [{ dir: true, path: "慢速文件夹", delay: 700, children: Array.from({ length: 6 }, (_, i) => ({ path: `慢速文件夹/f${i}.txt` })) }];
+  await dropTree(page, slowSpec);
+  await page.waitForFunction(() => (document.getElementById("upload-dropzone")?.textContent || "").includes("正在读取文件夹"));
+  assert.equal(await page.locator('[data-action="submit-upload"]').isDisabled(), true, "submit is disabled while scanning");
+  assert.match(await page.locator('[data-action="submit-upload"]').innerText(), /读取中/);
+  await page.screenshot({ path: path.join(shotDir, "09-desktop-scanning-submit-disabled.png") });
+  await page.evaluate(() => document.querySelector('[data-action="submit-upload"]').removeAttribute("disabled"));
+  await page.click('[data-action="submit-upload"]');
+  await page.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("正在读取文件夹，请稍候"));
+  await page.click('[data-action="close-upload"]');
+  await page.waitForSelector('.modal-card[data-modal-id="confirm"]');
+  await page.click('.modal-card[data-modal-id="confirm"] [data-action="confirm-dialog-ok"]');
+  await page.waitForSelector("#upload-dropzone", { state: "detached" });
+  await page.click('.topbar .topbar-upload-btn[data-action="open-upload"]');
+  await page.waitForSelector("#upload-dropzone");
+  await page.waitForTimeout(4500);
+  assert.equal(await page.locator(".upload-folder-row, [data-action=\"remove-upload-file\"]").count(), 0, "stale scan must not leak into the new draft");
+  assert.equal(await page.locator('[data-action="submit-upload"]').isDisabled(), true);
+  assert.doesNotMatch(await page.locator("#upload-dropzone").innerText(), /正在读取/);
+  ok("P1-2（E2E）：扫描中提交按钮禁用并显示「正在读取文件夹…」（强行点击也被拦截）；关闭草稿后旧扫描结果被丢弃，不会混入新草稿");
+
+  // P1-3：ZIP 异步生成 -> 「打包准备中…」禁用按钮 -> 自动轮询变为可下载
+  ctx.mockPingvin.setZipDelay(8000);
+  const SID_WAIT = `zip-wait-${Date.now().toString(36)}`;
+  const chooser2 = page.waitForEvent("filechooser");
+  await page.click('[data-action="pick-upload-folder"]');
+  await (await chooser2).setFiles(folderPath);
+  await page.waitForSelector(".upload-folder-row");
+  await page.click('[data-action="toggle-upload-more"]');
+  await page.fill("#up-id", SID_WAIT);
+  await page.click('[data-action="submit-upload"]');
+  await page.waitForSelector('[data-action="finish-upload"]', { timeout: 20000 });
+  await page.click('[data-action="finish-upload"]');
+  await page.waitForSelector(`.card-title[data-id="${SID_WAIT}"]`);
+  await page.click(`.card-title[data-id="${SID_WAIT}"]`);
+  await page.waitForSelector("button.detail-primary-btn[disabled]");
+  assert.match(await page.locator("button.detail-primary-btn").innerText(), /打包准备中/);
+  assert.equal(await page.locator(`a.detail-primary-btn[href$="/files/zip"]`).count(), 0, "no ZIP link before isZipReady");
+  await page.screenshot({ path: path.join(shotDir, "10-desktop-zip-preparing.png") });
+  await page.waitForSelector(`a.detail-primary-btn[href$="/files/zip"]`, { timeout: 25000 });
+  const dlWait = page.waitForEvent("download");
+  await page.click(".detail-primary-btn");
+  const waitedZip = readZipArchive(fs.readFileSync(await (await dlWait).path()));
+  assert.deepEqual(waitedZip.map((e) => e.name).sort(), Object.keys(SAMPLE).sort());
+  ctx.mockPingvin.setZipDelay(0);
+  ok("P1-3（E2E）：ZIP 未就绪时主按钮为禁用的「打包准备中…」，轮询到 isZipReady 后自动变为「打包下载」并下载到完整目录");
+
+  // P1-3：始终不就绪 -> 超时提示「重新检查」；就绪后重试恢复下载
+  ctx.mockPingvin.setZipDelay(null);
+  const SID_STUCK = `zip-stuck-${Date.now().toString(36)}`;
+  {
+    const attemptId = `u_${crypto.randomBytes(12).toString("hex")}`;
+    const H = { Cookie: ctx.ownerCookie };
+    const d = await fetch(`${proxy.url}/api/family/shares/${SID_STUCK}/draft`, {
+      method: "POST",
+      headers: { ...H, "Content-Type": "application/json", "X-Upload-Attempt-Id": attemptId },
+      body: JSON.stringify({ attemptId, expiration: "never", recipients: [], security: {} }),
+    });
+    assert.equal(d.status, 201);
+    for (const n of ["卡住/一.txt", "卡住/二.txt"]) {
+      const q = new URLSearchParams({ name: n, chunkIndex: "0", totalChunks: "1" });
+      assert.equal((await fetch(`${proxy.url}/api/shares/${SID_STUCK}/files?${q}`, { method: "POST", headers: { ...H, "Content-Type": "application/octet-stream" }, body: Buffer.from(n) })).status, 201);
+    }
+    assert.ok((await fetch(`${proxy.url}/api/shares/${SID_STUCK}/complete`, { method: "POST", headers: H })).ok);
+    assert.equal((await fetch(`${proxy.url}/api/family/shares/${SID_STUCK}/settings`, { method: "PUT", headers: { ...H, "Content-Type": "application/json" }, body: JSON.stringify({ visibility: "private", attemptId }) })).status, 200);
+  }
+  ctx.mockPingvin.setZipDelay(0);
+  const clockCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: "block" });
+  await clockCtx.addCookies([{ name: "access_token", value: token, url: proxy.url }]);
+  const cp = await clockCtx.newPage();
+  cp.on("pageerror", (err) => errors.push(err.message));
+  await cp.clock.install();
+  await cp.goto(`${proxy.url}/s/${SID_STUCK}`);
+  await cp.waitForSelector("button.detail-primary-btn[disabled]");
+  await cp.clock.fastForward(95000);
+  await cp.clock.runFor(2000);
+  await cp.waitForSelector('[data-action="retry-zip-ready"]', { timeout: 15000 });
+  assert.match(await cp.locator(".zip-wait-meta").innerText(), /打包超时/);
+  await cp.screenshot({ path: path.join(shotDir, "11-desktop-zip-timeout.png") });
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(ctx.pingvinDbPath);
+    try {
+      db.prepare("UPDATE Share SET isZipReady = 1 WHERE id = ?").run(SID_STUCK);
+    } finally {
+      db.close();
+    }
+  }
+  await cp.click('[data-action="retry-zip-ready"]');
+  await cp.waitForSelector("button.detail-primary-btn[disabled]");
+  await cp.clock.runFor(3000);
+  await cp.waitForSelector(`a.detail-primary-btn[href$="/files/zip"]`, { timeout: 15000 });
+  await clockCtx.close();
+  ok("P1-3（E2E）：ZIP 一直未就绪时 90 秒后显示「打包超时」与「重新检查」，重试后轮询到就绪即恢复「打包下载」");
+
   // ---------- 手机 390×844：独立页 + 首页卡片 ----------
   const mob = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: "block" });
   await mob.addCookies([{ name: "access_token", value: token, url: proxy.url }]);
