@@ -29,7 +29,7 @@ const FILES = {
   dupB: { id: "file-png-dup-b", name: "FIG2.png" },
 };
 // 纯 JS 渲染的托管页：无脚本时只剩空挂载点，缩略图必须保留默认回退卡片而不是白屏。
-const JS_APP_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>JS 应用</title></head><body><div id="app"></div><script>document.getElementById("app").textContent = "只有执行脚本才会出现";</script></body></html>`;
+const JS_APP_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>JS 应用</title></head><body><div id="app"></div><canvas id="stage" width="800" height="420"></canvas><script>document.getElementById("app").textContent = "只有执行脚本才会出现";</script></body></html>`;
 
 const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><rect width="96" height="96" rx="22" fill="#ea580c"/><circle cx="48" cy="50" r="24" fill="#fff7ed"/><path d="M48 20c6 0 10 4 10 8-4-2-7-2-10-2s-6 0-10 2c0-4 4-8 10-8z" fill="#059669"/></svg>`;
 const QR_PNG = makeScenePng(240, 240, 1);
@@ -53,6 +53,10 @@ const MD_TEXT = [
   "[![行程徽章](https://img.example.com/badge.png)](https://example.com/trip_(day1))",
   "",
   "带括号的文件名：![第一天](photo(1).png)",
+  "",
+  "含单引号的链接：[article](https://example.com/O'Reilly)",
+  "",
+  "外层括号未闭合，整段保留原文：[![map](beach.png)](https://example.com/trip_(day1)",
   "",
   "同名仅大小写不同、无法确定是哪张：![歧义](fig2.png)",
   "",
@@ -378,6 +382,7 @@ for (const { label, viewport } of VIEWPORTS) {
       frameVisibility: getComputedStyle(frame).visibility,
       sandbox: iframe.getAttribute("sandbox"),
       scriptRan: doc.getElementById("app").textContent,
+      hasCanvas: Boolean(doc.getElementById("stage")),
       openLink: Boolean(el.closest(".store-card, .card")?.querySelector('a[href="/a/js-app/"]')),
     };
   });
@@ -387,6 +392,7 @@ for (const { label, viewport } of VIEWPORTS) {
   assert.equal(blank.frameVisibility, "hidden", `[${label}] blank iframe frame must stay hidden`);
   assert.equal(blank.sandbox, "allow-same-origin");
   assert.equal(blank.scriptRan, "", `[${label}] scripts must never run in the thumbnail sandbox`);
+  assert.ok(blank.hasCanvas, `[${label}] the blank page contains an (empty, never-drawn) <canvas> that must not count as content`);
   assert.ok(blank.openLink, `[${label}] the standalone open link for the JS page must remain`);
   await page.waitForTimeout(300);
   await jsCard.screenshot({ path: path.join(SHOT_DIR, `${label}-web-card-js-blank-fallback.png`) });
@@ -417,6 +423,8 @@ for (const { label, viewport } of VIEWPORTS) {
   ]);
   assert.ok(mdInfo.lazy, "markdown images must be lazy + no-referrer");
   assert.ok(mdInfo.linked, "linked image with a parenthesised link target must nest inside <a>");
+  assert.ok(mdInfo.html.includes('<a href="https://example.com/O\'Reilly" target="_blank" rel="noopener noreferrer">article</a>'), "single-quote link must stay clickable");
+  assert.ok(mdInfo.text.includes("外层括号未闭合，整段保留原文：[![map](beach.png)](https://example.com/trip_(day1)"), "unclosed outer link must be kept verbatim");
   assert.deepEqual(mdInfo.blocked, ["[图片：歧义]", "[图片：伪装]", "[图片：追踪]"]);
   assert.ok(!mdInfo.srcs.some((src) => src.includes(FILES.dupA.id) || src.includes(FILES.dupB.id)), "ambiguous Fig2.png / FIG2.png must not be guessed");
   assert.ok(!/\)\)|photo\(1\)\.png\)/.test(mdInfo.text), `no stray parenthesis left in the rendered text: ${mdInfo.text}`);

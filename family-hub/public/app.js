@@ -18309,8 +18309,9 @@
     return depth === 0 ? { url: m[1], end: close } : null;
   }
 
+  // 链接地址允许单引号（如 https://example.com/O'Reilly，与旧版一致），输出时统一经 esc() 转义为 &#39;，不会逃逸属性。
   function isSafeMarkdownLinkHref(url) {
-    if (!/^https?:\/\//i.test(url) || url.length > 2048 || /[\u0000-\u001f\u007f\s"'<>`\\]/.test(url)) return false;
+    if (!/^https?:\/\//i.test(url) || url.length > 2048 || /[\u0000-\u001f\u007f\s"<>`\\]/.test(url)) return false;
     try {
       const u = new URL(url);
       return (u.protocol === "https:" || u.protocol === "http:") && Boolean(u.hostname);
@@ -18368,6 +18369,13 @@
           if (target && isSafeMarkdownLinkHref(target.url)) {
             slot(`<a href="${esc(target.url)}" target="_blank" rel="noopener noreferrer">${inlineFmt(text.slice(i + 1, close), false)}</a>`);
             i = target.end + 1;
+            continue;
+          }
+          // 写成了 [文字](…) 却解析失败或地址不安全：整段 [文字] 按原文保留（含其中的 ![图](…)），
+          // 不留下半截语法；后面的 (… 作为普通文字继续处理。
+          if (close > i + 1 && text[close + 1] === "(") {
+            buf += text.slice(i, target ? target.end + 1 : close + 1);
+            i = target ? target.end + 1 : close + 1;
             continue;
           }
         }
@@ -19696,7 +19704,8 @@
     }
     if (!doc || !doc.body || !/html/i.test(String(doc.contentType || ""))) return false;
     if (String(doc.body.innerText || "").replace(/\s+/g, "").length > 0) return true;
-    const media = doc.body.querySelectorAll("img, svg, canvas, video, picture, object, embed, input, textarea, select, button");
+    // 不含 <canvas>：沙箱不执行脚本，静态页里的画布不可能被绘制，必然是空白。
+    const media = doc.body.querySelectorAll("img, svg, video, picture, object, embed, input, textarea, select, button");
     for (let i = 0; i < media.length; i++) {
       const el = media[i];
       const r = el.getBoundingClientRect();

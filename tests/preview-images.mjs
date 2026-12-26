@@ -141,10 +141,21 @@ await check("Web card thumbnail keeps the fallback card when the no-script page 
   const rect = (w, h) => () => ({ width: w, height: h });
   const el = (tagName, extra = {}) => ({ tagName, getBoundingClientRect: rect(200, 120), ...extra });
   const frame = (doc) => ({ contentDocument: doc });
-  const htmlDoc = (innerText, media = []) => ({ contentType: "text/html", body: { innerText, querySelectorAll: () => media } });
+  // 假 DOM 的 querySelectorAll 只按被测代码传入的标签选择器过滤，确保选择器本身（如是否包含 canvas）也被验证
+  const htmlDoc = (innerText, media = []) => ({
+    contentType: "text/html",
+    body: {
+      innerText,
+      querySelectorAll: (sel) => {
+        const tags = new Set(sel.split(",").map((s) => s.trim().toUpperCase()));
+        return media.filter((m) => tags.has(m.tagName));
+      },
+    },
+  });
   assert.equal(has(frame(htmlDoc("三亚旅行手册"))), true, "visible text");
   assert.equal(has(frame(htmlDoc(" \n\t ", [el("IMG", { complete: true, naturalWidth: 96 })]))), true, "loaded image");
-  assert.equal(has(frame(htmlDoc("", [el("CANVAS")]))), true, "sized canvas");
+  assert.equal(has(frame(htmlDoc("", [el("CANVAS")]))), false, "a canvas can never be drawn without scripts: keep the fallback");
+  assert.equal(has(frame(htmlDoc("", [el("CANVAS"), el("SVG")]))), true, "canvas next to real static media still counts the media");
   assert.equal(has(frame(htmlDoc("  \n "))), false, "empty <div id=app> mount point");
   assert.equal(has(frame(htmlDoc("", [el("IMG", { complete: true, naturalWidth: 0 })]))), false, "broken image only");
   assert.equal(has(frame(htmlDoc("", [{ tagName: "SVG", getBoundingClientRect: rect(0, 0) }]))), false, "zero-size svg");
@@ -315,6 +326,35 @@ await check("Markdown keeps the full original text when brackets / parentheses d
   }
   assert.equal(renderSafeMarkdown("![照片](photo(1).jpg", ctx), "<p>![照片](photo(1).jpg</p>");
   assert.ok(renderSafeMarkdown("(see [a](https://example.com/x)) 末尾)", ctx).endsWith('<a href="https://example.com/x" target="_blank" rel="noopener noreferrer">a</a>) 末尾)</p>'));
+});
+
+await check("Markdown linked image whose outer link target does not close is kept verbatim (no half-rendered <img>)", () => {
+  const ctx = { shareId: "s", files: [{ id: "f-fig", name: "fig.png", previewType: "image" }] };
+  const md = "[![map](fig.png)](https://example.com/trip_(day1)";
+  assert.equal(renderSafeMarkdown(md, ctx), "<p>[![map](fig.png)](https://example.com/trip_(day1)</p>");
+  // 外层地址不安全时同样整段保留原文，不渲染内层图片
+  assert.equal(
+    renderSafeMarkdown("[![map](fig.png)](javascript:alert(1)) 后文", ctx),
+    "<p>[![map](fig.png)](javascript:alert(1)) 后文</p>"
+  );
+  // 非链接语法的方括号（后面没有括号）不受影响：内部图片照常渲染
+  assert.equal(imgTags(renderSafeMarkdown("[见图 ![map](fig.png)] 说明", ctx)).length, 1);
+});
+
+await check("Markdown links whose http(s) URL contains a single quote render (O'Reilly) with strict attribute escaping", () => {
+  const html = renderSafeMarkdown("[article](https://example.com/O'Reilly) 与 **[书](https://books.example.com/it's-new?q='x')**");
+  assert.ok(html.includes(`<a href="https://example.com/O&#39;Reilly" target="_blank" rel="noopener noreferrer">article</a>`), html);
+  assert.ok(html.includes(`<strong><a href="https://books.example.com/it&#39;s-new?q=&#39;x&#39;" target="_blank" rel="noopener noreferrer">书</a></strong>`), html);
+  for (const t of parseTags(html).filter((x) => x.tag === "a")) {
+    assert.deepEqual(t.attrs.map((a) => a.name), ["href", "target", "rel"], `quote must not break out of href: ${t.raw}`);
+  }
+  // 双引号、尖括号、空白仍然拒绝，不能借链接地址逃逸属性
+  for (const md of [`[x](https://e.example.com/a"onmouseover="alert(1))`, "[x](https://e.example.com/<script>)", "[x](https://e.example.com/a b)"]) {
+    const out = renderSafeMarkdown(md);
+    assert.equal(parseTags(out).filter((x) => x.tag === "a").length, 0, out);
+    assertNoXss(out);
+  }
+  assertNoXss(html);
 });
 
 // ========== 3. DOCX 预览内嵌图片 ==========
