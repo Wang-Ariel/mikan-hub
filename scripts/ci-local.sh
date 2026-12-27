@@ -130,6 +130,7 @@ node vision-picker.mjs
 node album-meta.mjs
 node sw-thumb-cache.mjs
 node delete-tombstones.mjs
+node preview-images.mjs
 node share-folder.mjs
 node artifact-token-settings.mjs
 node api-integration.mjs
@@ -167,6 +168,7 @@ if [ -d "${REPO_ROOT}/tests/node_modules/playwright" ]; then
   node album-organize-ui.mjs
   node album-review-ui.mjs
   node album-rules-ui.mjs
+  node preview-images-ui.mjs
   node drop-ui.mjs
   node desktop-auth-ui.mjs
   node oauth-login-ui.mjs

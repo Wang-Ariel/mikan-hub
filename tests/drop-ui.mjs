@@ -707,7 +707,9 @@ try {
 
   await test("刷新时记住的目标已不存在：不自动改选，提示重新选择，零 POST", async () => {
     const page = await newPage({ width: 390, height: 844 }, ctx.ownerCookie, { userAgent: UA.iphone });
+    // 只面向顶层页面：同源子 frame 共享 localStorage，预置值不能被子 frame 再写一遍
     await page.addInitScript((owner) => {
+      if (window !== window.top) return;
       localStorage.setItem("orangeDrop.target", JSON.stringify({ userId: owner, deviceId: "ghost-device-000000000000" }));
     }, ctx.owner.id);
     let posts = 0;
