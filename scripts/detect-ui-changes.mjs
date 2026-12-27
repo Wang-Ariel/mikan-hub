@@ -36,6 +36,7 @@ const DIRECT_UI_FILES = new Set([
   "tests/oauth-login-ui.mjs",
   "tests/share-folder-ui.mjs",
   "family-hub/share-paths.js",
+  "tests/artifact-token-settings-ui.mjs",
   "family-hub/desktop-auth.js",
   "tests/ui-static-guard.mjs",
   "tests/package.json",
