@@ -61,7 +61,7 @@ function pngChunk(type, data) {
   return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
 
-function makeScenePng(width, height, topRgb, bottomRgb, accentRgb) {
+export function makeScenePng(width, height, topRgb, bottomRgb, accentRgb) {
   const stride = 1 + width * 3;
   const raw = Buffer.alloc(stride * height);
   const cx = width * 0.72;
@@ -116,6 +116,97 @@ const REAL_VP9_MP4_BASE64 =
 
 function makeDecodableMp4Bytes() {
   return Buffer.from(REAL_VP9_MP4_BASE64, "base64");
+}
+
+// Minimal ZIP writer/reader (deflate, UTF-8 names) used to mirror Pingvin's archiver-based
+// share ZIP in the mock upstream and to verify extracted folder layouts in tests.
+// Entry names go through the same sanitising archiver applies (archiver-utils sanitizePath).
+export function archiverSanitizeEntryName(name) {
+  return String(name || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+/g, "/")
+    .replace(/\/$/, "")
+    .replace(/^\w+:/, "")
+    .replace(/^(\.\.\/|\/)+/, "");
+}
+
+export function buildZipArchive(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(archiverSanitizeEntryName(entry.name), "utf8");
+    const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data || "");
+    const comp = zlib.deflateRawSync(data);
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0x21, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(comp.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    locals.push(local, nameBuf, comp);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0x21, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(comp.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBuf);
+    offset += local.length + nameBuf.length + comp.length;
+  }
+  const centralBuf = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralBuf.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralBuf, end]);
+}
+
+export function readZipArchive(buf) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("ZIP end of central directory not found");
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error("Bad ZIP central directory entry");
+    const method = buf.readUInt16LE(p + 10);
+    const csize = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const localOff = buf.readUInt32LE(p + 42);
+    const name = buf.slice(p + 46, p + 46 + nameLen).toString("utf8");
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtraLen = buf.readUInt16LE(localOff + 28);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const raw = buf.slice(dataStart, dataStart + csize);
+    out.push({ name, data: method === 8 ? zlib.inflateRawSync(raw) : Buffer.from(raw) });
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return out;
 }
 
 export const SPECIAL_ASSETS = {
@@ -1848,6 +1939,74 @@ async function startMockImmichServer() {
   };
 }
 
+// Caddy-equivalent front door for tests: /api/shares* goes through forward_auth (family-hub
+// /_auth/api with X-Forwarded-Uri incl. the raw query) and then to the Pingvin upstream, everything
+// else to family-hub. Bodies are streamed as bytes, so uploads, downloads and ZIPs stay binary-exact.
+export async function startCaddyEquivalentProxy(ctx) {
+  const forward = (targetBase, req, res, bodyBuf, extraHeaders) =>
+    new Promise((resolve) => {
+      const target = new URL(req.url || "/", targetBase);
+      const headers = { ...req.headers, ...(extraHeaders || {}) };
+      delete headers.host;
+      headers["content-length"] = String(bodyBuf.length);
+      if (!bodyBuf.length && (req.method === "GET" || req.method === "HEAD")) delete headers["content-length"];
+      const upReq = http.request(
+        { hostname: target.hostname, port: target.port, path: target.pathname + target.search, method: req.method, headers },
+        (upRes) => {
+          res.writeHead(upRes.statusCode || 502, upRes.headers);
+          upRes.pipe(res);
+          upRes.on("end", resolve);
+        }
+      );
+      upReq.on("error", (err) => {
+        if (!res.headersSent) res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "proxy_error", message: err.message }));
+        resolve();
+      });
+      upReq.end(bodyBuf);
+    });
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      const bodyBuf = Buffer.concat(chunks);
+      const urlPath = req.url || "/";
+      if (/^\/+api\/+shares(\/|$|\?)/i.test(urlPath)) {
+        const authHeaders = { "X-Forwarded-Uri": urlPath, "X-Forwarded-Method": req.method };
+        if (req.headers.cookie) authHeaders.Cookie = req.headers.cookie;
+        for (const h of ["x-upload-attempt-id", "x-reclaim-attempt-id", "x-reclaim-created-at", "x-reclaim-mode"]) {
+          if (req.headers[h]) authHeaders[h] = req.headers[h];
+        }
+        let authRes;
+        try {
+          authRes = await fetch(`${ctx.baseUrl}/_auth/api`, { method: "GET", headers: authHeaders });
+        } catch (err) {
+          res.writeHead(502, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ error: "auth_unreachable", message: err.message }));
+        }
+        if (authRes.status < 200 || authRes.status > 299) {
+          const text = await authRes.text();
+          res.writeHead(authRes.status, { "Content-Type": authRes.headers.get("content-type") || "application/json" });
+          return res.end(text);
+        }
+        const copied = {};
+        for (const h of ["x-family-user", "x-family-visibility"]) {
+          const v = authRes.headers.get(h);
+          if (v) copied[h] = v;
+        }
+        return forward(ctx.mockPingvin.url, req, res, bodyBuf, copied);
+      }
+      return forward(ctx.baseUrl, req, res, bodyBuf);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
 // === Mock Artifact Host（贴近 relay-artifact-host v1.2.0 的个人部署令牌自助接口）===
 // 生产中由 Caddy 把 /api/artifact-host/* 同源反代到独立服务，复用门户登录 Cookie；这里用纯函数实现同样的契约，
 // 既可挂成真实 HTTP 服务（契约测试），也可在 Playwright 中经 route 同源转发（浏览器 E2E）。
@@ -2196,7 +2355,8 @@ export async function startFixtureServer(opts = {}) {
   const apkVersionCode = 4;
 
   const insShare = pdb.prepare(
-    "INSERT INTO Share (id, createdAt, name, description, creatorId, expiration, uploadLocked, isZipReady, views) VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?)"
+    // Seeded shares were completed long ago, so Pingvin has already built their ZIPs.
+    "INSERT INTO Share (id, createdAt, name, description, creatorId, expiration, uploadLocked, isZipReady, views) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)"
   );
   insShare.run(
     "family-hub-android",
@@ -2312,10 +2472,13 @@ export async function startFixtureServer(opts = {}) {
   // Real local Pingvin HTTP upstream backed by pingvin-share.db + patches/pingvin/uploadAttempt.js
   const pingvinCreateCalls = [];
   const pingvinDeleteCalls = [];
+  const pingvinUploadedFiles = [];
   let pingvinCreateHook = null;
   let pingvinDeleteHook = null;
   let pingvinDeleteFilesHook = null;
   let pingvinReclaimPhaseHook = null;
+  // Pingvin builds archive.zip after /complete returns; tests can stretch (ms) or stall (null) that window.
+  let pingvinZipDelayMs = 0;
   const mockPingvinServer = http.createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
@@ -2654,6 +2817,118 @@ export async function startFixtureServer(opts = {}) {
         }
       }
 
+      // Chunked upload / complete / ZIP — mirrors Pingvin Share 1.13.0 LocalFileService.create,
+      // ShareService.complete and ShareService.createZip (archiver uses File.name as the entry name).
+      const upMatch = req.method === "POST" ? pathname.match(/^\/api\/shares\/([^/]+)\/files$/) : null;
+      if (upMatch) {
+        const shareId = decodeURIComponent(upMatch[1]);
+        const q = urlObj.searchParams;
+        const pdb = new DatabaseSync(pingvinDbPath);
+        try {
+          const share = pdb.prepare("SELECT id, creatorId, uploadLocked FROM Share WHERE id = ?").get(shareId);
+          if (!user || !share || share.creatorId !== user.id) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ statusCode: 403, message: "Forbidden" }));
+          }
+          if (share.uploadLocked) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ statusCode: 400, message: "Share is already completed" }));
+          }
+          let fileId = String(q.get("id") || "");
+          if (!fileId) fileId = crypto.randomUUID();
+          else if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fileId)) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ statusCode: 400, message: "Invalid file ID format" }));
+          }
+          const name = q.get("name");
+          const chunkIndex = parseInt(q.get("chunkIndex"), 10);
+          const totalChunks = parseInt(q.get("totalChunks"), 10);
+          const shareDir = path.join(uploadsDir, shareId);
+          fs.mkdirSync(shareDir, { recursive: true });
+          const tmpPath = path.join(shareDir, `${fileId}.tmp-chunk`);
+          const chunkSizeCfg = Number(pdb.prepare("SELECT value FROM Config WHERE category = 'share' AND name = 'chunkSize'").get()?.value || 20000000);
+          const diskSize = fs.existsSync(tmpPath) ? fs.statSync(tmpPath).size : 0;
+          if (Math.ceil(diskSize / chunkSizeCfg) !== chunkIndex) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ statusCode: 400, message: "Unexpected chunk received", error: "unexpected_chunk_index" }));
+          }
+          fs.appendFileSync(tmpPath, Buffer.concat(chunks));
+          if (chunkIndex === totalChunks - 1) {
+            const finalPath = path.join(shareDir, fileId);
+            fs.renameSync(tmpPath, finalPath);
+            pdb
+              .prepare("INSERT INTO File (id, name, size, shareId) VALUES (?, ?, ?, ?)")
+              .run(fileId, name, String(fs.statSync(finalPath).size), shareId);
+            pingvinUploadedFiles.push({ shareId, fileId, name });
+          }
+          res.writeHead(201, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ id: fileId, name }));
+        } finally {
+          pdb.close();
+        }
+      }
+
+      const completeMatch = req.method === "POST" ? pathname.match(/^\/api\/shares\/([^/]+)\/complete$/) : null;
+      if (completeMatch) {
+        const shareId = decodeURIComponent(completeMatch[1]);
+        const pdb = new DatabaseSync(pingvinDbPath);
+        try {
+          const share = pdb.prepare("SELECT id, creatorId, uploadLocked FROM Share WHERE id = ?").get(shareId);
+          if (!user || !share || share.creatorId !== user.id) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ statusCode: 403, message: "Forbidden" }));
+          }
+          if (share.uploadLocked) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ statusCode: 400, message: "Share already completed" }));
+          }
+          const files = pdb.prepare("SELECT id, name FROM File WHERE shareId = ?").all(shareId);
+          if (files.length === 0) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ statusCode: 400, message: "You need at least on file in your share to complete it." }));
+          }
+          pdb.prepare("UPDATE Share SET uploadLocked = 1 WHERE id = ?").run(shareId);
+          if (files.length > 1) {
+            const shareDir = path.join(uploadsDir, shareId);
+            const buildZip = () => {
+              const zip = buildZipArchive(
+                files.map((f) => ({ name: f.name, data: fs.readFileSync(path.join(shareDir, f.id)) }))
+              );
+              fs.writeFileSync(path.join(shareDir, "archive.zip"), zip);
+              const wdb = new DatabaseSync(pingvinDbPath);
+              try {
+                wdb.prepare("UPDATE Share SET isZipReady = 1 WHERE id = ?").run(shareId);
+              } finally {
+                wdb.close();
+              }
+            };
+            if (pingvinZipDelayMs === 0) buildZip();
+            else if (pingvinZipDelayMs !== null) setTimeout(buildZip, pingvinZipDelayMs);
+          }
+          res.writeHead(202, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ id: shareId }));
+        } finally {
+          pdb.close();
+        }
+      }
+
+      const zipMatch = req.method === "GET" ? pathname.match(/^\/api\/shares\/([^/]+)\/files\/zip$/) : null;
+      if (zipMatch) {
+        const shareId = decodeURIComponent(zipMatch[1]);
+        const zipPath = path.join(uploadsDir, shareId, "archive.zip");
+        if (!fs.existsSync(zipPath)) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ statusCode: 404, message: "Zip not ready" }));
+        }
+        const buf = fs.readFileSync(zipPath);
+        res.writeHead(200, {
+          "Content-Type": "application/zip",
+          "Content-Disposition": `attachment; filename="${shareId}.zip"`,
+          "Content-Length": String(buf.length),
+        });
+        return res.end(buf);
+      }
+
       const rawPath = String(req.url || "/").split("?")[0];
       const fileDlMatch = req.method === "GET" ? rawPath.match(/^\/+api\/+shares\/([^/]+)\/files\/([^/]+)$/i) : null;
       if (fileDlMatch) {
@@ -2676,7 +2951,12 @@ export async function startFixtureServer(opts = {}) {
           ? "application/vnd.android.package-archive"
           : "application/octet-stream";
         // Intentionally omit Cache-Control: no-store so Caddyfile header_down MUST enforce it!
-        res.writeHead(200, { "Content-Type": ct, "Content-Length": String(body.length) });
+        const dlHeaders = { "Content-Type": ct, "Content-Length": String(body.length) };
+        if (urlObj.searchParams.get("download") === "true") {
+          const leaf = path.posix.basename(String(fileRow.name || "download"));
+          dlHeaders["Content-Disposition"] = `attachment; filename*=UTF-8''${encodeURIComponent(leaf)}`;
+        }
+        res.writeHead(200, dlHeaders);
         return res.end(body);
       }
 
@@ -2702,6 +2982,10 @@ export async function startFixtureServer(opts = {}) {
     url: `http://127.0.0.1:${mockPingvinPort}`,
     createCalls: pingvinCreateCalls,
     deleteCalls: pingvinDeleteCalls,
+    uploadedFiles: pingvinUploadedFiles,
+    setZipDelay(ms) {
+      pingvinZipDelayMs = ms === null ? null : Math.max(0, Number(ms) || 0);
+    },
     setCreateHook(fn) {
       pingvinCreateHook = fn || null;
     },

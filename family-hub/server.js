@@ -47,6 +47,7 @@ const { atomicWrite: writeDuplicateHistory } = require("./duplicate-worker");
 const albumMeta = require("./album-meta");
 const familyShare = require("./family-share");
 const deleteTombstones = require("./delete-tombstones");
+const sharePaths = require("./share-paths");
 
 const PORT = parseInt(process.env.PORT || "3100", 10);
 const PDFJS_LEGACY_DIR = path.dirname(require.resolve("pdfjs-dist/legacy/build/pdf.min.mjs"));
@@ -1716,9 +1717,13 @@ function enrichShare(share, files, creator, user, visRow, likesInfo, appUrl, inc
   const normalizedFiles = files.map((f) => {
     const ext = getExt(f.name);
     const previewType = getPreviewType(ext);
+    const rel = sharePaths.normalizeShareRelPath(String(f.name || ""));
     return {
       id: f.id,
       name: f.name,
+      // Relative path inside a folder share ("旅行/照片/a.jpg"); a flat file's path is its name.
+      // null for legacy names that are not a safe relative path: clients then show them flat.
+      path: rel.ok ? rel.path : null,
       size: Number(f.size || 0),
       ext,
       previewType,
@@ -2469,6 +2474,19 @@ app.all("/_auth/api", (req, res) => {
     const user = getAuthUser(req);
     if (!user) {
       return res.status(401).json({ statusCode: 401, error: "auth_required", message: "Authentication required" });
+    }
+    if (method === "POST" && lower.length === 4 && lower[3] === "files") {
+      // Folder uploads send a relative path as the file name; Pingvin stores it verbatim and uses it as
+      // the ZIP entry name, so reject traversal / absolute / malformed paths before they reach Pingvin.
+      const nameCheck = sharePaths.validateShareUploadUri(rawUri);
+      if (!nameCheck.ok) {
+        return res.status(400).json({
+          statusCode: 400,
+          error: "invalid_file_path",
+          reason: nameCheck.error,
+          message: "文件名或文件夹路径不合法",
+        });
+      }
     }
     if (method === "DELETE" && lower.length === 3 && lower[2] !== "all") {
       let attemptId = String(req.headers["x-upload-attempt-id"] || "").trim();
