@@ -131,6 +131,7 @@ node album-meta.mjs
 node sw-thumb-cache.mjs
 node delete-tombstones.mjs
 node preview-images.mjs
+node artifact-token-settings.mjs
 node api-integration.mjs
 
 RUN_GATE4="0"
@@ -170,6 +171,7 @@ if [ -d "${REPO_ROOT}/tests/node_modules/playwright" ]; then
   node drop-ui.mjs
   node desktop-auth-ui.mjs
   node oauth-login-ui.mjs
+  node artifact-token-settings-ui.mjs
   echo "=== Local CI Summary: Gates 1-4 ALL PASSED ==="
 else
   echo "ERROR: Gate 4 Playwright E2E was selected (${GATE4_REASON}) but playwright is not installed in tests/node_modules." >&2

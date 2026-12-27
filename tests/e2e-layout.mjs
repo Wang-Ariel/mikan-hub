@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright";
-import { startFixtureServer } from "./fixture-server.mjs";
+import { routeArtifactHostThroughMock, startFixtureServer } from "./fixture-server.mjs";
 
 const HAS_UI_FAST_ARG = process.argv.includes("--ui-fast");
 const HAS_FULL_ARG = process.argv.includes("--full");
@@ -36,6 +36,14 @@ if (process.env.PLAYWRIGHT_CHANNEL) {
   launchOpts.channel = process.env.PLAYWRIGHT_CHANNEL;
 }
 const browser = await chromium.launch(launchOpts);
+// 夹具开启了网页托管：设置页会探测 /api/artifact-host/my-token。生产中由 Caddy 同源反代到 Artifact Host，
+// 这里给每个新建上下文挂上同等的 mock 转发，避免门户直连 404 进入控制台错误断言。
+const newContextRaw = browser.newContext.bind(browser);
+browser.newContext = async (...args) => {
+  const context = await newContextRaw(...args);
+  await routeArtifactHostThroughMock(context, ctx.mockArtifactHost);
+  return context;
+};
 
 async function assertCleanMobileLayout(page, label) {
   const metrics = await page.evaluate(() => {
