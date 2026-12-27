@@ -1931,10 +1931,11 @@ async function startMockImmichServer() {
       jobPutStatusOverride = Number(code || 0);
     },
     close() {
-      return Promise.all([
-        new Promise((resolve) => server.close(() => resolve())),
-        new Promise((resolve) => redirectTrapServer.close(() => resolve())),
-      ]);
+      const p1 = new Promise((resolve) => server.close(() => resolve()));
+      const p2 = new Promise((resolve) => redirectTrapServer.close(() => resolve()));
+      server.closeAllConnections?.();
+      redirectTrapServer.closeAllConnections?.();
+      return Promise.all([p1, p2]);
     },
   };
 }
@@ -2003,7 +2004,11 @@ export async function startCaddyEquivalentProxy(ctx) {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     url: `http://127.0.0.1:${server.address().port}`,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () => {
+      const p = new Promise((resolve) => server.close(resolve));
+      server.closeAllConnections?.();
+      return p;
+    },
   };
 }
 
@@ -2199,7 +2204,11 @@ export async function startMockArtifactHostServer(opts = {}) {
   await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
   return Object.assign(mock, {
     url,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    close: () => {
+      const p = new Promise((resolve) => server.close(() => resolve()));
+      server.closeAllConnections?.();
+      return p;
+    },
   });
 }
 
@@ -2825,6 +2834,7 @@ export async function startFixtureServer(opts = {}) {
         const q = urlObj.searchParams;
         const pdb = new DatabaseSync(pingvinDbPath);
         try {
+          pdb.exec("PRAGMA busy_timeout = 5000;");
           const share = pdb.prepare("SELECT id, creatorId, uploadLocked FROM Share WHERE id = ?").get(shareId);
           if (!user || !share || share.creatorId !== user.id) {
             res.writeHead(403, { "Content-Type": "application/json" });
@@ -2873,6 +2883,7 @@ export async function startFixtureServer(opts = {}) {
         const shareId = decodeURIComponent(completeMatch[1]);
         const pdb = new DatabaseSync(pingvinDbPath);
         try {
+          pdb.exec("PRAGMA busy_timeout = 5000;");
           const share = pdb.prepare("SELECT id, creatorId, uploadLocked FROM Share WHERE id = ?").get(shareId);
           if (!user || !share || share.creatorId !== user.id) {
             res.writeHead(403, { "Content-Type": "application/json" });
@@ -2897,6 +2908,7 @@ export async function startFixtureServer(opts = {}) {
               fs.writeFileSync(path.join(shareDir, "archive.zip"), zip);
               const wdb = new DatabaseSync(pingvinDbPath);
               try {
+                wdb.exec("PRAGMA busy_timeout = 5000;");
                 wdb.prepare("UPDATE Share SET isZipReady = 1 WHERE id = ?").run(shareId);
               } finally {
                 wdb.close();
@@ -2999,7 +3011,9 @@ export async function startFixtureServer(opts = {}) {
       pingvinReclaimPhaseHook = fn || null;
     },
     close() {
-      return new Promise((resolve) => mockPingvinServer.close(resolve));
+      const p = new Promise((resolve) => mockPingvinServer.close(resolve));
+      mockPingvinServer.closeAllConnections?.();
+      return p;
     },
   };
 
@@ -3078,7 +3092,9 @@ export async function startFixtureServer(opts = {}) {
         else requestHooks.set(subPath, fn);
       },
       close() {
-        return new Promise((resolve) => wpServer.close(resolve));
+        const p = new Promise((resolve) => wpServer.close(resolve));
+        wpServer.closeAllConnections?.();
+        return p;
       },
     };
   } catch {

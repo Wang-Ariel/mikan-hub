@@ -45,6 +45,35 @@ browser.newContext = async (...args) => {
   return context;
 };
 
+const pendingRouteGateReleases = new Set();
+function registerRouteGate(releaseFn) {
+  const wrapped = () => {
+    pendingRouteGateReleases.delete(wrapped);
+    releaseFn();
+  };
+  pendingRouteGateReleases.add(wrapped);
+  return wrapped;
+}
+function releaseAllPendingRouteGates() {
+  for (const fn of [...pendingRouteGateReleases]) {
+    try {
+      fn();
+    } catch {}
+  }
+  pendingRouteGateReleases.clear();
+}
+function awaitWithTimeout(promise, label, ms = 15000) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms waiting for ${label}`)), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 async function assertCleanMobileLayout(page, label) {
   const metrics = await page.evaluate(() => {
     const vw = window.innerWidth;
@@ -8168,7 +8197,7 @@ try {
         let releaseFbStore = null;
         let markFbStoreHeld = null;
         const fbStoreHeld = new Promise((r) => { markFbStoreHeld = r; });
-        const fbStoreGate = new Promise((r) => { releaseFbStore = r; });
+        const fbStoreGate = new Promise((r) => { releaseFbStore = registerRouteGate(r); });
         let fbHoldArmed = false;
         await pageFb.route("**/api/family/store*", async (route) => {
           if (fbHoldArmed) {
@@ -8181,7 +8210,7 @@ try {
         try {
           fbHoldArmed = true;
           await pageFb.goto(`${ctx.baseUrl}/s/deleted-gone-999`);
-          await fbStoreHeld;
+          await awaitWithTimeout(fbStoreHeld, "2b fbStoreHeld");
           await pageFb.evaluate(() => {
             window.__e2eDeferHashchange = true;
             window.location.hash = "#tab=mine";
@@ -10420,7 +10449,7 @@ try {
       let releaseSlowStore = null;
       let markSlowStoreStarted = null;
       const slowStoreStarted = new Promise((resolve) => { markSlowStoreStarted = resolve; });
-      const slowStoreGate = new Promise((resolve) => { releaseSlowStore = resolve; });
+      const slowStoreGate = new Promise((resolve) => { releaseSlowStore = registerRouteGate(resolve); });
       await pageSwr.route("**/api/family/store*", async (route) => {
         storeInterceptCount += 1;
         if (storeInterceptCount === 1 && markSlowStoreStarted) markSlowStoreStarted();
@@ -10438,7 +10467,7 @@ try {
 
       // Also hold /api/family/mine to prove Mine ALSO renders cached cards in 0ms without blocking!
       let releaseSlowMine = null;
-      const slowMineGate = new Promise((resolve) => { releaseSlowMine = resolve; });
+      const slowMineGate = new Promise((resolve) => { releaseSlowMine = registerRouteGate(resolve); });
       let holdFirstMine = true;
       await pageSwr.route("**/api/family/mine*", async (route) => {
         if (holdFirstMine) {
@@ -10457,7 +10486,7 @@ try {
 
       // Switch Mine -> Store while /store call #1 is STILL held -> cached Store cards MUST paint immediately at 0ms (zero /cache-rev RTT wait!)
       await pageSwr.click('.nav-tab[data-tab="store"]');
-      await slowStoreStarted;
+      await awaitWithTimeout(slowStoreStarted, "11A slowStoreStarted");
       const instantCardCount = await pageSwr.locator("#store-results .store-card").count();
       assert.ok(instantCardCount >= 1, "R2-M03: Store SWR cache hit MUST render Store cards immediately at 0ms while /store is held!");
       assert.equal(cacheRevCallsOnTabSwitch, 0, "R2-M03: Store/Mine tab switching MUST NOT block on /api/family/cache-rev!");
@@ -10532,7 +10561,7 @@ try {
       let markMemberStoreStarted = null;
       let releaseMemberStore = null;
       const memberStoreStarted = new Promise((r) => { markMemberStoreStarted = r; });
-      const memberStoreGate = new Promise((r) => { releaseMemberStore = r; });
+      const memberStoreGate = new Promise((r) => { releaseMemberStore = registerRouteGate(r); });
       await pageMember.route("**/api/family/store*", async (route) => {
         if (markMemberStoreStarted) markMemberStoreStarted();
         await memberStoreGate;
@@ -10554,7 +10583,7 @@ try {
 
       // Member clicks Store tab -> 0ms SWR paints warm frame immediately without blocking, then silent background /store revalidation removes both revoked & deleted cards!
       await pageMember.click('.nav-tab[data-tab="store"]');
-      await memberStoreStarted;
+      await awaitWithTimeout(memberStoreStarted, "11B-2 memberStoreStarted");
       const firstFrameCount = await pageMember.locator("#store-results .store-card").count();
       assert.ok(firstFrameCount >= 1, "R2-M03: Classic 0ms SWR renders cached Store first frame immediately while background revalidation is in flight");
 
@@ -10717,7 +10746,7 @@ try {
       assert.equal(sseDevReg.ok, true, "Failed to register real SSE device for SW exclusion test");
 
       const opaqueServer = http.createServer((_req, res) => {
-        res.writeHead(200, { "Content-Type": "image/png" });
+        res.writeHead(200, { "Content-Type": "image/png", Connection: "close" });
         res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
       });
       const opaquePort = await new Promise((r) => opaqueServer.listen(0, "127.0.0.1", () => r(opaqueServer.address().port)));
@@ -10804,7 +10833,9 @@ try {
           }
         );
       } finally {
-        await new Promise((r) => opaqueServer.close(r));
+        const opaqueClosed = new Promise((r) => opaqueServer.close(r));
+        opaqueServer.closeAllConnections?.();
+        await awaitWithTimeout(opaqueClosed, "11C opaqueServer.close()", 5000);
         await bctxCache.unroute(`**${posCtrlThumbPath}`);
         await bctxCache.unroute("**/api/auth/token");
         await bctxCache.unroute(`**${apkStreamPath}`);
@@ -10932,7 +10963,7 @@ try {
       let markTab2MineHeld = null;
       let releaseTab2Mine = null;
       const tab2MineHeld = new Promise((r) => { markTab2MineHeld = r; });
-      const tab2MineGate = new Promise((r) => { releaseTab2Mine = r; });
+      const tab2MineGate = new Promise((r) => { releaseTab2Mine = registerRouteGate(r); });
       await tab2.route("**/api/family/mine", async (route) => {
         if (markTab2MineHeld) markTab2MineHeld();
         const real = await route.fetch();
@@ -10941,7 +10972,7 @@ try {
         await route.fulfill({ status: 200, contentType: "application/json", body });
       });
       await tab2.click('.nav-tab[data-tab="mine"]');
-      await tab2MineHeld;
+      await awaitWithTimeout(tab2MineHeld, "11D tab2MineHeld");
 
       // Trigger terminal 401 on tab1 (NO reload on tab2!)
       await tab1.route("**/api/auth/token", (route) => route.fulfill({ status: 401, contentType: "application/json", body: "{}" }));
@@ -11085,7 +11116,7 @@ try {
         let markMineHeld = null;
         let releaseMine = null;
         const mineHeld = new Promise((r) => { markMineHeld = r; });
-        const mineGate = new Promise((r) => { releaseMine = r; });
+        const mineGate = new Promise((r) => { releaseMine = registerRouteGate(r); });
         await pMine.route("**/api/family/mine*", async (route) => {
           if (markMineHeld) markMineHeld();
           await mineGate;
@@ -11094,7 +11125,7 @@ try {
 
         try {
           await pMine.click('.nav-tab[data-tab="mine"]');
-          await mineHeld;
+          await awaitWithTimeout(mineHeld, "11E-1 mineHeld");
           // R2-M03: Classic 0ms SWR paints cached Mine frame immediately while /mine revalidates silently in background
           const mineFirstFrameText = (await pMine.textContent("main")) || "";
           assert.ok(mineFirstFrameText.includes("示例"), "R2-M03: Classic 0ms SWR renders cached Mine first frame immediately");
@@ -11132,8 +11163,8 @@ try {
 
         let releaseAlbOwnRev = null;
         let releaseAlbOwnList = null;
-        const albOwnRevGate = new Promise((r) => { releaseAlbOwnRev = r; });
-        const albOwnListGate = new Promise((r) => { releaseAlbOwnList = r; });
+        const albOwnRevGate = new Promise((r) => { releaseAlbOwnRev = registerRouteGate(r); });
+        const albOwnListGate = new Promise((r) => { releaseAlbOwnList = registerRouteGate(r); });
         await pAlbOwn.route("**/api/family/cache-rev", async (route) => { await albOwnRevGate; await route.continue().catch(() => {}); });
         await pAlbOwn.route("**/api/family/photos/albums", async (route) => { await albOwnListGate; await route.continue().catch(() => {}); });
         await pAlbOwn.click('[data-action="photo-subtab"][data-sub="albums"]');
@@ -11163,7 +11194,7 @@ try {
 
         // (1) Still-authorized shared album MUST remain on immediate 0ms cached frame while /albums is held!
         let releaseAuthMemAlb = null;
-        const authMemAlbGate = new Promise((r) => { releaseAuthMemAlb = r; });
+        const authMemAlbGate = new Promise((r) => { releaseAuthMemAlb = registerRouteGate(r); });
         await pAlbMem.route("**/api/family/photos/albums", async (route) => { await authMemAlbGate; await route.continue(); });
         try {
           await pAlbMem.click('[data-action="photo-subtab"][data-sub="albums"]');
@@ -11181,7 +11212,7 @@ try {
         await pAlbMem.waitForSelector(".photo-tile");
         ctx.mockImmich.setSharedAlbumMember(ctx.mockImmich.sharedAlbumId, "immich-u-2", false);
         let releaseMemAlb = null;
-        const memAlbGate = new Promise((r) => { releaseMemAlb = r; });
+        const memAlbGate = new Promise((r) => { releaseMemAlb = registerRouteGate(r); });
         await pAlbMem.route("**/api/family/photos/albums", async (route) => { await memAlbGate; await route.continue(); });
         try {
           await pAlbMem.click('[data-action="photo-subtab"][data-sub="albums"]');
@@ -11220,7 +11251,7 @@ try {
         let markSearchHeld = null;
         let releaseHeldSearch = null;
         const searchHeld = new Promise((r) => { markSearchHeld = r; });
-        const searchGate = new Promise((r) => { releaseHeldSearch = r; });
+        const searchGate = new Promise((r) => { releaseHeldSearch = registerRouteGate(r); });
         await tB.route("**/api/family/photos/search", async (route) => {
           if (markSearchHeld) markSearchHeld();
           await searchGate;
@@ -11235,7 +11266,7 @@ try {
         });
         await tB.fill("#photo-ai-search-input", "旧账号延迟搜索");
         await tB.click('[data-action="photo-search-submit"]');
-        await searchHeld;
+        await awaitWithTimeout(searchHeld, "11E-3 searchHeld");
 
         // Swap cookie to Account B and boot tA -> broadcasts auth_sync -> tB switches live WITHOUT reloading!
         await bctxExpSw.clearCookies();
@@ -11273,7 +11304,7 @@ try {
         let markRefreshHeld = null;
         let releaseRefresh = null;
         const refreshHeld = new Promise((r) => { markRefreshHeld = r; });
-        const refreshGate = new Promise((r) => { releaseRefresh = r; });
+        const refreshGate = new Promise((r) => { releaseRefresh = registerRouteGate(r); });
         await p401.route("**/api/family/photos/timeline*", async (route) => {
           tl401Calls += 1;
           if (tl401Calls === 1) {
@@ -11288,7 +11319,7 @@ try {
           await route.fulfill({ status: 200, contentType: "application/json", body: '{"ok":true}' });
         });
         await p401.click('.nav-tab[data-tab="photos"]');
-        await refreshHeld;
+        await awaitWithTimeout(refreshHeld, "11E-4 refreshHeld");
         // Private UI MUST already be removed on the first 401 while refresh is held!
         assert.equal(await p401.locator(".store-card").count(), 0, "M-01: Old private Store cards must unmount immediately on first 401");
         assert.equal(await p401.locator(".photo-tile").count(), 0, "M-01: Private photo tiles must not remain mounted during 401 recovery");
@@ -11364,7 +11395,7 @@ try {
         let markAlb1Held = null;
         let releaseAlb1 = null;
         const alb1Held = new Promise((r) => { markAlb1Held = r; });
-        const alb1Gate = new Promise((r) => { releaseAlb1 = r; });
+        const alb1Gate = new Promise((r) => { releaseAlb1 = registerRouteGate(r); });
         await tab1.route("**/api/family/photos/albums", async (route) => {
           albCallCount += 1;
           if (albCallCount === 1) {
@@ -11374,7 +11405,7 @@ try {
           await route.continue().catch(() => {});
         });
         await tab1.click('[data-action="photo-subtab"][data-sub="albums"]');
-        await alb1Held;
+        await awaitWithTimeout(alb1Held, "11E-5 alb1Held");
         // Tab 2 broadcasts cross-tab swr_invalidate for photos:albums (same as album mutation in tab2)
         await tab2.evaluate(() => {
           const ch = new BroadcastChannel("family-hub-auth-v1");
@@ -11396,7 +11427,7 @@ try {
         let markExp1Held = null;
         let releaseExp1 = null;
         const exp1Held = new Promise((r) => { markExp1Held = r; });
-        const exp1Gate = new Promise((r) => { releaseExp1 = r; });
+        const exp1Gate = new Promise((r) => { releaseExp1 = registerRouteGate(r); });
         await tab1.route("**/api/family/photos/explore", async (route) => {
           expCallCount += 1;
           if (expCallCount === 1) {
@@ -11406,7 +11437,7 @@ try {
           await route.continue().catch(() => {});
         });
         await tab1.click('[data-action="photo-subtab"][data-sub="explore"]');
-        await exp1Held;
+        await awaitWithTimeout(exp1Held, "11E-5 exp1Held");
         await tab2.evaluate(() => {
           const ch = new BroadcastChannel("family-hub-auth-v1");
           ch.postMessage({ type: "swr_invalidate", senderId: "tab2-m02", scopes: ["photos:explore", "photos:people"], ts: Date.now() });
@@ -11450,7 +11481,7 @@ try {
         let markWriteHeld = null;
         let releaseWrite = null;
         const writeHeld = new Promise((r) => { markWriteHeld = r; });
-        const writeGate = new Promise((r) => { releaseWrite = r; });
+        const writeGate = new Promise((r) => { releaseWrite = registerRouteGate(r); });
         await tabA.route("**/api/family/shares/sample-pack/settings", async (route) => {
           writeInterceptCount += 1;
           if (writeInterceptCount === 1) {
@@ -11467,7 +11498,7 @@ try {
 
         // Account A triggers a mutating write (PUT visibility -> private), which holds in flight
         await tabA.locator('[data-action="set-vis"][data-id="sample-pack"][data-vis="private"]').first().click();
-        await writeHeld;
+        await awaitWithTimeout(writeHeld, "11F-1 writeHeld");
 
         // While Account A's write is in flight, switch browser session to Account B (restrictedUser) and let tabA adopt Account B live!
         await bctxB01.clearCookies();
@@ -11499,7 +11530,7 @@ try {
         let markTokenHit = null;
         let releaseToken = null;
         const tokenHit = new Promise((r) => { markTokenHit = r; });
-        const tokenGate = new Promise((r) => { releaseToken = r; });
+        const tokenGate = new Promise((r) => { releaseToken = registerRouteGate(r); });
         await tabA.route("**/api/family/shares/sample-pack/settings", async (route) => {
           writeCount2 += 1;
           await route.fulfill({ status: 401, contentType: "application/json", body: '{"error":"expired"}' });
@@ -11510,7 +11541,7 @@ try {
           await route.fulfill({ status: 200, contentType: "application/json", body: '{"ok":true}' });
         });
         await tabA.locator('[data-action="set-vis"][data-id="sample-pack"][data-vis="private"]').first().click();
-        await tokenHit;
+        await awaitWithTimeout(tokenHit, "11F-1 tokenHit");
         // Silently rotate cookie to Account B BEFORE recovery completes (no BroadcastChannel from another tab!)
         await bctxB01.clearCookies();
         await bctxB01.addCookies([
@@ -11589,7 +11620,7 @@ try {
         let markRefreshHeld = null;
         let releaseRefresh = null;
         const refreshHeld = new Promise((r) => { markRefreshHeld = r; });
-        const refreshGate = new Promise((r) => { releaseRefresh = r; });
+        const refreshGate = new Promise((r) => { releaseRefresh = registerRouteGate(r); });
         await pM01.route("**/api/auth/token", async (route) => {
           if (markRefreshHeld) markRefreshHeld();
           await refreshGate;
@@ -11597,7 +11628,7 @@ try {
         });
 
         await pM01.click('.nav-tab[data-tab="photos"]');
-        await refreshHeld;
+        await awaitWithTimeout(refreshHeld, "11F-2 refreshHeld");
 
         // Check DOM & SW observation BEFORE releasing the 401 body!
         const midCheck = await pM01.evaluate(() => ({
@@ -11688,7 +11719,7 @@ try {
         let markAlbHeld = null;
         let releaseAlb = null;
         const albHeld = new Promise((r) => { markAlbHeld = r; });
-        const albGate = new Promise((r) => { releaseAlb = r; });
+        const albGate = new Promise((r) => { releaseAlb = registerRouteGate(r); });
         await pM04.route("**/api/family/photos/albums", async (route) => {
           if (markAlbHeld) markAlbHeld();
           await albGate;
@@ -11705,7 +11736,7 @@ try {
           });
         });
         await pM04.click('[data-action="photo-subtab"][data-sub="albums"]');
-        await albHeld;
+        await awaitWithTimeout(albHeld, "11F-3 albHeld");
         await pM04.click('[data-action="photo-subtab"][data-sub="timeline"]');
         await pM04.waitForSelector(".photo-tile");
         releaseAlb();
@@ -11736,15 +11767,15 @@ try {
         let markAlbA1Held = null;
         let releaseAlbA1 = null;
         const albA1Held = new Promise((r) => { markAlbA1Held = r; });
-        const albA1Gate = new Promise((r) => { releaseAlbA1 = r; });
+        const albA1Gate = new Promise((r) => { releaseAlbA1 = registerRouteGate(r); });
         let markAlbA2Held = null;
         let releaseAlbA2 = null;
         const albA2Held = new Promise((r) => { markAlbA2Held = r; });
-        const albA2Gate = new Promise((r) => { releaseAlbA2 = r; });
+        const albA2Gate = new Promise((r) => { releaseAlbA2 = registerRouteGate(r); });
         let markAlbA3Held = null;
         let releaseAlbA3 = null;
         const albA3Held = new Promise((r) => { markAlbA3Held = r; });
-        const albA3Gate = new Promise((r) => { releaseAlbA3 = r; });
+        const albA3Gate = new Promise((r) => { releaseAlbA3 = registerRouteGate(r); });
 
         await pM04.route(`**/api/family/photos/albums/${albAId}`, async (route) => {
           albACall += 1;
@@ -11789,7 +11820,7 @@ try {
 
         // Case 1: Open A (held) -> navigate via hash to B -> release A (200) -> B MUST stay active and not be overwritten by A!
         await pM04.click(`[data-action="photo-open-album"][data-album-id="${albAId}"]`);
-        await albA1Held;
+        await awaitWithTimeout(albA1Held, "11F-3 albA1Held");
         await pM04.evaluate((bId) => { window.location.hash = `#tab=photos&sub=albums&album=${bId}`; }, albBId);
         await pM04.waitForFunction(() => (document.querySelector(".photo-album-detail-title")?.textContent || "").includes("相册B目标标题"), { timeout: 6000 });
         releaseAlbA1();
@@ -11801,7 +11832,7 @@ try {
 
         // Case 2: Open A (held) -> navigate via hash to B -> release A (500 error) -> B MUST remain active (activeAlbumId NOT cleared)!
         await pM04.evaluate((aId) => { window.location.hash = `#tab=photos&sub=albums&album=${aId}`; }, albAId);
-        await albA2Held;
+        await awaitWithTimeout(albA2Held, "11F-3 albA2Held");
         await pM04.evaluate((bId) => { window.location.hash = `#tab=photos&sub=albums&album=${bId}`; }, albBId);
         await pM04.waitForFunction(() => (document.querySelector(".photo-album-detail-title")?.textContent || "").includes("相册B目标标题"), { timeout: 6000 });
         releaseAlbA2();
@@ -11813,7 +11844,7 @@ try {
 
         // Case 3: Open A (held) -> leave Albums entirely to Timeline -> release A (200) -> Timeline stays active, Album A does not mount!
         await pM04.evaluate((aId) => { window.location.hash = `#tab=photos&sub=albums&album=${aId}`; }, albAId);
-        await albA3Held;
+        await awaitWithTimeout(albA3Held, "11F-3 albA3Held");
         await pM04.click('[data-action="photo-subtab"][data-sub="timeline"]');
         await pM04.waitForSelector(".photo-tile");
         releaseAlbA3();
@@ -11849,7 +11880,7 @@ try {
 
         // Hold ALL four network endpoints while navigating via hashchange!
         let releaseWarmAll = null;
-        const warmAllGate = new Promise((r) => { releaseWarmAll = r; });
+        const warmAllGate = new Promise((r) => { releaseWarmAll = registerRouteGate(r); });
         await pWarm.route("**/api/family/store*", async (route) => { await warmAllGate; await route.continue().catch(() => {}); });
         await pWarm.route("**/api/family/mine*", async (route) => { await warmAllGate; await route.continue().catch(() => {}); });
         await pWarm.route("**/api/family/photos/timeline*", async (route) => { await warmAllGate; await route.continue().catch(() => {}); });
@@ -11938,7 +11969,7 @@ try {
           let markBindSearchHeld = null;
           let releaseBindSearch = null;
           const bindSearchHeld = new Promise((r) => { markBindSearchHeld = r; });
-          const bindSearchGate = new Promise((r) => { releaseBindSearch = r; });
+          const bindSearchGate = new Promise((r) => { releaseBindSearch = registerRouteGate(r); });
           await tab2.route("**/api/family/photos/search", async (route) => {
             if (markBindSearchHeld) markBindSearchHeld();
             await bindSearchGate;
@@ -11962,7 +11993,7 @@ try {
           });
           await tab2.fill("#photo-ai-search-input", "旧绑定延迟探索搜索");
           await tab2.click('[data-action="photo-search-submit"]');
-          await bindSearchHeld;
+          await awaitWithTimeout(bindSearchHeld, "11F-5 bindSearchHeld");
 
           // Rebind Tab 1 to bindableKey via Settings modal
           if ((await tab1.locator("#photos-bind-key-input").count()) === 0) {
@@ -12054,7 +12085,7 @@ try {
         await pEmpty.route("**/api/family/store*", async (route) => {
           storeBgHits += 1;
           if (holdStore) {
-            await new Promise((r) => { releaseStore = r; });
+            await new Promise((r) => { releaseStore = registerRouteGate(r); });
           }
           if (storeMode === "fail") {
             await route.fulfill({
@@ -12073,7 +12104,7 @@ try {
         await pEmpty.route("**/api/family/mine*", async (route) => {
           mineBgHits += 1;
           if (holdMine) {
-            await new Promise((r) => { releaseMine = r; });
+            await new Promise((r) => { releaseMine = registerRouteGate(r); });
           }
           if (mineMode === "fail") {
             await route.fulfill({
@@ -12184,15 +12215,15 @@ try {
         let markSearch1Held = null;
         let releaseSearch1 = null;
         const search1Held = new Promise((r) => { markSearch1Held = r; });
-        const search1Gate = new Promise((r) => { releaseSearch1 = r; });
+        const search1Gate = new Promise((r) => { releaseSearch1 = registerRouteGate(r); });
         let markSearch2Held = null;
         let releaseSearch2 = null;
         const search2Held = new Promise((r) => { markSearch2Held = r; });
-        const search2Gate = new Promise((r) => { releaseSearch2 = r; });
+        const search2Gate = new Promise((r) => { releaseSearch2 = registerRouteGate(r); });
         let markSearch3Held = null;
         let releaseSearch3 = null;
         const search3Held = new Promise((r) => { markSearch3Held = r; });
-        const search3Gate = new Promise((r) => { releaseSearch3 = r; });
+        const search3Gate = new Promise((r) => { releaseSearch3 = registerRouteGate(r); });
         const sentinelAssetId = "44444444-4444-4444-8444-444444444401";
         const activeSearchAssetId = "44444444-4444-4444-8444-444444444403";
 
@@ -12236,7 +12267,7 @@ try {
           // Case A: Start search -> leave Explore to Timeline -> release search -> Timeline stays active, stale search does not apply!
           await pExpSearch.fill("#photo-ai-search-input", "离开后延迟搜索A");
           await pExpSearch.click('[data-action="photo-search-submit"]');
-          await search1Held;
+          await awaitWithTimeout(search1Held, "11F-8 search1Held");
           await pExpSearch.click('[data-action="photo-subtab"][data-sub="timeline"]');
           await pExpSearch.waitForSelector(".photo-tile");
           releaseSearch1();
@@ -12248,7 +12279,7 @@ try {
           await pExpSearch.waitForSelector("#photo-ai-search-input");
           await pExpSearch.fill("#photo-ai-search-input", "离开再返回延迟搜索B");
           await pExpSearch.click('[data-action="photo-search-submit"]');
-          await search2Held;
+          await awaitWithTimeout(search2Held, "11F-8 search2Held");
           await pExpSearch.click('[data-action="photo-subtab"][data-sub="timeline"]');
           await pExpSearch.click('[data-action="photo-subtab"][data-sub="explore"]');
           await pExpSearch.waitForSelector("#photo-ai-search-input");
@@ -12260,7 +12291,7 @@ try {
           // Case C (R2-M04 R4): Start search #3 on Explore (held) -> repeatedly click the ALREADY ACTIVE Explore sub-tab -> MUST be a no-op (MUST NOT advance photoNavEpoch or drop the in-flight search result!)
           await pExpSearch.fill("#photo-ai-search-input", "重复点探索保活搜索C");
           await pExpSearch.click('[data-action="photo-search-submit"]');
-          await search3Held;
+          await awaitWithTimeout(search3Held, "11F-8 search3Held");
           await pExpSearch.click('[data-action="photo-subtab"][data-sub="explore"]');
           await pExpSearch.click('[data-action="photo-subtab"][data-sub="explore"]');
           releaseSearch3();
@@ -12299,7 +12330,7 @@ try {
         let markColdAlb1Held = null;
         let releaseColdAlb1 = null;
         const coldAlb1Held = new Promise((r) => { markColdAlb1Held = r; });
-        const coldAlb1Gate = new Promise((r) => { releaseColdAlb1 = r; });
+        const coldAlb1Gate = new Promise((r) => { releaseColdAlb1 = registerRouteGate(r); });
         await pCold.route("**/api/family/photos/albums", async (route) => {
           coldAlbCalls += 1;
           if (coldAlbCalls === 1) {
@@ -12310,7 +12341,7 @@ try {
         });
 
         await pCold.click('[data-action="photo-subtab"][data-sub="albums"]');
-        await coldAlb1Held;
+        await awaitWithTimeout(coldAlb1Held, "11F-9 coldAlb1Held");
         // Leave during cold load & immediately return while call #1 is STILL held!
         await pCold.click('[data-action="photo-subtab"][data-sub="timeline"]');
         await pCold.click('[data-action="photo-subtab"][data-sub="albums"]');
@@ -12326,7 +12357,7 @@ try {
         let markColdExp1Held = null;
         let releaseColdExp1 = null;
         const coldExp1Held = new Promise((r) => { markColdExp1Held = r; });
-        const coldExp1Gate = new Promise((r) => { releaseColdExp1 = r; });
+        const coldExp1Gate = new Promise((r) => { releaseColdExp1 = registerRouteGate(r); });
         await pCold.route("**/api/family/photos/explore", async (route) => {
           coldExpCalls += 1;
           if (coldExpCalls === 1) {
@@ -12337,7 +12368,7 @@ try {
         });
 
         await pCold.click('[data-action="photo-subtab"][data-sub="explore"]');
-        await coldExp1Held;
+        await awaitWithTimeout(coldExp1Held, "11F-9 coldExp1Held");
         await pCold.click('[data-action="photo-subtab"][data-sub="timeline"]');
         await pCold.click('[data-action="photo-subtab"][data-sub="explore"]');
         await pCold.waitForFunction(
@@ -12543,13 +12574,13 @@ try {
           await tab1.click('[data-action="photos-refresh"]');
           await tab1.waitForSelector(`.photo-tile[data-id="${assetDelId}"]`);
           albDetailHeld = new Promise((r) => { markAlbDetailHeld = r; });
-          albDetailGate = new Promise((r) => { releaseAlbDetail = r; });
+          albDetailGate = new Promise((r) => { releaseAlbDetail = registerRouteGate(r); });
           holdNextAlbumDetail = true;
 
           await tab2.click('[data-action="photo-subtab"][data-sub="albums"]');
           await tab2.waitForSelector(`[data-action="photo-open-album"][data-album-id="${syncAlbId}"]`);
           await tab2.click(`[data-action="photo-open-album"][data-album-id="${syncAlbId}"]`);
-          await albDetailHeld;
+          await awaitWithTimeout(albDetailHeld, "11F-10 albDetailHeld");
 
           // While Tab 2's album detail fetch #1 (stale snapshot with assetDelId) is HELD, Tab 1 deletes assetDelId!
           await tab1.click(`.photo-tile[data-id="${assetDelId}"]`);
@@ -12613,7 +12644,7 @@ try {
         let markWriteHeld = null;
         let releaseWrite = null;
         const writeHeld = new Promise((r) => { markWriteHeld = r; });
-        const writeGate = new Promise((r) => { releaseWrite = r; });
+        const writeGate = new Promise((r) => { releaseWrite = registerRouteGate(r); });
 
         try {
           await pObserver.goto(`${ctx.baseUrl}/#tab=store`, { waitUntil: "networkidle" });
@@ -12660,7 +12691,7 @@ try {
             await pComp.waitForSelector("#fh-dialog-ok");
             await pComp.click("#fh-dialog-ok");
           }
-          await writeHeld;
+          await awaitWithTimeout(writeHeld, "11F-11 writeHeld");
 
           // Switch browser session from Account A (owner) to Account B (restricted) BEFORE Account A's binding write resolves!
           await bctxBindComp.clearCookies();
@@ -13800,6 +13831,11 @@ try {
   console.log("ALL Gate 4 Playwright E2E & layout tests passed!\n");
   }
 } finally {
-  await browser.close();
-  await ctx.stop();
+  releaseAllPendingRouteGates();
+  await awaitWithTimeout(browser.close(), "browser.close()", 15000).catch((err) => {
+    console.error(`[WARN] browser.close() cleanup issue: ${err?.message || err}`);
+  });
+  await awaitWithTimeout(ctx.stop(), "fixture-server ctx.stop()", 15000).catch((err) => {
+    console.error(`[WARN] ctx.stop() cleanup issue: ${err?.message || err}`);
+  });
 }

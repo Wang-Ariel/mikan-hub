@@ -522,9 +522,46 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
     assert.ok(hasPythonTestCommand(ciActiveLines, file), `ci.yml must execute tests/${file}`);
     assert.ok(hasPythonTestCommand(ciLocalActiveLines, file), `scripts/ci-local.sh must execute tests/${file}`);
   }
-  for (const file of ["album-review.mjs", "shared-family.mjs", "album-meta.mjs", "duplicate-review.mjs", "vision-picker.mjs", "api-integration.mjs", "drop-relay.mjs", "drop-push.mjs", "drop-shortcut.mjs", "artifact-token-settings.mjs"]) {
+  const NON_GATE3_MJS = new Set([
+    "android-notification-deeplink.mjs", // imported by static-and-contract.mjs
+    "bash-helper.mjs", // shared test helper
+    "boot-retry-hard-reload.mjs", // imported by static-and-contract.mjs
+    "drop-push-mock.mjs", // shared test helper
+    "e2e-layout.mjs", // Gate 4
+    "fixture-server.mjs", // shared test helper
+    "pet-image-e2e.mjs", // Gate 3 inside hub-pet-ci Docker image
+    "preview-images-fixtures.mjs", // shared test helper
+    "static-and-contract.mjs", // Gate 1 & 2
+    "ui-static-guard.mjs", // imported by static-and-contract.mjs & --ui-fast
+  ]);
+  const gate3MjsFiles = testEntries
+    .filter((f) => f.endsWith(".mjs") && !f.endsWith("-ui.mjs") && !NON_GATE3_MJS.has(f))
+    .sort();
+  assert.ok(gate3MjsFiles.length >= 10, `expected >=10 Gate 3 .mjs suites, found ${gate3MjsFiles.length}`);
+  for (const file of gate3MjsFiles) {
     assert.ok(hasNodeCommand(ciActiveLines, file), `ci.yml Gate 3 must execute tests/${file}`);
     assert.ok(hasNodeCommand(ciLocalActiveLines, file), `scripts/ci-local.sh Gate 3 must execute tests/${file}`);
+  }
+  assert.ok(
+    ci.includes("unittest discover -s /pet-review-src -p \"test_*.py\"") && ci.includes("/opt/pet-env/bin/python"),
+    "ci.yml Gate 3 must execute contrib/pet-review/test_*.py inside hub-pet-ci"
+  );
+  assert.ok(
+    ci.includes("desktop-windows-ci:") &&
+      ci.includes("dotnet test desktop/windows/OrangeHub.Core.Tests/OrangeHub.Core.Tests.csproj -c Release") &&
+      ci.includes("dotnet build desktop/windows/OrangeHub.App/OrangeHub.App.csproj -c Release"),
+    "ci.yml must include path-gated Gate 5B desktop-windows-ci running OrangeHub.Core.Tests & OrangeHub.App Release build"
+  );
+  const jobsIdx = ci.search(/^jobs:\s*$/m);
+  assert.ok(jobsIdx >= 0, "ci.yml must define jobs section");
+  const jobsSection = ci.slice(jobsIdx);
+  const jobHeaders = [...jobsSection.matchAll(/^  ([a-z0-9-]+):\s*$/gm)].map((m) => m[1]);
+  assert.ok(jobHeaders.length >= 5, "ci.yml must define CI/CD jobs");
+  for (const jobId of jobHeaders) {
+    const startIdx = jobsSection.indexOf(`\n  ${jobId}:`);
+    const nextMatch = jobsSection.slice(startIdx + 4).search(/\n  [a-z0-9-]+:\s*\r?\n/);
+    const block = nextMatch === -1 ? jobsSection.slice(startIdx) : jobsSection.slice(startIdx, startIdx + 4 + nextMatch);
+    assert.ok(/^\s+timeout-minutes:\s+\d+/m.test(block), `ci.yml job '${jobId}' must declare an explicit timeout-minutes`);
   }
   const dockerfile = read("family-hub/Dockerfile");
   assert.ok(dockerfile.includes("package-lock.json") && dockerfile.includes("npm ci --omit=dev"), "family-hub/Dockerfile must install via npm ci --omit=dev with package-lock.json");
