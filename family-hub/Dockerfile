@@ -6,5 +6,6 @@ COPY server.js album-review.js family-share.js duplicate-review.js duplicate-wor
 COPY desktop-uploader ./desktop-uploader
 COPY public ./public
 COPY drop-relay.js drop-push.js drop-shortcut.js desktop-auth.js ./
+COPY share-paths.js ./
 EXPOSE 3100
 CMD ["node", "server.js"]

@@ -18,7 +18,7 @@ The three-container core handles files and sign-in. **Photos and hosted pages ar
 
 ### Send a file to the right people
 
-Choose **Upload (上传)**, pick a file, and set its visibility. **More settings (更多设置)** includes expiration. Find the result under **Mine (我的)** to change visibility or share a link or QR code. Pingvin Share provides accounts, configurable OIDC single sign-on and password-protected shares. Use Pingvin's share controls for passwords; the Portal prompts recipients to unlock protected files.
+Choose **Upload (上传)**, pick a file, and set its visibility. **More settings (更多设置)** includes expiration. In a desktop browser you can also **choose a folder (选择文件夹)** or drop one in: the folder layout is kept, the share page opens folders level by level, and the **ZIP download (打包下载)** extracts to the same tree. System files such as `.DS_Store` and `Thumbs.db` are skipped. Find the result under **Mine (我的)** to change visibility or share a link or QR code. Pingvin Share provides accounts, configurable OIDC single sign-on and password-protected shares. Use Pingvin's share controls for passwords; the Portal prompts recipients to unlock protected files.
 
 | Visibility | Who can open a file share? | Example |
 | --- | --- | --- |
