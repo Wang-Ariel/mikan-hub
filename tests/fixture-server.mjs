@@ -1848,6 +1848,202 @@ async function startMockImmichServer() {
   };
 }
 
+// === Mock Artifact Host（贴近 relay-artifact-host v1.2.0 的个人部署令牌自助接口）===
+// 生产中由 Caddy 把 /api/artifact-host/* 同源反代到独立服务，复用门户登录 Cookie；这里用纯函数实现同样的契约，
+// 既可挂成真实 HTTP 服务（契约测试），也可在 Playwright 中经 route 同源转发（浏览器 E2E）。
+//   GET  /api/artifact-host/my-token        → 200 { hasToken, prefix, createdAt, lastUsedAt, owner, user }，从不返回明文；未登录 401
+//   POST /api/artifact-host/my-token/rotate → 同源 Origin/Referer + (X-Requested-With: fetch 或 Sec-Fetch-Site: same-origin)，
+//        生成 mhk_<64 hex>、立即作废旧令牌，仅本次以 Cache-Control: no-store 返回 { token, prefix, createdAt, owner, envTemplate }
+// setMode("disabled") 模拟未启用托管：与 Caddyfile 的兜底一致，/api/artifact-host/* 一律回 404。
+export const ARTIFACT_HOST_TOKEN_RE = /^mhk_[0-9a-f]{64}$/;
+
+export function createMockArtifactHost({ users = [], publicOrigin = "" } = {}) {
+  const usersById = new Map(users.map((u) => [String(u.id), u]));
+  const tokens = new Map(); // userId -> { hash, prefix, createdAt, lastUsedAt }
+  const requests = [];
+  const statusOverrides = new Map(); // "my-token" | "rotate" -> { status, body, times }
+  let mode = "enabled";
+  let omitEnvTemplate = false;
+
+  const sha256 = (v) => crypto.createHash("sha256").update(String(v)).digest("hex");
+  const lowerHeaders = (headers) =>
+    Object.fromEntries(Object.entries(headers || {}).map(([k, v]) => [k.toLowerCase(), Array.isArray(v) ? v.join(", ") : String(v)]));
+  const json = (status, body, extra = {}) => ({
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...extra },
+    body: JSON.stringify(body),
+  });
+
+  function readCookie(headers, name) {
+    for (const part of String(headers.cookie || "").split(";")) {
+      const idx = part.indexOf("=");
+      if (idx > 0 && part.slice(0, idx).trim() === name) return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+    return "";
+  }
+
+  function authUser(headers) {
+    const raw = readCookie(headers, "access_token");
+    if (!raw) return null;
+    try {
+      const payload = jwt.verify(raw, JWT_SECRET, { algorithms: ["HS256"] });
+      return usersById.get(String(payload.sub)) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function expectedOrigin(headers) {
+    if (publicOrigin) return publicOrigin.replace(/\/+$/, "");
+    return headers.host ? `${headers["x-forwarded-proto"] || "http"}://${headers.host}` : "";
+  }
+
+  function csrfOk(headers) {
+    const expected = expectedOrigin(headers);
+    let source = headers.origin || "";
+    if (!source && headers.referer) {
+      try {
+        source = new URL(headers.referer).origin;
+      } catch {
+        source = "";
+      }
+    }
+    if (!expected || !source || source !== expected) return false;
+    return (
+      String(headers["x-requested-with"] || "").toLowerCase() === "fetch" ||
+      String(headers["sec-fetch-site"] || "").toLowerCase() === "same-origin"
+    );
+  }
+
+  const ownerOf = (u) => String(u.email || u.username || u.id).toLowerCase();
+  const publicUser = (u) => ({ id: u.id, username: u.username, email: u.email, displayName: u.displayName || u.username });
+
+  function takeOverride(kind) {
+    const o = statusOverrides.get(kind);
+    if (!o) return null;
+    o.times -= 1;
+    if (o.times <= 0) statusOverrides.delete(kind);
+    return o;
+  }
+
+  function handle({ method = "GET", path: reqPath = "/", headers: rawHeaders = {} } = {}) {
+    const headers = lowerHeaders(rawHeaders);
+    const pathname = String(reqPath).split("?")[0];
+    const kind =
+      pathname === "/api/artifact-host/my-token" ? "my-token" : pathname === "/api/artifact-host/my-token/rotate" ? "rotate" : "";
+    requests.push({ method: String(method).toUpperCase(), path: pathname, kind, headers });
+    if (mode === "disabled" || !pathname.startsWith("/api/artifact-host")) {
+      return { status: 404, headers: { "content-type": "text/plain; charset=utf-8" }, body: "Hosted artifacts module is disabled" };
+    }
+    const override = kind ? takeOverride(kind) : null;
+    if (override) {
+      if (override.body === undefined) {
+        return json(override.status, { statusCode: override.status, error: "mock_failure", message: `模拟故障 ${override.status}` });
+      }
+      return {
+        status: override.status,
+        headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+        body: typeof override.body === "string" ? override.body : JSON.stringify(override.body),
+      };
+    }
+    if (!kind) return json(404, { statusCode: 404, error: "not_found" });
+    const expectedMethod = kind === "rotate" ? "POST" : "GET";
+    if (String(method).toUpperCase() !== expectedMethod) {
+      return json(405, { statusCode: 405, error: "method_not_allowed" }, { allow: expectedMethod });
+    }
+    const user = authUser(headers);
+    if (!user) return json(401, { statusCode: 401, error: "unauthorized", message: "请先登录" });
+    if (kind === "my-token") {
+      const rec = tokens.get(user.id);
+      return json(200, {
+        hasToken: Boolean(rec),
+        prefix: rec ? rec.prefix : null,
+        createdAt: rec ? rec.createdAt : null,
+        lastUsedAt: rec ? rec.lastUsedAt : null,
+        owner: ownerOf(user),
+        user: publicUser(user),
+      });
+    }
+    if (!csrfOk(headers)) {
+      return json(403, { statusCode: 403, error: "csrf_rejected", message: "请求来源校验失败，请从门户设置页重试" });
+    }
+    const token = `mhk_${crypto.randomBytes(32).toString("hex")}`;
+    const rec = { hash: sha256(token), prefix: token.slice(0, 8), createdAt: new Date().toISOString(), lastUsedAt: null };
+    tokens.set(user.id, rec);
+    const body = { token, prefix: rec.prefix, createdAt: rec.createdAt, owner: ownerOf(user) };
+    if (!omitEnvTemplate) body.envTemplate = `RELAY_ARTIFACT_URL=${expectedOrigin(headers)}\nRELAY_ARTIFACT_TOKEN=${token}\n`;
+    return json(200, body, { pragma: "no-cache" });
+  }
+
+  return {
+    handle,
+    requests,
+    setMode(next) {
+      mode = next === "disabled" ? "disabled" : "enabled";
+    },
+    // 让接下来 times 次 kind（"my-token" | "rotate"）请求返回指定状态码；body 省略时返回标准 JSON 错误体。
+    failNext(kind, status, { times = 1, body } = {}) {
+      statusOverrides.set(kind, { status, times, body });
+    },
+    clearFailures() {
+      statusOverrides.clear();
+    },
+    setOmitEnvTemplate(v) {
+      omitEnvTemplate = Boolean(v);
+    },
+    // 模拟 share-to-relay 以 Bearer 令牌发布：仅当前有效令牌通过，并刷新最近使用时间。
+    useToken(token) {
+      const hash = sha256(token);
+      for (const [userId, rec] of tokens) {
+        if (rec.hash === hash) {
+          rec.lastUsedAt = new Date().toISOString();
+          return ownerOf(usersById.get(userId));
+        }
+      }
+      return null;
+    },
+    storedRecords() {
+      return Object.fromEntries([...tokens].map(([id, rec]) => [id, { ...rec }]));
+    },
+    reset() {
+      tokens.clear();
+      requests.length = 0;
+      statusOverrides.clear();
+      mode = "enabled";
+      omitEnvTemplate = false;
+    },
+  };
+}
+
+// 浏览器测试里模拟生产 Caddy 的同源反代：把 /api/artifact-host/* 交给 mock，浏览器真实携带的标头原样转交。
+// 夹具开启了 ENABLE_ARTIFACT_HOST，任何打开设置页的用例都应挂上它，否则门户直连会回 404。
+export async function routeArtifactHostThroughMock(context, mock) {
+  await context.route("**/api/artifact-host/**", async (route) => {
+    const req = route.request();
+    const out = mock.handle({ method: req.method(), path: new URL(req.url()).pathname, headers: await req.allHeaders() });
+    await route.fulfill({ status: out.status, headers: out.headers, body: out.body });
+  });
+}
+
+export async function startMockArtifactHostServer(opts = {}) {
+  const port = await getFreePort();
+  const url = `http://127.0.0.1:${port}`;
+  const mock = createMockArtifactHost({ ...opts, publicOrigin: opts.publicOrigin || url });
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const out = mock.handle({ method: req.method, path: req.url, headers: req.headers });
+      res.writeHead(out.status, out.headers);
+      res.end(out.body);
+    });
+  });
+  await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
+  return Object.assign(mock, {
+    url,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  });
+}
+
 export function signTestJwt(user) {
   const now = Math.floor(Date.now() / 1000);
   const header = b64u(JSON.stringify({ alg: "HS256", typ: "JWT" }));
@@ -2688,6 +2884,11 @@ export async function startFixtureServer(opts = {}) {
     mockImmich,
     mockPingvin,
     mockWebPush,
+    // 同源 /api/artifact-host/* 的模拟上游（浏览器测试经 Playwright route 转发，等价于 Caddy 反代）
+    mockArtifactHost: createMockArtifactHost({
+      users: [owner, familyUser, restrictedUser, reusedEmailUser, legacyUnboundUser],
+      publicOrigin: baseUrl,
+    }),
     ownerCookie: `access_token=${signTestJwt(owner)}`,
     familyCookie: `access_token=${signTestJwt(familyUser)}`,
     restrictedCookie: `access_token=${signTestJwt(restrictedUser)}`,

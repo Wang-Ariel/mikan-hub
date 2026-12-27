@@ -3392,6 +3392,152 @@ body:has(.topbar + #app-shell-body > main.container:first-child > .tab-control-b
 .settings-account-actions > .btn-danger:last-child:nth-child(odd) {
   grid-column: 1 / -1;
 }
+
+/* === 网页托管部署令牌卡片（设置页） === */
+.artifact-token-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.artifact-token-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+.artifact-token-title > .ico {
+  flex-shrink: 0;
+}
+.artifact-token-title > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.artifact-token-desc {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.artifact-token-body,
+.artifact-token-reveal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.artifact-token-body {
+  margin-top: 12px;
+}
+.artifact-token-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.artifact-token-empty {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.artifact-token-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg, #faf8f4);
+  font-size: 12.5px;
+}
+.artifact-token-meta > div {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+}
+.artifact-token-meta dt {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.artifact-token-meta dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.artifact-token-meta code,
+.artifact-token-alert code,
+.artifact-token-env {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+.artifact-token-meta code,
+.artifact-token-alert code {
+  font-size: 12px;
+}
+.artifact-token-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.artifact-token-alert > .ico {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.artifact-token-alert > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.artifact-token-alert.is-error {
+  background: var(--danger-soft);
+  border: 1px solid rgba(220, 38, 38, 0.22);
+  color: #b91c1c;
+}
+.artifact-token-alert.is-warning {
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+  color: #9a3412;
+}
+.artifact-token-env {
+  margin: 0;
+  max-width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+  -webkit-user-select: all;
+  user-select: all;
+}
+.artifact-token-env:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.artifact-token-block {
+  width: 100%;
+  justify-content: center;
+}
+.artifact-token-block > .ico,
+.artifact-token-block > .btn-spinner {
+  flex-shrink: 0;
+}
 .modal-body .app-update-card {
   margin-bottom: 0;
   border-radius: 16px;

@@ -522,7 +522,7 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
     assert.ok(hasPythonTestCommand(ciActiveLines, file), `ci.yml must execute tests/${file}`);
     assert.ok(hasPythonTestCommand(ciLocalActiveLines, file), `scripts/ci-local.sh must execute tests/${file}`);
   }
-  for (const file of ["album-review.mjs", "shared-family.mjs", "album-meta.mjs", "duplicate-review.mjs", "vision-picker.mjs", "api-integration.mjs", "drop-relay.mjs", "drop-push.mjs", "drop-shortcut.mjs"]) {
+  for (const file of ["album-review.mjs", "shared-family.mjs", "album-meta.mjs", "duplicate-review.mjs", "vision-picker.mjs", "api-integration.mjs", "drop-relay.mjs", "drop-push.mjs", "drop-shortcut.mjs", "artifact-token-settings.mjs"]) {
     assert.ok(hasNodeCommand(ciActiveLines, file), `ci.yml Gate 3 must execute tests/${file}`);
     assert.ok(hasNodeCommand(ciLocalActiveLines, file), `scripts/ci-local.sh Gate 3 must execute tests/${file}`);
   }

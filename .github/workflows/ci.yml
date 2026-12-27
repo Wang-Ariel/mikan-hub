@@ -228,6 +228,7 @@ jobs:
             node vision-picker.mjs
             node sw-thumb-cache.mjs
             node delete-tombstones.mjs
+            node artifact-token-settings.mjs
           ) > "$LANE_A_LOG" 2>&1 &
           LANE_A_PID=$!
 
@@ -283,6 +284,7 @@ jobs:
             node drop-ui.mjs
             node desktop-auth-ui.mjs
             node oauth-login-ui.mjs
+            node artifact-token-settings-ui.mjs
           ) > "$FEATURE_UI_LOG" 2>&1 &
           FEATURE_PID=$!
 
