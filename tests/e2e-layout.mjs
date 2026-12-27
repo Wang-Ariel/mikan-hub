@@ -3381,6 +3381,7 @@ async function dispatchTouchSwipe(cdp, startX, startY, endX, endY) {
   });
 }
 
+let primaryErr = null;
 try {
   if (UI_FAST_MODE) {
     await runUniversalUiGuardrailsSuite();
@@ -10782,6 +10783,7 @@ try {
       );
 
       let exclStatuses;
+      let exclPrimaryErr = null;
       try {
         exclStatuses = await pageCache.evaluate(
           async ({ aid, apkPath, posCtrlPath, non200Path, noStorePath, postPath, opaqueUrl, sseDevToken }) => {
@@ -10832,20 +10834,43 @@ try {
             sseDevToken: sseDevReg.deviceToken,
           }
         );
+      } catch (err) {
+        exclPrimaryErr = err;
       } finally {
-        const opaqueClosed = new Promise((r) => opaqueServer.close(r));
-        opaqueServer.closeAllConnections?.();
-        await awaitWithTimeout(opaqueClosed, "11C opaqueServer.close()", 5000);
-        await bctxCache.unroute(`**${posCtrlThumbPath}`);
-        await bctxCache.unroute("**/api/auth/token");
-        await bctxCache.unroute(`**${apkStreamPath}`);
-        await bctxCache.unroute(`**${non200ThumbPath}`);
-        await bctxCache.unroute(`**${noStoreThumbPath}`);
-        await bctxCache.unroute(`**${postThumbPath}`);
-        await fetch(`${ctx.baseUrl}/api/family/notifications/devices/and-e2e-sw-sse-1`, {
-          method: "DELETE",
-          headers: { Cookie: ctx.ownerCookie },
-        }).catch(() => {});
+        const cleanupErrs = [];
+        const runCleanup = async (label, fn) => {
+          try {
+            await fn();
+          } catch (err) {
+            cleanupErrs.push(`${label}: ${err?.message || err}`);
+          }
+        };
+        await runCleanup("11C opaqueServer.close()", async () => {
+          const opaqueClosed = new Promise((r) => opaqueServer.close(r));
+          opaqueServer.closeAllConnections?.();
+          await awaitWithTimeout(opaqueClosed, "11C opaqueServer.close()", 5000);
+        });
+        await runCleanup("unroute posCtrlThumbPath", () => bctxCache.unroute(`**${posCtrlThumbPath}`));
+        await runCleanup("unroute /api/auth/token", () => bctxCache.unroute("**/api/auth/token"));
+        await runCleanup("unroute apkStreamPath", () => bctxCache.unroute(`**${apkStreamPath}`));
+        await runCleanup("unroute non200ThumbPath", () => bctxCache.unroute(`**${non200ThumbPath}`));
+        await runCleanup("unroute noStoreThumbPath", () => bctxCache.unroute(`**${noStoreThumbPath}`));
+        await runCleanup("unroute postThumbPath", () => bctxCache.unroute(`**${postThumbPath}`));
+        await runCleanup("delete sse device", () =>
+          fetch(`${ctx.baseUrl}/api/family/notifications/devices/and-e2e-sw-sse-1`, {
+            method: "DELETE",
+            headers: { Cookie: ctx.ownerCookie },
+          })
+        );
+        if (exclPrimaryErr) {
+          if (cleanupErrs.length > 0) {
+            console.error(`[WARN] 11C secondary cleanup issues: ${cleanupErrs.join("; ")}`);
+          }
+          throw exclPrimaryErr;
+        }
+        if (cleanupErrs.length > 0) {
+          throw new Error(`11C cleanup failed: ${cleanupErrs.join("; ")}`);
+        }
       }
       assert.equal(exclStatuses.posCtrlStatus, 200, "R2-M06: Positive control mocked thumbnail must return 200");
       assert.equal(exclStatuses.authStatus, 200, "Exclusion probe GET /api/auth/token must succeed with 200");
@@ -13830,12 +13855,28 @@ try {
 
   console.log("ALL Gate 4 Playwright E2E & layout tests passed!\n");
   }
+} catch (err) {
+  primaryErr = err;
 } finally {
   releaseAllPendingRouteGates();
-  await awaitWithTimeout(browser.close(), "browser.close()", 15000).catch((err) => {
-    console.error(`[WARN] browser.close() cleanup issue: ${err?.message || err}`);
-  });
-  await awaitWithTimeout(ctx.stop(), "fixture-server ctx.stop()", 15000).catch((err) => {
-    console.error(`[WARN] ctx.stop() cleanup issue: ${err?.message || err}`);
-  });
+  const cleanupErrs = [];
+  try {
+    await awaitWithTimeout(browser.close(), "browser.close()", 15000);
+  } catch (err) {
+    cleanupErrs.push(`browser.close(): ${err?.message || err}`);
+  }
+  try {
+    await awaitWithTimeout(ctx.stop(), "fixture-server ctx.stop()", 15000);
+  } catch (err) {
+    cleanupErrs.push(`ctx.stop(): ${err?.message || err}`);
+  }
+  if (primaryErr) {
+    if (cleanupErrs.length > 0) {
+      console.error(`[WARN] Teardown cleanup issues after test failure: ${cleanupErrs.join("; ")}`);
+    }
+    throw primaryErr;
+  }
+  if (cleanupErrs.length > 0) {
+    throw new Error(`Teardown cleanup failed: ${cleanupErrs.join("; ")}`);
+  }
 }

@@ -465,12 +465,40 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
   assert.ok(ci.includes("hub-pet-ci sh -ec") && ci.includes("exec node /tests/pet-image-e2e.mjs"),
     "必须在真实宠物镜像中执行离线端到端测试");
   // Prevent silent test orphaning across ci.yml, scripts/ci-local.sh, and detect-ui-changes.mjs
-  const activeLines = (text) =>
-    text
-      .split(/\r?\n/)
+  const activeShellLines = (lines) =>
+    lines
       .map((line) => line.trim())
       .filter((line) => line.length > 0 && !line.startsWith("#"))
-      .map((line) => line.replace(/\s+#.*$/, "").trim());
+      .map((line) => line.replace(/\s+#.*$/, "").trim())
+      .filter((line) => line.length > 0 && !/^(?:echo|printf)(?:\s|$)/.test(line));
+  const extractCiRunLines = (yamlText) => {
+    const rawLines = yamlText.split(/\r?\n/);
+    const collected = [];
+    for (let i = 0; i < rawLines.length; i += 1) {
+      const line = rawLines[i];
+      if (/^\s*#/.test(line)) continue;
+      const m = line.match(/^(\s*(?:-\s+)?)run:\s*(.*)$/);
+      if (!m) continue;
+      const keyIndent = line.indexOf("run:");
+      const rest = m[2].replace(/\s+#.*$/, "").trim();
+      if (/^[|>][+-]?\d*$/.test(rest)) {
+        for (let j = i + 1; j < rawLines.length; j += 1) {
+          const bodyLine = rawLines[j];
+          if (bodyLine.trim() === "") {
+            i = j;
+            continue;
+          }
+          const indent = bodyLine.match(/^(\s*)/)[1].length;
+          if (indent <= keyIndent) break;
+          collected.push(bodyLine);
+          i = j;
+        }
+      } else if (rest.length > 0) {
+        collected.push(rest);
+      }
+    }
+    return activeShellLines(collected);
+  };
   const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const hasNodeCommand = (lines, cmdArgs) => {
     const re = new RegExp(`(?:^|[;&|\\s])node\\s+${escapeRegExp(cmdArgs)}(?:$|[;&|\\s])`);
@@ -480,8 +508,8 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
     const re = new RegExp(`(?:^|[;&|\\s])(?:python3?|"?\\$PY_BIN"?)\\s+(?:-B\\s+)?${escapeRegExp(file)}(?:$|[;&|\\s])`);
     return lines.some((line) => re.test(line));
   };
-  const ciActiveLines = activeLines(ci);
-  const ciLocalActiveLines = activeLines(ciLocal);
+  const ciActiveLines = extractCiRunLines(ci);
+  const ciLocalActiveLines = activeShellLines(ciLocal.split(/\r?\n/));
 
   let testEntries = [];
   try {
@@ -542,27 +570,45 @@ step("Gate 1 zero-secret community privacy & supply-chain guard (all tracked fil
     assert.ok(hasNodeCommand(ciActiveLines, file), `ci.yml Gate 3 must execute tests/${file}`);
     assert.ok(hasNodeCommand(ciLocalActiveLines, file), `scripts/ci-local.sh Gate 3 must execute tests/${file}`);
   }
-  assert.ok(
-    ci.includes("unittest discover -s /pet-review-src -p \"test_*.py\"") && ci.includes("/opt/pet-env/bin/python"),
-    "ci.yml Gate 3 must execute contrib/pet-review/test_*.py inside hub-pet-ci"
-  );
-  assert.ok(
-    ci.includes("desktop-windows-ci:") &&
-      ci.includes("dotnet test desktop/windows/OrangeHub.Core.Tests/OrangeHub.Core.Tests.csproj -c Release") &&
-      ci.includes("dotnet build desktop/windows/OrangeHub.App/OrangeHub.App.csproj -c Release"),
-    "ci.yml must include path-gated Gate 5B desktop-windows-ci running OrangeHub.Core.Tests & OrangeHub.App Release build"
-  );
-  const jobsIdx = ci.search(/^jobs:\s*$/m);
-  assert.ok(jobsIdx >= 0, "ci.yml must define jobs section");
-  const jobsSection = ci.slice(jobsIdx);
-  const jobHeaders = [...jobsSection.matchAll(/^  ([a-z0-9-]+):\s*$/gm)].map((m) => m[1]);
-  assert.ok(jobHeaders.length >= 5, "ci.yml must define CI/CD jobs");
-  for (const jobId of jobHeaders) {
-    const startIdx = jobsSection.indexOf(`\n  ${jobId}:`);
-    const nextMatch = jobsSection.slice(startIdx + 4).search(/\n  [a-z0-9-]+:\s*\r?\n/);
-    const block = nextMatch === -1 ? jobsSection.slice(startIdx) : jobsSection.slice(startIdx, startIdx + 4 + nextMatch);
-    assert.ok(/^\s+timeout-minutes:\s+\d+/m.test(block), `ci.yml job '${jobId}' must declare an explicit timeout-minutes`);
+  // Parse jobs: section strictly by 2-space job keys to verify job-level timeout-minutes and effective run: commands
+  const ciLines = ci.split(/\r?\n/);
+  const jobsLineIdx = ciLines.findIndex((l) => /^jobs:\s*(?:#.*)?$/.test(l));
+  assert.ok(jobsLineIdx >= 0, "ci.yml must define jobs section");
+  const jobBlocks = new Map();
+  let curJobId = null;
+  let curJobLines = [];
+  for (let i = jobsLineIdx + 1; i < ciLines.length; i += 1) {
+    const line = ciLines[i];
+    if (line.length > 0 && !line.startsWith(" ") && !line.startsWith("#")) break;
+    const hdr = line.match(/^  ([a-z0-9-]+):\s*(?:#.*)?$/);
+    if (hdr) {
+      if (curJobId) jobBlocks.set(curJobId, curJobLines);
+      curJobId = hdr[1];
+      curJobLines = [];
+    } else if (curJobId) {
+      curJobLines.push(line);
+    }
   }
+  if (curJobId) jobBlocks.set(curJobId, curJobLines);
+  assert.ok(jobBlocks.size >= 5, `ci.yml must define CI/CD jobs, found ${jobBlocks.size}`);
+  for (const [jobId, lines] of jobBlocks.entries()) {
+    const stepsIdx = lines.findIndex((l) => /^    steps:\s*(?:#.*)?$/.test(l));
+    const headerLines = stepsIdx >= 0 ? lines.slice(0, stepsIdx) : lines;
+    const hasJobTimeout = headerLines.some((l) => /^    timeout-minutes:\s+[1-9]\d*\s*(?:#.*)?$/.test(l));
+    assert.ok(hasJobTimeout, `ci.yml job '${jobId}' must declare a direct job-level timeout-minutes before steps:`);
+  }
+  const gate13RunLines = extractCiRunLines((jobBlocks.get("gate1-3-docker-ci") || []).join("\n"));
+  assert.ok(
+    gate13RunLines.some((l) => /\/opt\/pet-env\/bin\/python\b.*-m\s+unittest\s+discover\s+-s\s+\/pet-review-src\s+-p\s+"test_\*\.py"/.test(l)),
+    "ci.yml gate1-3-docker-ci must execute contrib/pet-review/test_*.py inside hub-pet-ci"
+  );
+  assert.ok(jobBlocks.has("desktop-windows-ci"), "ci.yml must define path-gated Gate 5B desktop-windows-ci job");
+  const desktopRunLines = extractCiRunLines((jobBlocks.get("desktop-windows-ci") || []).join("\n"));
+  assert.ok(
+    desktopRunLines.some((l) => /(?:^|[;&|\s])dotnet\s+test\s+desktop\/windows\/OrangeHub\.Core\.Tests\/OrangeHub\.Core\.Tests\.csproj\s+-c\s+Release(?:\s|$)/.test(l)) &&
+      desktopRunLines.some((l) => /(?:^|[;&|\s])dotnet\s+build\s+desktop\/windows\/OrangeHub\.App\/OrangeHub\.App\.csproj\s+-c\s+Release(?:\s|$)/.test(l)),
+    "ci.yml desktop-windows-ci must execute OrangeHub.Core.Tests & OrangeHub.App Release build"
+  );
   const dockerfile = read("family-hub/Dockerfile");
   assert.ok(dockerfile.includes("package-lock.json") && dockerfile.includes("npm ci --omit=dev"), "family-hub/Dockerfile must install via npm ci --omit=dev with package-lock.json");
   const petDockerfile = read("contrib/pet-review/Dockerfile");

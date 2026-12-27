@@ -137,12 +137,16 @@ jobs:
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `desktop_changed=${val}\n`, "utf8");
           };
           const ev = process.env.EVENT_NAME || "";
-          if (ev === "workflow_dispatch") {
-            emit(true, "workflow_dispatch");
-            process.exit(0);
-          }
           let range = "";
-          if (ev === "pull_request") {
+          if (ev === "workflow_dispatch") {
+            try {
+              execFileSync("git", ["cat-file", "-e", "HEAD~1^{commit}"], { stdio: "ignore" });
+              range = "HEAD~1..HEAD";
+            } catch {
+              emit(false, "workflow_dispatch_no_parent");
+              process.exit(0);
+            }
+          } else if (ev === "pull_request") {
             const base = `origin/${process.env.BASE_REF || ""}`;
             try {
               execFileSync("git", ["cat-file", "-e", `${base}^{commit}`], { stdio: "ignore" });
@@ -281,8 +285,15 @@ jobs:
         working-directory: tests
         run: |
           set -euo pipefail
+          LANE_A_LOG="${RUNNER_TEMP}/gate3-lane-a.log"
           LANE_B_LOG="${RUNNER_TEMP}/gate3-lane-b.log"
           LANE_C_LOG="${RUNNER_TEMP}/gate3-lane-c.log"
+
+          (
+            set -euo pipefail
+            node api-integration.mjs
+          ) > "$LANE_A_LOG" 2>&1 &
+          LANE_A_PID=$!
 
           (
             set -euo pipefail
@@ -312,8 +323,8 @@ jobs:
           ) > "$LANE_C_LOG" 2>&1 &
           LANE_C_PID=$!
 
-          API_RC=0
-          node api-integration.mjs || API_RC=$?
+          LANE_A_RC=0
+          wait "$LANE_A_PID" || LANE_A_RC=$?
 
           LANE_B_RC=0
           wait "$LANE_B_PID" || LANE_B_RC=$?
@@ -321,12 +332,14 @@ jobs:
           LANE_C_RC=0
           wait "$LANE_C_PID" || LANE_C_RC=$?
 
+          echo "=== Gate 3 Lane A (api-integration) exit=${LANE_A_RC} ==="
+          cat "$LANE_A_LOG"
           echo "=== Gate 3 Lane B (duplicate-review / share-folder) exit=${LANE_B_RC} ==="
           cat "$LANE_B_LOG"
           echo "=== Gate 3 Lane C (Deploy/Android/Album/Drop/OAuth/SW/Tombstone/Preview/Token) exit=${LANE_C_RC} ==="
           cat "$LANE_C_LOG"
-          if [ "$API_RC" -ne 0 ] || [ "$LANE_B_RC" -ne 0 ] || [ "$LANE_C_RC" -ne 0 ]; then
-            echo "Gate 3 failed (api-integration=${API_RC}, lane-b=${LANE_B_RC}, lane-c=${LANE_C_RC})" >&2
+          if [ "$LANE_A_RC" -ne 0 ] || [ "$LANE_B_RC" -ne 0 ] || [ "$LANE_C_RC" -ne 0 ]; then
+            echo "Gate 3 failed (lane-a=${LANE_A_RC}, lane-b=${LANE_B_RC}, lane-c=${LANE_C_RC})" >&2
             exit 1
           fi
 
@@ -438,7 +451,18 @@ jobs:
           E2E_UI_FAST: "0"
         run: |
           set -euo pipefail
+          LANE1_LOG="${RUNNER_TEMP}/gate4-feature-lane1.log"
           LANE2_LOG="${RUNNER_TEMP}/gate4-feature-lane2.log"
+          (
+            set -euo pipefail
+            node album-rules-ui.mjs
+            node drop-ui.mjs
+            node desktop-auth-ui.mjs
+            node oauth-login-ui.mjs
+            node share-folder-ui.mjs
+          ) > "$LANE1_LOG" 2>&1 &
+          LANE1_PID=$!
+
           (
             set -euo pipefail
             node shared-family-ui.mjs
@@ -451,18 +475,13 @@ jobs:
           LANE2_PID=$!
 
           LANE1_RC=0
-          (
-            set -euo pipefail
-            node album-rules-ui.mjs
-            node drop-ui.mjs
-            node desktop-auth-ui.mjs
-            node oauth-login-ui.mjs
-            node share-folder-ui.mjs
-          ) || LANE1_RC=$?
+          wait "$LANE1_PID" || LANE1_RC=$?
 
           LANE2_RC=0
           wait "$LANE2_PID" || LANE2_RC=$?
 
+          echo "=== Gate 4B Lane 1 (album-rules / drop / desktop-auth / oauth-login / share-folder) exit=${LANE1_RC} ==="
+          cat "$LANE1_LOG"
           echo "=== Gate 4B Lane 2 (shared-family / duplicate / album-organize / album-review / preview-images / artifact-token-settings) exit=${LANE2_RC} ==="
           cat "$LANE2_LOG"
           if [ "$LANE1_RC" -ne 0 ] || [ "$LANE2_RC" -ne 0 ]; then
@@ -579,7 +598,7 @@ jobs:
     name: Optional Auto-CD Deploy & Gate 6 Live Smoke Test
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [detect-changes, web-and-contract-ci, android-build-ci, desktop-windows-ci]
+    needs: [detect-changes, web-and-contract-ci, android-build-ci]
     if: >
       always() &&
       vars.ENABLE_AUTO_CD == 'true' &&
@@ -588,9 +607,7 @@ jobs:
       needs.detect-changes.result == 'success' &&
       needs.web-and-contract-ci.result == 'success' &&
       ((needs.detect-changes.outputs.android_changed == 'true' && needs.android-build-ci.result == 'success') ||
-       (needs.detect-changes.outputs.android_changed == 'false' && (needs.android-build-ci.result == 'skipped' || needs.android-build-ci.result == 'success'))) &&
-      ((needs.detect-changes.outputs.desktop_changed == 'true' && needs.desktop-windows-ci.result == 'success') ||
-       (needs.detect-changes.outputs.desktop_changed == 'false' && (needs.desktop-windows-ci.result == 'skipped' || needs.desktop-windows-ci.result == 'success')))
+       (needs.detect-changes.outputs.android_changed == 'false' && (needs.android-build-ci.result == 'skipped' || needs.android-build-ci.result == 'success')))
     concurrency:
       group: deploy-mikan-hub
       cancel-in-progress: false
