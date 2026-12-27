@@ -10750,41 +10750,55 @@ try {
         res.writeHead(200, { "Content-Type": "image/png", Connection: "close" });
         res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
       });
-      const opaquePort = await new Promise((r) => opaqueServer.listen(0, "127.0.0.1", () => r(opaqueServer.address().port)));
+      let opaqueListening = false;
+      const registeredRoutes = [];
+      const registerRoute = async (pattern, handler) => {
+        await bctxCache.route(pattern, handler);
+        registeredRoutes.push(pattern);
+      };
       const fullCacheableThumbHeaders = {
         "Content-Type": "image/png",
         "Cache-Control": "private, max-age=86400",
         "X-FH-Thumb-Owner": ownerId,
         "X-FH-Thumb-Media-Rev": ownerMediaRev,
       };
-      // R2-M06: Positive control MUST be cached, proving 206, no-store, and POST-thumb are rejected SOLELY for their negative attribute!
-      await bctxCache.route(`**${posCtrlThumbPath}`, (route) =>
-        route.fulfill({ status: 200, headers: fullCacheableThumbHeaders, body: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })
-      );
-      // R2-M06: GET /api/auth/token with cacheable headers so SW /api/auth/* GET route exclusion itself is proven!
-      await bctxCache.route("**/api/auth/token", (route) =>
-        route.fulfill({ status: 200, headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=3600", "X-FH-Thumb-Owner": ownerId, "X-FH-Thumb-Media-Rev": ownerMediaRev }, body: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })
-      );
-      await bctxCache.route(`**${apkStreamPath}`, (route) =>
-        route.fulfill({ status: 200, headers: { "Content-Type": "application/vnd.android.package-archive", "Cache-Control": "public, max-age=3600" }, body: Buffer.from("PK\x03\x04mockapk") })
-      );
-      await bctxCache.route(`**${non200ThumbPath}`, (route) =>
-        route.fulfill({ status: 206, headers: fullCacheableThumbHeaders, body: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })
-      );
-      await bctxCache.route(`**${noStoreThumbPath}`, (route) =>
-        route.fulfill({
-          status: 200,
-          headers: Object.assign({}, fullCacheableThumbHeaders, { "Cache-Control": "private, no-store" }),
-          body: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
-        })
-      );
-      await bctxCache.route(`**${postThumbPath}`, (route) =>
-        route.fulfill({ status: 200, headers: fullCacheableThumbHeaders, body: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })
-      );
 
       let exclStatuses;
       let exclPrimaryErr = null;
       try {
+        const opaquePort = await new Promise((resolve, reject) => {
+          opaqueServer.once("error", reject);
+          opaqueServer.listen(0, "127.0.0.1", () => {
+            opaqueServer.off("error", reject);
+            opaqueListening = true;
+            resolve(opaqueServer.address().port);
+          });
+        });
+        // R2-M06: Positive control MUST be cached, proving 206, no-store, and POST-thumb are rejected SOLELY for their negative attribute!
+        await registerRoute(`**${posCtrlThumbPath}`, (route) =>
+          route.fulfill({ status: 200, headers: fullCacheableThumbHeaders, body: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })
+        );
+        // R2-M06: GET /api/auth/token with cacheable headers so SW /api/auth/* GET route exclusion itself is proven!
+        await registerRoute("**/api/auth/token", (route) =>
+          route.fulfill({ status: 200, headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=3600", "X-FH-Thumb-Owner": ownerId, "X-FH-Thumb-Media-Rev": ownerMediaRev }, body: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })
+        );
+        await registerRoute(`**${apkStreamPath}`, (route) =>
+          route.fulfill({ status: 200, headers: { "Content-Type": "application/vnd.android.package-archive", "Cache-Control": "public, max-age=3600" }, body: Buffer.from("PK\x03\x04mockapk") })
+        );
+        await registerRoute(`**${non200ThumbPath}`, (route) =>
+          route.fulfill({ status: 206, headers: fullCacheableThumbHeaders, body: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })
+        );
+        await registerRoute(`**${noStoreThumbPath}`, (route) =>
+          route.fulfill({
+            status: 200,
+            headers: Object.assign({}, fullCacheableThumbHeaders, { "Cache-Control": "private, no-store" }),
+            body: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+          })
+        );
+        await registerRoute(`**${postThumbPath}`, (route) =>
+          route.fulfill({ status: 200, headers: fullCacheableThumbHeaders, body: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })
+        );
+
         exclStatuses = await pageCache.evaluate(
           async ({ aid, apkPath, posCtrlPath, non200Path, noStorePath, postPath, opaqueUrl, sseDevToken }) => {
             const posCtrlRes = await fetch(posCtrlPath, { credentials: "include" });
@@ -10845,23 +10859,33 @@ try {
             cleanupErrs.push(`${label}: ${err?.message || err}`);
           }
         };
-        await runCleanup("11C opaqueServer.close()", async () => {
-          const opaqueClosed = new Promise((r) => opaqueServer.close(r));
-          opaqueServer.closeAllConnections?.();
-          await awaitWithTimeout(opaqueClosed, "11C opaqueServer.close()", 5000);
+        if (opaqueListening) {
+          await runCleanup("11C opaqueServer.close()", async () => {
+            const opaqueClosed = new Promise((resolve, reject) =>
+              opaqueServer.close((err) => (err ? reject(err) : resolve()))
+            );
+            opaqueServer.closeAllConnections?.();
+            await awaitWithTimeout(opaqueClosed, "11C opaqueServer.close()", 5000);
+          });
+        }
+        for (const pattern of registeredRoutes) {
+          await runCleanup(`unroute ${pattern}`, () =>
+            awaitWithTimeout(bctxCache.unroute(pattern), `11C unroute ${pattern}`, 5000)
+          );
+        }
+        await runCleanup("delete sse device", async () => {
+          const res = await awaitWithTimeout(
+            fetch(`${ctx.baseUrl}/api/family/notifications/devices/and-e2e-sw-sse-1`, {
+              method: "DELETE",
+              headers: { Cookie: ctx.ownerCookie },
+            }),
+            "11C delete sse device",
+            5000
+          );
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
         });
-        await runCleanup("unroute posCtrlThumbPath", () => bctxCache.unroute(`**${posCtrlThumbPath}`));
-        await runCleanup("unroute /api/auth/token", () => bctxCache.unroute("**/api/auth/token"));
-        await runCleanup("unroute apkStreamPath", () => bctxCache.unroute(`**${apkStreamPath}`));
-        await runCleanup("unroute non200ThumbPath", () => bctxCache.unroute(`**${non200ThumbPath}`));
-        await runCleanup("unroute noStoreThumbPath", () => bctxCache.unroute(`**${noStoreThumbPath}`));
-        await runCleanup("unroute postThumbPath", () => bctxCache.unroute(`**${postThumbPath}`));
-        await runCleanup("delete sse device", () =>
-          fetch(`${ctx.baseUrl}/api/family/notifications/devices/and-e2e-sw-sse-1`, {
-            method: "DELETE",
-            headers: { Cookie: ctx.ownerCookie },
-          })
-        );
         if (exclPrimaryErr) {
           if (cleanupErrs.length > 0) {
             console.error(`[WARN] 11C secondary cleanup issues: ${cleanupErrs.join("; ")}`);
