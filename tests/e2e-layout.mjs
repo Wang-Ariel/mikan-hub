@@ -5018,7 +5018,11 @@ try {
     await bctxWeb.addCookies([
       { name: "access_token", value: ctx.ownerCookie.replace("access_token=", ""), domain: urlObj.hostname, path: "/" },
     ]);
-    await bctxWeb.addInitScript(`
+    // context.addInitScript 也会在子 frame 里执行：网页卡片缩略图 iframe 是 sandbox="allow-same-origin"，
+    // 与父页同源、共享 localStorage / sessionStorage，退出时 render() 重挂它会把预置的 device id 写回去。
+    // 只面向顶层页面的预置脚本一律先判断 window !== window.top 直接返回。
+    await bctxWeb.addInitScript(`(function () {
+      if (window !== window.top) return;
       try {
         if (window.location && window.location.origin && window.location.origin.startsWith("http")) {
           window.localStorage.setItem("family_hub_device_id", "wp-signout-test-1");
@@ -5044,7 +5048,7 @@ try {
         },
         configurable: true
       });
-    `);
+    })();`);
     const pageWeb = await bctxWeb.newPage();
     const webErrors = [];
     pageWeb.on("pageerror", (e) => webErrors.push(e.message));
@@ -6868,7 +6872,9 @@ try {
     await bctxM3.addCookies([
       { name: "access_token", value: ctx.ownerCookie.replace("access_token=", ""), domain: urlObj.hostname, path: "/" },
     ]);
-    await bctxM3.addInitScript(`
+    // 只面向顶层页面：同源缩略图 iframe 共享 localStorage，不能在子 frame 里重写 device id（见 Part C 注释）
+    await bctxM3.addInitScript(`(function () {
+      if (window !== window.top) return;
       window.__M3_PUSH_MODE__ = "unsub_false"; // "unsub_false" | "query_throw" | "absent"
       try {
         if (window.location && window.location.origin && window.location.origin.startsWith("http")) {
@@ -6903,7 +6909,7 @@ try {
         },
         configurable: true
       });
-    `);
+    })();`);
     const pageM3 = await bctxM3.newPage();
     let m3SignOutHits = 0;
     let m3DeleteMode = "500";
@@ -7936,7 +7942,9 @@ try {
       await bctxM3DesktopIllegal.addCookies([
         { name: "access_token", value: ctx.ownerCookie.replace("access_token=", ""), domain: urlObj.hostname, path: "/" },
       ]);
-      await bctxM3DesktopIllegal.addInitScript(`
+      // 只面向顶层页面：同源缩略图 iframe 共享 localStorage，不能在子 frame 里重写 device id（见 Part C 注释）
+      await bctxM3DesktopIllegal.addInitScript(`(function () {
+        if (window !== window.top) return;
         window.__M3_DESKTOP_UNSUB_CALLS__ = 0;
         try {
           if (window.location && window.location.origin && window.location.origin.startsWith("http")) {
@@ -7955,7 +7963,7 @@ try {
           configurable: true,
           value: { register: async () => fakeReg, getRegistration: async () => fakeReg, ready: Promise.resolve(fakeReg) },
         });
-      `);
+      })();`);
       const pageM3DesktopIllegal = await bctxM3DesktopIllegal.newPage();
       await pageM3DesktopIllegal.route("**/api/family/notifications/config", (route) =>
         route.fulfill({
@@ -8513,7 +8521,9 @@ try {
         ]);
         const pageRace = await bctxRace.newPage();
         // Pre-seed Explore nav state so Explore UI renders before boot completes
+        // 只面向顶层页面：同源缩略图 iframe 与父页共享 sessionStorage（见 Part C 注释）
         await pageRace.addInitScript(() => {
+          if (window !== window.top) return;
           try {
             window.sessionStorage.setItem("family_hub_nav_state_v1", JSON.stringify({ tab: "photos", sub: "explore" }));
             window.sessionStorage.setItem("family_hub_active_tab", "photos");
