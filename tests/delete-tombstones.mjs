@@ -260,8 +260,8 @@ await step("[R3-2] Web restore-all resumes an incomplete reconcile (bounded) and
 });
 
 await step("[R4] Client restore/reconcile timeouts exceed the server worst case; the reconcile budget is enforced mid-page", async () => {
-  const appSrc = fs.readFileSync(path.join(ROOT, "family-hub/public/app.js"), "utf8");
-  const serverSrc = fs.readFileSync(path.join(ROOT, "family-hub/server.js"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "family-hub/public/app.js"), "utf8").replace(/\r\n/g, "\n");
+  const serverSrc = fs.readFileSync(path.join(ROOT, "family-hub/server.js"), "utf8").replace(/\r\n/g, "\n");
   const num = (src, re, label) => {
     const m = src.match(re);
     assert.ok(m, `missing ${label}`);

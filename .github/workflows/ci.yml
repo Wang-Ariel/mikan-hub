@@ -19,9 +19,11 @@ jobs:
     name: Detect Android & Release Eligibility (Zero-Secret Community Default)
     if: github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && vars.ENABLE_AUTO_CD == 'true')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       android_changed: ${{ steps.detect.outputs.android_changed }}
       ui_changed: ${{ steps.detect_ui.outputs.ui_changed }}
+      desktop_changed: ${{ steps.detect_desktop.outputs.desktop_changed }}
       baseline_status: ${{ steps.detect.outputs.baseline_status }}
       version_base_ref: ${{ steps.detect.outputs.version_base_ref }}
       published_version_code: ${{ steps.detect.outputs.published_version_code }}
@@ -118,9 +120,69 @@ jobs:
             node scripts/detect-ui-changes.mjs --mode git-push --before-ref "${BEFORE_SHA:-}"
           fi
 
-  web-and-contract-ci:
-    name: Gates 1-4 (Static, Privacy Guard, Contract, API & Mobile E2E)
+      - name: Detect Windows Desktop changes (Gate 5B path-based tiering, fail-closed)
+        id: detect_desktop
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const { execFileSync } = require("node:child_process");
+          const fs = require("node:fs");
+          const emit = (changed, reason) => {
+            const val = changed ? "true" : "false";
+            console.log(`desktop_changed=${val} (${reason})`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `desktop_changed=${val}\n`, "utf8");
+          };
+          const ev = process.env.EVENT_NAME || "";
+          let range = "";
+          if (ev === "workflow_dispatch") {
+            try {
+              execFileSync("git", ["cat-file", "-e", "HEAD~1^{commit}"], { stdio: "ignore" });
+              range = "HEAD~1..HEAD";
+            } catch {
+              emit(true, "workflow_dispatch_no_parent");
+              process.exit(0);
+            }
+          } else if (ev === "pull_request") {
+            const base = `origin/${process.env.BASE_REF || ""}`;
+            try {
+              execFileSync("git", ["cat-file", "-e", `${base}^{commit}`], { stdio: "ignore" });
+              range = `${base}...HEAD`;
+            } catch {
+              emit(true, "unavailable_pr_base_ref");
+              process.exit(0);
+            }
+          } else {
+            const before = process.env.BEFORE_SHA || "";
+            if (!before || /^0+$/.test(before)) {
+              emit(true, "no_push_before_ref");
+              process.exit(0);
+            }
+            try {
+              execFileSync("git", ["cat-file", "-e", `${before}^{commit}`], { stdio: "ignore" });
+              range = `${before}..HEAD`;
+            } catch {
+              emit(true, "unavailable_push_before_ref");
+              process.exit(0);
+            }
+          }
+          try {
+            const out = execFileSync("git", ["diff", "--no-renames", "-z", "--name-only", range], { encoding: "utf8" });
+            const paths = out.split("\0").filter(Boolean);
+            const hit = paths.find((p) => p.startsWith("desktop/windows/") || p === ".github/workflows/ci.yml");
+            emit(Boolean(hit), hit || "no_desktop_files_changed");
+          } catch {
+            emit(true, "git_diff_error");
+          }
+          NODE
+
+  gate1-3-docker-ci:
+    name: Gates 1-3 (Audit, Docker, Pet Unit & E2E, Contract & Backend API)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [detect-changes]
     steps:
       - uses: actions/checkout@v4
@@ -170,6 +232,7 @@ jobs:
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=hub-pet' || '' }}
 
       - name: 验证标准和可选镜像可加载整理模块
+        timeout-minutes: 2
         run: |
           set -euo pipefail
           for image in hub-standard-ci hub-pet-ci; do
@@ -180,6 +243,16 @@ jobs:
               assert.equal(typeof require("./vision-picker").createPicker, "function");
               require("@napi-rs/canvas").createCanvas(1, 1);'
           done
+
+      - name: Gate 3 — 宠物识别 Python 离线单元测试（contrib/pet-review/test_*.py）
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          docker run --rm --init --network none \
+            -v "$PWD/contrib/pet-review:/pet-review-src:ro" \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -w /pet-review-src \
+            hub-pet-ci /opt/pet-env/bin/python -B -m unittest discover -s /pet-review-src -p "test_*.py" -v
 
       - name: Gate 3 — 离线宠物镜像端到端（真实 Hub、推理和判定恢复）
         timeout-minutes: 3
@@ -196,6 +269,7 @@ jobs:
         run: npm ci --omit=dev
 
       - name: Gate 1 & 2 — Static, Community Privacy Guard, Security & Web<->Android Contract
+        timeout-minutes: 3
         working-directory: tests
         env:
           ANDROID_CHANGED: ${{ needs.detect-changes.outputs.android_changed }}
@@ -206,11 +280,28 @@ jobs:
           ANDROID_VERSION_CODE_OVERRIDE: ${{ needs.detect-changes.outputs.version_code_override }}
         run: node static-and-contract.mjs
 
-      - name: Gate 3 — Backend API, Deployment & Pet Runtime Regression Tests (2 Parallel Lanes)
+      - name: Gate 3 — Backend API, Deployment & Pet Runtime Regression Tests (3 Balanced Parallel Lanes)
+        timeout-minutes: 6
         working-directory: tests
         run: |
           set -euo pipefail
           LANE_A_LOG="${RUNNER_TEMP}/gate3-lane-a.log"
+          LANE_B_LOG="${RUNNER_TEMP}/gate3-lane-b.log"
+          LANE_C_LOG="${RUNNER_TEMP}/gate3-lane-c.log"
+
+          (
+            set -euo pipefail
+            node api-integration.mjs
+          ) > "$LANE_A_LOG" 2>&1 &
+          LANE_A_PID=$!
+
+          (
+            set -euo pipefail
+            node duplicate-review.mjs
+            node share-folder.mjs
+          ) > "$LANE_B_LOG" 2>&1 &
+          LANE_B_PID=$!
+
           (
             set -euo pipefail
             python3 -B test_deploy_helpers.py
@@ -224,39 +315,66 @@ jobs:
             node desktop-auth.mjs
             node pingvin-oauth-state.mjs
             node album-meta.mjs
-            node duplicate-review.mjs
             node vision-picker.mjs
             node sw-thumb-cache.mjs
             node delete-tombstones.mjs
             node preview-images.mjs
-            node share-folder.mjs
             node artifact-token-settings.mjs
-          ) > "$LANE_A_LOG" 2>&1 &
-          LANE_A_PID=$!
-
-          API_RC=0
-          node api-integration.mjs || API_RC=$?
+          ) > "$LANE_C_LOG" 2>&1 &
+          LANE_C_PID=$!
 
           LANE_A_RC=0
           wait "$LANE_A_PID" || LANE_A_RC=$?
 
-          echo "=== Gate 3 Lane A (Deploy/Android/Pet/Album/Duplicate/Vision) exit=${LANE_A_RC} ==="
+          LANE_B_RC=0
+          wait "$LANE_B_PID" || LANE_B_RC=$?
+
+          LANE_C_RC=0
+          wait "$LANE_C_PID" || LANE_C_RC=$?
+
+          echo "=== Gate 3 Lane A (api-integration) exit=${LANE_A_RC} ==="
           cat "$LANE_A_LOG"
-          if [ "$API_RC" -ne 0 ] || [ "$LANE_A_RC" -ne 0 ]; then
-            echo "Gate 3 failed (api-integration=${API_RC}, lane-a=${LANE_A_RC})" >&2
+          echo "=== Gate 3 Lane B (duplicate-review / share-folder) exit=${LANE_B_RC} ==="
+          cat "$LANE_B_LOG"
+          echo "=== Gate 3 Lane C (Deploy/Android/Album/Drop/OAuth/SW/Tombstone/Preview/Token) exit=${LANE_C_RC} ==="
+          cat "$LANE_C_LOG"
+          if [ "$LANE_A_RC" -ne 0 ] || [ "$LANE_B_RC" -ne 0 ] || [ "$LANE_C_RC" -ne 0 ]; then
+            echo "Gate 3 failed (lane-a=${LANE_A_RC}, lane-b=${LANE_B_RC}, lane-c=${LANE_C_RC})" >&2
             exit 1
           fi
 
+  gate4-layout-ci:
+    name: Gate 4A (Mobile 390x844 & Desktop E2E Layout)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.ui_changed != 'false'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            family-hub/package-lock.json
+            tests/package-lock.json
+
+      - name: Install family-hub & test dependencies
+        run: |
+          set -euo pipefail
+          npm --prefix family-hub ci --omit=dev --no-audit
+          npm --prefix tests ci --ignore-scripts --no-audit
+
       - name: Cache Playwright Chromium browser
         id: playwright-cache
-        if: needs.detect-changes.outputs.ui_changed != 'false'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ hashFiles('tests/package-lock.json') }}
 
-      - name: Install Playwright Chromium for Gate 4
-        if: needs.detect-changes.outputs.ui_changed != 'false'
+      - name: Install Playwright Chromium for Gate 4A
         working-directory: tests
         run: |
           set -euo pipefail
@@ -266,52 +384,17 @@ jobs:
             npx playwright install --with-deps chromium
           fi
 
-      - name: Gate 4 — Mobile (390x844) & Desktop E2E + Layout Tests (2 Parallel Lanes)
-        if: needs.detect-changes.outputs.ui_changed != 'false'
+      - name: Gate 4A — Mobile (390x844) & Desktop E2E + Layout Tests
+        timeout-minutes: 10
         working-directory: tests
         env:
           E2E_UI_FAST: "0"
           PHOTOS_GRID_SCREENSHOT: ${{ runner.temp }}/photos-mobile-grid.png
           PHOTOS_LIGHTBOX_SCREENSHOT: ${{ runner.temp }}/photos-mobile-lightbox.png
-        run: |
-          set -euo pipefail
-          FEATURE_UI_LOG="${RUNNER_TEMP}/gate4-feature-ui.log"
-          (
-            set -euo pipefail
-            node shared-family-ui.mjs
-            node duplicate-review-ui.mjs
-            node album-organize-ui.mjs
-            node album-review-ui.mjs
-            node album-rules-ui.mjs
-            node preview-images-ui.mjs
-            node drop-ui.mjs
-            node desktop-auth-ui.mjs
-            node oauth-login-ui.mjs
-            node share-folder-ui.mjs
-            node artifact-token-settings-ui.mjs
-          ) > "$FEATURE_UI_LOG" 2>&1 &
-          FEATURE_PID=$!
-
-          LAYOUT_RC=0
-          node e2e-layout.mjs --full || LAYOUT_RC=$?
-
-          FEATURE_RC=0
-          wait "$FEATURE_PID" || FEATURE_RC=$?
-
-          echo "=== Gate 4 Lane B (Feature UI E2E) exit=${FEATURE_RC} ==="
-          cat "$FEATURE_UI_LOG"
-          if [ "$LAYOUT_RC" -ne 0 ] || [ "$FEATURE_RC" -ne 0 ]; then
-            echo "Gate 4 failed (e2e-layout=${LAYOUT_RC}, feature-ui=${FEATURE_RC})" >&2
-            exit 1
-          fi
-
-      - name: Gate 4 — Skipped (+0s, no UI/E2E files changed)
-        if: needs.detect-changes.outputs.ui_changed == 'false'
-        run: |
-          echo "Gate 4 Playwright E2E skipped (+0s): no UI/E2E or HTML-shell changes detected."
+        run: node e2e-layout.mjs --full
 
       - name: Upload Gate 4 mobile screenshots
-        if: success() && needs.detect-changes.outputs.ui_changed != 'false'
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: gate4-mobile-screenshots
@@ -320,9 +403,135 @@ jobs:
             ${{ runner.temp }}/photos-mobile-lightbox.png
           if-no-files-found: error
 
+  gate4-feature-ui-ci:
+    name: Gate 4B (Feature UI E2E — 2 Parallel Lanes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.ui_changed != 'false'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            family-hub/package-lock.json
+            tests/package-lock.json
+
+      - name: Install family-hub & test dependencies
+        run: |
+          set -euo pipefail
+          npm --prefix family-hub ci --omit=dev --no-audit
+          npm --prefix tests ci --ignore-scripts --no-audit
+
+      - name: Cache Playwright Chromium browser
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('tests/package-lock.json') }}
+
+      - name: Install Playwright Chromium for Gate 4B
+        working-directory: tests
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
+
+      - name: Gate 4B — Feature UI E2E Tests (2 Balanced Parallel Lanes)
+        timeout-minutes: 10
+        working-directory: tests
+        env:
+          E2E_UI_FAST: "0"
+        run: |
+          set -euo pipefail
+          LANE1_LOG="${RUNNER_TEMP}/gate4-feature-lane1.log"
+          LANE2_LOG="${RUNNER_TEMP}/gate4-feature-lane2.log"
+          (
+            set -euo pipefail
+            node album-rules-ui.mjs
+            node drop-ui.mjs
+            node desktop-auth-ui.mjs
+            node oauth-login-ui.mjs
+            node share-folder-ui.mjs
+          ) > "$LANE1_LOG" 2>&1 &
+          LANE1_PID=$!
+
+          (
+            set -euo pipefail
+            node shared-family-ui.mjs
+            node duplicate-review-ui.mjs
+            node album-organize-ui.mjs
+            node album-review-ui.mjs
+            node preview-images-ui.mjs
+            node artifact-token-settings-ui.mjs
+          ) > "$LANE2_LOG" 2>&1 &
+          LANE2_PID=$!
+
+          LANE1_RC=0
+          wait "$LANE1_PID" || LANE1_RC=$?
+
+          LANE2_RC=0
+          wait "$LANE2_PID" || LANE2_RC=$?
+
+          echo "=== Gate 4B Lane 1 (album-rules / drop / desktop-auth / oauth-login / share-folder) exit=${LANE1_RC} ==="
+          cat "$LANE1_LOG"
+          echo "=== Gate 4B Lane 2 (shared-family / duplicate / album-organize / album-review / preview-images / artifact-token-settings) exit=${LANE2_RC} ==="
+          cat "$LANE2_LOG"
+          if [ "$LANE1_RC" -ne 0 ] || [ "$LANE2_RC" -ne 0 ]; then
+            echo "Gate 4B failed (lane1=${LANE1_RC}, lane2=${LANE2_RC})" >&2
+            exit 1
+          fi
+
+  web-and-contract-ci:
+    name: Gates 1-4 (Static, Privacy Guard, Contract, API & Mobile E2E)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [detect-changes, gate1-3-docker-ci, gate4-layout-ci, gate4-feature-ui-ci]
+    if: always() && needs.detect-changes.result != 'skipped'
+    steps:
+      - name: Verify Gates 1-4 results (fail-closed)
+        env:
+          DETECT_RESULT: ${{ needs.detect-changes.result }}
+          UI_CHANGED: ${{ needs.detect-changes.outputs.ui_changed }}
+          GATE13_RESULT: ${{ needs.gate1-3-docker-ci.result }}
+          GATE4A_RESULT: ${{ needs.gate4-layout-ci.result }}
+          GATE4B_RESULT: ${{ needs.gate4-feature-ui-ci.result }}
+        run: |
+          set -euo pipefail
+          echo "detect-changes=${DETECT_RESULT} ui_changed=${UI_CHANGED} gate1-3=${GATE13_RESULT} gate4a=${GATE4A_RESULT} gate4b=${GATE4B_RESULT}"
+          if [ "$DETECT_RESULT" != "success" ] || [ "$GATE13_RESULT" != "success" ]; then
+            echo "FAIL: detect-changes or Gates 1-3 did not succeed." >&2
+            exit 1
+          fi
+          if [ "$UI_CHANGED" = "false" ]; then
+            case "$GATE4A_RESULT" in
+              skipped|success) ;;
+              *) echo "FAIL: gate4-layout-ci unexpected result=${GATE4A_RESULT}" >&2; exit 1 ;;
+            esac
+            case "$GATE4B_RESULT" in
+              skipped|success) ;;
+              *) echo "FAIL: gate4-feature-ui-ci unexpected result=${GATE4B_RESULT}" >&2; exit 1 ;;
+            esac
+            echo "Gate 4 Playwright E2E skipped (+0s): no UI/E2E or HTML-shell changes detected."
+          else
+            if [ "$GATE4A_RESULT" != "success" ] || [ "$GATE4B_RESULT" != "success" ]; then
+              echo "FAIL: Gate 4A (${GATE4A_RESULT}) or Gate 4B (${GATE4B_RESULT}) did not succeed." >&2
+              exit 1
+            fi
+          fi
+          echo "PASS: All required Gates 1-4 checks succeeded."
+
   android-build-ci:
     name: Gate 5 (Android Kotlin Compile, Unit Tests & Debug APK)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs: [detect-changes]
     if: needs.detect-changes.outputs.android_changed == 'true'
     outputs:
@@ -365,9 +574,30 @@ jobs:
         id: record_verified_sha
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+  desktop-windows-ci:
+    name: Gate 5B (Windows .NET 8 Desktop Build & Core xUnit Tests)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.desktop_changed == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run OrangeHub.Core.Tests (xUnit + real Windows DPAPI)
+        run: dotnet test desktop/windows/OrangeHub.Core.Tests/OrangeHub.Core.Tests.csproj -c Release --verbosity normal
+
+      - name: Build Mikan Hub Windows Desktop App (Release)
+        run: dotnet build desktop/windows/OrangeHub.App/OrangeHub.App.csproj -c Release
+
   deploy-to-vm:
     name: Optional Auto-CD Deploy & Gate 6 Live Smoke Test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [detect-changes, web-and-contract-ci, android-build-ci]
     if: >
       always() &&
