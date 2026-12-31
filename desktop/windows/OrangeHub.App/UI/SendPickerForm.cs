@@ -441,7 +441,7 @@ public sealed class SendPickerForm : Form
         }
 
         var cardWidth = _targetsFlow.ClientSize.Width - 20;
-        var myOther = directory.MyDevices.Where(d => !d.IsThis).ToList();
+        var myOther = TargetSelectionGuard.SelectableOwnDevices(directory);
         var any = false;
 
         if (myOther.Count > 0)
