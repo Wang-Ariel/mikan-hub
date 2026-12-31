@@ -5525,7 +5525,8 @@
 
   // Android app folder pick: "" | "picking" (system picker open / native scan) | "pairing" (checking the returned
   // files and their digests), bound to the draft generation it was started for.
-  const nativeFolderPick = { phase: "", startedAt: 0, gen: -1 };
+  // token identifies one pick; origin = { token, gen, target } is stamped on the input when the pick starts.
+  const nativeFolderPick = { phase: "", startedAt: 0, gen: -1, token: 0 };
 
   function isNativeFolderPickActive() {
     return nativeFolderPickBusy() && nativeFolderPick.gen === uploadDraftGen;
@@ -5740,9 +5741,10 @@
     };
   }
 
-  async function addNativeFolderFiles(picked) {
-    const gen = uploadDraftGen;
-    const target = state.uploadTarget;
+  // origin: the draft generation and upload target captured when this pick was started — never the current ones.
+  async function addNativeFolderFiles(picked, origin) {
+    const gen = origin.gen;
+    const target = origin.target;
     let manifest = null;
     try {
       const raw = await callNative("takePickedFolder", {});
@@ -23203,10 +23205,23 @@
       });
       if (folderInput) {
         // Chromium fires "cancel" when the chooser returns nothing.
-        folderInput.addEventListener("cancel", () => {
-          if (nativeFolderPick.phase === "picking") nativeFolderPick.phase = "";
+        // Releases the pending lock only if it still belongs to this (old) pick.
+        const releaseNativePick = (origin) => {
+          if (origin && nativeFolderPick.token === origin.token) nativeFolderPick.phase = "";
+        };
+        folderInput.addEventListener("cancel", (e) => {
+          if (nativeFolderPick.phase === "picking") releaseNativePick(e.target.__nativePickOrigin);
         });
         folderInput.addEventListener("change", (e) => {
+          const origin = e.target.__nativePickOrigin || null;
+          e.target.__nativePickOrigin = null;
+          // A late result of a pick started for another draft / target: drop the whole batch, never adopt the new draft.
+          if (IS_ANDROID_APP && (!origin || origin.gen !== uploadDraftGen || origin.target !== state.uploadTarget || !state.uploadOpen)) {
+            e.target.value = "";
+            releaseNativePick(origin);
+            showToast("上传草稿已变化，未添加文件");
+            return;
+          }
           if (state.uploadBusy) return;
           const picked = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = "";
@@ -23218,10 +23233,10 @@
             nativeFolderPick.phase = "pairing";
             nativeFolderPick.startedAt = Date.now();
             if (state.uploadOpen) render();
-            addNativeFolderFiles(picked)
+            addNativeFolderFiles(picked, origin)
               .catch(() => showToast("读取文件夹失败，请重新选择"))
               .finally(() => {
-                nativeFolderPick.phase = "";
+                releaseNativePick(origin);
                 if (state.uploadOpen) render();
               });
             return;
@@ -25275,6 +25290,8 @@
         nativeFolderPick.phase = "picking";
         nativeFolderPick.startedAt = Date.now();
         nativeFolderPick.gen = uploadDraftGen;
+        nativeFolderPick.token += 1;
+        folderInput.__nativePickOrigin = { token: nativeFolderPick.token, gen: uploadDraftGen, target: state.uploadTarget };
       }
       folderInput.click();
     } else if (action === "remove-upload-folder") {

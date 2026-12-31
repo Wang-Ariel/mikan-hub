@@ -644,6 +644,42 @@ try {
   await an.locator(".toast").waitFor({ state: "hidden", timeout: 8000 }).catch(() => {});
   ok("新版 Android App：原生配对与摘要核对期间提交和切换上传目标都被拦下；核对完成前换了草稿，旧结果不会写进新草稿");
 
+  // 旧 change 迟到：选择器打开后、change 交回之前关闭并重开空草稿，随后交付旧 change——新草稿仍是 0 个文件
+  await an.evaluate((m) => {
+    window.__nativeManifest = m;
+  }, nativeManifest());
+  const lateChooser = an.waitForEvent("filechooser");
+  await an.click('[data-action="pick-upload-folder"]');
+  await lateChooser;
+  await an.evaluate(() => {
+    window.__oldFolderInput = document.getElementById("upload-folder-input");
+  });
+  await an.click('[data-action="close-upload"]');
+  await an.click('.topbar .topbar-upload-btn[data-action="open-upload"]');
+  await an.waitForSelector("#upload-dropzone");
+  const lateCalls = await an.evaluate(() => window.__nativeCalls.filter((c) => c === "takePickedFolder").length);
+  await an.evaluate((rows) => {
+    const dt = new DataTransfer();
+    for (const r of rows) dt.items.add(new File([new Uint8Array(r.size)], r.name));
+    const old = window.__oldFolderInput;
+    old.files = dt.files;
+    old.dispatchEvent(new Event("change", { bubbles: true }));
+  }, nativeOrder.map((rel) => ({ name: rel.split("/").pop(), size: SAMPLE[rel].length })));
+  await an.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("上传草稿已变化，未添加文件"));
+  await an.waitForTimeout(300);
+  assert.equal(await an.locator(".upload-folder-row, [data-action=\"remove-upload-file\"]").count(), 0, "the new draft still has 0 files");
+  assert.equal(await an.evaluate(() => window.__nativeCalls.filter((c) => c === "takePickedFolder").length), lateCalls, "a late change never takes the manifest for the new draft");
+  // 旧选择的 pending 锁已释放：新草稿可以立刻再选文件夹
+  const nextChooser = an.waitForEvent("filechooser");
+  await an.click('[data-action="pick-upload-folder"]');
+  await nextChooser;
+  await an.evaluate(() => window.__onNativeFolderPicked__({ v: 1, ok: false, message: "", cancelled: true, requestId: "late-cancel" }));
+  await an.evaluate(() => {
+    window.__nativeManifest = null;
+  });
+  await an.locator(".toast").waitFor({ state: "hidden", timeout: 8000 }).catch(() => {});
+  ok("新版 Android App：旧选择的 change 在草稿关闭重开后才交回，整批丢弃（新草稿 0 个文件、不读取新清单），只释放旧选择自己的锁");
+
   // 部分读不到：确认后只添加可读文件，目录结构与跳过计数如实
   await pickNative(nativeManifest({ problems: [{ path: "旅行相册/加密保险箱", reason: "无法读取" }] }), nativePayload);
   await an.waitForSelector('.modal-card[data-modal-id="confirm"]');
