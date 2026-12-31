@@ -8,6 +8,8 @@
     <AssemblyName>MikanHub</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <!-- Do not ship package XML doc files (WebView2 Core/WinForms docs are ~0.7 MB). -->
+    <AllowedReferenceRelatedFileExtensions>.pdb</AllowedReferenceRelatedFileExtensions>
   </PropertyGroup>
 
   <ItemGroup>
