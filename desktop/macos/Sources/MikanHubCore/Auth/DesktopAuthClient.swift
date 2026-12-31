@@ -31,12 +31,28 @@ public struct DesktopAuthPollResult: Equatable, Sendable {
     public let userId: String?
     public let userDisplayName: String?
     public let message: String
+    /// 授权通过时的新会话。**不会**自动写入钥匙串：调用方核实本次授权仍是最新一次后再原子提交。
+    public let session: StoredSession?
+
+    public init(status: DesktopAuthPollStatus, userId: String?, userDisplayName: String?, message: String, session: StoredSession? = nil) {
+        self.status = status
+        self.userId = userId
+        self.userDisplayName = userDisplayName
+        self.message = message
+        self.session = session
+    }
 }
 
 public struct SessionCheckResult: Equatable, Sendable {
     public let authenticated: Bool
     public let userId: String?
     public let displayName: String?
+
+    public init(authenticated: Bool, userId: String?, displayName: String?) {
+        self.authenticated = authenticated
+        self.userId = userId
+        self.displayName = displayName
+    }
 }
 
 /// 浏览器一键授权登录（PKCE S256，免手填令牌），严格对齐 `family-hub/desktop-auth.js`：
@@ -125,8 +141,8 @@ public final class DesktopAuthClient: Sendable {
                 throw MikanHubError.invalidResponse("授权已通过，但服务器未返回账号信息，已拒绝建立登录态")
             }
             let name = JSONValue.string(user, "name") ?? JSONValue.string(user, "displayName")
-            try api.vault.save(StoredSession(serverUrl: start.serverKey, cookies: cookies, userId: userId, userDisplayName: name, savedAt: now))
-            return DesktopAuthPollResult(status: .approved, userId: userId, userDisplayName: name, message: "登录成功")
+            let session = StoredSession(serverUrl: start.serverKey, cookies: cookies, userId: userId, userDisplayName: name, savedAt: now)
+            return DesktopAuthPollResult(status: .approved, userId: userId, userDisplayName: name, message: "登录成功", session: session)
         default:
             // 无法识别的状态一律拒绝建立登录态，绝不默认当作成功
             throw MikanHubError.invalidResponse("服务器返回了无法识别的授权状态（\(statusRaw.isEmpty ? "空" : statusRaw)），请重试")
@@ -163,21 +179,30 @@ public final class DesktopAuthClient: Sendable {
         )
     }
 
-    /// 尽力通知服务端注销，随后必须删除本地钥匙串会话；本地删除失败时抛错，绝不谎报已退出。
+    /// 退出登录：先原子地删除本地钥匙串会话（只有仍是当时那次登录才删，删除失败抛错、绝不谎报已退出），
+    /// 再用该会话的固定快照尽力通知服务端注销——注销请求晚到也不可能影响之后的新登录。
     public func logout() async throws {
-        if api.vault.hasSession, api.baseURL != nil {
-            do {
-                let req = try api.makeRequest("POST", "/api/desktop/auth/logout")
-                let resp = try await api.transport.send(req)
-                if resp.status == 404 {
-                    let fallback = try api.makeRequest("POST", "/api/auth/logout")
-                    _ = try await api.transport.send(fallback)
-                }
-            } catch {
-                // 网络不可达也要继续清理本地凭据
-            }
+        guard let session = api.vault.current else {
+            try api.vault.clear()
+            return
         }
-        try api.vault.clear()
+        try api.vault.clear(ifMatching: session)
+        await revoke(session)
+    }
+
+    /// 尽力通知服务端注销某个会话（网络不可达时静默放弃），全程使用固定快照，不读写钥匙串。
+    public func revoke(_ session: StoredSession) async {
+        let pinned = api.pinned(to: session)
+        do {
+            let req = try pinned.makeRequest("POST", "/api/desktop/auth/logout")
+            let resp = try await pinned.transport.send(req)
+            if resp.status == 404 {
+                let fallback = try pinned.makeRequest("POST", "/api/auth/logout")
+                _ = try await pinned.transport.send(fallback)
+            }
+        } catch {
+            // 服务端注销是尽力而为；本地会话已删除
+        }
     }
 
     /// 只接受本次授权服务器下发的有效会话：必须含非空、未过期、HttpOnly 的 `access_token`，

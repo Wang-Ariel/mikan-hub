@@ -50,6 +50,13 @@ public final class NotifiedLedger: @unchecked Sendable {
         addLocked(id, now.addingTimeInterval(ttl))
     }
 
+    /// 撤销记录（例如下载因登录失效中断，重新登录后需要再次处理）。
+    public func forget(_ id: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard index.removeValue(forKey: id) != nil else { return }
+        order.removeAll { $0.id == id }
+    }
+
     public func contains(_ id: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
         pruneLocked(clock())

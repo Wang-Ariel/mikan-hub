@@ -128,6 +128,11 @@ public enum SHA256Digest {
 public struct PKCEPair: Equatable, Sendable {
     public let codeVerifier: String
     public let codeChallenge: String
+
+    public init(codeVerifier: String, codeChallenge: String) {
+        self.codeVerifier = codeVerifier
+        self.codeChallenge = codeChallenge
+    }
 }
 
 /// RFC 7636 PKCE（S256）：verifier = base64url(32 字节随机) → 43 位；challenge = base64url(sha256(ascii(verifier)))。

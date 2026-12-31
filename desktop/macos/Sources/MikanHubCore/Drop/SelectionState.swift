@@ -147,11 +147,22 @@ public struct SendFailure: Equatable, Sendable {
     public let url: URL
     public let reason: String
     public let unauthorized: Bool
+
+    public init(url: URL, reason: String, unauthorized: Bool) {
+        self.url = url
+        self.reason = reason
+        self.unauthorized = unauthorized
+    }
 }
 
 public struct SendBatchResult: Equatable, Sendable {
-    public var sent: [URL] = []
-    public var failed: [SendFailure] = []
+    public var sent: [URL]
+    public var failed: [SendFailure]
+
+    public init(sent: [URL] = [], failed: [SendFailure] = []) {
+        self.sent = sent
+        self.failed = failed
+    }
 
     public var unauthorized: Bool { failed.contains { $0.unauthorized } }
     /// 需要保留给用户重试的只有失败项，已成功的绝不再发。
@@ -159,11 +170,17 @@ public struct SendBatchResult: Equatable, Sendable {
 }
 
 /// 逐项发送并分别记录结果；401 之后的项不再尝试（直接记为未发送），其余失败不影响后续项。
+/// 每一项发送前都会检查 `shouldContinue`（会话是否仍是发起时那一个）与任务取消：切换账号 / 退出后剩余项一律不发。
 public enum SendBatch {
-    public static func run(_ items: [URL], send: (URL) async throws -> Void) async -> SendBatchResult {
+    public static let sessionChangedReason = "未发送：账号已切换、已退出或发送已取消"
+
+    public static func run(_ items: [URL], shouldContinue: () -> Bool = { true }, send: (URL) async throws -> Void) async -> SendBatchResult {
         var result = SendBatchResult()
         var stopReason: String?
         for url in items {
+            if stopReason == nil, Task.isCancelled || !shouldContinue() {
+                stopReason = sessionChangedReason
+            }
             if let reason = stopReason {
                 result.failed.append(SendFailure(url: url, reason: reason, unauthorized: false))
                 continue

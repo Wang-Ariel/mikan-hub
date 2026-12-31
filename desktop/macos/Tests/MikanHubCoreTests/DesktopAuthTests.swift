@@ -93,8 +93,14 @@ final class DesktopAuthTests: XCTestCase {
         let approved = try await client.pollOnce(s)
         XCTAssertEqual(approved.status, .approved)
         XCTAssertEqual(approved.userDisplayName, "我")
-        XCTAssertEqual(h.vault.current?.userId, Fixtures.meId)
-        XCTAssertEqual(h.vault.current?.serverUrl, Fixtures.server)
+        XCTAssertFalse(h.vault.hasSession, "轮询本身绝不写钥匙串：由调用方核实授权仍是最新一次后再提交")
+        XCTAssertEqual(h.secure.writeCount, 0)
+        let session = try XCTUnwrap(approved.session)
+        XCTAssertEqual(session.userId, Fixtures.meId)
+        XCTAssertEqual(session.serverUrl, Fixtures.server)
+        XCTAssertFalse(try h.vault.save(session, if: { false }), "授权已被新的尝试取代：不提交")
+        XCTAssertFalse(h.vault.hasSession)
+        XCTAssertTrue(try h.vault.save(session, if: { true }))
         XCTAssertEqual(h.vault.cookieHeader(for: URL(string: "https://hub.example.com/api/drop/devices")!), "access_token=jwt-value")
         XCTAssertEqual(h.secure.writeCount, 1, "会话只写入安全存储（Keychain）")
     }
@@ -209,9 +215,9 @@ final class DesktopAuthTests: XCTestCase {
         h.transport.handler = { _ in self.approved(["tracking=1; Path=/", "access_token=good; Path=/; HttpOnly; SameSite=Lax"]) }
         let result = try await client.pollOnce(makeStart())
         XCTAssertEqual(result.status, .approved)
-        XCTAssertEqual(h.vault.current?.cookies.map(\.name), ["access_token"], "只保存会话 Cookie，不顺带收下其他 Cookie")
-        XCTAssertEqual(h.vault.current?.serverUrl, Fixtures.server)
-        XCTAssertEqual(h.vault.current?.userId, Fixtures.meId)
+        XCTAssertEqual(result.session?.cookies.map(\.name), ["access_token"], "只保存会话 Cookie，不顺带收下其他 Cookie")
+        XCTAssertEqual(result.session?.serverUrl, Fixtures.server)
+        XCTAssertEqual(result.session?.userId, Fixtures.meId)
     }
 
     func testApprovedWithoutUserIdIsRejected() async {
@@ -240,5 +246,39 @@ final class DesktopAuthTests: XCTestCase {
         XCTAssertThrowsError(try DesktopAuthClient.validatedSessionCookies(["access_token=a; Path=/; HttpOnly"], requestURL: foreign, base: base, now: Date()))
         let plain = URL(string: "http://hub.example.com/api/desktop/auth/poll")!
         XCTAssertThrowsError(try DesktopAuthClient.validatedSessionCookies(["access_token=a; Path=/; HttpOnly"], requestURL: plain, base: base, now: Date()), "https 授权不接受 http 响应")
+    }
+    // MARK: 退出与钥匙串的原子化
+
+    func testStaleLogoutNeverClearsANewerLogin() throws {
+        let h = Harness(signedIn: true)
+        let old = try XCTUnwrap(h.vault.current)
+        let fresh = StoredSession(serverUrl: Fixtures.server, cookies: [StoredCookie(name: "access_token", value: "new-login", domain: "hub.example.com")], userId: Fixtures.momId)
+        try h.vault.save(fresh)
+        XCTAssertFalse(try h.vault.clear(ifMatching: old), "旧的退出 / 401 晚到：不删新登录")
+        XCTAssertEqual(h.vault.current?.userId, Fixtures.momId)
+        XCTAssertTrue(try h.vault.clear(ifMatching: fresh))
+        XCTAssertFalse(h.vault.hasSession)
+    }
+
+    func testRevokeUsesPinnedSnapshotAndNeverTouchesVault() async throws {
+        let h = Harness(signedIn: true)
+        let old = try XCTUnwrap(h.vault.current)
+        h.transport.handler = { _ in HTTPResponse(status: 200) }
+        let fresh = StoredSession(serverUrl: Fixtures.server, cookies: [StoredCookie(name: "access_token", value: "new-login", domain: "hub.example.com")], userId: Fixtures.momId)
+        try h.vault.save(fresh)
+        await DesktopAuthClient(api: h.api).revoke(old)
+        XCTAssertEqual(h.transport.requests.first?.header("Cookie"), "access_token=session-token", "注销请求只带旧会话的 Cookie")
+        XCTAssertEqual(h.vault.current?.userId, Fixtures.momId, "注销旧会话不影响新登录")
+    }
+
+    func testPinnedClientKeepsOriginalSessionAfterAccountSwitch() async throws {
+        let h = Harness(signedIn: true)
+        let old = try XCTUnwrap(h.vault.current)
+        let pinned = h.api.pinned(to: old)
+        try h.vault.save(StoredSession(serverUrl: "https://other.example.com", cookies: [StoredCookie(name: "access_token", value: "other", domain: "other.example.com")], userId: Fixtures.momId))
+        try h.store.update { $0.serverUrl = "https://other.example.com" }
+        let req = try pinned.makeRequest("GET", "/api/drop/devices")
+        XCTAssertEqual(req.url?.host, "hub.example.com", "在途请求仍发往发起时的服务器")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Cookie"), "access_token=session-token", "绝不换用新账号的 Cookie")
     }
 }

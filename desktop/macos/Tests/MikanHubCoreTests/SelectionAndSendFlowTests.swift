@@ -172,4 +172,67 @@ final class SelectionAndSendFlowTests: XCTestCase {
         }
         guard case .rejected = DropIntake.evaluate(expected: 0, received: []) else { return XCTFail("空拖放阻断") }
     }
+    // MARK: 发送中途切换会话 & 整批预检
+
+    func testBatchStopsWhenSessionChangesMidway() async {
+        let a = URL(fileURLWithPath: "/tmp/a.txt"), b = URL(fileURLWithPath: "/tmp/b.txt"), c = URL(fileURLWithPath: "/tmp/c.txt")
+        let epoch = SessionEpoch()
+        let token = epoch.begin(identity: "server|me")
+        let sent = Box<[URL]>([])
+        let result = await SendBatch.run([a, b, c], shouldContinue: { epoch.isCurrent(token) }) { url in
+            sent.mutate { $0.append(url) }
+            epoch.begin(identity: "server|someone-else") // 发完第一项后用户切换了账号
+        }
+        XCTAssertEqual(sent.value, [a], "切换后剩余项一律不发")
+        XCTAssertEqual(result.sent, [a])
+        XCTAssertEqual(result.failed.map(\.url), [b, c])
+        XCTAssertEqual(result.failed.first?.reason, SendBatch.sessionChangedReason)
+    }
+
+    func testMixedBatchWithUnreadableItemUploadsNothing() async throws {
+        guard getuid() != 0 else { throw XCTSkip("root 可读任何文件，跳过") }
+        let h = Harness()
+        h.transport.handler = { _ in Fixtures.json(201, ["item": Fixtures.item()]) }
+        let dir = try makeTempDir("preflight")
+        let ok = dir.appendingPathComponent("ok.txt")
+        try write("readable", to: ok)
+        let folder = dir.appendingPathComponent("相册")
+        try write("x", to: folder.appendingPathComponent("1.txt"))
+        let locked = dir.appendingPathComponent("锁住.txt")
+        try write("secret", to: locked)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked.path) }
+
+        let target = DropTarget.member(FamilyMember(userId: Fixtures.dadId, name: "爸爸"))
+        // 不可读项排在最后：如果是边发边查，前两项就已经上传了
+        let result = await FileSendJob.run([ok, folder, locked], client: DropClient(api: h.api), fromDeviceId: Fixtures.thisDevice, target: target)
+        XCTAssertTrue(h.transport.requests.isEmpty, "任一项不可读：整批 0 上传")
+        XCTAssertTrue(result.sent.isEmpty)
+        XCTAssertEqual(result.retryItems, [ok, folder, locked])
+        XCTAssertTrue(result.failed.first?.reason.contains("未上传任何文件") == true)
+        XCTAssertTrue(result.failed.first?.reason.contains("锁住.txt") == true)
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path).filter { $0.hasPrefix(FolderArchiver.tempPrefix) }
+        XCTAssertTrue(leftovers.isEmpty, "预检失败时已打好的临时包也要清理")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked.path)
+        let sentItems = Box(0)
+        let ok2 = await FileSendJob.run([ok, folder, locked], client: DropClient(api: h.api), fromDeviceId: Fixtures.thisDevice, target: target, onSent: { _ in sentItems.mutate { $0 += 1 } })
+        XCTAssertEqual(ok2.sent, [ok, folder, locked])
+        XCTAssertEqual(h.transport.requests.count, 3)
+        XCTAssertEqual(sentItems.value, 3)
+        XCTAssertNotNil(h.transport.requests[1].body?.range(of: Data("相册.zip".utf8)), "文件夹预先打包为 zip 后再上传")
+    }
+
+    func testPreflightRejectsMissingEmptyAndOversizedFiles() throws {
+        let dir = try makeTempDir("pf")
+        let empty = dir.appendingPathComponent("empty.txt")
+        try Data().write(to: empty)
+        XCTAssertThrowsError(try FileSendJob.prepare([empty]))
+        XCTAssertThrowsError(try FileSendJob.prepare([dir.appendingPathComponent("missing.txt")]))
+        let good = dir.appendingPathComponent("good.txt")
+        try write("x", to: good)
+        let prepared = try FileSendJob.prepare([good])
+        XCTAssertEqual(prepared.map(\.source), [good])
+        FileSendJob.cleanup(prepared)
+    }
 }

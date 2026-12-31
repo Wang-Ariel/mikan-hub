@@ -12,6 +12,12 @@ public struct IncomingDelivery: Equatable, Sendable {
     public let item: DropItem
     public let localFileURL: URL?
     public let downloadError: String?
+
+    public init(item: DropItem, localFileURL: URL?, downloadError: String?) {
+        self.item = item
+        self.localFileURL = localFileURL
+        self.downloadError = downloadError
+    }
 }
 
 public enum DropSyncUpdate: Equatable, Sendable {
@@ -24,6 +30,8 @@ public enum DropSyncUpdate: Equatable, Sendable {
     /// 离线补收触达服务端上限：更早的条目可能没补收到，需要明确告诉用户。
     case catchUpTruncated(limit: Int)
     case unauthorized
+    /// 需要明确告诉用户的问题（例如停用状态写盘失败）。
+    case warning(String)
 }
 
 /// 已通知记录的持久化（JSON，放在 Application Support，不含任何内容正文）。
@@ -98,6 +106,9 @@ public final class DropSyncEngine: @unchecked Sendable {
     /// 目录在这段时间内视为新鲜（拖放直发只信任新鲜且最近一次刷新成功的目录）。
     public let directoryFreshness: TimeInterval
     public let catchUpLimit: Int
+    /// 是否允许新建登记：只有用户刚刚亲自完成授权登录时为 true。
+    /// 冷启动恢复旧会话时为 false：先核验本机仍在服务端登记，不在就停用，绝不悄悄重建设备。
+    public let allowRegistration: Bool
 
     private let lock = NSLock()
     private var baselineDone: Bool
@@ -113,6 +124,7 @@ public final class DropSyncEngine: @unchecked Sendable {
         persistence: LedgerPersistence,
         directoryFreshness: TimeInterval = 120,
         catchUpLimit: Int = DropClient.maxIncomingLimit,
+        allowRegistration: Bool = true,
         sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { s in try await Task.sleep(nanoseconds: UInt64(max(0, s) * 1_000_000_000)) }
     ) {
         self.client = client
@@ -121,6 +133,7 @@ public final class DropSyncEngine: @unchecked Sendable {
         self.persistence = persistence
         self.directoryFreshness = directoryFreshness
         self.catchUpLimit = catchUpLimit
+        self.allowRegistration = allowRegistration
         self.sleeper = sleeper
         let saved = persistence.loadLedger()
         ledger.restore(saved.entries)
@@ -168,7 +181,18 @@ public final class DropSyncEngine: @unchecked Sendable {
             let cfg = configStore.load()
             do {
                 if !registered {
-                    try await client.registerDevice(deviceId: cfg.deviceId, deviceName: cfg.deviceName)
+                    if allowRegistration {
+                        try await client.registerDevice(deviceId: cfg.deviceId, deviceName: cfg.deviceName)
+                    } else {
+                        // 冷启动恢复：只核验，不登记。服务端设备列表里没有本机 = 已被移除（可能是离线期间）
+                        let dir = try await client.fetchDirectory(currentDeviceId: cfg.deviceId)
+                        storeDirectory(dir)
+                        emit(.directory(dir))
+                        guard dir.myDevices.contains(where: { $0.id == cfg.deviceId }) else {
+                            markDeviceRemoved()
+                            return
+                        }
+                    }
                     registered = true
                 }
                 await refreshDirectory()
@@ -213,7 +237,12 @@ public final class DropSyncEngine: @unchecked Sendable {
 
     /// 持久化停用：重启后 `run()` 直接停在「本机已被移除」，只有用户重新授权登录才会清除。
     private func markDeviceRemoved() {
-        _ = try? configStore.update { $0.deviceDisabled = true }
+        do {
+            try configStore.update { $0.deviceDisabled = true }
+        } catch {
+            // 写盘失败绝不静默：本次仍然停止，并明确告诉用户停用状态没能保存
+            emit(.warning("本机已被移除，但停用状态未能保存（\(error.localizedDescription)）。在恢复前请不要重启 Mikan Hub，或重新授权登录。"))
+        }
         emit(.state(.deviceRemoved))
     }
 
@@ -240,7 +269,7 @@ public final class DropSyncEngine: @unchecked Sendable {
                     return .stop
                 }
             default:
-                await self.process(event)
+                try await self.process(event)
             }
             return .proceed
         }
@@ -250,11 +279,11 @@ public final class DropSyncEngine: @unchecked Sendable {
         return outcome
     }
 
-    /// 单个 SSE 事件的处理（单测直接调用）。
-    public func process(_ event: DropEvent) async {
+    /// 单个 SSE 事件的处理（单测直接调用）。自动下载遇到 401 会抛出，由 `run()` 停止同步并通知 App 清理会话。
+    public func process(_ event: DropEvent) async throws {
         switch event {
         case let .drop(item):
-            await handleIncoming(item, notify: true)
+            try await handleIncoming(item, notify: true)
         case let .delete(id):
             emit(.deleted(id))
         case .devicesChanged:
@@ -295,7 +324,7 @@ public final class DropSyncEngine: @unchecked Sendable {
             if isBaseline {
                 ledger.remember(item.id)
             } else {
-                await handleIncoming(item, notify: true)
+                try await handleIncoming(item, notify: true)
             }
         }
         if isBaseline {
@@ -304,7 +333,7 @@ public final class DropSyncEngine: @unchecked Sendable {
         persist()
     }
 
-    func handleIncoming(_ item: DropItem, notify: Bool) async {
+    func handleIncoming(_ item: DropItem, notify: Bool) async throws {
         let cfg = configStore.load()
         guard IncomingFilter.shouldNotify(item, currentDeviceId: cfg.deviceId) else {
             if item.outgoing { ledger.remember(item.id) }
@@ -318,6 +347,11 @@ public final class DropSyncEngine: @unchecked Sendable {
             do {
                 let local = try await client.download(item: item, to: dir)
                 emit(.incoming(IncomingDelivery(item: item, localFileURL: local, downloadError: nil)))
+            } catch let e as MikanHubError where e.isUnauthorized {
+                // 登录已失效：撤销「已处理」记录（重新登录后还能收到这条），交给 run() 停止同步并清理会话
+                ledger.forget(item.id)
+                persist()
+                throw e
             } catch {
                 let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 emit(.incoming(IncomingDelivery(item: item, localFileURL: nil, downloadError: msg)))

@@ -75,9 +75,14 @@ final class AppModel: ObservableObject {
     private let configStore: JSONFileConfigStore
     private let supportDirectory: URL
     private let vault: SessionVault
+    private let api: APIClient
     private let authClient: DesktopAuthClient
-    private let dropClient: DropClient
     private let notifications: NotificationService
+    /// 当前会话的固定快照与绑定在它上面的客户端：所有同步、发送、下载、删除、改名都走它，
+    /// 切换账号后在途请求也不会改用新账号的 Cookie 或服务器。
+    private var sessionSnapshot: StoredSession?
+    private var sessionClient: DropClient?
+    private var sendTask: Task<Void, Never>?
     /// 会话代际：换账号 / 退出 / 401 / 本机被移除时推进，旧任务的回调一律丢弃。
     private let epoch = SessionEpoch()
     private let sendGate = SendGate()
@@ -106,8 +111,8 @@ final class AppModel: ObservableObject {
         let apiClient = APIClient(transport: URLSessionTransport(), vault: sessionVault, userAgent: "MikanHub-macOS/\(version)") { [store] in
             store.load().serverBaseURL
         }
+        api = apiClient
         authClient = DesktopAuthClient(api: apiClient)
-        dropClient = DropClient(api: apiClient)
         notifications = NotificationService()
         notifications.onAction = { [weak self] action in
             Task { @MainActor in self?.handleNotificationAction(action) }
@@ -126,7 +131,8 @@ final class AppModel: ObservableObject {
         }
         switch vault.load(expectedServerUrl: config.serverUrl) {
         case let .loaded(session):
-            activateSession(userId: session.userId, displayName: session.userDisplayName ?? "已登录")
+            // 冷启动恢复旧会话：只核验本机是否仍在服务端登记，绝不新建登记
+            activateSession(session, displayName: session.userDisplayName ?? "已登录", allowRegistration: false)
         case .notFound:
             auth = .signedOut
         case let .invalid(reason):
@@ -140,28 +146,41 @@ final class AppModel: ObservableObject {
         quickActionInstalled = QuickActionGenerator.isInstalled(bundleId: bundleId)
     }
 
-    /// 进入某个账号的会话：先清空一切旧账号状态，再按新身份开始同步。
-    private func activateSession(userId: String?, displayName: String) {
+    /// 进入某个账号的会话：先清空一切旧账号状态，再按新身份（固定会话快照）开始同步。
+    private func activateSession(_ session: StoredSession, displayName: String, allowRegistration: Bool) {
+        cancelInFlightWork()
         stopSync()
         clearAccountState()
-        let account = AppConfig.accountKey(serverUrl: config.serverUrl, userId: userId)
+        let account = AppConfig.accountKey(serverUrl: session.serverUrl, userId: session.userId)
         currentAccount = account
+        sessionSnapshot = session
+        let client = DropClient(api: api.pinned(to: session))
+        sessionClient = client
         if config.lastTargetAccount != account, config.lastTarget != nil {
             // 换了账号：上一个账号的「上次发送」作废，绝不拿来预选或直发
             persist { $0.lastTarget = nil; $0.lastTargetAccount = nil }
         }
         let token = epoch.begin(identity: account)
         auth = .signedIn(displayName: displayName)
-        startSync(token: token, account: account)
+        startSync(token: token, account: account, client: client, allowRegistration: allowRegistration)
     }
 
-    /// 结束会话（退出 / 401 / 开始新的授权）：旧任务的回调全部作废，界面上不残留旧账号的数据。
+    /// 结束会话（退出 / 401 / 开始新的授权）：先推进代际并取消在途发送，旧任务的回调全部作废，界面上不残留旧账号的数据。
     private func deactivateSession() {
         epoch.invalidate()
+        cancelInFlightWork()
         stopSync()
         clearAccountState()
         currentAccount = nil
+        sessionSnapshot = nil
+        sessionClient = nil
         connection = .signedOut
+    }
+
+    /// 取消在途发送：发送循环每项发送前也会核对代际，取消后剩余项一律不发。
+    private func cancelInFlightWork() {
+        sendTask?.cancel()
+        sendTask = nil
     }
 
     private func clearAccountState() {
@@ -173,12 +192,13 @@ final class AppModel: ObservableObject {
         dropWarning = nil
     }
 
-    private func startSync(token: SessionEpoch.Token, account: String) {
+    private func startSync(token: SessionEpoch.Token, account: String, client: DropClient, allowRegistration: Bool) {
         let ledgerName = "notified-" + String(SHA256Digest.hex(Array(account.utf8)).prefix(16)) + ".json"
         let engine = DropSyncEngine(
-            client: dropClient,
+            client: client,
             configStore: configStore,
-            persistence: FileLedgerPersistence(url: supportDirectory.appendingPathComponent(ledgerName))
+            persistence: FileLedgerPersistence(url: supportDirectory.appendingPathComponent(ledgerName)),
+            allowRegistration: allowRegistration
         )
         engine.onUpdate = { [weak self] update in
             Task { @MainActor in self?.apply(update, token: token) }
@@ -239,9 +259,17 @@ final class AppModel: ObservableObject {
                 guard self.authAttempt == attempt else { return }
                 switch result.status {
                 case .approved:
-                    // 用户亲自重新授权：解除「本机已被移除」的停用状态
+                    guard let session = result.session else {
+                        self.auth = .signedOut
+                        self.show(.error, "授权结果缺少登录会话，请重试")
+                        return
+                    }
+                    // 原子提交：持锁再次核对本次授权仍是最新一次，才写入钥匙串（绝不先写后验）
+                    let committed = try self.vault.save(session) { self.authAttempt == attempt }
+                    guard committed else { return }
+                    // 用户亲自重新授权：解除「本机已被移除」的停用状态，并允许登记本机
                     self.persist { $0.deviceDisabled = false }
-                    self.activateSession(userId: result.userId, displayName: result.userDisplayName ?? "已登录")
+                    self.activateSession(session, displayName: result.userDisplayName ?? "已登录", allowRegistration: true)
                     self.show(.success, "登录成功，「小橘传书」已就绪")
                 case .denied, .expired, .pending:
                     self.auth = .signedOut
@@ -264,25 +292,36 @@ final class AppModel: ObservableObject {
         auth = .signedOut
     }
 
+    /// 退出：在主线程上同步完成「推进代际 + 取消在途发送 + 比较并删除钥匙串会话」，
+    /// 服务端注销用旧会话的固定快照异步尽力完成——它晚到也碰不到之后的新登录。
     func logout() {
-        deactivateSession()
-        auth = .signedOut
-        let client = authClient
-        Task { [weak self] in
-            do {
-                try await client.logout()
-                self?.show(.info, "已退出登录，钥匙串中的会话已删除")
-            } catch {
-                self?.show(.error, (error as? LocalizedError)?.errorDescription ?? "退出登录失败")
-            }
-        }
-    }
-
-    private func handleUnauthorized() {
+        let snapshot = sessionSnapshot ?? vault.current
         deactivateSession()
         auth = .signedOut
         do {
-            try vault.clear()
+            if let s = snapshot {
+                try vault.clear(ifMatching: s)
+            } else {
+                try vault.clear()
+            }
+        } catch {
+            show(.error, (error as? LocalizedError)?.errorDescription ?? "退出登录失败")
+            return
+        }
+        show(.info, "已退出登录，钥匙串中的会话已删除")
+        if let s = snapshot {
+            let client = authClient
+            Task.detached { await client.revoke(s) }
+        }
+    }
+
+    /// 401：只清除「出问题的那次登录」——如果钥匙串里已经是新的登录，什么都不删。
+    private func handleUnauthorized() {
+        let snapshot = sessionSnapshot
+        deactivateSession()
+        auth = .signedOut
+        do {
+            if let s = snapshot { try vault.clear(ifMatching: s) }
         } catch {
             show(.error, (error as? LocalizedError)?.errorDescription ?? "清除失效会话失败")
             return
@@ -299,6 +338,12 @@ final class AppModel: ObservableObject {
         case let .state(s):
             connection = s
             if s == .deviceRemoved {
+                // 推进代际、停止同步、取消在途发送，并彻底清空收件 / 目录 / 选择 / 待发送内容
+                epoch.invalidate()
+                cancelInFlightWork()
+                stopSync()
+                clearAccountState()
+                connection = .deviceRemoved
                 config = configStore.load()
                 show(.warning, "本机已在 Mikan Hub 中被移除，「小橘传书」已停用且不会自动重新登记。如需继续使用，请在设置里点「重新授权登录…」。")
             }
@@ -319,6 +364,8 @@ final class AppModel: ObservableObject {
             show(.warning, "离线期间收到的传书超过 \(limit) 条，更早的条目没有补收到，请在网页版 Mikan Hub 中查看。")
         case .unauthorized:
             handleUnauthorized()
+        case let .warning(message):
+            show(.warning, message)
         }
     }
 
@@ -461,7 +508,7 @@ final class AppModel: ObservableObject {
 
     /// 发送入口串行防重入；部分失败时只保留失败项供重试，已成功的绝不重发。
     private func startSend(_ job: PendingSend, to target: DropTarget) {
-        guard case .signedIn = auth, let account = currentAccount else {
+        guard case .signedIn = auth, let account = currentAccount, let client = sessionClient else {
             show(.warning, "请先在设置中授权登录 Mikan Hub")
             return
         }
@@ -472,15 +519,19 @@ final class AppModel: ObservableObject {
         isSending = true
         show(.info, "正在发送到「\(target.displayName)」…")
         let gate = sendGate
+        let epoch = self.epoch
         let token = epoch.current
-        let client = dropClient
         let engine = self.engine
         let deviceId = config.deviceId
-        Task { [weak self] in
-            let result = await AppModel.performSend(job, to: target, client: client, engine: engine, deviceId: deviceId)
+        sendTask = Task { [weak self] in
+            let result = await AppModel.performSend(job, to: target, client: client, engine: engine, deviceId: deviceId) { @Sendable in
+                // 每一项发送前都确认会话仍是发起时那一个、任务没被取消
+                epoch.isCurrent(token) && !Task.isCancelled
+            }
             gate.leave()
             guard let self else { return }
             self.isSending = false
+            self.sendTask = nil
             // 发送途中换了账号 / 退出：结果不再写回界面，也不更新「上次发送」
             guard self.epoch.isCurrent(token) else { return }
             if result.sentCount > 0 {
@@ -514,10 +565,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private nonisolated static func performSend(_ job: PendingSend, to target: DropTarget, client: DropClient, engine: DropSyncEngine?, deviceId: String) async -> SendJobResult {
+    private nonisolated static func performSend(_ job: PendingSend, to target: DropTarget, client: DropClient, engine: DropSyncEngine?, deviceId: String, shouldContinue: () -> Bool) async -> SendJobResult {
         var result = SendJobResult()
         switch job {
         case let .clipboard(content):
+            if case .files = content {
+                // 文件类剪贴板走整批预检 + 逐项核对会话
+            } else if !shouldContinue() {
+                result.clipboardError = SendBatch.sessionChangedReason
+                return result
+            }
             switch content {
             case let .text(text):
                 do {
@@ -541,32 +598,15 @@ final class AppModel: ObservableObject {
                     result.clipboardUnauthorized = e?.isUnauthorized == true
                 }
             case let .files(urls):
-                result.files = await sendFiles(urls, to: target, client: client, engine: engine, deviceId: deviceId)
+                result.files = await FileSendJob.run(urls, client: client, fromDeviceId: deviceId, target: target, shouldContinue: shouldContinue) { engine?.rememberSent($0) }
             case .empty:
                 result.clipboardError = "剪贴板为空"
             }
         case let .files(urls):
-            result.files = await sendFiles(urls, to: target, client: client, engine: engine, deviceId: deviceId)
+            // 先整批预检（可读性、大小、文件夹预打包），任一项不通过就 0 上传；之后逐项发送并逐项核对会话
+            result.files = await FileSendJob.run(urls, client: client, fromDeviceId: deviceId, target: target, shouldContinue: shouldContinue) { engine?.rememberSent($0) }
         }
         return result
-    }
-
-    private nonisolated static func sendFiles(_ urls: [URL], to target: DropTarget, client: DropClient, engine: DropSyncEngine?, deviceId: String) async -> SendBatchResult {
-        await SendBatch.run(urls) { url in
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
-                throw MikanHubError.validation("文件已不存在")
-            }
-            if isDir.boolValue {
-                let archive = try FolderArchiver.pack(folder: url)
-                defer { archive.cleanup() }
-                let item = try await client.sendFile(fromDeviceId: deviceId, target: target, fileURL: archive.zipURL, filename: archive.filename)
-                engine?.rememberSent(item)
-            } else {
-                let item = try await client.sendFile(fromDeviceId: deviceId, target: target, fileURL: url)
-                engine?.rememberSent(item)
-            }
-        }
     }
 
     nonisolated static func stamp() -> String {
@@ -602,7 +642,7 @@ final class AppModel: ObservableObject {
     }
 
     private func download(_ entry: InboxEntry, then action: @escaping @MainActor (URL) -> Void) {
-        let client = dropClient
+        guard let client = sessionClient else { return }
         let token = epoch.current
         let dir = URL(fileURLWithPath: config.downloadDirectory, isDirectory: true)
         show(.info, "正在下载「\(entry.item.filename ?? "文件")」…")
@@ -625,7 +665,7 @@ final class AppModel: ObservableObject {
     }
 
     func delete(_ entry: InboxEntry) {
-        let client = dropClient
+        guard let client = sessionClient else { return }
         let token = epoch.current
         Task { [weak self] in
             do {
@@ -686,7 +726,7 @@ final class AppModel: ObservableObject {
             onRequestShowPanel()
             return
         }
-        let client = dropClient
+        guard let client = sessionClient else { return }
         let token = epoch.current
         let deviceId = config.deviceId
         Task { [weak self] in

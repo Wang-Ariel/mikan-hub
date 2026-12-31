@@ -15,6 +15,12 @@ public struct IncomingPage: Equatable, Sendable {
     /// 返回条数达到上限：更早的条目可能没有补收到，需要明确提示用户。
     public let truncated: Bool
     public let limit: Int
+
+    public init(items: [DropItem], truncated: Bool, limit: Int) {
+        self.items = items
+        self.truncated = truncated
+        self.limit = limit
+    }
 }
 
 public final class DropClient: Sendable {
@@ -97,25 +103,7 @@ public final class DropClient: Sendable {
     @discardableResult
     public func sendFile(fromDeviceId: String, target: DropTarget, fileURL originalURL: URL, filename overrideName: String? = nil) async throws -> DropItem {
         try DropClient.validate(target)
-        // 用户亲自选中的单个文件允许是替身 / 符号链接，按其指向的实际文件发送，文件名保持用户看到的名字
-        let fileURL = originalURL.resolvingSymlinksInPath()
-        let attrs: [FileAttributeKey: Any]
-        do {
-            attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-        } catch {
-            throw MikanHubError.validation("找不到要发送的文件「\(fileURL.lastPathComponent)」")
-        }
-        guard (attrs[.type] as? FileAttributeType) == .typeRegular else {
-            throw MikanHubError.validation("「\(fileURL.lastPathComponent)」不是普通文件")
-        }
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        guard size > 0 else { throw MikanHubError.validation("不能发送空文件（0 字节）：「\(fileURL.lastPathComponent)」") }
-        guard size <= DropClient.maxFileBytes else {
-            throw MikanHubError.validation("文件「\(fileURL.lastPathComponent)」\(ByteFormat.megabytes(size)) 超过 50 MB 上限")
-        }
-        guard FileManager.default.isReadableFile(atPath: fileURL.path) else {
-            throw MikanHubError.validation("没有权限读取「\(fileURL.lastPathComponent)」")
-        }
+        let fileURL = try DropClient.preflight(fileURL: originalURL)
         let name = FileNameSanitizer.sanitize(overrideName ?? originalURL.lastPathComponent, fallback: "file.bin")
         var fields: [(String, String)] = [("fromDeviceId", fromDeviceId)]
         fields.append(contentsOf: DropClient.targetFields(target))
@@ -131,6 +119,33 @@ public final class DropClient: Sendable {
         if let u = req.url { try? api.vault.absorb(setCookieHeaders: resp.setCookieHeaders, requestURL: u) }
         guard resp.isSuccess else { throw MikanHubError.fromResponse(status: resp.status, body: resp.body) }
         return try DropParser.itemResponse(try APIClient.parseObject(resp.body))
+    }
+
+    /// 上传前检查（不发任何请求）：用户亲自选中的单个文件允许是替身 / 符号链接，按其指向的实际文件检查；
+    /// 必须是存在的普通文件、1 字节 ~ 50 MB，并且真的能打开读取。返回实际要读取的文件地址。
+    @discardableResult
+    public static func preflight(fileURL originalURL: URL) throws -> URL {
+        let fileURL = originalURL.resolvingSymlinksInPath()
+        let name = originalURL.lastPathComponent
+        let attrs: [FileAttributeKey: Any]
+        do {
+            attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        } catch {
+            throw MikanHubError.validation("找不到要发送的文件「\(name)」")
+        }
+        guard (attrs[.type] as? FileAttributeType) == .typeRegular else {
+            throw MikanHubError.validation("「\(name)」不是普通文件")
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { throw MikanHubError.validation("不能发送空文件（0 字节）：「\(name)」") }
+        guard size <= maxFileBytes else {
+            throw MikanHubError.validation("文件「\(name)」\(ByteFormat.megabytes(size)) 超过 50 MB 上限")
+        }
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            throw MikanHubError.validation("没有权限读取「\(name)」")
+        }
+        try? handle.close()
+        return fileURL
     }
 
     /// 剪贴板图片等内存数据：先写入 0600 临时文件再走同一条上传管线，结束后删除。

@@ -4,6 +4,12 @@ public struct TargetResolution: Equatable, Sendable {
     public let target: DropTarget?
     public let previousTargetMissing: Bool
     public let warning: String?
+
+    public init(target: DropTarget?, previousTargetMissing: Bool, warning: String?) {
+        self.target = target
+        self.previousTargetMissing = previousTargetMissing
+        self.warning = warning
+    }
 }
 
 /// 与 Windows `TargetSelectionGuard` 同一套护栏：用复合身份（归属 + userId + deviceId）解析「上次发送」，
@@ -99,12 +105,24 @@ public struct TargetOption: Equatable, Sendable, Identifiable {
     public let online: Bool
     public let isRecent: Bool
 
+    public init(target: DropTarget, subtitle: String, online: Bool, isRecent: Bool) {
+        self.target = target
+        self.subtitle = subtitle
+        self.online = online
+        self.isRecent = isRecent
+    }
+
     public var id: String { target.id }
 }
 
 public struct TargetSection: Equatable, Sendable, Identifiable {
     public let kind: TargetSectionKind
     public let options: [TargetOption]
+
+    public init(kind: TargetSectionKind, options: [TargetOption]) {
+        self.kind = kind
+        self.options = options
+    }
 
     public var id: String { kind.rawValue }
     public var title: String { kind.title }

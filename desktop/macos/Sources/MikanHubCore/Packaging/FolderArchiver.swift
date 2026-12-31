@@ -9,6 +9,15 @@ public struct PackedArchive: Equatable, Sendable {
     public let totalBytes: Int64
     public let archiveBytes: Int64
 
+    public init(zipURL: URL, fileCount: Int, directoryCount: Int, ignoredCount: Int, totalBytes: Int64, archiveBytes: Int64) {
+        self.zipURL = zipURL
+        self.fileCount = fileCount
+        self.directoryCount = directoryCount
+        self.ignoredCount = ignoredCount
+        self.totalBytes = totalBytes
+        self.archiveBytes = archiveBytes
+    }
+
     public var filename: String { zipURL.lastPathComponent }
 
     public func cleanup() {

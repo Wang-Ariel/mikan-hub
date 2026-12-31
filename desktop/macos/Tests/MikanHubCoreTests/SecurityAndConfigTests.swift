@@ -1,6 +1,9 @@
 import Foundation
 @testable import MikanHubCore
 import XCTest
+#if canImport(Security)
+import Security
+#endif
 
 final class SecurityAndConfigTests: XCTestCase {
     // MARK: SHA-256 / PKCE

@@ -167,4 +167,19 @@ final class DownloaderTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("a.txt").path), "绝不退化成可能覆盖的普通改名")
     }
+    func testLinkFallbackRollsBackWhenSourceCannotBeRemoved() throws {
+        let dir = try makeTempDir("unlinkfail")
+        let src = dir.appendingPathComponent(".src.part")
+        try write("new", to: src)
+        let primitives = RenamePrimitives(
+            renameExclusive: { _, _ in ENOTSUP },
+            hardLink: { s, d in RenamePrimitives.system.hardLink(s, d) },
+            unlink: { url in url.lastPathComponent == ".src.part" ? EBUSY : RenamePrimitives.system.unlink(url) }
+        )
+        XCTAssertThrowsError(try AtomicDownloader.moveExclusive(src, into: dir, name: "a.txt", primitives: primitives)) { error in
+            XCTAssertTrue((error as? MikanHubError)?.errorDescription?.contains("已回滚") == true, "\(error)")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("a.txt").path), "回滚刚建立的硬链接，不留两份")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: src.path))
+    }
 }

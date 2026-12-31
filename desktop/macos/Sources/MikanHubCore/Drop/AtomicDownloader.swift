@@ -194,7 +194,12 @@ public enum AtomicDownloader {
         }
         let lrc = primitives.hardLink(src, dst)
         if lrc == 0 {
-            _ = primitives.unlink(src)
+            let urc = primitives.unlink(src)
+            guard urc == 0 else {
+                // 源 .part 删不掉：回滚刚建立的硬链接，明确报错，不留下两份同一文件
+                _ = primitives.unlink(dst)
+                return .failed("保存文件失败：无法移除临时文件（\(String(cString: strerror(urc)))），已回滚")
+            }
             return .success
         }
         if lrc == EEXIST { return .exists }

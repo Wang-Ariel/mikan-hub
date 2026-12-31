@@ -136,9 +136,9 @@ final class InboxAndSyncTests: XCTestCase {
         }
     }
 
-    private func makeEngine(_ h: Harness, ledger: LedgerState = LedgerState()) -> (DropSyncEngine, Collector, InMemoryLedgerPersistence) {
+    private func makeEngine(_ h: Harness, ledger: LedgerState = LedgerState(), allowRegistration: Bool = true, store: ConfigStore? = nil) -> (DropSyncEngine, Collector, InMemoryLedgerPersistence) {
         let persistence = InMemoryLedgerPersistence(ledger)
-        let engine = DropSyncEngine(client: DropClient(api: h.api), configStore: h.store, persistence: persistence, sleeper: { _ in })
+        let engine = DropSyncEngine(client: DropClient(api: h.api), configStore: store ?? h.store, persistence: persistence, allowRegistration: allowRegistration, sleeper: { _ in })
         let c = Collector()
         engine.onUpdate = { c.append($0) }
         return (engine, c, persistence)
@@ -166,16 +166,16 @@ final class InboxAndSyncTests: XCTestCase {
         XCTAssertEqual(c.incoming.map(\.item.id), [newId])
         try await engine.catchUp()
         XCTAssertEqual(c.incoming.count, 1, "重复补收不会重复通知")
-        await engine.process(.drop(Fixtures.parsedItem(Fixtures.item(id: newId))))
+        try await engine.process(.drop(Fixtures.parsedItem(Fixtures.item(id: newId))))
         XCTAssertEqual(c.incoming.count, 1, "SSE 推送与补收之间也去重")
     }
 
-    func testSentItemsAreNotEchoedAsIncoming() async {
+    func testSentItemsAreNotEchoedAsIncoming() async throws {
         let h = Harness()
         let (engine, c, _) = makeEngine(h)
         let sent = Fixtures.parsedItem(Fixtures.item(fromUser: Fixtures.meId, fromDevice: Fixtures.thisDevice, toUser: Fixtures.meId, toDevice: nil, outgoing: true, incoming: true, toThisDevice: true))
         engine.rememberSent(sent)
-        await engine.process(.drop(sent))
+        try await engine.process(.drop(sent))
         XCTAssertTrue(c.incoming.isEmpty)
     }
 
@@ -189,7 +189,7 @@ final class InboxAndSyncTests: XCTestCase {
             return (Data("12345".utf8), HTTPResponse(status: 200, headers: ["Content-Length": "5"]))
         }
         let (engine, c, _) = makeEngine(h, ledger: LedgerState(baselineDone: true))
-        await engine.process(.drop(Fixtures.parsedItem(Fixtures.item(id: fileId, kind: "file", filename: "../../照片.jpg", size: 5))))
+        try await engine.process(.drop(Fixtures.parsedItem(Fixtures.item(id: fileId, kind: "file", filename: "../../照片.jpg", size: 5))))
         let delivery = try XCTUnwrap(c.incoming.first)
         XCTAssertNil(delivery.downloadError)
         XCTAssertEqual(delivery.localFileURL?.lastPathComponent, "照片.jpg", "路径穿越被清洗为单个文件名")
@@ -202,17 +202,17 @@ final class InboxAndSyncTests: XCTestCase {
         let h = Harness(downloadDirectory: dl.path)
         h.transport.downloadHandler = { _ in (nil, Fixtures.json(410, ["statusCode": 410, "error": "gone", "message": "文件已被清理"])) }
         let (engine, c, _) = makeEngine(h, ledger: LedgerState(baselineDone: true))
-        await engine.process(.drop(Fixtures.parsedItem(Fixtures.item(id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", kind: "file", filename: "a.zip", size: 5))))
+        try await engine.process(.drop(Fixtures.parsedItem(Fixtures.item(id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", kind: "file", filename: "a.zip", size: 5))))
         XCTAssertEqual(c.incoming.first?.downloadError, "文件已被清理")
         XCTAssertNil(c.incoming.first?.localFileURL)
     }
 
-    func testDeleteAndDevicesEvents() async {
+    func testDeleteAndDevicesEvents() async throws {
         let h = Harness()
         h.transport.handler = { _ in Fixtures.json(200, Fixtures.devicesResponse()) }
         let (engine, c, _) = makeEngine(h)
-        await engine.process(.delete(id: Fixtures.itemId))
-        await engine.process(.devicesChanged)
+        try await engine.process(.delete(id: Fixtures.itemId))
+        try await engine.process(.devicesChanged)
         XCTAssertEqual(c.updates.first, .deleted(Fixtures.itemId))
         guard case let .directory(dir)? = c.updates.last else { return XCTFail("devices 事件应刷新目录") }
         XCTAssertEqual(dir.myDevices.count, 2)
@@ -385,5 +385,84 @@ final class InboxAndSyncTests: XCTestCase {
         h.transport.handler = { _ in Fixtures.json(200, Fixtures.devicesResponse()) }
         await engine.refreshDirectory()
         XCTAssertTrue(engine.isDirectoryFresh)
+    }
+    // MARK: 冷启动核验登记、自动下载 401、停用写盘失败
+
+    func testColdStartRestoreNeverRegistersAndDisablesWhenDeviceVanishedOffline() async {
+        let h = Harness()
+        var root = Fixtures.devicesResponse(currentDeviceId: nil)
+        var mine = root["myDevices"] as! [[String: Any]]
+        mine.removeAll { ($0["id"] as? String) == Fixtures.thisDevice }
+        root["myDevices"] = mine
+        root["mine"] = mine
+        let devices = root
+        h.transport.handler = { r in
+            r.path == "/api/drop/devices" ? Fixtures.json(200, devices) : Fixtures.json(201, ["created": true])
+        }
+        let (engine, c, _) = makeEngine(h, allowRegistration: false)
+        await engine.run()
+        XCTAssertTrue(h.transport.requests(path: "/api/drop/devices/register").isEmpty, "冷启动恢复绝不新建登记")
+        XCTAssertTrue(h.transport.requests(path: "/api/drop/events").isEmpty)
+        XCTAssertEqual(c.updates.last, .state(.deviceRemoved))
+        XCTAssertTrue(h.store.load().deviceDisabled, "离线期间被移除：重启后停用并持久化")
+    }
+
+    func testColdStartRestoreProceedsWhenStillRegistered() async {
+        let h = Harness()
+        h.transport.handler = { r in
+            switch r.path {
+            case "/api/drop/devices": return Fixtures.json(200, Fixtures.devicesResponse())
+            case "/api/drop/items": return Fixtures.json(200, ["items": []])
+            default: return HTTPResponse(status: 404)
+            }
+        }
+        h.transport.linesHandler = { _ in (HTTPResponse(status: 200), ["event: ready", "data: {}", "", "event: device_removed", "data: {}", ""]) }
+        let (engine, c, _) = makeEngine(h, allowRegistration: false)
+        await engine.run()
+        XCTAssertTrue(h.transport.requests(path: "/api/drop/devices/register").isEmpty)
+        XCTAssertEqual(h.transport.requests(path: "/api/drop/events").count, 1, "核验通过后正常连接")
+        XCTAssertTrue(c.updates.contains(.state(.connected)))
+    }
+
+    func testAutoDownloadUnauthorizedStopsSyncAndKeepsItemForNextLogin() async {
+        let h = Harness(downloadDirectory: try! makeTempDir("dl401").path)
+        let fileId = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        h.transport.handler = { r in
+            switch r.path {
+            case "/api/drop/devices/register": return Fixtures.json(200, ["created": false])
+            case "/api/drop/devices": return Fixtures.json(200, Fixtures.devicesResponse())
+            case "/api/drop/items": return Fixtures.json(200, ["items": []])
+            default: return HTTPResponse(status: 404)
+            }
+        }
+        h.transport.downloadHandler = { _ in (nil, Fixtures.json(401, ["statusCode": 401, "error": "auth_required", "message": "请先登录家庭账号"])) }
+        let json = String(data: try! JSONSerialization.data(withJSONObject: Fixtures.item(id: fileId, kind: "file", filename: "a.pdf", size: 5)), encoding: .utf8)!
+        h.transport.linesHandler = { _ in (HTTPResponse(status: 200), ["event: ready", "data: {}", "", "event: drop", "data: " + json, "", "event: delete", "data: {\"id\":\"\(fileId)\"}", ""]) }
+        let (engine, c, persistence) = makeEngine(h, ledger: LedgerState(baselineDone: true))
+        await engine.run()
+        XCTAssertTrue(c.updates.contains(.unauthorized), "自动下载 401 = 登录失效，通知 App 清理会话")
+        XCTAssertEqual(c.updates.last, .state(.signedOut))
+        XCTAssertTrue(c.incoming.isEmpty)
+        XCTAssertFalse(c.updates.contains(.deleted(fileId)), "401 后立即停止，不再处理后续事件")
+        XCTAssertFalse(persistence.state.entries.contains { $0.id == fileId }, "撤销已处理记录，重新登录后还能收到")
+    }
+
+    private final class FailingSaveStore: ConfigStore, @unchecked Sendable {
+        let inner: InMemoryConfigStore
+        init(_ inner: InMemoryConfigStore) { self.inner = inner }
+        func load() -> AppConfig { inner.load() }
+        func save(_ config: AppConfig) throws { throw MikanHubError.io("磁盘已满") }
+    }
+
+    func testDisablePersistenceFailureIsReportedNotSwallowed() async {
+        let h = Harness()
+        h.transport.handler = { r in
+            r.path == "/api/drop/devices/register" ? Fixtures.json(200, ["created": false]) : Fixtures.json(200, Fixtures.devicesResponse())
+        }
+        h.transport.linesHandler = { _ in (HTTPResponse(status: 200), ["event: device_removed", "data: {}", ""]) }
+        let (engine, c, _) = makeEngine(h, store: FailingSaveStore(h.store))
+        await engine.run()
+        XCTAssertTrue(c.updates.contains { if case let .warning(msg) = $0 { return msg.contains("磁盘已满") } else { return false } }, "写盘失败必须明确告警")
+        XCTAssertEqual(c.updates.last, .state(.deviceRemoved))
     }
 }

@@ -20,6 +20,12 @@ public final class APIClient: Sendable {
 
     public var baseURL: URL? { baseURLProvider() }
 
+    /// 固定在某个会话上的客户端：服务器地址与 Cookie 都取自该会话快照，与之后的账号切换完全隔离。
+    public func pinned(to session: StoredSession) -> APIClient {
+        let base = URL(string: session.serverUrl)
+        return APIClient(transport: transport, vault: SessionVault(pinned: session), userAgent: userAgent) { base }
+    }
+
     /// 只接受以 "/" 开头的站内相对路径，杜绝被拼成其他主机。
     public func url(_ pathAndQuery: String) throws -> URL {
         guard let base = baseURL else { throw MikanHubError.invalidConfiguration("请先配置 Mikan Hub 服务器地址") }

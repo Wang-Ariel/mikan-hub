@@ -17,6 +17,14 @@ public struct StoredSession: Codable, Equatable, Sendable {
     }
 }
 
+extension StoredSession {
+    /// 同一次登录：服务器、用户与会话 Cookie 值都相同（续期只换 Cookie 值时视为新的登录，不会被旧的清除操作删掉）。
+    public static func sameLogin(_ a: StoredSession, _ b: StoredSession) -> Bool {
+        a.serverUrl == b.serverUrl && a.userId == b.userId
+            && a.cookies.map { "\($0.name)=\($0.value)" } == b.cookies.map { "\($0.name)=\($0.value)" }
+    }
+}
+
 public enum SessionLoadState: Equatable, Sendable {
     case loaded(StoredSession)
     case notFound
@@ -33,6 +41,14 @@ public final class SessionVault: @unchecked Sendable {
 
     public init(store: SecureDataStore) {
         self.store = store
+    }
+
+    /// 固定在某个会话上的只读快照（内存存储，不碰钥匙串）：发起时的请求始终带这份会话，
+    /// 之后即使用户切换账号，在途请求也不会改用新账号的 Cookie。
+    public init(pinned session: StoredSession) {
+        store = InMemorySecureDataStore()
+        cached = session
+        loaded = true
     }
 
     /// 读取并校验会话是否属于 `serverUrl`。不匹配时不清除（交给用户显式退出），但不返回给调用方。
@@ -105,6 +121,31 @@ public final class SessionVault: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         cached = nil
         try store.delete()
+    }
+
+    /// 比较并清除（原子）：只有当前会话仍是 `expected` 时才删除；已被新的登录替换则什么都不做并返回 false。
+    /// 旧的退出 / 401 处理晚到时，绝不会误删刚建立的新登录。
+    @discardableResult
+    public func clear(ifMatching expected: StoredSession) throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let current = cached, StoredSession.sameLogin(current, expected) else { return false }
+        cached = nil
+        try store.delete()
+        return true
+    }
+
+    /// 比较并保存（原子）：`shouldCommit` 在持锁状态下判定（例如本次授权仍是最新一次），不满足就不写钥匙串。
+    @discardableResult
+    public func save(_ session: StoredSession, if shouldCommit: () -> Bool) throws -> Bool {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        let data = try encoder.encode(session)
+        lock.lock(); defer { lock.unlock() }
+        guard shouldCommit() else { return false }
+        try store.write(data)
+        cached = session
+        loaded = true
+        return true
     }
 
     public func cookieHeader(for url: URL, now: Date = Date()) -> String? {
