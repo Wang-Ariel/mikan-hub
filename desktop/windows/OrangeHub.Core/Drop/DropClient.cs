@@ -74,7 +74,7 @@ public sealed class DropClient
     {
         var path = string.IsNullOrWhiteSpace(currentDeviceId)
             ? "/api/drop/devices"
-            : $"/api/drop/devices?deviceId={Uri.EscapeDataString(currentDeviceId)}";
+            : $"/api/drop/devices?device={Uri.EscapeDataString(currentDeviceId)}";
 
         using var req = _http.CreateRequest(HttpMethod.Get, path);
         using var resp = await _http.SendAsync(req, ct: ct).ConfigureAwait(false);
