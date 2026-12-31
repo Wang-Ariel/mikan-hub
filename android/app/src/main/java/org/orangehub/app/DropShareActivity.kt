@@ -11,7 +11,6 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Toast
 import java.io.File
-import java.util.concurrent.Executors
 
 /**
  * 系统分享 →「Mikan Hub 瞬传」：不启动 WebView 主界面，直接弹原生底部半屏选设备面板（DropSheetView）。
@@ -25,7 +24,8 @@ import java.util.concurrent.Executors
  */
 open class DropShareActivity : Activity() {
 
-    protected val io = Executors.newSingleThreadExecutor()
+    /** 单线程后台执行器；退出时回调（临时 .zip 只在它真正退出后删除）。 */
+    protected val io = TerminationAwareExecutor()
     protected lateinit var sheet: DropSheetView
     protected var batch: DropShareBatch = DropShareBatch(emptyList(), emptyList())
     protected var sending = false

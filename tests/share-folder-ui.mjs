@@ -557,7 +557,9 @@ try {
           msg = { id: req.id, ok: false, error: "unknown_method" };
         }
         const data = JSON.stringify(msg);
-        setTimeout(() => listeners.forEach((fn) => fn({ data })), 0);
+        // takePickedFolder 可模拟慢速交回（原生遍历 / 摘要核对耗时），用于验证配对期间的锁与草稿失效
+        const delay = req.method === "takePickedFolder" ? Number(window.__nativeTakeDelay || 0) : 0;
+        setTimeout(() => listeners.forEach((fn) => fn({ data })), delay);
       },
       addEventListener(type, fn) {
         if (type === "message") listeners.push(fn);
@@ -615,6 +617,33 @@ try {
   await an.locator(".toast").waitFor({ state: "hidden", timeout: 8000 }).catch(() => {});
   ok("新版 Android App：「选择文件夹」改走原生目录选择器（accept 标记、无 webkitdirectory）；数量或文件名与原生清单不一致整批拒绝，超限原因如实提示；同一时间只允许一次选择，取消后恢复");
 
+  // 配对 / 摘要核对期间：提交与切换上传目标都被拦下（与读取文件夹同一把锁）
+  await an.evaluate(() => {
+    window.__nativeTakeDelay = 4000;
+  });
+  await pickNative(nativeManifest(), nativePayload);
+  // 配对期间与读取文件夹同一状态：拖放区显示「正在读取文件夹…」，提交按钮禁用
+  await an.waitForFunction(() => (document.querySelector("#upload-dropzone")?.textContent || "").includes("正在读取文件夹"));
+  assert.equal(await an.locator('[data-action="submit-upload"]').isDisabled(), true, "submit is locked while pairing");
+  await an.click('[data-action="pick-upload-target"][data-target="photos"]', { force: true });
+  await an.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("正在读取文件夹，请稍候"));
+  assert.match(await an.locator('[data-action="pick-upload-target"][data-target="relay"]').getAttribute("class"), /(^|\s)active(\s|$)/, "upload target did not switch");
+  await an.waitForSelector(".upload-folder-row", { timeout: 10000 });
+  await an.click('[data-action="remove-upload-folder"]');
+  await an.waitForFunction(() => !document.querySelector(".upload-folder-row"));
+  // 摘要核对完成前关掉草稿再新开：旧结果绝不写进新草稿
+  await pickNative(nativeManifest(), nativePayload);
+  await an.click('[data-action="close-upload"]');
+  await an.click('.topbar .topbar-upload-btn[data-action="open-upload"]');
+  await an.waitForSelector("#upload-dropzone");
+  await an.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("上传草稿已变化，未添加文件"), null, { timeout: 10000 });
+  assert.equal(await an.locator(".upload-folder-row").count(), 0, "a stale native pick never lands in the new draft");
+  await an.evaluate(() => {
+    window.__nativeTakeDelay = 0;
+  });
+  await an.locator(".toast").waitFor({ state: "hidden", timeout: 8000 }).catch(() => {});
+  ok("新版 Android App：原生配对与摘要核对期间提交和切换上传目标都被拦下；核对完成前换了草稿，旧结果不会写进新草稿");
+
   // 部分读不到：确认后只添加可读文件，目录结构与跳过计数如实
   await pickNative(nativeManifest({ problems: [{ path: "旅行相册/加密保险箱", reason: "无法读取" }] }), nativePayload);
   await an.waitForSelector('.modal-card[data-modal-id="confirm"]');
@@ -647,7 +676,7 @@ try {
   assert.equal(zr.status, 200, "folder ZIP becomes downloadable");
   assert.deepEqual(readZipArchive(Buffer.from(await zr.arrayBuffer())).map((e) => e.name).sort(), nativeOrder.slice().sort());
   const calls = await an.evaluate(() => window.__nativeCalls.slice());
-  assert.ok(calls.includes("getBridgeCapabilities") && calls.filter((c) => c === "takePickedFolder").length === 3, `bridge calls: ${calls.join(",")}`);
+  assert.ok(calls.includes("getBridgeCapabilities") && calls.filter((c) => c === "takePickedFolder").length === 5, `bridge calls: ${calls.join(",")}`);
   ok("新版 Android App：部分读不到先确认「仅添加可读文件」；7 个文件按原生清单的相对路径上传，详情显示目录树，整包 ZIP 目录完整");
 
   assert.deepEqual(errors, [], `page errors: ${errors.join(" | ")}`);

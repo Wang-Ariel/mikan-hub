@@ -150,18 +150,17 @@ object DropFolderPacker {
     }
 
     /**
-     * 面板关闭：先等打包 / 发送线程退出（最多 15 秒），再删本面板的临时目录；仍删不掉（文件被占用）就记进待清理清单，
-     * 下次启动清扫时重试，并写日志。
+     * 面板关闭：取消并关闭打包 / 发送线程，删除只登记为「线程真正退出后」执行——线程还在写包（如卡在慢速提供方的读取上）
+     * 时绝不提前删；退出那一刻在清理线程上完成最终删除。仍删不掉（文件被占用）就记进待清理清单并写日志，下次启动清扫时重试。
      */
-    fun cleanupAfter(ctx: Context, worker: java.util.concurrent.ExecutorService, sessionDir: File) {
+    fun cleanupAfter(ctx: Context, worker: TerminationAwareExecutor, sessionDir: File) {
         val rootDir = root(ctx)
-        cleaner.execute {
-            try {
-                worker.shutdownNow()
-                if (!worker.awaitTermination(15, java.util.concurrent.TimeUnit.SECONDS)) Log.w(TAG, "pack worker still running; cleanup deferred")
-            } catch (_: InterruptedException) {
+        worker.shutdownNow()
+        if (!worker.isTerminated) Log.i(TAG, "pack worker still running; temp folder pack will be deleted when it exits")
+        worker.onTerminated {
+            cleaner.execute {
+                if (!PackDirCleaner.delete(rootDir, sessionDir)) Log.w(TAG, "temp folder pack could not be deleted yet; will retry on next start")
             }
-            if (!PackDirCleaner.delete(rootDir, sessionDir)) Log.w(TAG, "temp folder pack could not be deleted yet; will retry on next start")
         }
     }
 

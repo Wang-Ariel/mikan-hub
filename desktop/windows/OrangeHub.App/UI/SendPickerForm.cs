@@ -222,8 +222,7 @@ public sealed class SendPickerForm : Form
         };
         clearBtn.Click += (_, _) =>
         {
-            _payload = new DropPayload(DropPayloadKind.Empty);
-            ApplyPayloadToUi();
+            SetPayload(new DropPayload(DropPayloadKind.Empty));
         };
         _filesSummaryPanel.Controls.AddRange(new Control[] { _filesSummaryLabel, _filesNamesLabel, clearBtn });
         payloadCard.Controls.Add(_filesSummaryPanel);
@@ -332,8 +331,7 @@ public sealed class SendPickerForm : Form
                 var dropped = files.Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
                 if (dropped.Length > 0)
                 {
-                    _payload = new DropPayload(DropPayloadKind.Files, FilePaths: dropped);
-                    ApplyPayloadToUi();
+                    SetPayload(new DropPayload(DropPayloadKind.Files, FilePaths: dropped));
                 }
             }
         };
@@ -644,10 +642,9 @@ public sealed class SendPickerForm : Form
 
                     // Keep ONLY unsent / failed items (folders stay folders, never temp zips) so the next click never
                     // duplicates already-succeeded files
-                    _payload = batchResult.RemainingOriginalPaths.Count > 0
+                    SetPayload(batchResult.RemainingOriginalPaths.Count > 0
                         ? new DropPayload(DropPayloadKind.Files, FilePaths: batchResult.RemainingOriginalPaths)
-                        : new DropPayload(DropPayloadKind.Empty);
-                    ApplyPayloadToUi();
+                        : new DropPayload(DropPayloadKind.Empty));
                     SetFooter(batchResult.BuildSummaryMessage(), isError: !batchResult.Batch.Cancelled);
                     return;
             }
@@ -683,6 +680,18 @@ public sealed class SendPickerForm : Form
         {
             try { cts.Cancel(); } catch { }
         }
+    }
+
+    /// <summary>
+    /// 换内容（包括重新选择同一个文件夹、发送失败后保留的剩余项）：丢掉旧的文件夹预览重新检查，
+    /// 空文件夹补进文件后不会沿用旧的阻断 / 禁用态。
+    /// </summary>
+    private void SetPayload(DropPayload payload)
+    {
+        _payload = payload;
+        CancelFolderPreview();
+        _folderPreviews.Clear();
+        ApplyPayloadToUi();
     }
 
     private void ApplyPayloadToUi()
@@ -762,8 +771,7 @@ public sealed class SendPickerForm : Form
             SetFooter("当前剪贴板为空，或内容暂不支持发送。", isError: true);
             return;
         }
-        _payload = clip;
-        ApplyPayloadToUi();
+        SetPayload(clip);
         SetFooter("已读取剪贴板内容，点选目标即可发送。", isError: false);
     }
 
@@ -847,8 +855,7 @@ public sealed class SendPickerForm : Form
         };
         if (dlg.ShowDialog(this) == DialogResult.OK && Directory.Exists(dlg.SelectedPath))
         {
-            _payload = new DropPayload(DropPayloadKind.Files, FilePaths: new[] { dlg.SelectedPath });
-            ApplyPayloadToUi();
+            SetPayload(new DropPayload(DropPayloadKind.Files, FilePaths: new[] { dlg.SelectedPath }));
             SetFooter("已选择文件夹，点选目标即可打包发送。", isError: false);
         }
     }
@@ -862,8 +869,7 @@ public sealed class SendPickerForm : Form
         };
         if (dlg.ShowDialog(this) == DialogResult.OK && dlg.FileNames.Length > 0)
         {
-            _payload = new DropPayload(DropPayloadKind.Files, FilePaths: dlg.FileNames);
-            ApplyPayloadToUi();
+            SetPayload(new DropPayload(DropPayloadKind.Files, FilePaths: dlg.FileNames));
             SetFooter($"已选择 {dlg.FileNames.Length} 个文件，点选目标即可发送。", isError: false);
         }
     }

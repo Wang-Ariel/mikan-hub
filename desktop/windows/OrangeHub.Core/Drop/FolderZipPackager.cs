@@ -33,7 +33,9 @@ public sealed record FolderScanResult(
     string? BlockMessage,
     long RawBytes,
     /// <summary>Final path of the folder as resolved by the file system at scan time (all links resolved).</summary>
-    string? RootFinalPath = null)
+    string? RootFinalPath = null,
+    /// <summary>Identity of the folder itself: "volumeSerial:fileIndexHigh:fileIndexLow" (GetFileInformationByHandle).</summary>
+    string? RootFileId = null)
 {
     public bool IsBlocked => BlockMessage is not null;
 
@@ -162,14 +164,20 @@ public static class FolderZipPackager
         long total = 0;
 
         string? rootFinal = null;
+        string? rootId = null;
         FolderScanResult Result(string? block) =>
-            new(root.FullName, rootName, block is null ? files : Array.Empty<FolderScanFile>(), emptyDirs, junk, problems, block, total, rootFinal);
+            new(root.FullName, rootName, block is null ? files : Array.Empty<FolderScanFile>(), emptyDirs, junk, problems, block, total, rootFinal, rootId);
 
         if (!root.Exists) return Result("不存在或已被移走");
         if (IsLink(root)) return Result("本身是快捷链接（符号链接 / 联接点），为安全起见不跟随，请直接选择真实文件夹");
         if (root.Parent is null) return Result("是整个磁盘，请选择其中的文件夹");
-        rootFinal = NativePaths.FinalPathOfDirectory(root.FullName);
-        if (rootFinal is null) return Result("无法确认真实位置，请检查权限");
+        // Hold the folder open (without delete sharing, so it cannot be renamed or replaced) for the whole walk, and
+        // record where it really is and which directory it is (volume serial + file index).
+        using var rootHandle = NativePaths.OpenDirectory(root.FullName);
+        if (rootHandle is null) return Result("无法读取，请检查权限");
+        rootFinal = NativePaths.FinalPathOfHandle(rootHandle);
+        rootId = NativePaths.FileId(rootHandle);
+        if (rootFinal is null || rootId is null) return Result("无法确认真实位置，请检查权限");
 
         var rootPrefix = root.FullName.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         var queue = new Queue<(DirectoryInfo Dir, string Rel)>();
@@ -298,10 +306,16 @@ public static class FolderZipPackager
         ArgumentNullException.ThrowIfNull(scan);
         if (scan.IsBlocked) throw new FolderPackException(scan.BlockMessage!);
         limits ??= FolderPackLimits.Default;
-        // The folder must still be the one that was scanned (not moved or swapped for a link since).
+        // The folder must still be the very directory that was scanned: same final path AND same file identity
+        // (volume serial + file index), so a plain directory recreated at the same path is caught too. The handle is
+        // held without delete sharing until packing is done, so the folder cannot be renamed or replaced meanwhile.
         var rootFinal = scan.RootFinalPath;
-        var rootNow = NativePaths.FinalPathOfDirectory(scan.FolderPath);
-        if (rootFinal is null || rootNow is null || !string.Equals(rootFinal, rootNow, StringComparison.OrdinalIgnoreCase))
+        using var rootHandle = NativePaths.OpenDirectory(scan.FolderPath);
+        var rootNow = rootHandle is null ? null : NativePaths.FinalPathOfHandle(rootHandle);
+        var rootIdNow = rootHandle is null ? null : NativePaths.FileId(rootHandle);
+        if (rootFinal is null || rootNow is null || scan.RootFileId is null || rootIdNow is null ||
+            !string.Equals(rootFinal, rootNow, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(scan.RootFileId, rootIdNow, StringComparison.Ordinal))
         {
             throw new FolderPackException("在检查后被移动或替换，已取消打包");
         }
@@ -641,6 +655,25 @@ internal static class NativePaths
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, [Out] char[] lpszFilePath, uint cchFilePath, uint dwFlags);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ByHandleFileInformation
+    {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out ByHandleFileInformation info);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
         uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
@@ -658,6 +691,30 @@ internal static class NativePaths
             if (n > 32768) return null;
             buf = new char[n + 1];
         }
+    }
+
+    private const uint FILE_SHARE_READ_WRITE = 0x1 | 0x2;
+    private const uint FILE_LIST_DIRECTORY = 0x1;
+
+    /// <summary>
+    /// Opens a directory handle (FILE_FLAG_BACKUP_SEMANTICS) WITHOUT delete sharing: while it is held the directory
+    /// cannot be renamed, moved or deleted. Null when it cannot be opened.
+    /// </summary>
+    public static SafeFileHandle? OpenDirectory(string path)
+    {
+        // FILE_LIST_DIRECTORY (a data access) makes the share mode apply; attribute-only opens would not block renames.
+        var h = CreateFileW(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
+        if (!h.IsInvalid) return h;
+        Trace.TraceWarning($"MikanHubDrop: cannot open folder handle ({new Win32Exception(Marshal.GetLastWin32Error()).Message})");
+        h.Dispose();
+        return null;
+    }
+
+    /// <summary>"volumeSerial:fileIndexHigh:fileIndexLow" of an open handle; null when unavailable.</summary>
+    public static string? FileId(SafeFileHandle handle)
+    {
+        if (handle.IsInvalid || handle.IsClosed || !GetFileInformationByHandle(handle, out var info)) return null;
+        return $"{info.VolumeSerialNumber:x8}:{info.FileIndexHigh:x8}:{info.FileIndexLow:x8}";
     }
 
     /// <summary>Final path of a directory, with every link on the way resolved by the file system.</summary>

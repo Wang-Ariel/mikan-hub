@@ -526,6 +526,39 @@ public sealed class FolderZipPackagerTests : IDisposable
     }
 
     [Fact]
+    public void Pack_RootReplacedByAPlainDirectoryAtTheSamePath_IsRefusedByFileIdentity()
+    {
+        Write("同路径/a.txt", "same");
+        var folder = Path.Combine(_tempDir, "同路径");
+        var scan = FolderZipPackager.Scan(folder);
+        Assert.NotNull(scan.RootFileId);
+        // 扫描后把目录挪走，在同一路径新建一个普通目录，内容、文件名、大小都一样：最终路径完全相同，只有文件标识不同
+        Directory.Move(folder, Path.Combine(_tempDir, "同路径-原来的"));
+        Write("同路径/a.txt", "same");
+        Assert.Equal(scan.RootFinalPath, NativePaths.FinalPathOfDirectory(folder), ignoreCase: true);
+        var zipPath = Path.Combine(_tempDir, "out", "同路径.zip");
+        var ex = Assert.Throws<FolderPackException>(() => FolderZipPackager.Pack(scan, zipPath));
+        Assert.Equal("在检查后被移动或替换，已取消打包", ex.Message);
+        Assert.False(File.Exists(zipPath));
+        // 未被替换的目录：同一标识，正常打包
+        var fresh = FolderZipPackager.Scan(folder);
+        Assert.Equal(1, FolderZipPackager.Pack(fresh, Path.Combine(_tempDir, "out", "同路径-新.zip")).PackedFiles);
+    }
+
+    [Fact]
+    public void RootHandleHeldWithoutDeleteSharing_BlocksRenameWhileHeld()
+    {
+        var dir = Dir("持有中");
+        using (var h = NativePaths.OpenDirectory(dir))
+        {
+            Assert.NotNull(h);
+            Assert.NotNull(NativePaths.FileId(h!));
+            Assert.ThrowsAny<IOException>(() => Directory.Move(dir, Path.Combine(_tempDir, "持有中-改名")));
+        }
+        Directory.Move(dir, Path.Combine(_tempDir, "持有中-改名"));
+    }
+
+    [Fact]
     public void Pack_FileChangedSizeAfterScan_AbortsTheWholeArchive()
     {
         var f = Write("变/a.txt", "abcd");

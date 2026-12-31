@@ -635,9 +635,15 @@
     renderComposerState();
     var okCount = 0;
     var errors = [];
+    var stopped = 0;
     var chain = Promise.resolve();
     files.forEach(function (f) {
       chain = chain.then(function () {
+        // 冻结的目标在多项发送途中消失（被移除 / 下线注销）：立即停止剩余各项，绝不改发给别的目标
+        if (stopped || (frozen && !findDevice(frozen.userId, frozen.deviceId))) {
+          stopped++;
+          return;
+        }
         return uploadFile(f, t).then(function (r) {
           if (r.ok) okCount++;
           else errors.push(r.error);
@@ -648,7 +654,9 @@
       state.sending = false;
       state.progress = "";
       // 成功与失败一起汇总，失败原因不会被成功提示覆盖
-      if (!errors.length) toast(okCount + " 个文件已发送到 " + t.label + (note || ""));
+      if (stopped) {
+        toast("发送目标「" + t.label + "」中途不可用，已停止：已发送 " + okCount + " 个，其余 " + stopped + " 个未发送，请重新选择设备");
+      } else if (!errors.length) toast(okCount + " 个文件已发送到 " + t.label + (note || ""));
       else if (!okCount && errors.length === 1) toast(errors[0]);
       else toast("成功 " + okCount + " 个，失败 " + errors.length + " 个：" + errors[0]);
       if (state.phase === "login") render();

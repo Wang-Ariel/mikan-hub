@@ -540,6 +540,43 @@ class DropFolderPackTest {
     }
 
     @Test
+    fun tempPackIsDeletedOnlyAfterTheWorkerReallyExits() {
+        val worker = TerminationAwareExecutor()
+        val release = java.util.concurrent.CountDownLatch(1)
+        val started = java.util.concurrent.CountDownLatch(1)
+        val events = java.util.Collections.synchronizedList(ArrayList<String>())
+        worker.execute {
+            started.countDown()
+            // 模拟卡在慢速读取上、不响应中断的打包线程
+            while (true) {
+                try {
+                    release.await()
+                    break
+                } catch (_: InterruptedException) {
+                }
+            }
+            events.add("worker-exit")
+        }
+        started.await()
+        worker.shutdownNow()
+        val deleted = java.util.concurrent.CountDownLatch(1)
+        worker.onTerminated {
+            events.add("delete")
+            deleted.countDown()
+        }
+        // 等待超时也绝不提前删：线程还在跑
+        assertFalse(deleted.await(300, java.util.concurrent.TimeUnit.MILLISECONDS))
+        assertEquals(emptyList<String>(), events.toList())
+        release.countDown()
+        assertTrue(deleted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(listOf("worker-exit", "delete"), events.toList())
+        // 已终止后再登记：立即执行
+        var late = false
+        worker.onTerminated { late = true }
+        assertTrue(late)
+    }
+
+    @Test
     fun packDirCleanerRetriesFailedDeletesAndNeverLeavesItsRoot() {
         val root = kotlin.io.path.createTempDirectory("pack-root").toFile()
         val outside = kotlin.io.path.createTempDirectory("outside").toFile()

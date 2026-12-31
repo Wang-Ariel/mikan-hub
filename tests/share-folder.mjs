@@ -490,7 +490,7 @@ const INVALID = [
   delete noDigest.files[1].sha256;
   const unconfirmed = await app.pairNativeFolderFiles([a, b], noDigest);
   assert.equal(unconfirmed.ok, false);
-  assert.match(unconfirmed.error, /同名同大小的文件，无法确认一一对应/);
+  assert.match(unconfirmed.error, /同名的文件，无法确认一一对应/);
   // 同名但内容相同的两份交换顺序：内容一致，结果等价，不会错放
   const same = mk("说明.txt", 3, "abc");
   const twins = { ...base(), files: [
@@ -498,7 +498,28 @@ const INVALID = [
     { path: "R/b/说明.txt", name: "说明.txt", size: 3, sha256: sha("abc") },
   ] };
   assert.equal((await app.pairNativeFolderFiles([same, mk("说明.txt", 3, "abc")], twins)).ok, true);
-  ok("P1-2：同名同大小文件按内容摘要逐个核对——两个子目录里的同名文件交换顺序必被拒绝，缺摘要同样整批拒绝");
+  // P1-2a：需要核对摘要的行由原生清单本身决定——同名、清单大小未知（-1）、实际 1 B 与 2 B 的两个文件交换顺序，
+  // WebView 报的实际大小不同也必须逐个核对内容，交换即整批拒绝
+  const one = mk("数据.bin", 1, "1");
+  const two = mk("数据.bin", 2, "22");
+  const unknownSizes = () => ({
+    ...base(),
+    files: [
+      { path: "R/甲/数据.bin", name: "数据.bin", size: -1, sha256: sha("1") },
+      { path: "R/乙/数据.bin", name: "数据.bin", size: -1, sha256: sha("22") },
+    ],
+  });
+  assert.equal((await app.pairNativeFolderFiles([one, two], unknownSizes())).ok, true);
+  const swappedUnknown = await app.pairNativeFolderFiles([two, one], unknownSizes());
+  assert.equal(swappedUnknown.ok, false, "same-name unknown-size rows are checked by content even when the real sizes differ");
+  assert.match(swappedUnknown.error, /与清单不一致/);
+  const unknownNoDigest = unknownSizes();
+  delete unknownNoDigest.files[0].sha256;
+  assert.equal((await app.pairNativeFolderFiles([one, two], unknownNoDigest)).ok, false);
+  // 清单里任何带 sha256 的行都要核对（即使名字唯一）
+  const lone = { ...base(), files: [{ path: "R/唯一.txt", name: "唯一.txt", size: 3, sha256: sha("xyz") }] };
+  assert.equal((await app.pairNativeFolderFiles([mk("唯一.txt", 3, "abc")], lone)).ok, false);
+  ok("P1-2：同名同大小文件按内容摘要逐个核对——两个子目录里的同名文件交换顺序必被拒绝，缺摘要同样整批拒绝；需要核对的行由原生清单决定（同名 + 大小未知时实际大小不同也逐个核对），清单带摘要的行一律核对");
 }
 
 // ---------- ZIP 读写工具自检（与 archiver 的条目名清洗一致） ----------

@@ -578,6 +578,36 @@ object SafUriRoot {
  * 临时打包目录的清理：删除失败（文件仍被占用等）时记进待清理清单，下次清扫时不论新旧都会重试；
  * 清扫只处理打包根目录里的条目，绝不越界删除。
  */
+/**
+ * 单线程执行器，线程池真正终止（最后一个任务退出）时依次执行登记的回调；终止后才登记的回调立即执行。
+ * 用来保证临时打包目录只在打包 / 发送线程彻底退出后才删除。
+ */
+class TerminationAwareExecutor : java.util.concurrent.ThreadPoolExecutor(
+    1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.LinkedBlockingQueue()
+) {
+    private val callbacks = ArrayList<() -> Unit>()
+    private var done = false
+
+    fun onTerminated(cb: () -> Unit) {
+        val runNow = synchronized(callbacks) {
+            if (done) true else {
+                callbacks.add(cb)
+                false
+            }
+        }
+        if (runNow) cb()
+    }
+
+    override fun terminated() {
+        super.terminated()
+        val pending = synchronized(callbacks) {
+            done = true
+            callbacks.toList().also { callbacks.clear() }
+        }
+        pending.forEach { runCatching { it() } }
+    }
+}
+
 object PackDirCleaner {
     const val PENDING_FILE = ".pending-cleanup"
 

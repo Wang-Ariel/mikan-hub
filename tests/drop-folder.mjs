@@ -299,7 +299,8 @@ await test("P0-1：冻结的目标在打包后已不可用时整批不发，绝�
     state: { sending: false, progress: "", phase: "ready", target: { userId: "u-family", deviceId: "dev-b" } },
     toasts: [],
     toast: (m) => box.toasts.push(m),
-    findDevice: (u, d) => (u === "u-family" && d === "dev-b" ? { device: { id: d } } : null),
+    gone: false,
+    findDevice: (u, d) => (!box.gone && u === "u-family" && d === "dev-b" ? { device: { id: d } } : null),
     currentTarget: () => ({ userId: "u-family", deviceId: "dev-b", label: "家人 B 的手机" }),
     uploadFile: (f, t) => {
       sent.push({ name: f.name, to: t.deviceId });
@@ -317,6 +318,17 @@ await test("P0-1：冻结的目标在打包后已不可用时整批不发，绝�
   assert.match(box.toasts.at(-1), /发送目标「我的电脑」已不可用，未发送任何内容/);
   await uploadFiles([new File(["z"], "旅行相册.zip")], "", { userId: "u-family", deviceId: "dev-b", label: "家人 B 的手机" });
   eq(sent, [{ name: "旅行相册.zip", to: "dev-b" }]);
+  // 多项发送途中冻结目标消失：已发的如实计数，剩余各项立即停止，不改发给任何别的目标
+  sent.length = 0;
+  box.uploadFile = (f, t) => {
+    sent.push({ name: f.name, to: t.deviceId });
+    box.gone = true;
+    return Promise.resolve({ ok: true });
+  };
+  await uploadFiles([new File(["1"], "便签.txt"), new File(["2"], "A.zip"), new File(["3"], "B.zip")], "", { userId: "u-family", deviceId: "dev-b", label: "家人 B 的手机" });
+  eq(sent, [{ name: "便签.txt", to: "dev-b" }]);
+  assert.match(box.toasts.at(-1), /发送目标「家人 B 的手机」中途不可用，已停止：已发送 1 个，其余 2 个未发送/);
+  assert.equal(box.state.sending, false);
   // 文件夹打包 / 上传期间目标按钮锁定（renderComposerState 按 targetLocked 禁用 data-op="target"，点击处理同样拦截）；
   // 文字与普通文件在提交时冻结目标，发送在途时仍可改选（drop-ui.mjs 覆盖）
   assert.match(DROP_JS, /chips\[j\]\.disabled = Boolean\(state\.targetLocked\)/);
