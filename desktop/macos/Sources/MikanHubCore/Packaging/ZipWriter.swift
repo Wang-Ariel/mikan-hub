@@ -214,9 +214,17 @@ public final class ZipWriter {
     static func dosDateTime(_ date: Date) -> (UInt16, UInt16) {
         let cal = Calendar(identifier: .gregorian)
         let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-        let year = max(1980, min(2107, c.year ?? 1980))
-        let time = UInt16(((c.hour ?? 0) << 11) | ((c.minute ?? 0) << 5) | ((c.second ?? 0) / 2))
-        let day = UInt16(((year - 1980) << 9) | ((c.month ?? 1) << 5) | (c.day ?? 1))
+        // 逐项拆成显式类型的局部变量：多层 `??` 与位移混在一行会让类型检查器超时
+        let year: Int = max(1980, min(2107, c.year ?? 1980))
+        let month: Int = c.month ?? 1
+        let dayOfMonth: Int = c.day ?? 1
+        let hour: Int = c.hour ?? 0
+        let minute: Int = c.minute ?? 0
+        let second: Int = c.second ?? 0
+        let timeBits: Int = (hour << 11) | (minute << 5) | (second / 2)
+        let dateBits: Int = ((year - 1980) << 9) | (month << 5) | dayOfMonth
+        let time: UInt16 = UInt16(truncatingIfNeeded: timeBits)
+        let day: UInt16 = UInt16(truncatingIfNeeded: dateBits)
         return (time, day)
     }
 }

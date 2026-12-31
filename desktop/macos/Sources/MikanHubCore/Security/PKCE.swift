@@ -74,7 +74,11 @@ public enum SHA256Digest {
         while chunkStart < message.count {
             for i in 0..<16 {
                 let b = chunkStart + i * 4
-                w[i] = (UInt32(message[b]) << 24) | (UInt32(message[b + 1]) << 16) | (UInt32(message[b + 2]) << 8) | UInt32(message[b + 3])
+                let b0: UInt32 = UInt32(message[b]) << 24
+                let b1: UInt32 = UInt32(message[b + 1]) << 16
+                let b2: UInt32 = UInt32(message[b + 2]) << 8
+                let b3: UInt32 = UInt32(message[b + 3])
+                w[i] = b0 | b1 | b2 | b3
             }
             for i in 16..<64 {
                 let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
