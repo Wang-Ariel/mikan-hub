@@ -35,6 +35,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var lastTarget: SavedDropTarget?
     public var autoDownloadFiles: Bool
     public var hotkeyEnabled: Bool
+    /// 本机已被服务端移除（或长期未用被清理）：持久化停用，重启后也绝不自动重新登记，须用户重新授权登录恢复。
+    public var deviceDisabled: Bool
+    /// `lastTarget` 属于哪个账号（`服务器|用户 ID`）；换账号后旧的「上次发送」作废。
+    public var lastTargetAccount: String?
 
     public init(
         serverUrl: String = "",
@@ -43,7 +47,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         downloadDirectory: String = "",
         lastTarget: SavedDropTarget? = nil,
         autoDownloadFiles: Bool = true,
-        hotkeyEnabled: Bool = true
+        hotkeyEnabled: Bool = true,
+        deviceDisabled: Bool = false,
+        lastTargetAccount: String? = nil
     ) {
         self.serverUrl = serverUrl
         self.deviceId = deviceId
@@ -52,10 +58,12 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.lastTarget = lastTarget
         self.autoDownloadFiles = autoDownloadFiles
         self.hotkeyEnabled = hotkeyEnabled
+        self.deviceDisabled = deviceDisabled
+        self.lastTargetAccount = lastTargetAccount
     }
 
     private enum CodingKeys: String, CodingKey {
-        case serverUrl, deviceId, deviceName, downloadDirectory, lastTarget, autoDownloadFiles, hotkeyEnabled
+        case serverUrl, deviceId, deviceName, downloadDirectory, lastTarget, autoDownloadFiles, hotkeyEnabled, deviceDisabled, lastTargetAccount
     }
 
     // 向前兼容：缺字段一律取默认值，旧版配置不会因新增字段解码失败
@@ -68,6 +76,19 @@ public struct AppConfig: Codable, Equatable, Sendable {
         lastTarget = try c.decodeIfPresent(SavedDropTarget.self, forKey: .lastTarget)
         autoDownloadFiles = try c.decodeIfPresent(Bool.self, forKey: .autoDownloadFiles) ?? true
         hotkeyEnabled = try c.decodeIfPresent(Bool.self, forKey: .hotkeyEnabled) ?? true
+        deviceDisabled = try c.decodeIfPresent(Bool.self, forKey: .deviceDisabled) ?? false
+        lastTargetAccount = try c.decodeIfPresent(String.self, forKey: .lastTargetAccount)
+    }
+
+    /// 账号身份键：服务器地址 + 用户 ID。
+    public static func accountKey(serverUrl: String, userId: String?) -> String {
+        "\(serverUrl)|\(userId ?? "")"
+    }
+
+    /// 只有属于当前账号的「上次发送」才参与预选 / 拖放直发。
+    public func rememberedTarget(forAccount account: String) -> SavedDropTarget? {
+        guard let t = lastTarget, lastTargetAccount == account else { return nil }
+        return t
     }
 
     /// 32 位小写十六进制随机设备标识（满足服务端 `^[A-Za-z0-9_-]{16,64}$`）。

@@ -38,44 +38,51 @@ struct PopoverView: View {
         .background(Theme.background)
         .foregroundColor(Theme.text)
         .onDrop(of: [UTType.fileURL], isTargeted: $dropTargeted) { providers in
-            DropLoader.loadFileURLs(providers) { urls in model.receiveFiles(urls, fromDrop: false) }
+            DropLoader.loadFileURLs(providers) { outcome in model.receiveDrop(outcome, fromMenuBarIcon: false) }
             return true
         }
     }
 }
 
 enum DropLoader {
-    /// 从拖放项里取出文件 URL（全部加载完再一次性交给模型，不会只发一部分）。
-    static func loadFileURLs(_ providers: [NSItemProvider], completion: @escaping @MainActor ([URL]) -> Void) {
+    /// 逐项加载拖放内容并记录每一项的结果（按原顺序），全部完成后交给 `DropIntake` 判定：
+    /// 任一项不是本地文件或加载失败，整批阻断并说明原因，绝不只发一部分。
+    static func loadFileURLs(_ providers: [NSItemProvider], completion: @escaping @MainActor (DropIntake.Outcome) -> Void) {
         let group = DispatchGroup()
-        let box = URLBox()
-        for p in providers where p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+        let box = SlotBox(count: providers.count)
+        for (index, p) in providers.enumerated() {
+            guard p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { continue }
             group.enter()
             _ = p.loadObject(ofClass: URL.self) { url, _ in
-                if let url, url.isFileURL { box.append(url) }
+                if let url, url.isFileURL { box.set(index, url) }
                 group.leave()
             }
         }
+        let expected = providers.count
         group.notify(queue: .main) {
-            let collected = box.all
-            Task { @MainActor in completion(collected) }
+            let received = box.all
+            Task { @MainActor in completion(DropIntake.evaluate(expected: expected, received: received)) }
         }
     }
 }
 
-/// 线程安全的 URL 收集盒（拖放回调在任意线程触发）。
-final class URLBox: @unchecked Sendable {
+/// 线程安全的按位置收集盒（拖放回调在任意线程触发）；未成功的位置保持 nil。
+final class SlotBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var urls: [URL] = []
+    private var slots: [URL?]
 
-    func append(_ url: URL) {
-        lock.lock(); defer { lock.unlock() }
-        urls.append(url)
+    init(count: Int) {
+        slots = Array(repeating: nil, count: count)
     }
 
-    var all: [URL] {
+    func set(_ index: Int, _ url: URL) {
         lock.lock(); defer { lock.unlock() }
-        return urls
+        if slots.indices.contains(index) { slots[index] = url }
+    }
+
+    var all: [URL?] {
+        lock.lock(); defer { lock.unlock() }
+        return slots
     }
 }
 
@@ -152,7 +159,8 @@ struct SettingsMenu: View {
     var body: some View {
         Menu {
             if case .signedIn = model.auth {
-                Button("重新授权登录…") { model.beginAuthorization() }
+                Button(model.connection == .deviceRemoved ? "重新授权登录（恢复本机）…" : "重新授权登录…") { model.beginAuthorization() }
+                Button("重命名本机…") { model.renameDevice() }
             }
             Toggle("开机自动启动", isOn: Binding(get: { model.loginItemEnabled }, set: { _ in model.toggleLoginItem() }))
             Toggle("收到文件自动保存", isOn: Binding(get: { model.config.autoDownloadFiles }, set: { _ in model.toggleAutoDownload() }))
@@ -377,7 +385,7 @@ struct PendingSendCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
-                Button("取消") { model.cancelPending() }.buttonStyle(SecondaryButtonStyle())
+                Button("取消") { model.cancelPending() }.buttonStyle(SecondaryButtonStyle()).disabled(model.isSending)
                 Button { model.sendPending() } label: {
                     if model.isSending {
                         ProgressView().controlSize(.small)

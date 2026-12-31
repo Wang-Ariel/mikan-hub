@@ -48,46 +48,100 @@ public enum FileNameSanitizer {
     }
 }
 
+/// 独占改名所用的系统原语（可注入，便于单测「文件系统不支持独占改名」的分支）。返回 0 成功，否则返回 errno。
+public struct RenamePrimitives: Sendable {
+    public let renameExclusive: @Sendable (URL, URL) -> Int32
+    public let hardLink: @Sendable (URL, URL) -> Int32
+    public let unlink: @Sendable (URL) -> Int32
+
+    public init(renameExclusive: @escaping @Sendable (URL, URL) -> Int32, hardLink: @escaping @Sendable (URL, URL) -> Int32, unlink: @escaping @Sendable (URL) -> Int32) {
+        self.renameExclusive = renameExclusive
+        self.hardLink = hardLink
+        self.unlink = unlink
+    }
+
+    static func withPaths(_ a: URL, _ b: URL, _ body: (UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32) -> Int32 {
+        a.withUnsafeFileSystemRepresentation { pa -> Int32 in
+            b.withUnsafeFileSystemRepresentation { pb -> Int32 in
+                guard let pa = pa, let pb = pb else { return EINVAL }
+                return body(pa, pb)
+            }
+        }
+    }
+
+    public static let system = RenamePrimitives(
+        renameExclusive: { src, dst in
+            #if canImport(Darwin)
+            return RenamePrimitives.withPaths(src, dst) { s, d in renamex_np(s, d, UInt32(RENAME_EXCL)) == 0 ? 0 : errno }
+            #else
+            return ENOTSUP
+            #endif
+        },
+        hardLink: { src, dst in
+            RenamePrimitives.withPaths(src, dst) { s, d in link(s, d) == 0 ? 0 : errno }
+        },
+        unlink: { url in
+            url.withUnsafeFileSystemRepresentation { p -> Int32 in
+                guard let p = p else { return EINVAL }
+                #if canImport(Darwin)
+                return Darwin.unlink(p) == 0 ? 0 : errno
+                #else
+                return Glibc.unlink(p) == 0 ? 0 : errno
+                #endif
+            }
+        }
+    )
+}
+
 public enum AtomicDownloader {
+    /// 下载到目标目录：先流式写入目录内的隐藏 `.part`（实际接收字节硬上限：有声明大小时等于声明大小，否则 50 MB），
+    /// 再做 Content-Length / 声明大小双重校验，最后独占改名；任何失败都删除半截文件。
     public static func download(
         transport: HTTPTransport,
         request: URLRequest,
         to directory: URL,
         suggestedName: String?,
-        expectedSize: Int64?
+        expectedSize: Int64?,
+        primitives: RenamePrimitives = .system
     ) async throws -> URL {
         let fm = FileManager.default
+        if let exp = expectedSize, exp > DropClient.maxFileBytes {
+            throw MikanHubError.download("条目声明大小超过 50 MB 上限，已拒绝下载")
+        }
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
             throw MikanHubError.download("无法创建下载目录：\(error.localizedDescription)")
         }
-
-        let (tmpURL, resp) = try await transport.download(request)
-        guard resp.isSuccess, let tmp = tmpURL else {
-            if let t = tmpURL { try? fm.removeItem(at: t) }
+        let declared = expectedSize ?? 0
+        let cap: Int64 = declared > 0 ? declared : DropClient.maxFileBytes
+        let partURL = directory.appendingPathComponent(".mikanhub-\(SecureRandom.hex(8)).part")
+        let resp: HTTPResponse
+        do {
+            resp = try await transport.download(request, to: partURL, maxBytes: cap)
+        } catch {
+            try? fm.removeItem(at: partURL)
+            if let e = error as? MikanHubError { throw e }
+            throw MikanHubError.download("下载失败：\(error.localizedDescription)")
+        }
+        guard resp.isSuccess else {
+            try? fm.removeItem(at: partURL)
             throw MikanHubError.fromResponse(status: resp.status, body: resp.body)
         }
-        let partURL = directory.appendingPathComponent(".mikanhub-\(SecureRandom.hex(8)).part")
         do {
             let contentLength = resp.contentLength
             if let cl = contentLength, cl < 0 {
                 throw MikanHubError.download("响应 Content-Length 非法")
             }
-            if let cl = contentLength, let exp = expectedSize, exp > 0, cl != exp {
-                throw MikanHubError.download("文件长度冲突：响应 \(cl) 字节与条目声明 \(exp) 字节不一致，已放弃保存")
+            if let cl = contentLength, declared > 0, cl != declared {
+                throw MikanHubError.download("文件长度冲突：响应 \(cl) 字节与条目声明 \(declared) 字节不一致，已放弃保存")
             }
-            if let exp = expectedSize, exp > DropClient.maxFileBytes {
-                throw MikanHubError.download("条目声明大小超过 50 MB 上限，已拒绝下载")
-            }
-            // 先移到目标目录内的隐藏 .part（同卷），校验通过后再原子改名，任何失败都不留下半截文件
-            try fm.moveItem(at: tmp, to: partURL)
             let actual = (try fm.attributesOfItem(atPath: partURL.path)[.size] as? NSNumber)?.int64Value ?? -1
             if let cl = contentLength, actual != cl {
                 throw MikanHubError.download("文件下载不完整（应为 \(cl) 字节，实际 \(actual) 字节）")
             }
-            if let exp = expectedSize, exp > 0, actual != exp {
-                throw MikanHubError.download("文件长度校验失败（应为 \(exp) 字节，实际 \(actual) 字节）")
+            if declared > 0, actual != declared {
+                throw MikanHubError.download("文件长度校验失败（应为 \(declared) 字节，实际 \(actual) 字节）")
             }
             if actual <= 0 {
                 throw MikanHubError.download("下载的文件为空")
@@ -95,71 +149,56 @@ public enum AtomicDownloader {
             let headerName = contentDispositionFilename(resp.header("content-disposition"))
             let raw = (suggestedName?.isEmpty == false) ? suggestedName : headerName
             let safe = FileNameSanitizer.sanitize(raw, fallback: "drop-file.bin")
-            return try moveExclusive(partURL, into: directory, name: safe)
+            return try moveExclusive(partURL, into: directory, name: safe, primitives: primitives)
         } catch {
-            try? fm.removeItem(at: tmp)
             try? fm.removeItem(at: partURL)
             if let e = error as? MikanHubError { throw e }
             throw MikanHubError.download("保存文件失败：\(error.localizedDescription)")
         }
     }
 
-    /// 不覆盖任何已有文件：依次尝试 `name`、`name (1)`…，每次都是「目标不存在才改名」的原子操作。
-    public static func moveExclusive(_ source: URL, into directory: URL, name: String) throws -> URL {
+    /// 不覆盖任何已有文件：依次尝试 `name`、`name (1)`…，每次都是「目标不存在才成功」的原子操作。
+    public static func moveExclusive(_ source: URL, into directory: URL, name: String, primitives: RenamePrimitives = .system) throws -> URL {
         for i in 0..<10_000 {
             let candidate = directory.appendingPathComponent(FileNameSanitizer.numbered(name, i), isDirectory: false)
             // 纵深防御：最终路径必须仍在下载目录内
             guard candidate.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path else {
                 throw MikanHubError.download("文件名不安全，已拒绝保存")
             }
-            switch renameExclusive(source, candidate) {
+            switch renameExclusive(source, candidate, primitives: primitives) {
             case .success:
                 return candidate
             case .exists:
                 continue
             case let .failed(msg):
-                throw MikanHubError.download("保存文件失败：\(msg)")
+                throw MikanHubError.download(msg)
             }
         }
         throw MikanHubError.download("下载目录中同名文件过多，无法保存")
     }
 
-    enum RenameOutcome {
+    enum RenameOutcome: Equatable {
         case success
         case exists
         case failed(String)
     }
 
-    static func renameExclusive(_ src: URL, _ dst: URL) -> RenameOutcome {
-        #if canImport(Darwin)
-        let rc = src.withUnsafeFileSystemRepresentation { s -> Int32 in
-            dst.withUnsafeFileSystemRepresentation { d -> Int32 in
-                guard let s = s, let d = d else { return -2 }
-                return renamex_np(s, d, UInt32(RENAME_EXCL))
-            }
-        }
+    /// 首选 `renamex_np(RENAME_EXCL)`；文件系统不支持时退回「硬链接 + 删除源」（link 在目标存在时同样原子失败）；
+    /// 两者都不支持时明确报错，绝不退化成可能覆盖的普通改名。
+    static func renameExclusive(_ src: URL, _ dst: URL, primitives: RenamePrimitives) -> RenameOutcome {
+        let rc = primitives.renameExclusive(src, dst)
         if rc == 0 { return .success }
-        let err = errno
-        if rc == -1 && err == EEXIST { return .exists }
-        // 文件系统不支持 RENAME_EXCL（如部分网络盘）：退回「存在即跳过」的 moveItem
-        if rc == -1 && (err == ENOTSUP || err == EINVAL) {
-            return fallbackMove(src, dst)
+        if rc == EEXIST { return .exists }
+        guard rc == ENOTSUP || rc == EINVAL || rc == ENOSYS else {
+            return .failed("保存文件失败：\(String(cString: strerror(rc)))")
         }
-        return .failed(String(cString: strerror(err)))
-        #else
-        return fallbackMove(src, dst)
-        #endif
-    }
-
-    static func fallbackMove(_ src: URL, _ dst: URL) -> RenameOutcome {
-        if FileManager.default.fileExists(atPath: dst.path) { return .exists }
-        do {
-            try FileManager.default.moveItem(at: src, to: dst)
+        let lrc = primitives.hardLink(src, dst)
+        if lrc == 0 {
+            _ = primitives.unlink(src)
             return .success
-        } catch {
-            if FileManager.default.fileExists(atPath: dst.path) { return .exists }
-            return .failed(error.localizedDescription)
         }
+        if lrc == EEXIST { return .exists }
+        return .failed("下载目录所在的文件系统不支持安全的独占保存（无法保证不覆盖同名文件），请在设置里把下载目录换到本机磁盘")
     }
 
     /// 解析 `attachment; filename="a.txt"; filename*=UTF-8''%E4%B8%AD.txt`，优先 filename*。

@@ -10,10 +10,21 @@ import FoundationNetworking
 /// - `POST /api/drop/items`：JSON `{ fromDeviceId, toDeviceId?, toUserId?, text }` 或 multipart（`fromDeviceId`、目标字段、`filename`、`file`）
 /// - `GET  /api/drop/items/:id/file`、`DELETE /api/drop/items/:id`
 /// - `GET  /api/drop/events?deviceId=<本机>`（SSE：ready / drop / delete / devices / device_removed / `: ping`）
-public final class DropClient {
+public struct IncomingPage: Equatable, Sendable {
+    public let items: [DropItem]
+    /// 返回条数达到上限：更早的条目可能没有补收到，需要明确提示用户。
+    public let truncated: Bool
+    public let limit: Int
+}
+
+public final class DropClient: Sendable {
     public static let platform = "mac"
     public static let maxFileBytes: Int64 = 50 * 1024 * 1024
     public static let maxTextChars = 100_000
+    /// 服务端 `express.json({ limit: "256kb" })`：JSON 请求体（含字段名与转义）不能超过 256 KB。
+    public static let maxJSONBodyBytes = 256 * 1024
+    /// 服务端 `GET /api/drop/items` 的 limit 上限。
+    public static let maxIncomingLimit = 200
 
     private let api: APIClient
 
@@ -48,10 +59,23 @@ public final class DropClient {
     // MARK: Items
 
     /// 离线补收：只拉发给本人的条目（本机定向 + 不限设备），不会被自己的发件挤出 limit。
-    public func fetchIncoming(currentDeviceId: String, limit: Int = 50) async throws -> [DropItem] {
-        let n = min(200, max(1, limit))
+    public func fetchIncoming(currentDeviceId: String, limit: Int = DropClient.maxIncomingLimit) async throws -> IncomingPage {
+        let n = min(DropClient.maxIncomingLimit, max(1, limit))
         let root = try await api.getJSON("/api/drop/items?device=\(DropClient.query(currentDeviceId))&direction=incoming&limit=\(n)")
-        return DropParser.items(root)
+        let raw = JSONValue.array(root, "items") ?? []
+        return IncomingPage(items: DropParser.items(root), truncated: raw.count >= n, limit: n)
+    }
+
+    /// 改名走服务端 `PATCH /api/drop/devices/:id { name }`（登记接口不会修改已存在设备的名字）。
+    @discardableResult
+    public func renameDevice(deviceId: String, name: String) async throws -> DropDevice {
+        guard AppConfig.isValidDeviceId(deviceId) else { throw MikanHubError.validation("设备标识无效") }
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw MikanHubError.validation("设备名称不能为空") }
+        let resp = try await api.sendJSON("PATCH", "/api/drop/devices/\(DropClient.query(deviceId))", body: ["name": String(clean.prefix(40))])
+        let root = try APIClient.parseObject(resp.body)
+        let devObj = JSONValue.object(root, "device") ?? root
+        return DropParser.device(devObj, defaultUserId: nil, defaultUserName: nil, currentDeviceId: deviceId)
     }
 
     @discardableResult
@@ -65,6 +89,7 @@ public final class DropClient {
         }
         var body: [String: Any] = ["fromDeviceId": fromDeviceId, "text": text]
         for (k, v) in DropClient.targetFields(target) { body[k] = v }
+        try DropClient.validateJSONBodySize(body)
         let resp = try await api.sendJSON("POST", "/api/drop/items", body: body)
         return try DropParser.itemResponse(try APIClient.parseObject(resp.body))
     }
@@ -155,6 +180,14 @@ public final class DropClient {
             return out
         case .familyMember:
             return [("toUserId", target.userId ?? "")]
+        }
+    }
+
+    /// 按 UTF-8 编码后的真实 JSON 字节数校验（中文 / emoji 每字 3–4 字节，转义还会再变长）。
+    static func validateJSONBodySize(_ body: [String: Any]) throws {
+        let data = try APIClient.jsonBody(body)
+        guard data.count <= maxJSONBodyBytes else {
+            throw MikanHubError.validation("文字内容编码后约 \(ByteFormat.human(Int64(data.count)))，超过服务器 256 KB 上限，请改为发送文件")
         }
     }
 

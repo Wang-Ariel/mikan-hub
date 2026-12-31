@@ -35,6 +35,7 @@ final class DesktopAuthTests: XCTestCase {
         XCTAssertEqual(start.pairId, pairId)
         XCTAssertEqual(start.authorizeURL.absoluteString, "https://hub.example.com/desktop-auth?pair=\(pairId)")
         XCTAssertEqual(start.pollInterval, 2, accuracy: 0.001)
+        XCTAssertEqual(start.serverKey, Fixtures.server, "授权绑定发起时的服务器")
     }
 
     func testAuthorizeURLMustBeSameOrigin() {
@@ -64,7 +65,7 @@ final class DesktopAuthTests: XCTestCase {
     }
 
     private func makeStart(expires: Date = Date().addingTimeInterval(300)) -> DesktopAuthStart {
-        DesktopAuthStart(pairId: pairId, authorizeURL: URL(string: "https://hub.example.com/desktop-auth")!, expiresAt: expires, pollInterval: 1, codeVerifier: String(repeating: "v", count: 43))
+        DesktopAuthStart(pairId: pairId, authorizeURL: URL(string: "https://hub.example.com/desktop-auth")!, expiresAt: expires, pollInterval: 1, codeVerifier: String(repeating: "v", count: 43), serverKey: Fixtures.server)
     }
 
     func testPollStatesAndApprovedSessionIsSavedToVault() async throws {
@@ -128,14 +129,13 @@ final class DesktopAuthTests: XCTestCase {
             if count < 3 { return Fixtures.json(200, ["status": "pending"]) }
             return Fixtures.json(200, ["status": "denied"])
         }
-        let client = DesktopAuthClient(api: h.api)
-        var slept: [TimeInterval] = []
-        client.sleeper = { slept.append($0) }
+        let slept = Box<[TimeInterval]>([])
+        let client = DesktopAuthClient(api: h.api, sleeper: { seconds in slept.mutate { $0.append(seconds) } })
         var updates: [DesktopAuthPollStatus] = []
         let result = try await client.waitForApproval(makeStart()) { updates.append($0.status) }
         XCTAssertEqual(result.status, .denied)
         XCTAssertEqual(updates, [.pending, .pending, .denied])
-        XCTAssertEqual(slept, [1, 1])
+        XCTAssertEqual(slept.value, [1, 1])
     }
 
     func testWaitForApprovalTimesOutWithoutPollingAfterExpiry() async throws {
@@ -180,5 +180,65 @@ final class DesktopAuthTests: XCTestCase {
         let result = try await DesktopAuthClient(api: h.api).checkSession()
         XCTAssertTrue(result.authenticated)
         XCTAssertEqual(result.displayName, "我")
+    }
+    // MARK: 会话 Cookie 严格校验 & 授权绑定服务器
+
+    private func approved(_ setCookie: [String], user: [String: Any] = ["id": Fixtures.meId, "name": "我"]) -> HTTPResponse {
+        Fixtures.json(200, ["status": "approved", "user": user], setCookie: setCookie)
+    }
+
+    func testApprovedRequiresHttpOnlyAccessTokenAndStoresOnlyIt() async throws {
+        let h = Harness(signedIn: false)
+        let client = DesktopAuthClient(api: h.api)
+        let cases: [[String]] = [
+            ["access_token=abc; Path=/; SameSite=Lax"],                       // 缺 HttpOnly
+            ["other=1; Path=/; HttpOnly"],                                    // 没有 access_token
+            ["access_token=; Path=/; HttpOnly"],                              // 空值
+            ["access_token=abc; Path=/; HttpOnly; Max-Age=0"],                // 已过期
+            ["access_token=abc; Path=/api/other; HttpOnly"],                  // 作用域不覆盖 API
+            ["access_token=abc; Path=/; HttpOnly; Domain=evil.example.net"],  // 外域（parse 直接丢弃）
+        ]
+        for headers in cases {
+            h.transport.handler = { _ in self.approved(headers) }
+            await assertThrowsAsync(try await client.pollOnce(self.makeStart())) { error in
+                XCTAssertNotNil((error as? MikanHubError)?.errorDescription, "\(headers)")
+            }
+            XCTAssertFalse(h.vault.hasSession, "无效会话 Cookie 绝不落入钥匙串：\(headers)")
+        }
+
+        h.transport.handler = { _ in self.approved(["tracking=1; Path=/", "access_token=good; Path=/; HttpOnly; SameSite=Lax"]) }
+        let result = try await client.pollOnce(makeStart())
+        XCTAssertEqual(result.status, .approved)
+        XCTAssertEqual(h.vault.current?.cookies.map(\.name), ["access_token"], "只保存会话 Cookie，不顺带收下其他 Cookie")
+        XCTAssertEqual(h.vault.current?.serverUrl, Fixtures.server)
+        XCTAssertEqual(h.vault.current?.userId, Fixtures.meId)
+    }
+
+    func testApprovedWithoutUserIdIsRejected() async {
+        let h = Harness(signedIn: false)
+        h.transport.handler = { _ in self.approved(["access_token=good; Path=/; HttpOnly"], user: ["name": "我"]) }
+        await assertThrowsAsync(try await DesktopAuthClient(api: h.api).pollOnce(self.makeStart()))
+        XCTAssertFalse(h.vault.hasSession)
+    }
+
+    func testPollIsVoidedWhenServerChangedDuringAuthorization() async throws {
+        let h = Harness(signedIn: false)
+        h.transport.handler = { _ in self.approved(["access_token=good; Path=/; HttpOnly"]) }
+        let client = DesktopAuthClient(api: h.api)
+        let start = makeStart()
+        try h.store.update { $0.serverUrl = "https://other.example.com" }
+        await assertThrowsAsync(try await client.pollOnce(start)) { error in
+            XCTAssertTrue((error as? MikanHubError)?.errorDescription?.contains("作废") == true)
+        }
+        XCTAssertTrue(h.transport.requests.isEmpty, "服务器已变更时不再向任何服务器轮询")
+        XCTAssertFalse(h.vault.hasSession)
+    }
+
+    func testValidatedSessionCookiesRejectsForeignOrigin() {
+        let base = URL(string: "https://hub.example.com")!
+        let foreign = URL(string: "https://other.example.com/api/desktop/auth/poll")!
+        XCTAssertThrowsError(try DesktopAuthClient.validatedSessionCookies(["access_token=a; Path=/; HttpOnly"], requestURL: foreign, base: base, now: Date()))
+        let plain = URL(string: "http://hub.example.com/api/desktop/auth/poll")!
+        XCTAssertThrowsError(try DesktopAuthClient.validatedSessionCookies(["access_token=a; Path=/; HttpOnly"], requestURL: plain, base: base, now: Date()), "https 授权不接受 http 响应")
     }
 }

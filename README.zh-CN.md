@@ -188,12 +188,14 @@ python upload_here.py "/path/to/photos" --album-by-folder --no-raw
 
 原生 SwiftUI + AppKit 菜单栏应用（macOS 13+，不占程序坞，零第三方依赖），源码与架构说明见 [`desktop/macos/`](desktop/macos/README.md)。
 
-- **获取**：在 GitHub Actions「macOS Menu Bar Client」运行结果或 Release 附件里下载 `MikanHub-macOS-<版本>.zip`，解压后把 `MikanHub.app` 拖进「应用程序」。也可以在 Mac 上自行构建：`bash desktop/macos/scripts/build-app.sh`（需要 Xcode 15 以上）。
+- **获取**：在 GitHub Actions「macOS Menu Bar Client」运行结果或 Release 附件里下载 `MikanHub-macOS-<版本>.zip`，解压后把 `MikanHub.app` 拖进「应用程序」。也可以在 Mac 上自行构建：`bash desktop/macos/scripts/build-app.sh`（需要 Xcode 16 以上；App 本身支持 macOS 13 及以上）。
 - **首次打开（未经 Apple 公证）**：安装包只有 ad-hoc 签名，没有付费（99 美元/年）开发者证书公证，Gatekeeper 会拦截。在「应用程序」里**右键 MikanHub → 打开 → 打开**；macOS 15 起改为先双击一次，再到 **系统设置 → 隐私与安全性** 点 **仍要打开**。也可以在终端执行 `xattr -dr com.apple.quarantine /Applications/MikanHub.app` 移除隔离属性。只对你确认是本仓库 CI 或自己构建出来的安装包这样做。
 - **登录**：点菜单栏的橘子图标，填服务器地址（如 `hub.example.com`）和本机名称，点 **在浏览器中授权登录**，再在已登录的浏览器里点 **允许登录**。全程不用复制令牌，登录会话只保存在 macOS 钥匙串。
 - **发送**：把文件或文件夹拖到菜单栏图标即可发送：上次的目标仍然可用就直接发，否则弹出面板让你选。面板里还有 **发剪贴板**（全局快捷键 ⌥⌘V；文字、图片、文件都先预览再发）、**选文件**、**选文件夹**。目标按「上次发送 / 我的设备 / 家人设备 / 家人（不限设备）」分组；上次的目标消失时会明确提示，绝不会自动改发给其他设备。文件夹会打包成 `<文件夹名>.zip`，自动过滤 `.DS_Store`、`__MACOSX`、`._*`、`Thumbs.db`；遇到符号链接、不安全的文件名、不可读的文件、总大小超过 50 MB 或超过 1000 个文件时直接停止并说明原因，不会悄悄漏掉文件。
 - **接收**：常驻实时连接（SSE），断线重连时补收离线期间的传书。收到新传书会弹系统通知：文字可一键复制；文件自动保存到 `~/Downloads/MikanHub/`（可在设置里换目录或关闭自动保存），通知上可直接打开或在访达中显示。
-- **设置**（齿轮菜单）：重新授权登录、开机自动启动（`SMAppService`）、一键安装 / 卸载访达右键 **快速操作 → 小橘传书**（写入 `~/Library/Services/小橘传书.workflow`）、更改下载目录、退出登录（同时删除钥匙串里的会话）。`mikanhub://open` 打开面板，`mikanhub://clipboard` 预览剪贴板；深链接不接受文件路径，网页无法借此让 App 发送本机文件。
+- **防误发护栏**：你手动选的目标消失时会清空选择并提示，绝不自动改回以前的「上次发送」；设备列表刷新失败时，拖放和快速操作一律先让你确认再发。切换账号或登录失效（401）时会清空收件、待发送内容和设备列表。本机被服务端移除后会持久停用，重启也不会偷偷重新登记，重新授权登录才会恢复。发送部分失败时面板里只保留失败项，可直接重试，已发出的不会重发。
+- **钥匙串说明**：会话保存在传统的「登录」钥匙串里（首次解锁后可读，仅限本机）。由于只有 ad-hoc 签名，更新 App 后系统可能询问一次是否允许 MikanHub 读取。
+- **设置**（齿轮菜单）：重新授权登录、重命名本机、开机自动启动（`SMAppService`）、一键安装 / 卸载访达右键 **快速操作 → 小橘传书**（写入 `~/Library/Services/小橘传书.workflow`）、更改下载目录、退出登录（同时删除钥匙串里的会话）。`mikanhub://open` 打开面板，`mikanhub://clipboard` 预览剪贴板；深链接不接受文件路径，网页无法借此让 App 发送本机文件。
 
 ### 6. 邀请家人加入相册
 
@@ -245,7 +247,7 @@ bash scripts/ci-local.sh
 | 4 | 按变更触发 Playwright Chromium，覆盖 390×844 和 1280×800；本地可用 `bash scripts/ci-local.sh --full` 强制运行 |
 | 5 | Android 相关变更触发 Gradle 单元测试、调试 APK、仪器测试构建和模拟器检查 |
 | 6 | 可选的部署后[线上冒烟验证](scripts/smoke-test.sh)，通过后正式启用，失败则回滚 |
-| Mac | `desktop/macos/**` 有改动时触发 [macOS 工作流](.github/workflows/macos-client.yml)：在 `macos-14` 上运行 `swift test`，打包通用 `MikanHub.app` 并自检，产物作为构建附件上传（发布 Release 时自动附带） |
+| Mac | `desktop/macos/**` 有改动时触发 [macOS 工作流](.github/workflows/macos-client.yml)：在 `macos-15` 上做严格并发编译检查并运行 `swift test`（`macos-14` 运行器已于 2026-11-02 退役），打包通用 `MikanHub.app` 并自检，产物作为构建附件上传（发布 Release 时自动附带） |
 
 推送前评估 Web 和 Android 两端影响，遵循[设计规范](DESIGN_GUIDELINES.md)和[工程指南](AGENTS.md)。**自动部署默认关闭**。只有符合条件的 `main` 推送，且设置 `vars.ENABLE_AUTO_CD == 'true'` 并配置部署主机后才会触发。[部署程序](scripts/ci-deploy-to-vm.py)使用 `VM_SSH_KEY`、固定主机密钥 `VM_SSH_KNOWN_HOSTS`、主机独占锁、候选版本验证和回滚机制。
 

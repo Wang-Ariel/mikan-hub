@@ -32,7 +32,9 @@ public struct FolderArchiverLimits: Equatable, Sendable {
 
 /// 安全文件夹打包器：把文件夹打成 `<文件夹名>.zip`（压缩包内顶层就是该文件夹）。
 /// - 自动忽略 `.DS_Store`、`__MACOSX`、`._*`、`Thumbs.db`（计数后告知用户，不算「静默」）
-/// - 硬拒：符号链接（逃逸到外部单独提示）、不安全名称（ZIP Slip）、设备 / 管道 / 套接字、不可读文件或子目录
+/// - 硬拒：选中的文件夹本身是符号链接、内部符号链接（逃逸到外部单独提示）、不安全名称（ZIP Slip）、设备 / 管道 / 套接字、不可读文件或子目录
+/// - 读取走 `SafeFileReader`：根目录 fd + 逐级 `openat(O_NOFOLLOW)` + `fstat` 核对 inode / 类型 / 大小 + 限量读取，
+///   扫描后被篡改（换成符号链接、替换文件、追加内容）一律阻断
 /// - 硬限：原始总大小与压缩包大小都 ≤ 50 MB、文件数与层级上限；任何失败都删除临时包
 public enum FolderArchiver {
     public static let junkNames: Set<String> = [".ds_store", "__macosx", "thumbs.db"]
@@ -46,10 +48,14 @@ public enum FolderArchiver {
     struct PlannedEntry {
         let url: URL
         let entryName: String
+        /// 相对根目录的原始路径段（读取时逐级 openat，不经过任何路径字符串拼接）。
+        let rawComponents: [String]
         let isDirectory: Bool
         let size: Int64
         let modified: Date
         let mode: UInt16
+        let device: Int64
+        let inode: UInt64
     }
 
     struct ScanResult {
@@ -63,17 +69,29 @@ public enum FolderArchiver {
 
     public static func pack(folder: URL, limits: FolderArchiverLimits = FolderArchiverLimits(), tempRoot: URL = FileManager.default.temporaryDirectory) throws -> PackedArchive {
         let fm = FileManager.default
-        // 用户选中的文件夹本身若是替身 / 符号链接，按其指向的真实目录打包；目录内部的符号链接一律不跟随
-        let root = folder.resolvingSymlinksInPath().standardizedFileURL
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
+        // 不解析符号链接：选中的文件夹本身若是符号链接直接拒绝；目录内部的符号链接也一律不跟随
+        let root = folder.standardizedFileURL
+        let rootAttrs: [FileAttributeKey: Any]
+        do {
+            rootAttrs = try fm.attributesOfItem(atPath: root.path) // lstat 语义
+        } catch {
+            throw MikanHubError.packaging(.notADirectory(folder.lastPathComponent))
+        }
+        let rootType = rootAttrs[.type] as? FileAttributeType
+        if rootType == .typeSymbolicLink {
+            throw MikanHubError.packaging(.rootIsSymlink(folder.lastPathComponent))
+        }
+        guard rootType == .typeDirectory else {
             throw MikanHubError.packaging(.notADirectory(folder.lastPathComponent))
         }
         let rootName = FileNameSanitizer.sanitize(root.lastPathComponent, fallback: "folder")
         guard isSafeSegment(rootName) else { throw MikanHubError.packaging(.unsafeEntryName(root.lastPathComponent)) }
+        // 先拿到根目录 fd（O_NOFOLLOW），之后所有读取都从这个 fd 出发
+        let reader = try SafeFileReader(root: root, display: root.lastPathComponent)
 
         var scan = ScanResult()
-        try walk(directory: root, rootReal: root.path, relative: [rootName], depth: 0, limits: limits, scan: &scan)
+        let rootReal = root.resolvingSymlinksInPath().path
+        try walk(directory: root, rootReal: rootReal, relative: [rootName], rawRelative: [], depth: 0, limits: limits, scan: &scan)
         if !scan.unreadable.isEmpty {
             throw MikanHubError.packaging(.unreadable(scan.unreadable))
         }
@@ -95,15 +113,13 @@ public enum FolderArchiver {
                     try writer.addDirectory(entry.entryName, modified: entry.modified)
                     continue
                 }
-                let data: Data
-                do {
-                    data = try Data(contentsOf: entry.url, options: [.uncached])
-                } catch {
-                    throw MikanHubError.packaging(.unreadable([relativeDisplay(entry.entryName)]))
-                }
-                guard Int64(data.count) == entry.size else {
-                    throw MikanHubError.packaging(.writeFailed("「\(relativeDisplay(entry.entryName))」在打包过程中被修改，请稍后重试"))
-                }
+                let data = try reader.readFile(
+                    components: entry.rawComponents,
+                    expectedDevice: entry.device,
+                    expectedInode: entry.inode,
+                    expectedSize: entry.size,
+                    display: relativeDisplay(entry.entryName)
+                )
                 try writer.addFile(entry.entryName, data: data, modified: entry.modified, mode: entry.mode)
                 if Int64(writer.bytesWritten) > limits.maxArchiveBytes {
                     throw MikanHubError.packaging(.archiveTooLarge(limitBytes: limits.maxArchiveBytes, actualBytes: Int64(writer.bytesWritten)))
@@ -130,7 +146,7 @@ public enum FolderArchiver {
         )
     }
 
-    static func walk(directory: URL, rootReal: String, relative: [String], depth: Int, limits: FolderArchiverLimits, scan: inout ScanResult) throws {
+    static func walk(directory: URL, rootReal: String, relative: [String], rawRelative: [String], depth: Int, limits: FolderArchiverLimits, scan: inout ScanResult) throws {
         guard depth <= limits.maxDepth else { throw MikanHubError.packaging(.tooDeep(limit: limits.maxDepth)) }
         let fm = FileManager.default
         let names: [String]
@@ -161,6 +177,9 @@ public enum FolderArchiver {
             let type = attrs[.type] as? FileAttributeType
             let perms = (attrs[.posixPermissions] as? NSNumber)?.uint16Value ?? 0o644
             let modified = (attrs[.modificationDate] as? Date) ?? Date()
+            let device = (attrs[.systemNumber] as? NSNumber)?.int64Value ?? -1
+            let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+            let rawPath = rawRelative + [rawName]
 
             if type == .typeSymbolicLink {
                 if symlinkEscapes(child, rootReal: rootReal) {
@@ -171,10 +190,10 @@ public enum FolderArchiver {
                 scan.directories += 1
                 let before = scan.files
                 let entriesBefore = scan.entries.count
-                try walk(directory: child, rootReal: rootReal, relative: relative + [segment], depth: depth + 1, limits: limits, scan: &scan)
+                try walk(directory: child, rootReal: rootReal, relative: relative + [segment], rawRelative: rawPath, depth: depth + 1, limits: limits, scan: &scan)
                 if scan.files == before {
                     // 空子目录也保留结构，避免收件方看到的目录树和原来不一致
-                    scan.entries.insert(PlannedEntry(url: child, entryName: entryName + "/", isDirectory: true, size: 0, modified: modified, mode: 0o40000 | (perms & 0o777)), at: entriesBefore)
+                    scan.entries.insert(PlannedEntry(url: child, entryName: entryName + "/", rawComponents: rawPath, isDirectory: true, size: 0, modified: modified, mode: 0o40000 | (perms & 0o777), device: device, inode: inode), at: entriesBefore)
                 }
             } else if type == .typeRegular {
                 let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
@@ -190,7 +209,7 @@ public enum FolderArchiver {
                 if scan.total > limits.maxTotalBytes {
                     throw MikanHubError.packaging(.tooLarge(limitBytes: limits.maxTotalBytes, actualBytes: scan.total))
                 }
-                scan.entries.append(PlannedEntry(url: child, entryName: entryName, isDirectory: false, size: size, modified: modified, mode: 0o100000 | (perms & 0o777)))
+                scan.entries.append(PlannedEntry(url: child, entryName: entryName, rawComponents: rawPath, isDirectory: false, size: size, modified: modified, mode: 0o100000 | (perms & 0o777), device: device, inode: inode))
             } else {
                 throw MikanHubError.packaging(.unsupportedFileType(display))
             }

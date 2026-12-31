@@ -2,7 +2,7 @@ import Foundation
 
 /// 防重复通知记录：有上限、带 TTL 的「已处理条目」集合（默认 48 小时 / 1000 条，覆盖服务端最长 168 小时外的常规 24 小时过期）。
 /// 支持快照持久化，App 重启后的离线补收不会把已经通知过的条目再弹一次。
-public final class NotifiedLedger {
+public final class NotifiedLedger: @unchecked Sendable {
     public struct Entry: Codable, Equatable, Sendable {
         public let id: String
         public let expiresAt: Date
@@ -13,9 +13,9 @@ public final class NotifiedLedger {
     private var index: [String: Date] = [:]
     public let ttl: TimeInterval
     public let maxEntries: Int
-    private let clock: () -> Date
+    private let clock: @Sendable () -> Date
 
-    public init(ttl: TimeInterval = 48 * 3600, maxEntries: Int = 1000, clock: @escaping () -> Date = { Date() }) {
+    public init(ttl: TimeInterval = 48 * 3600, maxEntries: Int = 1000, clock: @escaping @Sendable () -> Date = { Date() }) {
         precondition(ttl > 0 && maxEntries > 0)
         self.ttl = ttl
         self.maxEntries = maxEntries
@@ -100,7 +100,7 @@ public enum IncomingFilter {
 }
 
 /// SSE 增量解析器（W3C EventSource 规则子集）：`event:` / `data:`（多行拼接）/ 空行分发 / `:` 注释视为心跳 / `retry:`。
-public struct SSEParser {
+public struct SSEParser: Sendable {
     private var eventName = ""
     private var dataLines: [String] = []
     public private(set) var retryMillis: Int?
@@ -148,7 +148,7 @@ public struct SSEParser {
 }
 
 /// 断线重连退避：1s, 2s, 4s … 封顶 60s；收到 ready 后重置。
-public struct ReconnectBackoff {
+public struct ReconnectBackoff: Sendable {
     public private(set) var attempt = 0
     public let base: TimeInterval
     public let cap: TimeInterval

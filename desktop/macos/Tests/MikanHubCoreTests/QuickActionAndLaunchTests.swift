@@ -72,17 +72,17 @@ final class QuickActionAndLaunchTests: XCTestCase {
     func testInstallReplaceAndUninstallInTemporaryHome() throws {
         let home = try makeTempDir("home")
         defer { try? FileManager.default.removeItem(at: home) }
-        XCTAssertFalse(QuickActionGenerator.isInstalled(home: home))
+        XCTAssertFalse(QuickActionGenerator.isInstalled(bundleId: bundleId, home: home))
         let url = try QuickActionGenerator.install(bundleId: bundleId, home: home)
         XCTAssertEqual(url.path, home.appendingPathComponent("Library/Services/小橘传书.workflow").path)
-        XCTAssertTrue(QuickActionGenerator.isInstalled(home: home))
+        XCTAssertTrue(QuickActionGenerator.isInstalled(bundleId: bundleId, home: home))
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Info.plist").path))
         // 再装一次（升级）走原子替换，不留下临时目录
         _ = try QuickActionGenerator.install(bundleId: bundleId, home: home)
         let services = try FileManager.default.contentsOfDirectory(atPath: QuickActionGenerator.servicesDirectory(home: home).path)
         XCTAssertEqual(services, ["小橘传书.workflow"])
         try QuickActionGenerator.uninstall(bundleId: bundleId, home: home)
-        XCTAssertFalse(QuickActionGenerator.isInstalled(home: home))
+        XCTAssertFalse(QuickActionGenerator.isInstalled(bundleId: bundleId, home: home))
         XCTAssertNoThrow(try QuickActionGenerator.uninstall(bundleId: bundleId, home: home), "未安装时卸载是空操作")
     }
 
@@ -121,5 +121,23 @@ final class QuickActionAndLaunchTests: XCTestCase {
         XCTAssertEqual(LaunchRouter.route(arguments: ["MikanHub", "--send", "/tmp/a.txt", "relative.txt", "-x"]), [.sendFiles([URL(fileURLWithPath: "/tmp/a.txt")])])
         XCTAssertEqual(LaunchRouter.route(arguments: ["MikanHub"]), [])
         XCTAssertEqual(LaunchRouter.route(arguments: ["MikanHub", "--send"]), [])
+    }
+    func testInstallRefusesToOverwriteForeignWorkflow() throws {
+        let home = try makeTempDir("home3")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let foreignDoc = QuickActionGenerator.workflowURL(home: home).appendingPathComponent("Contents/document.wflow")
+        try write("<plist>someone else's workflow</plist>", to: foreignDoc)
+        XCTAssertEqual(QuickActionGenerator.ownership(of: QuickActionGenerator.workflowURL(home: home), bundleId: bundleId), .foreign)
+        XCTAssertThrowsError(try QuickActionGenerator.install(bundleId: bundleId, home: home))
+        XCTAssertEqual(try String(contentsOf: foreignDoc, encoding: .utf8), "<plist>someone else's workflow</plist>", "用户自己的同名工作流原样保留")
+        XCTAssertFalse(QuickActionGenerator.isInstalled(bundleId: bundleId, home: home))
+
+        // 另一个 App（不同 bundleId）生成的同名工作流也不算我们的
+        let home2 = try makeTempDir("home4")
+        defer { try? FileManager.default.removeItem(at: home2) }
+        try QuickActionGenerator.install(bundleId: "org.example.other", home: home2)
+        XCTAssertEqual(QuickActionGenerator.ownership(of: QuickActionGenerator.workflowURL(home: home2), bundleId: bundleId), .foreign)
+        XCTAssertThrowsError(try QuickActionGenerator.install(bundleId: bundleId, home: home2))
+        XCTAssertThrowsError(try QuickActionGenerator.uninstall(bundleId: bundleId, home: home2))
     }
 }

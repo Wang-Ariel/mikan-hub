@@ -30,8 +30,9 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Swift tests & MikanHub.app (macos-14)
-    runs-on: macos-14
+    # macos-14 运行器已于 2026-11-02 退役（actions/runner-images#13518）；App 部署目标仍是 macOS 13（Package.swift）
+    name: Swift tests & MikanHub.app (macos-15)
+    runs-on: macos-15
     timeout-minutes: 30
     env:
       MIKANHUB_BUILD: ${{ github.run_number }}
@@ -66,6 +67,19 @@ jobs:
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
+      - name: Strict concurrency check (MikanHubCore, warnings as errors)
+        run: |
+          set -euo pipefail
+          swift build --package-path desktop/macos --target MikanHubCore \
+            -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
+
+      - name: Strict concurrency report (MikanHubApp)
+        run: |
+          set -euo pipefail
+          swift build --package-path desktop/macos --product MikanHubApp \
+            -Xswiftc -strict-concurrency=complete 2>&1 | tee "$RUNNER_TEMP/app-strict.log"
+          echo "MikanHubApp strict-concurrency warnings: $(grep -c 'warning:' "$RUNNER_TEMP/app-strict.log" || true)"
+
       - name: swift test (MikanHubCore)
         run: swift test --package-path desktop/macos
 
@@ -75,6 +89,8 @@ jobs:
         run: bash desktop/macos/scripts/build-app.sh
 
       - name: Verify app bundle
+        env:
+          MIKANHUB_VERSION: ${{ steps.ver.outputs.version }}
         run: bash desktop/macos/scripts/verify-app.sh
 
       - name: Upload artifact

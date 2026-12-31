@@ -5,13 +5,13 @@ import FoundationNetworking
 
 /// 统一的 Mikan Hub API 访问入口：拼接服务器地址、附加 Keychain 会话 Cookie、吸收续期 Set-Cookie、
 /// 把非 2xx 转成带服务端文案的 `MikanHubError.api`。不发送 Origin 头（服务端对无 Origin 的原生客户端放行）。
-public final class APIClient {
+public final class APIClient: Sendable {
     public let transport: HTTPTransport
     public let vault: SessionVault
-    private let baseURLProvider: () -> URL?
-    public var userAgent: String
+    private let baseURLProvider: @Sendable () -> URL?
+    public let userAgent: String
 
-    public init(transport: HTTPTransport, vault: SessionVault, userAgent: String = "MikanHub-macOS", baseURL: @escaping () -> URL?) {
+    public init(transport: HTTPTransport, vault: SessionVault, userAgent: String = "MikanHub-macOS", baseURL: @escaping @Sendable () -> URL?) {
         self.transport = transport
         self.vault = vault
         self.userAgent = userAgent

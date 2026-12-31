@@ -98,4 +98,73 @@ final class DownloaderTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("a.txt"), encoding: .utf8), "keep")
         XCTAssertFalse(FileManager.default.fileExists(atPath: src.path))
     }
+    // MARK: 实际接收字节硬上限 & 无法独占改名时明确报错
+
+    func testReceivedBytesAreHardCappedEvenWithoutContentLength() async throws {
+        let t = MockTransport()
+        let dir = try makeTempDir("cap")
+        t.downloadHandler = { _ in (Data(repeating: 0x41, count: 8), HTTPResponse(status: 200)) }
+        await assertThrowsAsync(try await AtomicDownloader.download(transport: t, request: self.request(), to: dir, suggestedName: "a.bin", expectedSize: 5)) { error in
+            XCTAssertTrue((error as? MikanHubError)?.errorDescription?.contains("超过上限") == true, "\(error)")
+        }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty, "超限中止后不留半截文件")
+    }
+
+    func testDeclaredLengthAboveCapIsRejectedBeforeWriting() async throws {
+        let t = MockTransport()
+        let dir = try makeTempDir("declared")
+        t.downloadHandler = { _ in (Data("abc".utf8), HTTPResponse(status: 200, headers: ["Content-Length": "104857600"])) }
+        await assertThrowsAsync(try await AtomicDownloader.download(transport: t, request: self.request(), to: dir, suggestedName: "a.bin", expectedSize: nil)) { error in
+            XCTAssertTrue((error as? MikanHubError)?.errorDescription?.contains("超过允许") == true, "\(error)")
+        }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+    }
+
+    func testCappedFileWriterIsExclusiveAndBounded() throws {
+        let dir = try makeTempDir("writer")
+        let url = dir.appendingPathComponent("x.part")
+        try write("already here", to: url)
+        XCTAssertThrowsError(try CappedFileWriter(url: url, maxBytes: 10), "目标已存在时绝不覆盖")
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "already here")
+
+        let fresh = dir.appendingPathComponent("y.part")
+        let w = try CappedFileWriter(url: fresh, maxBytes: 4)
+        try w.append(Data("abcd".utf8))
+        XCTAssertThrowsError(try w.append(byte: 0x65))
+        w.discard()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fresh.path))
+    }
+
+    private func fakePrimitives(rename: Int32, link: Int32) -> RenamePrimitives {
+        RenamePrimitives(
+            renameExclusive: { _, _ in rename },
+            hardLink: { src, dst in
+                guard link == 0 else { return link }
+                return RenamePrimitives.system.hardLink(src, dst)
+            },
+            unlink: { RenamePrimitives.system.unlink($0) }
+        )
+    }
+
+    func testFallsBackToHardLinkWhenRenameExclIsUnsupported() throws {
+        let dir = try makeTempDir("linkfallback")
+        try write("keep", to: dir.appendingPathComponent("a.txt"))
+        let src = dir.appendingPathComponent(".src.part")
+        try write("new", to: src)
+        let out = try AtomicDownloader.moveExclusive(src, into: dir, name: "a.txt", primitives: fakePrimitives(rename: ENOTSUP, link: 0))
+        XCTAssertEqual(out.lastPathComponent, "a (1).txt")
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("a.txt"), encoding: .utf8), "keep")
+        XCTAssertEqual(try String(contentsOf: out, encoding: .utf8), "new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: src.path))
+    }
+
+    func testRefusesToSaveWhenExclusiveRenameCannotBeGuaranteed() throws {
+        let dir = try makeTempDir("noexcl")
+        let src = dir.appendingPathComponent(".src.part")
+        try write("new", to: src)
+        XCTAssertThrowsError(try AtomicDownloader.moveExclusive(src, into: dir, name: "a.txt", primitives: fakePrimitives(rename: ENOTSUP, link: EPERM))) { error in
+            XCTAssertTrue((error as? MikanHubError)?.errorDescription?.contains("不支持安全的独占保存") == true, "\(error)")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("a.txt").path), "绝不退化成可能覆盖的普通改名")
+    }
 }

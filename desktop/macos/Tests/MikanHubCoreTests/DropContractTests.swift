@@ -175,7 +175,9 @@ final class DropContractTests: XCTestCase {
     func testIncomingFetchUsesDirectionIncoming() async throws {
         let h = Harness()
         h.transport.handler = { _ in Fixtures.json(200, ["items": [Fixtures.item(), ["noid": true]], "me": ["id": Fixtures.meId], "ttlHours": 24, "maxFileBytes": 52_428_800]) }
-        let items = try await DropClient(api: h.api).fetchIncoming(currentDeviceId: Fixtures.thisDevice, limit: 999)
+        let page = try await DropClient(api: h.api).fetchIncoming(currentDeviceId: Fixtures.thisDevice, limit: 999)
+        let items = page.items
+        XCTAssertFalse(page.truncated, "未触达上限")
         let req = try XCTUnwrap(h.transport.requests.first)
         XCTAssertEqual(req.path, "/api/drop/items")
         XCTAssertEqual(req.query["direction"], "incoming")
@@ -232,5 +234,31 @@ final class DropContractTests: XCTestCase {
         let header = MultipartFile.contentDisposition(field: "file", filename: "a\"b\\c%d 中.txt")
         XCTAssertTrue(header.contains("filename=\"a_b_c_d _.txt\""))
         XCTAssertTrue(header.contains("filename*=UTF-8''a%22b%5Cc%25d%20%E4%B8%AD.txt"))
+    }
+    func testTextBodyIsCheckedAgainstServerJSONLimitInUTF8Bytes() async throws {
+        let h = Harness()
+        h.transport.handler = { _ in Fixtures.json(201, ["item": Fixtures.item()]) }
+        let client = DropClient(api: h.api)
+        let target = DropTarget.member(FamilyMember(userId: Fixtures.dadId, name: "爸爸"))
+        // 9 万个汉字：字数没超 10 万上限，但 UTF-8 约 270 KB，超过服务端 256 KB JSON 上限
+        await assertThrowsAsync(try await client.sendText(fromDeviceId: Fixtures.thisDevice, target: target, text: String(repeating: "橘", count: 90_000))) { error in
+            XCTAssertTrue((error as? MikanHubError)?.errorDescription?.contains("256 KB") == true, "\(error)")
+        }
+        XCTAssertTrue(h.transport.requests.isEmpty, "本地拦截，不发请求")
+        _ = try await client.sendText(fromDeviceId: Fixtures.thisDevice, target: target, text: String(repeating: "橘", count: 80_000))
+        let sent = try XCTUnwrap(h.transport.requests.first?.body)
+        XCTAssertLessThanOrEqual(sent.count, DropClient.maxJSONBodyBytes)
+    }
+
+    func testRenameDeviceUsesPatch() async throws {
+        let h = Harness()
+        h.transport.handler = { _ in Fixtures.json(200, ["device": ["id": Fixtures.thisDevice, "name": "书房 Mac", "platform": "mac", "online": true, "lastSeenAt": 1, "isThis": true]]) }
+        let device = try await DropClient(api: h.api).renameDevice(deviceId: Fixtures.thisDevice, name: "  书房 Mac  ")
+        let req = try XCTUnwrap(h.transport.requests.first)
+        XCTAssertEqual(req.method, "PATCH")
+        XCTAssertEqual(req.path, "/api/drop/devices/\(Fixtures.thisDevice)")
+        XCTAssertEqual(req.json["name"] as? String, "书房 Mac")
+        XCTAssertEqual(device.name, "书房 Mac")
+        await assertThrowsAsync(try await DropClient(api: h.api).renameDevice(deviceId: Fixtures.thisDevice, name: "   "))
     }
 }

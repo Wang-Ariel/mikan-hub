@@ -40,8 +40,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         // 拖放到菜单栏图标即发：注册在状态栏按钮所在窗口上
         if let window = statusItem.button?.window {
-            let receiver = StatusItemDropReceiver { [weak self] urls in
-                self?.model.receiveFiles(urls, fromDrop: true)
+            let receiver = StatusItemDropReceiver { [weak self] outcome in
+                self?.model.receiveDrop(outcome, fromMenuBarIcon: true)
             } onHover: { [weak self] hovering in
                 self?.statusItem.button?.highlight(hovering)
             }
@@ -123,10 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
 /// 状态栏按钮窗口的拖放目标：只接受文件 URL，一次拖入的多个文件 / 文件夹整体交给模型。
 final class StatusItemDropReceiver: NSObject, NSWindowDelegate, NSDraggingDestination {
-    private let onDrop: ([URL]) -> Void
+    private let onDrop: (DropIntake.Outcome) -> Void
     private let onHover: (Bool) -> Void
 
-    init(onDrop: @escaping ([URL]) -> Void, onHover: @escaping (Bool) -> Void) {
+    init(onDrop: @escaping (DropIntake.Outcome) -> Void, onHover: @escaping (Bool) -> Void) {
         self.onDrop = onDrop
         self.onHover = onHover
     }
@@ -152,9 +152,13 @@ final class StatusItemDropReceiver: NSObject, NSWindowDelegate, NSDraggingDestin
 
     func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         onHover(false)
-        let urls = fileURLs(sender)
-        guard !urls.isEmpty else { return false }
-        onDrop(urls)
+        // 逐项核对：拖入的每一项都必须是本地文件，否则整批阻断并提示（不静默丢项）
+        let items = sender.draggingPasteboard.pasteboardItems ?? []
+        let received: [URL?] = items.map { item in
+            guard let raw = item.string(forType: .fileURL), let url = URL(string: raw), url.isFileURL else { return nil }
+            return url.standardizedFileURL
+        }
+        onDrop(DropIntake.evaluate(expected: max(items.count, 1), received: received))
         return true
     }
 }

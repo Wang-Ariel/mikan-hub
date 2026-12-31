@@ -21,6 +21,8 @@ public enum DropSyncUpdate: Equatable, Sendable {
     case inbox([DropItem])
     case incoming(IncomingDelivery)
     case deleted(String)
+    /// 离线补收触达服务端上限：更早的条目可能没补收到，需要明确告诉用户。
+    case catchUpTruncated(limit: Int)
     case unauthorized
 }
 
@@ -35,23 +37,38 @@ public struct LedgerState: Codable, Equatable, Sendable {
     }
 }
 
-public protocol LedgerPersistence: AnyObject {
+public protocol LedgerPersistence: AnyObject, Sendable {
     func loadLedger() -> LedgerState
     func saveLedger(_ state: LedgerState)
 }
 
-public final class InMemoryLedgerPersistence: LedgerPersistence {
-    public var state: LedgerState
-    public init(_ state: LedgerState = LedgerState()) { self.state = state }
+public final class InMemoryLedgerPersistence: LedgerPersistence, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: LedgerState
+
+    public init(_ state: LedgerState = LedgerState()) { stored = state }
+
+    public var state: LedgerState {
+        lock.lock(); defer { lock.unlock() }
+        return stored
+    }
+
     public func loadLedger() -> LedgerState { state }
-    public func saveLedger(_ state: LedgerState) { self.state = state }
+
+    public func saveLedger(_ state: LedgerState) {
+        lock.lock(); defer { lock.unlock() }
+        stored = state
+    }
 }
 
-public final class FileLedgerPersistence: LedgerPersistence {
+public final class FileLedgerPersistence: LedgerPersistence, @unchecked Sendable {
     let url: URL
+    private let lock = NSLock()
+
     public init(url: URL) { self.url = url }
 
     public func loadLedger() -> LedgerState {
+        lock.lock(); defer { lock.unlock() }
         guard let data = try? Data(contentsOf: url) else { return LedgerState() }
         let d = JSONDecoder()
         d.dateDecodingStrategy = .secondsSince1970
@@ -59,6 +76,7 @@ public final class FileLedgerPersistence: LedgerPersistence {
     }
 
     public func saveLedger(_ state: LedgerState) {
+        lock.lock(); defer { lock.unlock() }
         let e = JSONEncoder()
         e.dateEncodingStrategy = .secondsSince1970
         guard let data = try? e.encode(state) else { return }
@@ -67,30 +85,62 @@ public final class FileLedgerPersistence: LedgerPersistence {
     }
 }
 
-/// 收件同步引擎：登记本机 → 拉设备目录 → 离线补收（`direction=incoming`）→ 常驻 SSE；
-/// 断线指数退避重连，每次重连前补收一次（SSE 断开期间的传书不会漏）；401 / 本机被移除时停止且不自动重新登记。
-public final class DropSyncEngine {
+/// 收件同步引擎：登记本机 → 拉设备目录 → 连上 SSE → 收到 `ready` 后补收一次（`direction=incoming`，按 ID 去重）。
+/// 先订阅、后补收：补收期间新到的条目已经在 SSE 缓冲里，不存在漏收窗口；断线指数退避，每次重连同样「先订阅后补收」。
+/// 401 时停止；本机被服务端移除（`device_removed` 或 404 `device_not_registered`）时持久化停用并停止，重启也不会自动重新登记。
+/// 所有可变状态都由同一把锁保护，可安全地在任务间共享。
+public final class DropSyncEngine: @unchecked Sendable {
     public let client: DropClient
     private let configStore: ConfigStore
     private let ledger: NotifiedLedger
     private let persistence: LedgerPersistence
+    private let sleeper: @Sendable (TimeInterval) async throws -> Void
+    /// 目录在这段时间内视为新鲜（拖放直发只信任新鲜且最近一次刷新成功的目录）。
+    public let directoryFreshness: TimeInterval
+    public let catchUpLimit: Int
+
     private let lock = NSLock()
     private var baselineDone: Bool
     private var latestDirectory: DropDirectory?
     private var directoryLoadedAt: Date?
-    public var onUpdate: (DropSyncUpdate) -> Void = { _ in }
-    public var sleeper: (TimeInterval) async throws -> Void = { s in try await Task.sleep(nanoseconds: UInt64(max(0, s) * 1_000_000_000)) }
-    /// 目录在这段时间内视为新鲜（拖放即发只信任新鲜目录）。
-    public var directoryFreshness: TimeInterval = 120
+    private var lastRefreshFailed = false
+    private var updateHandler: @Sendable (DropSyncUpdate) -> Void = { _ in }
 
-    public init(client: DropClient, configStore: ConfigStore, ledger: NotifiedLedger = NotifiedLedger(), persistence: LedgerPersistence) {
+    public init(
+        client: DropClient,
+        configStore: ConfigStore,
+        ledger: NotifiedLedger = NotifiedLedger(),
+        persistence: LedgerPersistence,
+        directoryFreshness: TimeInterval = 120,
+        catchUpLimit: Int = DropClient.maxIncomingLimit,
+        sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { s in try await Task.sleep(nanoseconds: UInt64(max(0, s) * 1_000_000_000)) }
+    ) {
         self.client = client
         self.configStore = configStore
         self.ledger = ledger
         self.persistence = persistence
+        self.directoryFreshness = directoryFreshness
+        self.catchUpLimit = catchUpLimit
+        self.sleeper = sleeper
         let saved = persistence.loadLedger()
         ledger.restore(saved.entries)
         baselineDone = saved.baselineDone
+    }
+
+    /// 更新回调（任意线程调用；App 层自行切回主线程）。
+    public var onUpdate: @Sendable (DropSyncUpdate) -> Void {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return updateHandler
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            updateHandler = newValue
+        }
+    }
+
+    private func emit(_ update: DropSyncUpdate) {
+        onUpdate(update)
     }
 
     public var directory: DropDirectory? {
@@ -98,17 +148,22 @@ public final class DropSyncEngine {
         return latestDirectory
     }
 
+    /// 只有最近一次刷新成功、且在新鲜期内的目录才算可信。
     public var isDirectoryFresh: Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let at = directoryLoadedAt else { return false }
+        guard !lastRefreshFailed, let at = directoryLoadedAt else { return false }
         return Date().timeIntervalSince(at) <= directoryFreshness
     }
 
     /// 常驻循环，直到任务被取消、401 或本机被移除。
     public func run() async {
+        if configStore.load().deviceDisabled {
+            emit(.state(.deviceRemoved))
+            return
+        }
         var backoff = ReconnectBackoff()
         var registered = false
-        onUpdate(.state(.connecting))
+        emit(.state(.connecting))
         while !Task.isCancelled {
             let cfg = configStore.load()
             do {
@@ -117,11 +172,10 @@ public final class DropSyncEngine {
                     registered = true
                 }
                 await refreshDirectory()
-                try await catchUp()
                 let outcome = try await streamEvents(deviceId: cfg.deviceId) { backoff.reset() }
                 switch outcome {
                 case .deviceRemoved:
-                    onUpdate(.state(.deviceRemoved))
+                    markDeviceRemoved()
                     return
                 case .ended:
                     break
@@ -129,25 +183,38 @@ public final class DropSyncEngine {
             } catch is CancellationError {
                 return
             } catch let e as MikanHubError where e.isUnauthorized {
-                onUpdate(.unauthorized)
-                onUpdate(.state(.signedOut))
+                emit(.unauthorized)
+                emit(.state(.signedOut))
                 return
-            } catch let e as MikanHubError where e.httpStatus == 404 && registered {
-                // 本机登记被清理（如长期未用）：下一轮重新登记
-                registered = false
-                _ = e
+            } catch let e as MikanHubError where DropSyncEngine.isDeviceGone(e) {
+                markDeviceRemoved()
+                return
             } catch {
                 // 网络错误等：走退避
             }
             if Task.isCancelled { return }
             let delay = backoff.nextDelay()
-            onUpdate(.state(.reconnecting(retryIn: delay, reason: "连接已断开，正在重连…")))
+            emit(.state(.reconnecting(retryIn: delay, reason: "连接已断开，正在重连…")))
             do {
                 try await sleeper(delay)
             } catch {
                 return
             }
         }
+    }
+
+    /// 服务端 `GET /api/drop/events` 对未登记 / 已被移除的设备返回 404 `device_not_registered`。
+    static func isDeviceGone(_ e: MikanHubError) -> Bool {
+        if case let .api(status, code, _) = e {
+            return status == 404 && code == "device_not_registered"
+        }
+        return false
+    }
+
+    /// 持久化停用：重启后 `run()` 直接停在「本机已被移除」，只有用户重新授权登录才会清除。
+    private func markDeviceRemoved() {
+        _ = try? configStore.update { $0.deviceDisabled = true }
+        emit(.state(.deviceRemoved))
     }
 
     enum StreamOutcome {
@@ -157,26 +224,30 @@ public final class DropSyncEngine {
 
     func streamEvents(deviceId: String, onReady: () -> Void) async throws -> StreamOutcome {
         let req = try client.eventsRequest(currentDeviceId: deviceId)
-        let (resp, lines) = try await client.apiClient.transport.lines(req)
-        guard resp.isSuccess else {
-            throw MikanHubError.fromResponse(status: resp.status, body: resp.body)
-        }
         var parser = SSEParser()
-        for try await line in lines {
-            guard let event = parser.feed(line) else { continue }
+        var outcome = StreamOutcome.ended
+        let resp = try await client.apiClient.transport.stream(req) { line in
+            guard let event = parser.feed(line) else { return .proceed }
             switch event {
             case .ready:
                 onReady()
-                onUpdate(.state(.connected))
+                self.emit(.state(.connected))
+                // 订阅已建立：此刻补收，补收期间到达的新条目留在 SSE 缓冲里稍后处理，并按 ID 去重
+                try await self.catchUp()
             case let .deviceRemoved(removedId):
                 if removedId == nil || removedId == deviceId {
-                    return .deviceRemoved
+                    outcome = .deviceRemoved
+                    return .stop
                 }
             default:
-                await process(event)
+                await self.process(event)
             }
+            return .proceed
         }
-        return .ended
+        guard resp.isSuccess else {
+            throw MikanHubError.fromResponse(status: resp.status, body: resp.body)
+        }
+        return outcome
     }
 
     /// 单个 SSE 事件的处理（单测直接调用）。
@@ -185,7 +256,7 @@ public final class DropSyncEngine {
         case let .drop(item):
             await handleIncoming(item, notify: true)
         case let .delete(id):
-            onUpdate(.deleted(id))
+            emit(.deleted(id))
         case .devicesChanged:
             await refreshDirectory()
         default:
@@ -198,24 +269,29 @@ public final class DropSyncEngine {
         do {
             let dir = try await client.fetchDirectory(currentDeviceId: cfg.deviceId)
             storeDirectory(dir)
-            onUpdate(.directory(dir))
+            emit(.directory(dir))
         } catch let e as MikanHubError {
-            // 目录失败只告警，保留旧目录与上次目标（不会把家人误判为已移除）
-            onUpdate(.directoryFailed(e.errorDescription ?? "设备列表加载失败"))
-            if e.isUnauthorized { onUpdate(.unauthorized) }
+            // 目录失败：保留旧目录仅供展示（不会把家人误判为已移除），但立即失去自动直发资格
+            markDirectoryFailed()
+            emit(.directoryFailed(e.errorDescription ?? "设备列表加载失败"))
+            if e.isUnauthorized { emit(.unauthorized) }
         } catch {
-            onUpdate(.directoryFailed("设备列表加载失败：\(error.localizedDescription)"))
+            markDirectoryFailed()
+            emit(.directoryFailed("设备列表加载失败：\(error.localizedDescription)"))
         }
     }
 
     /// 离线补收：首次运行只建立基线（列出但不弹通知，避免安装后一次性弹出历史传书），之后只通知新条目。
-    public func catchUp(limit: Int = 50) async throws {
+    public func catchUp() async throws {
         let cfg = configStore.load()
-        let items = try await client.fetchIncoming(currentDeviceId: cfg.deviceId, limit: limit)
-        onUpdate(.inbox(items))
+        let page = try await client.fetchIncoming(currentDeviceId: cfg.deviceId, limit: catchUpLimit)
+        emit(.inbox(page.items))
+        if page.truncated {
+            emit(.catchUpTruncated(limit: page.limit))
+        }
         let isBaseline = !isBaselineDone()
         // 旧条目先处理，通知顺序与时间顺序一致
-        for item in items.sorted(by: { $0.createdAt < $1.createdAt }) {
+        for item in page.items.sorted(by: { $0.createdAt < $1.createdAt }) {
             if isBaseline {
                 ledger.remember(item.id)
             } else {
@@ -241,13 +317,13 @@ public final class DropSyncEngine {
             let dir = URL(fileURLWithPath: cfg.downloadDirectory.isEmpty ? AppConfig.defaultDownloadDirectory() : cfg.downloadDirectory, isDirectory: true)
             do {
                 let local = try await client.download(item: item, to: dir)
-                onUpdate(.incoming(IncomingDelivery(item: item, localFileURL: local, downloadError: nil)))
+                emit(.incoming(IncomingDelivery(item: item, localFileURL: local, downloadError: nil)))
             } catch {
                 let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                onUpdate(.incoming(IncomingDelivery(item: item, localFileURL: nil, downloadError: msg)))
+                emit(.incoming(IncomingDelivery(item: item, localFileURL: nil, downloadError: msg)))
             }
         } else {
-            onUpdate(.incoming(IncomingDelivery(item: item, localFileURL: nil, downloadError: nil)))
+            emit(.incoming(IncomingDelivery(item: item, localFileURL: nil, downloadError: nil)))
         }
     }
 
@@ -262,6 +338,12 @@ public final class DropSyncEngine {
         lock.lock(); defer { lock.unlock() }
         latestDirectory = dir
         directoryLoadedAt = Date()
+        lastRefreshFailed = false
+    }
+
+    private func markDirectoryFailed() {
+        lock.lock(); defer { lock.unlock() }
+        lastRefreshFailed = true
     }
 
     private func isBaselineDone() -> Bool {

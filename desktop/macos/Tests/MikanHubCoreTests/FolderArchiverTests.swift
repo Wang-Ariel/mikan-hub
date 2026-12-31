@@ -205,15 +205,76 @@ final class FolderArchiverTests: XCTestCase {
         XCTAssertTrue(try tempLeftovers().isEmpty)
     }
 
-    func testSelectedFolderAliasIsResolved() throws {
+    func testSelectedFolderThatIsASymlinkIsRejected() throws {
         let real = try folder("real")
         try write("x", to: real.appendingPathComponent("a.txt"))
         let link = root.appendingPathComponent("alias")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
-        let archive = try FolderArchiver.pack(folder: link, tempRoot: tempRoot)
-        defer { archive.cleanup() }
-        XCTAssertEqual(archive.filename, "real.zip")
-        XCTAssertEqual(archive.fileCount, 1)
+        XCTAssertEqual(packError(link), .rootIsSymlink("alias"), "选中的文件夹本身是符号链接时直接拒绝，不跟随")
+        XCTAssertThrowsError(try SafeFileReader(root: link, display: "alias"))
+        XCTAssertTrue(try tempLeftovers().isEmpty)
+    }
+
+    // MARK: 文件描述符级防逃逸（扫描后被篡改）
+
+    private func identity(_ url: URL) throws -> (Int64, UInt64, Int64) {
+        let a = try FileManager.default.attributesOfItem(atPath: url.path)
+        return ((a[.systemNumber] as? NSNumber)?.int64Value ?? -1, (a[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0, (a[.size] as? NSNumber)?.int64Value ?? -1)
+    }
+
+    func testSafeReaderReadsExactlyTheScannedFile() throws {
+        let f = try folder("safe")
+        let file = f.appendingPathComponent("子目录/a.txt")
+        try write("hello", to: file)
+        let (dev, ino, size) = try identity(file)
+        let reader = try SafeFileReader(root: f, display: "safe")
+        XCTAssertEqual(try reader.readFile(components: ["子目录", "a.txt"], expectedDevice: dev, expectedInode: ino, expectedSize: size, display: "safe/子目录/a.txt"), Data("hello".utf8))
+    }
+
+    func testSafeReaderRejectsReplacedOrGrownFiles() throws {
+        let f = try folder("swap")
+        let file = f.appendingPathComponent("a.txt")
+        try write("hello", to: file)
+        let (dev, ino, size) = try identity(file)
+        let reader = try SafeFileReader(root: f, display: "swap")
+
+        try FileManager.default.removeItem(at: file)
+        try write("HELLO", to: file) // 同名同大小但已是另一个文件（inode 不同）
+        XCTAssertThrowsError(try reader.readFile(components: ["a.txt"], expectedDevice: dev, expectedInode: ino, expectedSize: size, display: "swap/a.txt")) { error in
+            XCTAssertEqual(error as? MikanHubError, .packaging(.changedDuringPacking("swap/a.txt")))
+        }
+
+        let (dev2, ino2, size2) = try identity(file)
+        let h = try FileHandle(forWritingTo: file)
+        try h.seekToEnd()
+        try h.write(contentsOf: Data(" more".utf8))
+        try h.close()
+        XCTAssertThrowsError(try reader.readFile(components: ["a.txt"], expectedDevice: dev2, expectedInode: ino2, expectedSize: size2, display: "swap/a.txt")) { error in
+            XCTAssertEqual(error as? MikanHubError, .packaging(.changedDuringPacking("swap/a.txt")), "扫描后被追加内容同样阻断")
+        }
+    }
+
+    func testSafeReaderRefusesSymlinkSwappedIntoPathAfterScan() throws {
+        let outside = try folder("outside")
+        try write("top secret", to: outside.appendingPathComponent("a.txt"))
+        let f = try folder("victim")
+        let sub = f.appendingPathComponent("sub")
+        try write("fine", to: sub.appendingPathComponent("a.txt"))
+        let (dev, ino, size) = try identity(sub.appendingPathComponent("a.txt"))
+        let reader = try SafeFileReader(root: f, display: "victim")
+
+        // 扫描之后把中间目录换成指向外部的符号链接
+        try FileManager.default.removeItem(at: sub)
+        try FileManager.default.createSymbolicLink(at: sub, withDestinationURL: outside)
+        XCTAssertThrowsError(try reader.readFile(components: ["sub", "a.txt"], expectedDevice: dev, expectedInode: ino, expectedSize: size, display: "victim/sub/a.txt")) { error in
+            XCTAssertEqual(error as? MikanHubError, .packaging(.symlinkNotAllowed("victim/sub/a.txt")), "逐级 O_NOFOLLOW：绝不读到文件夹外的内容")
+        }
+
+        // 最后一级换成符号链接同样拒绝
+        try FileManager.default.removeItem(at: sub)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: sub.appendingPathComponent("a.txt"), withDestinationURL: outside.appendingPathComponent("a.txt"))
+        XCTAssertThrowsError(try reader.readFile(components: ["sub", "a.txt"], expectedDevice: dev, expectedInode: ino, expectedSize: size, display: "victim/sub/a.txt"))
     }
 
     func testZipSlipNamesAreRejected() throws {

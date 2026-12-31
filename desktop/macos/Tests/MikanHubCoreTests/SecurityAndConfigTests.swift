@@ -75,6 +75,8 @@ final class SecurityAndConfigTests: XCTestCase {
         XCTAssertTrue(cfg.autoDownloadFiles)
         XCTAssertTrue(cfg.hotkeyEnabled)
         XCTAssertNil(cfg.lastTarget)
+        XCTAssertFalse(cfg.deviceDisabled, "旧配置默认未停用")
+        XCTAssertNil(cfg.lastTargetAccount)
     }
 
     func testJSONFileConfigStoreRoundTripWithPrivatePermissions() throws {
@@ -214,8 +216,9 @@ final class SecurityAndConfigTests: XCTestCase {
         do {
             XCTAssertNil(try store.read())
             try store.write(Data("one".utf8))
-        } catch let e as MikanHubError {
-            throw XCTSkip("当前环境无法访问钥匙串：\(e.errorDescription ?? "")")
+        } catch MikanHubError.keychainUnavailable(let status, let message) {
+            // 只有「环境层面无法访问钥匙串」才跳过；其他任何钥匙串错误都是真失败
+            throw XCTSkip("当前环境无法访问钥匙串（\(status)）：\(message)")
         }
         defer { try? store.delete() }
         XCTAssertEqual(try store.read(), Data("one".utf8))
@@ -227,5 +230,29 @@ final class SecurityAndConfigTests: XCTestCase {
         #else
         throw XCTSkip("Security 不可用")
         #endif
+    }
+    func testKeychainErrorClassification() {
+        #if canImport(Security)
+        for status in [errSecInteractionNotAllowed, errSecMissingEntitlement, errSecNotAvailable, errSecNoSuchKeychain, errSecNoDefaultKeychain] {
+            guard case .keychainUnavailable = KeychainStore.error(status, action: "读取钥匙串失败") else {
+                return XCTFail("\(status) 应归类为环境不可用")
+            }
+        }
+        for status in [errSecDecode, errSecAuthFailed, errSecDuplicateItem, errSecParam] {
+            guard case let .keychain(message) = KeychainStore.error(status, action: "写入钥匙串失败") else {
+                return XCTFail("\(status) 是真正的读写失败，不能当成环境问题跳过")
+            }
+            XCTAssertTrue(message.hasPrefix("写入钥匙串失败"))
+        }
+        #endif
+    }
+
+    func testDeviceDisabledAndAccountFieldsRoundTrip() throws {
+        var cfg = AppConfig(serverUrl: Fixtures.server, deviceId: Fixtures.thisDevice, deviceName: "Mac")
+        cfg.deviceDisabled = true
+        cfg.lastTargetAccount = AppConfig.accountKey(serverUrl: Fixtures.server, userId: Fixtures.meId)
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(cfg))
+        XCTAssertEqual(decoded, cfg)
+        XCTAssertEqual(AppConfig.accountKey(serverUrl: Fixtures.server, userId: nil), Fixtures.server + "|")
     }
 }

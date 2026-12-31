@@ -2,7 +2,7 @@ import AppKit
 import MikanHubCore
 
 /// 剪贴板内容（优先级：文件 → 图片 → 文字），发送前一律先在面板里预览。
-enum ClipboardContent: Equatable {
+enum ClipboardContent: Equatable, Sendable {
     case text(String)
     case image(Data, NSSize)
     case files([URL])

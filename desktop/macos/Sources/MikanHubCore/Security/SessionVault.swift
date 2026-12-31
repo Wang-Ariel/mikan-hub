@@ -25,7 +25,7 @@ public enum SessionLoadState: Equatable, Sendable {
 }
 
 /// 会话状态机：内存缓存 + SecureDataStore 持久化。所有方法线程安全。
-public final class SessionVault {
+public final class SessionVault: @unchecked Sendable {
     private let store: SecureDataStore
     private let lock = NSLock()
     private var cached: StoredSession?

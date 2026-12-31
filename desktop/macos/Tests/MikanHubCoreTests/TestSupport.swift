@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 
 /// 内存传输层：按请求回放预设响应，并记录所有请求（含正文 / 上传文件内容），用于校验协议契约。
-final class MockTransport: HTTPTransport {
+final class MockTransport: HTTPTransport, @unchecked Sendable {
     struct Recorded {
         let request: URLRequest
         let body: Data?
@@ -70,21 +70,35 @@ final class MockTransport: HTTPTransport {
         return try handler(record(request, body: data))
     }
 
-    func download(_ request: URLRequest) async throws -> (fileURL: URL?, response: HTTPResponse) {
+    /// 与生产实现相同的落盘语义：真实的 `CappedFileWriter`（独占创建 + 硬上限），分块写入。
+    func download(_ request: URLRequest, to destination: URL, maxBytes: Int64) async throws -> HTTPResponse {
         let (data, resp) = try downloadHandler(record(request, body: nil))
-        guard let data = data else { return (nil, resp) }
-        let url = tempDir.appendingPathComponent("dl-\(UUID().uuidString).tmp")
-        try data.write(to: url)
-        return (url, resp)
+        guard resp.isSuccess, let data = data else { return resp }
+        try CappedFileWriter.checkDeclaredLength(resp, maxBytes: maxBytes)
+        let writer = try CappedFileWriter(url: destination, maxBytes: maxBytes)
+        do {
+            let step = max(1, data.count / 3)
+            var offset = 0
+            while offset < data.count {
+                let end = min(data.count, offset + step)
+                try writer.append(data.subdata(in: offset..<end))
+                offset = end
+            }
+            try writer.finish()
+        } catch {
+            writer.discard()
+            throw error
+        }
+        return resp
     }
 
-    func lines(_ request: URLRequest) async throws -> (response: HTTPResponse, lines: AsyncThrowingStream<String, Error>) {
+    func stream(_ request: URLRequest, onLine: (String) async throws -> StreamControl) async throws -> HTTPResponse {
         let (resp, lines) = try linesHandler(record(request, body: nil))
-        let stream = AsyncThrowingStream<String, Error> { c in
-            for l in lines { c.yield(l) }
-            c.finish()
+        guard resp.isSuccess else { return resp }
+        for line in lines {
+            if try await onLine(line) == .stop { break }
         }
-        return (resp, stream)
+        return resp
     }
 }
 
@@ -178,6 +192,24 @@ struct Harness {
             let cookie = StoredCookie(name: "access_token", value: "session-token", domain: "hub.example.com", path: "/", expiresAt: Date().addingTimeInterval(3600), secure: true, httpOnly: true, hostOnly: true)
             try? vault.save(StoredSession(serverUrl: server, cookies: [cookie], userId: Fixtures.meId, userDisplayName: "我"))
         }
+    }
+}
+
+/// 线程安全的可变盒子：`@Sendable` 闭包（时钟、睡眠函数、回调）里需要改状态时使用。
+final class Box<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T
+
+    init(_ value: T) { stored = value }
+
+    var value: T {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); defer { lock.unlock() }; stored = newValue }
+    }
+
+    func mutate(_ body: (inout T) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        body(&stored)
     }
 }
 

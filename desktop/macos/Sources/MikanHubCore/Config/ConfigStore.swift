@@ -1,7 +1,7 @@
 import Foundation
 
 /// 非敏感配置存储抽象：生产用 JSON 文件（原子写），单测用内存实现。
-public protocol ConfigStore: AnyObject {
+public protocol ConfigStore: AnyObject, Sendable {
     func load() -> AppConfig
     func save(_ config: AppConfig) throws
 }
@@ -17,7 +17,7 @@ public extension ConfigStore {
     }
 }
 
-public final class InMemoryConfigStore: ConfigStore {
+public final class InMemoryConfigStore: ConfigStore, @unchecked Sendable {
     private let lock = NSLock()
     private var current: AppConfig
     public private(set) var saveCount = 0
@@ -39,7 +39,7 @@ public final class InMemoryConfigStore: ConfigStore {
 }
 
 /// `~/Library/Application Support/MikanHub/config.json`，目录 0700、文件 0600，写入走临时文件 + 原子替换。
-public final class JSONFileConfigStore: ConfigStore {
+public final class JSONFileConfigStore: ConfigStore, @unchecked Sendable {
     public let fileURL: URL
     private let lock = NSLock()
 

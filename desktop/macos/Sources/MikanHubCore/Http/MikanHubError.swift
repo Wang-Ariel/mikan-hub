@@ -12,6 +12,8 @@ public enum MikanHubError: Error, Equatable, LocalizedError, Sendable {
     case packaging(PackagingFailure)
     case download(String)
     case keychain(String)
+    /// 环境层面无法访问钥匙串（与读写失败区分），见 `KeychainStore.unavailableStatuses`。
+    case keychainUnavailable(status: Int32, message: String)
 
     public var errorDescription: String? {
         switch self {
@@ -24,6 +26,8 @@ public enum MikanHubError: Error, Equatable, LocalizedError, Sendable {
             return "登录状态已失效，请在设置中重新授权登录"
         case let .packaging(f):
             return f.message
+        case let .keychainUnavailable(_, message):
+            return message
         }
     }
 
@@ -59,6 +63,8 @@ public enum MikanHubError: Error, Equatable, LocalizedError, Sendable {
 /// 文件夹打包失败原因：每一种都显式阻断并告诉用户哪里出了问题，绝不静默丢文件。
 public enum PackagingFailure: Equatable, Sendable {
     case notADirectory(String)
+    case rootIsSymlink(String)
+    case changedDuringPacking(String)
     case emptyFolder(String)
     case symlinkEscape(String)
     case symlinkNotAllowed(String)
@@ -75,6 +81,10 @@ public enum PackagingFailure: Equatable, Sendable {
         switch self {
         case let .notADirectory(p):
             return "「\(p)」不是文件夹"
+        case let .rootIsSymlink(p):
+            return "已阻止：「\(p)」是符号链接，不会跟随它去打包其他位置的内容，请直接选择真实的文件夹"
+        case let .changedDuringPacking(p):
+            return "已停止打包：「\(p)」在打包过程中被修改、替换或移动，请确认文件夹内容稳定后重试"
         case let .emptyFolder(name):
             return "文件夹「\(name)」里没有可发送的文件"
         case let .symlinkEscape(p):

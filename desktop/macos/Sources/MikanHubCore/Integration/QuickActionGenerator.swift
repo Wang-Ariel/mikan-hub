@@ -133,6 +133,12 @@ public enum QuickActionGenerator {
         let dest = workflowURL(menuTitle: menuTitle, home: home)
         let services = dest.deletingLastPathComponent()
         try fm.createDirectory(at: services, withIntermediateDirectories: true)
+        // 已存在同名工作流时先核实归属：不是 Mikan Hub 生成的就拒绝覆盖，绝不替换用户自己的工作流
+        if fm.fileExists(atPath: dest.path) || (try? fm.destinationOfSymbolicLink(atPath: dest.path)) != nil {
+            guard ownership(of: dest, bundleId: bundleId) == .ours else {
+                throw MikanHubError.validation("「\(menuTitle).workflow」已存在且不是由 Mikan Hub 生成的，未覆盖；如需安装请先在 ~/Library/Services 中自行处理同名工作流")
+            }
+        }
         let staging = services.appendingPathComponent(".\(menuTitle)-\(SecureRandom.hex(6)).workflow", isDirectory: true)
         let contents = staging.appendingPathComponent("Contents", isDirectory: true)
         do {
@@ -154,18 +160,48 @@ public enum QuickActionGenerator {
         return dest
     }
 
-    public static func isInstalled(menuTitle: String = defaultMenuTitle, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
-        FileManager.default.fileExists(atPath: workflowURL(menuTitle: menuTitle, home: home).appendingPathComponent("Contents/document.wflow").path)
+    public enum Ownership: Equatable, Sendable {
+        case absent
+        case ours
+        case foreign
+    }
+
+    /// 解析 document.wflow：工作流必须恰好是一个「运行 Shell 脚本」动作，且脚本与本 App 生成的完全一致才算我们的。
+    public static func ownership(of workflow: URL, bundleId: String) -> Ownership {
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: workflow.path), (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            return .foreign
+        }
+        guard fm.fileExists(atPath: workflow.path) else { return .absent }
+        let docURL = workflow.appendingPathComponent("Contents/document.wflow")
+        guard let data = try? Data(contentsOf: docURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let actions = plist["actions"] as? [[String: Any]], actions.count == 1,
+              let action = actions[0]["action"] as? [String: Any],
+              (action["BundleIdentifier"] as? String) == "com.apple.RunShellScript",
+              let params = action["ActionParameters"] as? [String: Any],
+              let command = params["COMMAND_STRING"] as? String,
+              let expected = try? shellScript(bundleId: bundleId),
+              command == expected
+        else { return .foreign }
+        return .ours
+    }
+
+    public static func isInstalled(bundleId: String, menuTitle: String = defaultMenuTitle, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        ownership(of: workflowURL(menuTitle: menuTitle, home: home), bundleId: bundleId) == .ours
     }
 
     /// 只删除我们自己生成的服务包（校验 document.wflow 内含本 App 的 bundleId），不误删用户同名的其他工作流。
     public static func uninstall(bundleId: String, menuTitle: String = defaultMenuTitle, home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
         let fm = FileManager.default
         let dest = workflowURL(menuTitle: menuTitle, home: home)
-        guard fm.fileExists(atPath: dest.path) else { return }
-        let docURL = dest.appendingPathComponent("Contents/document.wflow")
-        guard let data = try? Data(contentsOf: docURL), let text = String(data: data, encoding: .utf8), text.contains("open -b '\(bundleId)'") else {
+        switch ownership(of: dest, bundleId: bundleId) {
+        case .absent:
+            return
+        case .foreign:
             throw MikanHubError.validation("「\(menuTitle).workflow」不是由 Mikan Hub 生成的，未删除，请在 Finder 中手动处理")
+        case .ours:
+            break
         }
         do {
             try fm.removeItem(at: dest)
