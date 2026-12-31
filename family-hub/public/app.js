@@ -5130,9 +5130,27 @@
     return n;
   }
 
+  // The Android WebView file chooser cannot pick directories; APKs that advertise `nativeFolderPicker`
+  // open the system folder picker instead (see NATIVE_FOLDER_ACCEPT) and hand back the files in order.
+  const NATIVE_FOLDER_ACCEPT = "application/x-mikanhub-folder";
+  let nativeFolderCapsRequested = false;
+
+  function supportsNativeFolderPicker() {
+    if (!IS_ANDROID_APP) return false;
+    if (androidBridgeCapsCache) return androidBridgeCapsCache.nativeFolderPicker === true;
+    if (!nativeFolderCapsRequested) {
+      nativeFolderCapsRequested = true;
+      getAndroidBridgeCapabilities()
+        .then((caps) => {
+          if (caps && caps.nativeFolderPicker && state.uploadOpen) render();
+        })
+        .catch(() => {});
+    }
+    return false;
+  }
+
   function supportsFolderPicker() {
-    // The Android app's WebView file chooser cannot pick directories.
-    if (IS_ANDROID_APP) return false;
+    if (IS_ANDROID_APP) return supportsNativeFolderPicker();
     try {
       return "webkitdirectory" in document.createElement("input");
     } catch (_e) {
@@ -5505,17 +5523,34 @@
   // Folder scans in flight, each bound to the draft generation it was started for.
   const activeUploadScans = new Map();
 
+  // Android app folder pick: "" | "picking" (system picker open / native scan) | "pairing" (checking the returned
+  // files and their digests), bound to the draft generation it was started for.
+  // token identifies one pick; origin = { token, gen, target } is stamped on the input when the pick starts.
+  const nativeFolderPick = { phase: "", startedAt: 0, gen: -1, token: 0 };
+
+  function isNativeFolderPickActive() {
+    return nativeFolderPickBusy() && nativeFolderPick.gen === uploadDraftGen;
+  }
+
+  // A native folder pick in progress counts as reading a folder: submit and target switching wait for it.
   function isUploadScanning() {
     for (const g of activeUploadScans.values()) if (g === uploadDraftGen) return true;
-    return false;
+    return isNativeFolderPickActive();
   }
 
   const DROP_PARTIAL_CONFIRM = "drop-partial-read";
 
   // A new folder must wait while another one is still being read or its partial-read dialog is open;
   // otherwise the second batch could replace the first one's confirmation and lose its files.
-  function isFolderIntakeBusy() {
-    return isUploadScanning() || Boolean(state.confirmDialog && state.confirmDialog.kind === DROP_PARTIAL_CONFIRM);
+  // ignoreNativePick: the change event that delivers the active native pick itself must not be refused by it.
+  function isFolderIntakeBusy(opts) {
+    let scanning = false;
+    for (const g of activeUploadScans.values()) if (g === uploadDraftGen) scanning = true;
+    return (
+      scanning ||
+      Boolean(state.confirmDialog && state.confirmDialog.kind === DROP_PARTIAL_CONFIRM) ||
+      (!(opts && opts.ignoreNativePick) && isNativeFolderPickActive())
+    );
   }
 
   function folderIntakeBusyMessage() {
@@ -5608,6 +5643,158 @@
     }
     return addUploadEntries(scanned.entries, meta);
   }
+
+  // Android app: the native folder picker hands the WebView the folder's files in walk order and keeps a
+  // manifest (relative path, original name, size, skipped items) bound to one pick (requestId). Every file must
+  // match its manifest row, otherwise nothing is added — a mismatch would put files under the wrong paths.
+  // Name + size cannot tell apart two same-name, same-size files from different folders, so the native side adds
+  // a SHA-256 for exactly those rows and every such file is checked by content; if any of them cannot be checked
+  // the whole pick is rejected.
+  const consumedNativePickIds = new Set();
+  const NATIVE_FOLDER_PICK_STALE_MS = 10 * 60 * 1000;
+
+  function nativeFolderPickBusy() {
+    if (!nativeFolderPick.phase) return false;
+    if (Date.now() - nativeFolderPick.startedAt > NATIVE_FOLDER_PICK_STALE_MS) {
+      nativeFolderPick.phase = "";
+      return false;
+    }
+    return true;
+  }
+
+  async function sha256HexOfFile(file) {
+    const subtle = globalThis.crypto && globalThis.crypto.subtle;
+    if (!subtle || !file || typeof file.arrayBuffer !== "function") return null;
+    const digest = await subtle.digest("SHA-256", await file.arrayBuffer());
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function pairNativeFolderFiles(files, manifest) {
+    const list = Array.from(files || []);
+    if (!manifest || manifest.v !== 1 || manifest.ok !== true || !Array.isArray(manifest.files)) {
+      return { ok: false, error: "读取文件夹失败，请重新选择" };
+    }
+    const requestId = typeof manifest.requestId === "string" ? manifest.requestId : "";
+    if (!requestId || consumedNativePickIds.has(requestId)) {
+      return { ok: false, error: "文件夹选择已过期，未添加任何文件，请重新选择" };
+    }
+    consumedNativePickIds.add(requestId);
+    if (manifest.files.length !== list.length) {
+      return { ok: false, error: `文件夹读取不完整（应有 ${manifest.files.length} 个文件，收到 ${list.length} 个），未添加任何文件，请重新选择` };
+    }
+    const mismatch = { ok: false, error: "文件夹内容与清单不一致，未添加任何文件，请重新选择" };
+    const sourceId = String(manifest.token || requestId);
+    const entries = [];
+    const groups = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const file = list[i];
+      const m = manifest.files[i];
+      const size = m && typeof m.size === "number" ? m.size : -1;
+      if (!file || !m || typeof m.path !== "string" || !m.path.includes("/") || String(file.name || "") !== String(m.name || "") || (size >= 0 && Number(file.size) !== size)) {
+        return mismatch;
+      }
+      const key = `${String(file.name).normalize("NFC")}\u0000${Number(file.size)}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(i);
+      entries.push({ file, relPath: m.path, sourceId });
+    }
+    // Rows that need a content proof are decided by the manifest itself, the same way the native side decides:
+    // every row that carries a sha256, and every row sharing its name with another row whose listed size is equal
+    // or unknown (-1). The sizes the WebView reports are only a second net (they cannot be trusted to tell rows apart).
+    const need = new Set();
+    const byName = new Map();
+    manifest.files.forEach((m, i) => {
+      if (m && m.sha256 !== undefined) need.add(i);
+      const n = String((m && m.name) || "").normalize("NFC");
+      if (!byName.has(n)) byName.set(n, []);
+      byName.get(n).push(i);
+    });
+    const listedSize = (i) => (typeof manifest.files[i].size === "number" ? manifest.files[i].size : -1);
+    for (const idx of byName.values()) {
+      if (idx.length < 2) continue;
+      const anyUnknown = idx.some((i) => listedSize(i) < 0);
+      for (const i of idx) {
+        if (anyUnknown || idx.some((j) => j !== i && listedSize(j) === listedSize(i))) need.add(i);
+      }
+    }
+    for (const idx of groups.values()) if (idx.length > 1) idx.forEach((i) => need.add(i));
+    // One row that cannot be confirmed by content rejects the whole pick.
+    for (const i of Array.from(need).sort((a, b) => a - b)) {
+      const want = manifest.files[i].sha256;
+      if (typeof want !== "string" || !/^[0-9a-f]{64}$/.test(want)) {
+        return { ok: false, error: "文件夹里有同名的文件，无法确认一一对应，未添加任何文件，请重新选择" };
+      }
+      let got = null;
+      try {
+        got = await sha256HexOfFile(list[i]);
+      } catch (_e) {
+        got = null;
+      }
+      if (got !== want) return mismatch;
+    }
+    const problems = Array.isArray(manifest.problems) ? manifest.problems.filter((x) => x && typeof x.path === "string") : [];
+    return {
+      ok: true,
+      entries,
+      problems,
+      meta: { hadFolder: true, junk: Number(manifest.junk || 0), emptyFolders: Number(manifest.emptyFolders || 0) },
+    };
+  }
+
+  // origin: the draft generation and upload target captured when this pick was started — never the current ones.
+  async function addNativeFolderFiles(picked, origin) {
+    const gen = origin.gen;
+    const target = origin.target;
+    let manifest = null;
+    try {
+      const raw = await callNative("takePickedFolder", {});
+      manifest = typeof raw === "string" ? JSON.parse(raw || "null") : raw;
+    } catch (_e) {
+      manifest = null;
+    }
+    const isCurrentDraft = () =>
+      gen === uploadDraftGen && state.uploadOpen && !state.uploadBusy && !state.uploadDoneItem && !state.uploadPhotoDone && state.uploadTarget === target;
+    if (!isCurrentDraft()) {
+      showToast("上传草稿已变化，未添加文件");
+      return false;
+    }
+    const paired = await pairNativeFolderFiles(picked, manifest);
+    // Digest checks take time: the draft may have been closed / reset / switched meanwhile.
+    if (!isCurrentDraft()) {
+      showToast("上传草稿已变化，未添加文件");
+      return false;
+    }
+    if (!paired.ok) {
+      showToast(paired.error);
+      return false;
+    }
+    if (paired.problems.length) {
+      const sample = paired.problems[0];
+      openConfirmDialog({
+        kind: DROP_PARTIAL_CONFIRM,
+        title: "部分文件读取失败",
+        message: `有 ${paired.problems.length} 项无法读取（如「${sample.path}」${sample.reason ? `：${sample.reason}` : ""}）。可以只添加其余 ${paired.entries.length} 个文件，或取消后重新选择。`,
+        cancelLabel: "取消",
+        confirmLabel: "仅添加可读文件",
+        onConfirm: () => {
+          if (!isCurrentDraft()) {
+            showToast("上传草稿已变化，未添加文件");
+            return;
+          }
+          addUploadEntries(paired.entries, paired.meta);
+        },
+      });
+      return false;
+    }
+    return addUploadEntries(paired.entries, paired.meta);
+  }
+
+  // The native picker reports a folder it could not hand over (empty, over the file limit, unreadable).
+  window.__onNativeFolderPicked__ = function (info) {
+    // A pick that ended without files (cancelled / refused) frees the picker; "busy" refers to the one still running.
+    if (info && info.ok === false && !info.busy && nativeFolderPick.phase === "picking") nativeFolderPick.phase = "";
+    if (info && info.ok === false && info.message) showToast(String(info.message));
+  };
 
   // Groups the draft into top-level folders (one row each) and plain files, keeping draft order.
   function groupUploadDraft(files) {
@@ -5778,6 +5965,7 @@
           sharedFileClearReceipt: parsed.sharedFileClearReceipt === true,
           strictNotifClearBasis: parsed.strictNotifClearBasis === true,
           accountSwitchIsolation: parsed.accountSwitchIsolation === true,
+          nativeFolderPicker: parsed.nativeFolderPicker === true,
         };
         return androidBridgeCapsCache;
       }
@@ -22559,14 +22747,20 @@
               <label class="form-label">选择文件</label>
               <div class="dropzone ${state.uploadBusy ? "is-disabled" : ""}" id="upload-dropzone" aria-disabled="${state.uploadBusy ? "true" : "false"}">
                 <input type="file" id="upload-file-input" multiple style="display:none" ${busyAttr} />
-                ${canPickFolder ? `<input type="file" id="upload-folder-input" webkitdirectory multiple style="display:none" ${busyAttr} />` : ""}
+                ${
+                  canPickFolder
+                    ? IS_ANDROID_APP
+                      ? `<input type="file" id="upload-folder-input" multiple accept="${NATIVE_FOLDER_ACCEPT}" style="display:none" ${busyAttr} />`
+                      : `<input type="file" id="upload-folder-input" webkitdirectory multiple style="display:none" ${busyAttr} />`
+                    : ""
+                }
                 <div style="margin-bottom:6px;color:var(--text-secondary)">${icon("folder", 26)}</div>
                 <div style="font-size:14px;font-weight:600">${state.uploadBusy ? "上传中，已锁定文件列表" : scanning ? "正在读取文件夹…" : "点击选择文件"}</div>
                 ${
                   scanning
                     ? `<div class="dropzone-sub upload-scan-status" role="status" aria-live="polite" id="upload-scan-count">${state.uploadScanFound ? `已发现 ${state.uploadScanFound} 个文件` : ""}</div>`
                     : canPickFolder && !state.uploadBusy
-                    ? `<div class="dropzone-sub">也可拖入文件夹，或<button type="button" class="dropzone-link" data-action="pick-upload-folder">选择文件夹</button></div>`
+                    ? `<div class="dropzone-sub">${IS_ANDROID_APP ? "也可" : "也可拖入文件夹，或"}<button type="button" class="dropzone-link" data-action="pick-upload-folder">选择文件夹</button></div>`
                     : ""
                 }
               </div>
@@ -23010,12 +23204,41 @@
         }
       });
       if (folderInput) {
+        // Chromium fires "cancel" when the chooser returns nothing.
+        // Releases the pending lock only if it still belongs to this (old) pick.
+        const releaseNativePick = (origin) => {
+          if (origin && nativeFolderPick.token === origin.token) nativeFolderPick.phase = "";
+        };
+        folderInput.addEventListener("cancel", (e) => {
+          if (nativeFolderPick.phase === "picking") releaseNativePick(e.target.__nativePickOrigin);
+        });
         folderInput.addEventListener("change", (e) => {
+          const origin = e.target.__nativePickOrigin || null;
+          e.target.__nativePickOrigin = null;
+          // A late result of a pick started for another draft / target: drop the whole batch, never adopt the new draft.
+          if (IS_ANDROID_APP && (!origin || origin.gen !== uploadDraftGen || origin.target !== state.uploadTarget || !state.uploadOpen)) {
+            e.target.value = "";
+            releaseNativePick(origin);
+            showToast("上传草稿已变化，未添加文件");
+            return;
+          }
           if (state.uploadBusy) return;
           const picked = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = "";
-          if (isFolderIntakeBusy()) {
+          if (isFolderIntakeBusy({ ignoreNativePick: IS_ANDROID_APP })) {
             showToast(folderIntakeBusyMessage());
+            return;
+          }
+          if (IS_ANDROID_APP && picked.length) {
+            nativeFolderPick.phase = "pairing";
+            nativeFolderPick.startedAt = Date.now();
+            if (state.uploadOpen) render();
+            addNativeFolderFiles(picked, origin)
+              .catch(() => showToast("读取文件夹失败，请重新选择"))
+              .finally(() => {
+                releaseNativePick(origin);
+                if (state.uploadOpen) render();
+              });
             return;
           }
           if (picked.length) addUploadFiles(picked);
@@ -25048,12 +25271,29 @@
       render();
     } else if (action === "pick-upload-folder") {
       if (state.uploadBusy) return;
+      if (IS_ANDROID_APP && nativeFolderPickBusy()) {
+        showToast("正在读取上一个文件夹，请稍候");
+        return;
+      }
       if (isFolderIntakeBusy()) {
         showToast(folderIntakeBusyMessage());
         return;
       }
       const folderInput = document.getElementById("upload-folder-input");
-      if (folderInput) folderInput.click();
+      if (!folderInput) return;
+      if (IS_ANDROID_APP) {
+        // One native folder pick at a time: its manifest belongs to exactly this pick.
+        if (nativeFolderPickBusy()) {
+          showToast("正在读取上一个文件夹，请稍候");
+          return;
+        }
+        nativeFolderPick.phase = "picking";
+        nativeFolderPick.startedAt = Date.now();
+        nativeFolderPick.gen = uploadDraftGen;
+        nativeFolderPick.token += 1;
+        folderInput.__nativePickOrigin = { token: nativeFolderPick.token, gen: uploadDraftGen, target: state.uploadTarget };
+      }
+      folderInput.click();
     } else if (action === "remove-upload-folder") {
       if (state.uploadBusy) return;
       const root = el.getAttribute("data-folder") || "";

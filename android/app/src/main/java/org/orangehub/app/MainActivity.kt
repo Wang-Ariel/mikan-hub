@@ -56,6 +56,7 @@ import java.io.RandomAccessFile
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -86,6 +87,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progressBar: ProgressBar
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    /** 文件共享页「选择文件夹」：最近一次遍历出的清单，网页在 input change 后用 takePickedFolder 取走（只取一次）。 */
+    private var pickedFolderManifest: String? = null
+    private var pickedFolderAt = 0L
+
+    /** 文件夹选择专用回调（与普通文件选择分开，绝不把文件夹结果交给别的 input）。 */
+    private var folderPathCallback: ValueCallback<Array<Uri>>? = null
+
+    /** 正在进行的那一次文件夹选择（从打开选择器到交回文件）；同一时间只允许一次，结束前的新请求直接拒绝。 */
+    private var folderPickRequestId: String? = null
     private var pendingWebPermission: PermissionRequest? = null
     private var lastBackPressedAt = 0L
     private var isWebViewLoading = false
@@ -216,6 +227,111 @@ class MainActivity : AppCompatActivity() {
             }
             cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
         }
+
+    /**
+     * 网页的文件夹选择（accept 标记为 NativeFolderPick.ACCEPT_MARKER）改走系统目录选择器：后台遍历后把文件 URI 按顺序交给
+     * WebView，清单留给网页核对。空文件夹 / 超过 5000 个文件 / 读不出时不交任何文件，并把原因告诉网页（绝不静默）。
+     */
+    private val folderTreeLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val cb = folderPathCallback
+            folderPathCallback = null
+            val requestId = folderPickRequestId
+            if (cb == null || requestId == null) {
+                cb?.onReceiveValue(null)
+                folderPickRequestId = null
+                return@registerForActivityResult
+            }
+            // 本次选择结束（无论结果如何）：先交回结果再放行下一次
+            fun finish(uris: Array<Uri>?, failure: JSONObject?) {
+                if (folderPickRequestId == requestId) folderPickRequestId = null
+                cb.onReceiveValue(uris)
+                if (failure != null) notifyWebFolderPick(failure)
+            }
+            val tree = result.data?.data
+            if (result.resultCode != Activity.RESULT_OK || tree == null) {
+                finish(null, NativeFolderPick.failure("", requestId, cancelled = true))
+                return@registerForActivityResult
+            }
+            val source = SafFolderSource.forTree(contentResolver, tree)
+            if (source == null) {
+                finish(null, NativeFolderPick.failure("无法读取这个文件夹，请重新选择", requestId))
+                return@registerForActivityResult
+            }
+            val slowHint = Runnable { Toast.makeText(this, "正在读取文件夹…", Toast.LENGTH_SHORT).show() }
+            mainHandler.postDelayed(slowHint, 700)
+            val submitted = DropIo.submit(ioExecutor) {
+                var failure: String? = null
+                var manifest: String? = null
+                var uris: Array<Uri>? = null
+                try {
+                    // 上传不受 50 MB / 1 GB 打包上限约束（网页按服务器单次上限另行核对），只限文件数；空文件夹不上传，不计条目
+                    val scan = FolderWalker.scan(
+                        source, source.rootId, source.displayName(source.rootId),
+                        maxTotalBytes = Long.MAX_VALUE, maxEntries = Int.MAX_VALUE
+                    )
+                    val block = scan.block
+                    if (block != null) {
+                        failure = NativeFolderPick.uploadMessage(block)
+                    } else {
+                        // 只凭文件名 + 大小分不清的条目，附上内容摘要让网页逐个核对；读太多就整批拒绝
+                        val ambiguous = NativeFolderPick.ambiguousIndices(scan)
+                        val bytes = ambiguous.sumOf { scan.files[it].size.coerceAtLeast(0L) }
+                        if (bytes > NativeFolderPick.MAX_DIGEST_BYTES) {
+                            failure = "文件夹里同名同大小的文件太多，无法逐一核对，请分批选择"
+                        } else {
+                            val digests = HashMap<Int, String>()
+                            for (i in ambiguous) {
+                                val d = source.open(scan.files[i].handle)?.use { NativeFolderPick.sha256Hex(it) }
+                                if (d == null) {
+                                    failure = "无法读取「${scan.rootName}/${scan.files[i].relPath}」，未添加任何文件，请重新选择"
+                                    break
+                                }
+                                digests[i] = d
+                            }
+                            if (failure == null) {
+                                manifest = NativeFolderPick.manifest(UUID.randomUUID().toString(), scan, requestId, digests).toString()
+                                uris = scan.files.map { source.documentUri(it.handle) }.toTypedArray()
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    failure = "读取文件夹失败，请重试"
+                }
+                runOnUiThread {
+                    mainHandler.removeCallbacks(slowHint)
+                    if (isDestroyed || isFinishing) {
+                        finish(null, null)
+                        return@runOnUiThread
+                    }
+                    if (manifest == null || uris == null) {
+                        finish(null, NativeFolderPick.failure(failure ?: "读取文件夹失败，请重试", requestId))
+                        return@runOnUiThread
+                    }
+                    pickedFolderManifest = manifest
+                    pickedFolderAt = SystemClock.elapsedRealtime()
+                    finish(uris, null)
+                }
+            }
+            if (!submitted) {
+                mainHandler.removeCallbacks(slowHint)
+                finish(null, NativeFolderPick.failure("读取文件夹失败，请重试", requestId))
+            }
+        }
+
+    /** 把文件夹选择失败的原因交给网页提示；网页不认识这个回调（旧版本网页）时退回原生 Toast。 */
+    private fun notifyWebFolderPick(info: JSONObject) {
+        val message = info.optString("message", "")
+        if (!::webView.isInitialized || !isTrustedFamilyHubUiUrl(webView.url)) {
+            if (message.isNotEmpty()) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            return
+        }
+        webView.evaluateJavascript(
+            "(function(i){return typeof window.__onNativeFolderPicked__==='function'?(window.__onNativeFolderPicked__(i),true):false})($info)"
+        ) { handled ->
+            if (handled != "true" && message.isNotEmpty() && !isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+    }
 
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -349,8 +465,17 @@ class MainActivity : AppCompatActivity() {
                     put("sharedFileClearReceipt", true)
                     put("strictNotifClearBasis", true)
                     put("accountSwitchIsolation", true)
+                    // 文件共享页可通过系统目录选择器上传整个文件夹（保留目录结构）
+                    put("nativeFolderPicker", true)
                 }
                 sendBridgeReply(replyProxy, reqId, true, caps.toString())
+            }
+
+            "takePickedFolder" -> {
+                // 只取一次；过期的清单作废，防止下一次普通选文件误配旧清单
+                val manifest = pickedFolderManifest?.takeIf { SystemClock.elapsedRealtime() - pickedFolderAt <= NativeFolderPick.MANIFEST_TTL_MS }
+                pickedFolderManifest = null
+                sendBridgeReply(replyProxy, reqId, true, manifest)
             }
 
             "startOAuth" -> {
@@ -913,6 +1038,33 @@ class MainActivity : AppCompatActivity() {
                 callback: ValueCallback<Array<Uri>>,
                 params: FileChooserParams
             ): Boolean {
+                // 0. 文件共享页「选择文件夹」：只接受可信 Hub 页面发起的请求；同一时间只允许一次选择
+                if (NativeFolderPick.isFolderRequest(params.acceptTypes)) {
+                    if (!isTrustedFamilyHubUiUrl(webView.url)) {
+                        callback.onReceiveValue(null)
+                        return true
+                    }
+                    val busy = folderPickRequestId
+                    if (busy != null) {
+                        callback.onReceiveValue(null)
+                        notifyWebFolderPick(NativeFolderPick.failure("正在读取上一个文件夹，请稍候", busy, busy = true))
+                        return true
+                    }
+                    val requestId = UUID.randomUUID().toString()
+                    folderPickRequestId = requestId
+                    folderPathCallback = callback
+                    pickedFolderManifest = null
+                    return try {
+                        folderTreeLauncher.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE))
+                        true
+                    } catch (_: Exception) {
+                        folderPathCallback = null
+                        folderPickRequestId = null
+                        Toast.makeText(this@MainActivity, "这台设备没有可用的文件夹选择器", Toast.LENGTH_LONG).show()
+                        false
+                    }
+                }
+
                 filePathCallback?.onReceiveValue(null)
                 filePathCallback = callback
 

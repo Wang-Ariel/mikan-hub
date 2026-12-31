@@ -42,7 +42,7 @@ internal static class Program
 
         if (args.Contains("--demo-picker", StringComparer.OrdinalIgnoreCase))
         {
-            RunDemoPicker(args.Contains("--demo-target-lost", StringComparer.OrdinalIgnoreCase), screenshotPath);
+            RunDemoPicker(args.Contains("--demo-target-lost", StringComparer.OrdinalIgnoreCase), screenshotPath, GetArgValue(args, "--demo-folder"));
             return;
         }
 
@@ -121,7 +121,7 @@ internal static class Program
         }
     }
 
-    private static void RunDemoPicker(bool targetLost, string? screenshotPath)
+    private static void RunDemoPicker(bool targetLost, string? screenshotPath, string? demoFolder = null)
     {
         var tempDir = Path.Combine(Path.GetTempPath(), "OrangeHubDemo-" + Environment.ProcessId);
         try
@@ -151,9 +151,11 @@ internal static class Program
                 ? new SavedDropTarget(DropTargetKind.Device, "dev-removed-9999", "user-me", "旧款安卓备用机", IsOwnDevice: true)
                 : new SavedDropTarget(DropTargetKind.Device, "dev-phone-0002", "user-me", "我的 iPhone 16 Pro", IsOwnDevice: true);
 
-            var payload = new DropPayload(
-                DropPayloadKind.Text,
-                Text: "周末全家露营装备清单：帐篷、露营灯、便携咖啡壶，周六上午 9 点出发！");
+            var payload = !string.IsNullOrWhiteSpace(demoFolder) && Directory.Exists(demoFolder)
+                ? new DropPayload(DropPayloadKind.Files, FilePaths: new[] { Path.GetFullPath(demoFolder) })
+                : new DropPayload(
+                    DropPayloadKind.Text,
+                    Text: "周末全家露营装备清单：帐篷、露营灯、便携咖啡壶，周六上午 9 点出发！");
 
             using var form = new SendPickerForm(configStore, coordinator: null, payload, demoDirectory, remembered);
             AttachScreenshotHook(form, screenshotPath);
@@ -239,9 +241,18 @@ internal static class Program
                 continue;
             }
             if (arg.StartsWith("--", StringComparison.Ordinal)) continue;
-            if ((inSendMode || File.Exists(arg)) && File.Exists(arg))
+            // 文件与文件夹都可以（右键文件夹「发送到 → 小橘传书」）；文件夹在发送时自动打包成 .zip。
+            // --send 之后的路径即使找不到 / 无法访问也保留，由选择窗口如实列出并计入失败，绝不悄悄丢掉
+            if (inSendMode || File.Exists(arg))
             {
-                files.Add(Path.GetFullPath(arg));
+                try
+                {
+                    files.Add(Path.GetFullPath(arg));
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    files.Add(arg);
+                }
             }
         }
         return files.ToArray();

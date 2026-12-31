@@ -8,12 +8,14 @@ namespace OrangeHub.App.Native;
 /// <summary>
 /// Manages zero-admin user-level File Explorer integration for "小橘传书":
 /// 1) shell:sendto shortcut ("小橘传书.lnk")
-/// 2) optional HKCU right-click context menu ("通过小橘传书发送")
+/// 2) optional HKCU right-click context menu ("通过小橘传书发送") on files and folders
+///    (folders are packed into "&lt;folder&gt;.zip" when sent)
 /// </summary>
 public static class SendToIntegrator
 {
     public const string ShortcutDisplayName = "小橘传书";
     private const string ContextMenuKeyPath = @"Software\Classes\*\shell\OrangeHubDrop";
+    private const string DirectoryContextMenuKeyPath = @"Software\Classes\Directory\shell\OrangeHubDrop";
 
     public static string GetSendToShortcutPath()
     {
@@ -47,7 +49,7 @@ public static class SendToIntegrator
             shortcut.TargetPath = exePath;
             shortcut.Arguments = "--send";
             shortcut.WorkingDirectory = Path.GetDirectoryName(exePath) ?? string.Empty;
-            shortcut.Description = "使用 Mikan Hub 小橘传书发送选中文件";
+            shortcut.Description = "使用 Mikan Hub 小橘传书发送选中的文件或文件夹（文件夹自动打包 .zip）";
             shortcut.IconLocation = $"{exePath},0";
             shortcut.Save();
         }
@@ -70,17 +72,21 @@ public static class SendToIntegrator
     public static void RegisterContextMenu(string? executablePath = null)
     {
         var exePath = ResolveExecutablePath(executablePath);
-        using var root = Registry.CurrentUser.CreateSubKey(ContextMenuKeyPath);
-        root.SetValue(string.Empty, "通过小橘传书发送");
-        root.SetValue("Icon", exePath);
+        foreach (var keyPath in new[] { ContextMenuKeyPath, DirectoryContextMenuKeyPath })
+        {
+            using var root = Registry.CurrentUser.CreateSubKey(keyPath);
+            root.SetValue(string.Empty, "通过小橘传书发送");
+            root.SetValue("Icon", exePath);
 
-        using var command = root.CreateSubKey("command");
-        command.SetValue(string.Empty, $"\"{exePath}\" --send \"%1\"");
+            using var command = root.CreateSubKey("command");
+            command.SetValue(string.Empty, $"\"{exePath}\" --send \"%1\"");
+        }
     }
 
     public static void UnregisterContextMenu()
     {
         Registry.CurrentUser.DeleteSubKeyTree(ContextMenuKeyPath, throwOnMissingSubKey: false);
+        Registry.CurrentUser.DeleteSubKeyTree(DirectoryContextMenuKeyPath, throwOnMissingSubKey: false);
     }
 
     /// <summary>
@@ -121,7 +127,13 @@ public static class SendToIntegrator
             {
                 command = key?.GetValue(string.Empty) as string;
             }
-            if (command is not null && ShellPaths.ShouldMigrate(ShellPaths.ExtractExecutablePath(command), exePath))
+            bool hasDirectoryEntry;
+            using (var dirKey = Registry.CurrentUser.OpenSubKey(DirectoryContextMenuKeyPath + @"\command", writable: false))
+            {
+                hasDirectoryEntry = dirKey?.GetValue(string.Empty) is string;
+            }
+            // 旧版本只注册了文件右键：已开启右键菜单的用户自动补上文件夹右键（文件夹发送时自动打包 .zip）
+            if (command is not null && (!hasDirectoryEntry || ShellPaths.ShouldMigrate(ShellPaths.ExtractExecutablePath(command), exePath)))
             {
                 RegisterContextMenu(exePath);
             }

@@ -299,6 +299,7 @@ jobs:
             set -euo pipefail
             node duplicate-review.mjs
             node share-folder.mjs
+            node drop-folder.mjs
           ) > "$LANE_B_LOG" 2>&1 &
           LANE_B_PID=$!
 
@@ -334,7 +335,7 @@ jobs:
 
           echo "=== Gate 3 Lane A (api-integration) exit=${LANE_A_RC} ==="
           cat "$LANE_A_LOG"
-          echo "=== Gate 3 Lane B (duplicate-review / share-folder) exit=${LANE_B_RC} ==="
+          echo "=== Gate 3 Lane B (duplicate-review / share-folder / drop-folder) exit=${LANE_B_RC} ==="
           cat "$LANE_B_LOG"
           echo "=== Gate 3 Lane C (Deploy/Android/Album/Drop/OAuth/SW/Tombstone/Preview/Token) exit=${LANE_C_RC} ==="
           cat "$LANE_C_LOG"
@@ -471,6 +472,7 @@ jobs:
             node album-review-ui.mjs
             node preview-images-ui.mjs
             node artifact-token-settings-ui.mjs
+            node drop-folder-ui.mjs
           ) > "$LANE2_LOG" 2>&1 &
           LANE2_PID=$!
 
@@ -482,7 +484,7 @@ jobs:
 
           echo "=== Gate 4B Lane 1 (album-rules / drop / desktop-auth / oauth-login / share-folder) exit=${LANE1_RC} ==="
           cat "$LANE1_LOG"
-          echo "=== Gate 4B Lane 2 (shared-family / duplicate / album-organize / album-review / preview-images / artifact-token-settings) exit=${LANE2_RC} ==="
+          echo "=== Gate 4B Lane 2 (shared-family / duplicate / album-organize / album-review / preview-images / artifact-token-settings / drop-folder) exit=${LANE2_RC} ==="
           cat "$LANE2_LOG"
           if [ "$LANE1_RC" -ne 0 ] || [ "$LANE2_RC" -ne 0 ]; then
             echo "Gate 4B failed (lane1=${LANE1_RC}, lane2=${LANE2_RC})" >&2

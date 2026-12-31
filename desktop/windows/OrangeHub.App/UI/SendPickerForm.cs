@@ -32,6 +32,12 @@ public sealed class SendPickerForm : Form
 
     private DropPayload _payload;
     private DropDeviceList? _directory;
+    // 「小橘传书」传文件夹：发送前预览（文件夹名 / 文件数 / 大小）；发送时打包的临时 .zip 放在这里，发完即删
+    private readonly FolderPackTempStore _packStore = new();
+    private readonly Dictionary<string, FolderPreview> _folderPreviews = new(StringComparer.OrdinalIgnoreCase);
+    private CancellationTokenSource? _previewCts;
+    // 当前内容里有不能发送的文件夹（空 / 超限 / 读不出）：发送入口全部禁用，直到换了内容
+    private string? _payloadBlockMessage;
     private DropTarget? _rememberedTarget;
     private CancellationTokenSource? _sendCts;
     private bool _isSending;
@@ -164,7 +170,11 @@ public sealed class SendPickerForm : Form
             Location = new Point(350, 7),
             Size = new Size(76, 26)
         };
-        pickFilesBtn.Click += (_, _) => PickFilesIntoPayload();
+        // 同一个入口：选文件或整个文件夹（文件夹发送时自动打包 .zip），不新增按钮
+        var pickMenu = new ContextMenuStrip { Font = OrangeTheme.UiFont(9f) };
+        pickMenu.Items.Add("选择文件…", null, (_, _) => PickFilesIntoPayload());
+        pickMenu.Items.Add("选择文件夹…（自动打包 .zip）", null, (_, _) => PickFolderIntoPayload());
+        pickFilesBtn.Click += (_, _) => pickMenu.Show(pickFilesBtn, new Point(0, pickFilesBtn.Height));
         payloadCard.Controls.Add(pickFilesBtn);
 
         _messageBox = new TextBox
@@ -175,7 +185,7 @@ public sealed class SendPickerForm : Form
             ScrollBars = ScrollBars.Vertical,
             Font = OrangeTheme.UiFont(9f),
             BorderStyle = BorderStyle.FixedSingle,
-            PlaceholderText = "输入要传书的文字/链接，或拖入文件、点击右上角读取剪贴板…"
+            PlaceholderText = "输入要传书的文字/链接，或拖入文件 / 文件夹、点击右上角读取剪贴板…"
         };
         payloadCard.Controls.Add(_messageBox);
 
@@ -212,8 +222,7 @@ public sealed class SendPickerForm : Form
         };
         clearBtn.Click += (_, _) =>
         {
-            _payload = new DropPayload(DropPayloadKind.Empty);
-            ApplyPayloadToUi();
+            SetPayload(new DropPayload(DropPayloadKind.Empty));
         };
         _filesSummaryPanel.Controls.AddRange(new Control[] { _filesSummaryLabel, _filesNamesLabel, clearBtn });
         payloadCard.Controls.Add(_filesSummaryPanel);
@@ -318,11 +327,11 @@ public sealed class SendPickerForm : Form
         {
             if (e.Data?.GetData(DataFormats.FileDrop) is string[] files)
             {
-                var existing = files.Where(File.Exists).ToArray();
-                if (existing.Length > 0)
+                // 文件与文件夹都收（文件夹在发送时自动打包成「文件夹名.zip」）；找不到的路径照样列出并在发送时计入失败
+                var dropped = files.Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
+                if (dropped.Length > 0)
                 {
-                    _payload = new DropPayload(DropPayloadKind.Files, FilePaths: existing);
-                    ApplyPayloadToUi();
+                    SetPayload(new DropPayload(DropPayloadKind.Files, FilePaths: dropped));
                 }
             }
         };
@@ -340,8 +349,13 @@ public sealed class SendPickerForm : Form
             }
         };
 
-        // P1-07: Abort remaining files cleanly when the picker window closes
-        FormClosing += (_, _) => CancelActiveSend();
+        // P1-07: Abort remaining files cleanly when the picker window closes (also stops packing; temp zips are deleted)
+        FormClosing += (_, _) =>
+        {
+            CancelActiveSend();
+            CancelFolderPreview();
+        };
+        _ = Task.Run(() => _packStore.SweepStale(TimeSpan.FromHours(12)));
 
         ApplyPayloadToUi();
         Load += async (_, _) => await LoadDevicesAsync();
@@ -352,6 +366,7 @@ public sealed class SendPickerForm : Form
         if (disposing)
         {
             CancelActiveSend();
+            CancelFolderPreview();
             DisposeDynamicTargets();
             _windowIcon.Dispose();
         }
@@ -378,7 +393,7 @@ public sealed class SendPickerForm : Form
             if (_directory is not null)
             {
                 RenderTargets(_directory);
-                SetFooter("小橘传书已就绪 · 支持文字、截图及 ≤ 50 MB 多文件", isError: false);
+                SetFooter("小橘传书已就绪 · 支持文字、截图、≤ 50 MB 多文件及文件夹（自动打包 .zip）", isError: false);
             }
         }
         catch (Exception ex)
@@ -534,9 +549,23 @@ public sealed class SendPickerForm : Form
         return card;
     }
 
+    /// <summary>发送入口（设备卡片与「立即发送」）只在没有发送中、内容也没被拦下时可用。</summary>
+    private void UpdateSendEnabled()
+    {
+        if (IsDisposed) return;
+        var enabled = !_isSending && _payloadBlockMessage is null;
+        _targetsFlow.Enabled = enabled;
+        _quickSendBtn.Enabled = enabled;
+    }
+
     private async Task SendToTargetAsync(DropTarget target)
     {
         if (_isSending) return;
+        if (_payloadBlockMessage is not null)
+        {
+            SetFooter(_payloadBlockMessage, isError: true);
+            return;
+        }
 
         if (_payload.Kind is DropPayloadKind.Empty or DropPayloadKind.Text)
         {
@@ -583,13 +612,24 @@ public sealed class SendPickerForm : Form
 
                 case DropPayloadKind.Files:
                     var files = _payload.FilePaths ?? Array.Empty<string>();
-                    // P1-07 & P1-08 & cross-thread UI safety: marshal progress back onto WinForms UI thread
-                    var batchResult = await MultiFileSendBatch.SendFilesAsync(
-                        files,
-                        (path, token) => _coordinator.SendFileAsync(target, path, token),
-                        onProgress: (index, total, name) =>
-                            SetFooterSafe($"正在发送 ({index}/{total})：{name} → {target.DisplayName}…", isError: false),
-                        ct);
+                    // 文件夹先全部打包成临时 .zip（任何一个不能打包就一项都不发），有跳过的条目先确认；
+                    // P1-07 & P1-08 & cross-thread UI safety: progress is marshalled back onto the WinForms UI thread
+                    FolderAwareSendResult batchResult;
+                    try
+                    {
+                        batchResult = await FolderAwareSendBatch.SendAsync(
+                            files,
+                            (path, token) => _coordinator.SendFileAsync(target, path, token),
+                            ConfirmSkippedOnUiAsync,
+                            _packStore,
+                            status => SetFooterSafe($"{status} → {target.DisplayName}", isError: false),
+                            ct: ct);
+                    }
+                    catch (FolderPackException ex)
+                    {
+                        if (!IsDisposed) SetFooter(ex.Message, isError: true);
+                        return;
+                    }
 
                     if (IsDisposed) return;
 
@@ -600,12 +640,12 @@ public sealed class SendPickerForm : Form
                         return;
                     }
 
-                    // Keep ONLY unsent / failed files so next click never duplicates already-succeeded files
-                    _payload = batchResult.RemainingUnsentFiles.Count > 0
-                        ? new DropPayload(DropPayloadKind.Files, FilePaths: batchResult.RemainingUnsentFiles)
-                        : new DropPayload(DropPayloadKind.Empty);
-                    ApplyPayloadToUi();
-                    SetFooter(batchResult.BuildSummaryMessage(), isError: !batchResult.Cancelled);
+                    // Keep ONLY unsent / failed items (folders stay folders, never temp zips) so the next click never
+                    // duplicates already-succeeded files
+                    SetPayload(batchResult.RemainingOriginalPaths.Count > 0
+                        ? new DropPayload(DropPayloadKind.Files, FilePaths: batchResult.RemainingOriginalPaths)
+                        : new DropPayload(DropPayloadKind.Empty));
+                    SetFooter(batchResult.BuildSummaryMessage(), isError: !batchResult.Batch.Cancelled);
                     return;
             }
         }
@@ -626,8 +666,7 @@ public sealed class SendPickerForm : Form
 
             if (!IsDisposed)
             {
-                _targetsFlow.Enabled = true;
-                _quickSendBtn.Enabled = true;
+                UpdateSendEnabled();
                 _refreshBtn.Enabled = true;
                 _cancelSendBtn.Visible = false;
             }
@@ -643,26 +682,69 @@ public sealed class SendPickerForm : Form
         }
     }
 
+    /// <summary>
+    /// 换内容（包括重新选择同一个文件夹、发送失败后保留的剩余项）：丢掉旧的文件夹预览重新检查，
+    /// 空文件夹补进文件后不会沿用旧的阻断 / 禁用态。
+    /// </summary>
+    private void SetPayload(DropPayload payload)
+    {
+        _payload = payload;
+        CancelFolderPreview();
+        _folderPreviews.Clear();
+        ApplyPayloadToUi();
+    }
+
     private void ApplyPayloadToUi()
     {
         if (_payload.Kind == DropPayloadKind.Files && _payload.FilePaths is { Count: > 0 })
         {
-            _payloadHeaderLabel.Text = "待发送文件";
             _messageBox.Visible = false;
             _filesSummaryPanel.Visible = true;
             long totalBytes = 0;
+            var fileCount = 0;
             var names = new List<string>();
+            var folders = new List<string>();
+            var missing = 0;
             foreach (var p in _payload.FilePaths)
             {
+                if (!File.Exists(p) && !Directory.Exists(p))
+                {
+                    // 找不到 / 无法访问：照样列出，发送时计入失败，不悄悄去掉
+                    missing++;
+                    names.Add($"「{Path.GetFileName(p.TrimEnd('\\', '/'))}」找不到或无法访问");
+                    continue;
+                }
+                if (FolderAwareSendBatch.IsFolder(p))
+                {
+                    folders.Add(p);
+                    names.Add(_folderPreviews.TryGetValue(p, out var pv) ? pv.Summary : $"「{Path.GetFileName(p.TrimEnd('\\', '/'))}」正在检查文件夹…");
+                    continue;
+                }
                 var fi = new FileInfo(p);
                 if (fi.Exists) totalBytes += fi.Length;
+                fileCount++;
                 names.Add(fi.Name);
             }
-            _filesSummaryLabel.Text = $"已选 {_payload.FilePaths.Count} 个文件 · 共 {FormatSize(totalBytes)}";
+            _payloadHeaderLabel.Text = folders.Count > 0 ? "待发送文件夹（自动打包 .zip）" : "待发送文件";
+            var parts = new List<string>();
+            if (fileCount > 0) parts.Add($"{fileCount} 个文件");
+            if (folders.Count > 0) parts.Add($"{folders.Count} 个文件夹");
+            if (missing > 0) parts.Add($"{missing} 个找不到");
+            _filesSummaryLabel.Text = fileCount > 0
+                ? $"已选 {string.Join("、", parts)} · 文件共 {FormatSize(totalBytes)}"
+                : $"已选 {string.Join("、", parts)}";
             _filesNamesLabel.Text = string.Join("、", names);
+            _payloadBlockMessage = folders.Select(f => _folderPreviews.TryGetValue(f, out var fp) ? fp : null)
+                .FirstOrDefault(fp => fp is { IsBlocked: true })?.BlockMessage;
+            UpdateSendEnabled();
+            if (_payloadBlockMessage is not null) SetFooter(_payloadBlockMessage, isError: true);
+            else if (missing > 0) SetFooter($"有 {missing} 个路径找不到或无法访问，发送时会列为失败。", isError: true);
+            if (folders.Any(f => !_folderPreviews.ContainsKey(f))) _ = RefreshFolderPreviewsAsync(folders);
         }
         else if (_payload.Kind == DropPayloadKind.Image && _payload.ImagePngBytes is { Length: > 0 })
         {
+            _payloadBlockMessage = null;
+            UpdateSendEnabled();
             _payloadHeaderLabel.Text = "待发送剪贴板截图";
             _messageBox.Visible = false;
             _filesSummaryPanel.Visible = true;
@@ -672,6 +754,8 @@ public sealed class SendPickerForm : Form
         }
         else
         {
+            _payloadBlockMessage = null;
+            UpdateSendEnabled();
             _payloadHeaderLabel.Text = "待发送文字 / 链接";
             _filesSummaryPanel.Visible = false;
             _messageBox.Visible = true;
@@ -687,9 +771,93 @@ public sealed class SendPickerForm : Form
             SetFooter("当前剪贴板为空，或内容暂不支持发送。", isError: true);
             return;
         }
-        _payload = clip;
-        ApplyPayloadToUi();
+        SetPayload(clip);
         SetFooter("已读取剪贴板内容，点选目标即可发送。", isError: false);
+    }
+
+    /// <summary>后台检查文件夹（文件数 / 大小 / 能否发送），结果回填到预览；不能发送的原因写在底部状态栏。</summary>
+    private async Task RefreshFolderPreviewsAsync(IReadOnlyList<string> folders)
+    {
+        CancelFolderPreview();
+        var cts = new CancellationTokenSource();
+        _previewCts = cts;
+        try
+        {
+            foreach (var folder in folders)
+            {
+                if (_folderPreviews.ContainsKey(folder)) continue;
+                var scan = await Task.Run(() => FolderZipPackager.Scan(folder, ct: cts.Token), cts.Token);
+                if (IsDisposed || cts.IsCancellationRequested) return;
+                _folderPreviews[folder] = FolderPreview.From(scan);
+            }
+            if (IsDisposed || cts.IsCancellationRequested) return;
+            ApplyPayloadToUi();
+            if (_payloadBlockMessage is null && folders.Any(f => _folderPreviews[f].ProblemCount > 0))
+            {
+                SetFooter("文件夹里有无法打包的条目，发送前会列出并请你确认。", isError: false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 换了内容或关闭窗口
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed) SetFooter($"检查文件夹失败：{ex.Message}", isError: true);
+        }
+    }
+
+    private void CancelFolderPreview()
+    {
+        var cts = _previewCts;
+        _previewCts = null;
+        if (cts is null) return;
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        cts.Dispose();
+    }
+
+    /// <summary>有读不到 / 链接等被跳过的条目时，在界面线程上让用户确认是否仍发送其余内容。</summary>
+    private Task<bool> ConfirmSkippedOnUiAsync(string question, CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // 关闭窗口 / 取消发送 / 退出登录时立即结束等待，发送流程随即进入确定的清理
+        var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+        _ = tcs.Task.ContinueWith(_ => reg.Dispose(), TaskScheduler.Default);
+        void Ask()
+        {
+            if (IsDisposed || ct.IsCancellationRequested)
+            {
+                tcs.TrySetResult(false);
+                return;
+            }
+            var answer = MessageBox.Show(this, question, "小橘传书 · 部分内容无法打包", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            tcs.TrySetResult(answer == DialogResult.Yes);
+        }
+        try
+        {
+            if (InvokeRequired) BeginInvoke(Ask);
+            else Ask();
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            tcs.TrySetResult(false);
+        }
+        return tcs.Task;
+    }
+
+    private void PickFolderIntoPayload()
+    {
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "小橘传书 · 选择要发送的文件夹（自动打包成 .zip，打包后 ≤ 50 MB）",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = false
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK && Directory.Exists(dlg.SelectedPath))
+        {
+            SetPayload(new DropPayload(DropPayloadKind.Files, FilePaths: new[] { dlg.SelectedPath }));
+            SetFooter("已选择文件夹，点选目标即可打包发送。", isError: false);
+        }
     }
 
     private void PickFilesIntoPayload()
@@ -701,8 +869,7 @@ public sealed class SendPickerForm : Form
         };
         if (dlg.ShowDialog(this) == DialogResult.OK && dlg.FileNames.Length > 0)
         {
-            _payload = new DropPayload(DropPayloadKind.Files, FilePaths: dlg.FileNames);
-            ApplyPayloadToUi();
+            SetPayload(new DropPayload(DropPayloadKind.Files, FilePaths: dlg.FileNames));
             SetFooter($"已选择 {dlg.FileNames.Length} 个文件，点选目标即可发送。", isError: false);
         }
     }

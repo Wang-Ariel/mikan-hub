@@ -144,8 +144,12 @@ function sniffImageMime(head) {
 }
 
 // 决定最终 MIME 与 kind：声明类型、扩展名与文件头一致才认定为可内联图片。
+// 各平台对 ZIP 的叫法不同（Windows 浏览器常报 application/x-zip-compressed）：文件夹打包上传统一记为 application/zip。
+const ZIP_MIME_ALIASES = new Set(["application/x-zip-compressed", "application/x-zip", "multipart/x-zip", "application/zip-compressed"]);
+
 function classifyFile(declaredMime, filename, head) {
   let mime = normalizeMime(declaredMime);
+  if (ZIP_MIME_ALIASES.has(mime)) mime = "application/zip";
   if (!mime || mime === "application/octet-stream" || mime === "text/plain") {
     const byExt = EXT_MIME.get(path.extname(filename).toLowerCase()) || "";
     if (byExt && (!mime || mime === "application/octet-stream")) mime = byExt;
