@@ -102,6 +102,26 @@ final class FolderArchiverTests: XCTestCase {
         try FileManager.default.contentsOfDirectory(atPath: tempRoot.path).filter { $0.hasPrefix(FolderArchiver.tempPrefix) }
     }
 
+    /// 回归：`FileManager.contentsOfDirectory` 在 macOS 上会凭名字静默跳过 `._*`，导致 AppleDouble 垃圾漏计。
+    /// 原始列目录必须看到每一个 `._*` 条目（有没有同名正文文件、是文件还是目录都一样），并逐个计入「已忽略」。
+    func testAppleDoubleEntriesAreListedAndCounted() throws {
+        let f = try folder("appledouble")
+        try write("real", to: f.appendingPathComponent("a.txt"))
+        try write("junk", to: f.appendingPathComponent("._a.txt"))
+        try write("junk", to: f.appendingPathComponent("._orphan"))
+        try write("junk", to: f.appendingPathComponent("._资源/x"))
+
+        let listed = try FolderArchiver.listDirectoryEntries(f)
+        XCTAssertEqual(Set(listed), Set(["a.txt", "._a.txt", "._orphan", "._资源"]), "原始列目录不得漏掉任何 `._*` 条目")
+
+        let archive = try FolderArchiver.pack(folder: f, tempRoot: tempRoot)
+        defer { archive.cleanup() }
+        XCTAssertEqual(archive.fileCount, 1)
+        XCTAssertEqual(archive.ignoredCount, 3, "三个 `._*` 条目各计一次，`._资源` 目录整体计一次、不再深入")
+        let names = try TestZipReader.read(archive.zipURL).map(\.name)
+        XCTAssertEqual(Set(names), Set(["appledouble/", "appledouble/a.txt"]))
+    }
+
     func testPacksFolderWithStructureAndFiltersJunk() throws {
         let f = try folder("旅行 2026")
         try write(String(repeating: "橘子很好吃。", count: 200), to: f.appendingPathComponent("说明.txt"))

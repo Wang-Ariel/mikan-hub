@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// 打包好的临时压缩包。发送结束（成功或失败）后必须调用 `cleanup()`；`FolderArchiver.purgeStale` 兜底清理残留。
 public struct PackedArchive: Equatable, Sendable {
@@ -160,7 +165,7 @@ public enum FolderArchiver {
         let fm = FileManager.default
         let names: [String]
         do {
-            names = try fm.contentsOfDirectory(atPath: directory.path).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            names = try listDirectoryEntries(directory).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         } catch {
             scan.unreadable.append(relative.joined(separator: "/"))
             return
@@ -222,6 +227,37 @@ public enum FolderArchiver {
             } else {
                 throw MikanHubError.packaging(.unsupportedFileType(display))
             }
+        }
+    }
+
+    /// 列出目录下磁盘上真实存在的全部条目名（仅去掉 `.` / `..`）。
+    /// 刻意不用 `FileManager.contentsOfDirectory`：它在 Darwin 上走 CoreFoundation 的目录遍历（`_CFIterateDirectory`），
+    /// 会仅凭名字静默跳过所有 `._*` 条目。那样走查根本看不到真实存在的 AppleDouble 文件 / 目录，
+    /// 它们既不会被打包、也不会计入「已忽略」，告诉用户的过滤计数就与磁盘内容对不上。
+    static func listDirectoryEntries(_ directory: URL) throws -> [String] {
+        let handle = directory.withUnsafeFileSystemRepresentation { path in path.flatMap { opendir($0) } }
+        guard let dir = handle else {
+            throw MikanHubError.io("无法读取目录（\(String(cString: strerror(errno)))）")
+        }
+        defer { closedir(dir) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(dir) else {
+                let e = errno
+                if e != 0 {
+                    // 读到一半失败：整个目录按不可读处理，绝不拿半份列表继续打包
+                    throw MikanHubError.io("读取目录失败（\(String(cString: strerror(e)))）")
+                }
+                return names
+            }
+            let rawName = entry.pointee.d_name
+            let name: String = withUnsafeBytes(of: rawName) { raw in
+                let cName = raw.baseAddress!.assumingMemoryBound(to: CChar.self)
+                return FileManager.default.string(withFileSystemRepresentation: cName, length: strlen(cName))
+            }
+            if name.isEmpty || name == "." || name == ".." { continue }
+            names.append(name)
         }
     }
 
