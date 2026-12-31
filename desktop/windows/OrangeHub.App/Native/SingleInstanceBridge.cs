@@ -23,11 +23,11 @@ public sealed class SingleInstanceBridge : IDisposable
     public bool IsPrimaryInstance => _isPrimary;
     public event Action<IpcCommand>? CommandReceived;
 
-    public SingleInstanceBridge()
+    public SingleInstanceBridge(string nameSuffix = "")
     {
         var userHash = ComputeUserHash();
-        _pipeName = $"OrangeHub.Drop.Ipc.{userHash}";
-        _mutex = new Mutex(initiallyOwned: true, name: $"Local\\OrangeHub.Drop.SingleInstance.{userHash}", out _isPrimary);
+        _pipeName = $"OrangeHub.Drop.Ipc.{userHash}{nameSuffix}";
+        _mutex = new Mutex(initiallyOwned: true, name: $"Local\\OrangeHub.Drop.SingleInstance.{userHash}{nameSuffix}", out _isPrimary);
     }
 
     public void StartListening()
