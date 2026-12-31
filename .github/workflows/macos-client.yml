@@ -1,0 +1,129 @@
+name: macOS Menu Bar Client
+
+# 只在触及 desktop/macos/** 或本 workflow 时运行，不拖慢 Web / Android / Windows CI。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "desktop/macos/**"
+      - ".github/workflows/macos-client.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "desktop/macos/**"
+      - ".github/workflows/macos-client.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "App version (x.y.z) for the packaged MikanHub.app"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-client-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    # macos-14 运行器已于 2026-11-02 退役（actions/runner-images#13518）；App 部署目标仍是 macOS 13（Package.swift）
+    name: Swift tests & MikanHub.app (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MIKANHUB_BUILD: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Resolve app version
+        id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          v="0.1.0"
+          if [ "$EVENT_NAME" = "release" ]; then
+            v="${TAG_NAME#v}"
+            v="${v#macos-}"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_VERSION:-}" ]; then
+            v="$INPUT_VERSION"
+          fi
+          if ! printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Version '$v' is not x.y.z; falling back to 0.1.0 for the app bundle" >&2
+            v="0.1.0"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Strict concurrency check (MikanHubCore, warnings as errors)
+        run: |
+          set -euo pipefail
+          swift build --package-path desktop/macos --target MikanHubCore \
+            -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
+
+      - name: Strict concurrency report (MikanHubApp)
+        run: |
+          set -euo pipefail
+          swift build --package-path desktop/macos --product MikanHubApp \
+            -Xswiftc -strict-concurrency=complete 2>&1 | tee "$RUNNER_TEMP/app-strict.log"
+          echo "MikanHubApp strict-concurrency warnings: $(grep -c 'warning:' "$RUNNER_TEMP/app-strict.log" || true)"
+
+      - name: swift test (MikanHubCore)
+        run: swift test --package-path desktop/macos
+
+      - name: Build MikanHub.app (universal) + zip
+        env:
+          MIKANHUB_VERSION: ${{ steps.ver.outputs.version }}
+        run: bash desktop/macos/scripts/build-app.sh
+
+      - name: Verify app bundle
+        env:
+          MIKANHUB_VERSION: ${{ steps.ver.outputs.version }}
+        run: bash desktop/macos/scripts/verify-app.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MikanHub-macOS-${{ steps.ver.outputs.version }}
+          path: |
+            desktop/macos/dist/MikanHub-macOS-*.zip
+            desktop/macos/dist/MikanHub-macOS-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  attach-release:
+    name: Attach MikanHub.app to release
+    if: github.event_name == 'release'
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: MikanHub-macOS-*
+          merge-multiple: true
+          path: dist
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          gh release upload "$TAG_NAME" dist/MikanHub-macOS-*.zip dist/MikanHub-macOS-*.zip.sha256 --repo "$REPO" --clobber
