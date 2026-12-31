@@ -192,7 +192,8 @@ public sealed class TrayApplicationController : ApplicationContext
         {
             if (string.Equals(command.Action, "send", StringComparison.OrdinalIgnoreCase) && command.Paths.Length > 0)
             {
-                var existing = command.Paths.Where(File.Exists).ToArray();
+                // 文件与文件夹都转给选择器（文件夹在发送时自动打包成 .zip）；找不到的路径也交给选择器如实列出
+                var existing = command.Paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
                 if (existing.Length > 0)
                 {
                     if (_http.HasSessionCookies)
@@ -489,8 +490,8 @@ public sealed class TrayApplicationController : ApplicationContext
         {
             foreach (var p in paths)
             {
+                // 找不到的路径同样排队，由选择窗口列为失败而不是悄悄丢掉
                 if (!string.IsNullOrWhiteSpace(p) &&
-                    File.Exists(p) &&
                     !_pendingSendFilesQueue.Contains(p, StringComparer.OrdinalIgnoreCase))
                 {
                     _pendingSendFilesQueue.Add(p);

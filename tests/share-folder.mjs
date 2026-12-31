@@ -24,6 +24,7 @@ const ok = (label) => {
 const APP_JS = process.env.SHARE_FOLDER_APP_JS || path.join(ROOT, "family-hub/public/app.js");
 const appSandbox = {
   IS_ANDROID_APP: false,
+  crypto: globalThis.crypto,
   document: { createElement: () => ({}) },
   Date,
   state: { uploadBusy: false, uploadTarget: "relay", uploadFiles: [], uploadStatus: "", uploadProgress: 0 },
@@ -47,8 +48,10 @@ function loadAppFolderHelpers() {
   const code =
     slice("  // === Folder uploads: keep each file's relative path", "  async function addDroppedUploadItems(") +
     slice("  // Groups the draft into top-level folders", "  function isShareFolderOpen(") +
+    (src.includes("  async function pairNativeFolderFiles(") ? slice("  const consumedNativePickIds", "  async function addNativeFolderFiles(") : "") +
     "\n({ normalizeShareRelPath, planUploadEntries, groupUploadDraft, buildShareFileTree, shareFolderSummary, uploadRelPaths, getUploadRelPath, sanitizeUploadLeafName, isJunkUploadPath," +
-    " scanDropRoots: typeof scanDropRoots === 'function' ? scanDropRoots : null, captureDropRoots: typeof captureDropRoots === 'function' ? captureDropRoots : null, addUploadEntries, MAX_FOLDER_UPLOAD_FILES });";
+    " scanDropRoots: typeof scanDropRoots === 'function' ? scanDropRoots : null, captureDropRoots: typeof captureDropRoots === 'function' ? captureDropRoots : null, addUploadEntries, MAX_FOLDER_UPLOAD_FILES," +
+    " pairNativeFolderFiles: typeof pairNativeFolderFiles === 'function' ? pairNativeFolderFiles : null });";
   return vm.runInNewContext(code, appSandbox);
 }
 const app = loadAppFolderHelpers();
@@ -405,6 +408,118 @@ const INVALID = [
   assert.equal(sum.rootName, "旅行");
   assert.equal(app.shareFolderSummary({ itemType: "share", files: [{ id: "1", name: "a", size: 1 }] }), null);
   ok("目录树：按层级聚合文件数与大小，根目录散文件保留，平铺 / 非法旧名分享返回 null 走原列表");
+}
+
+// ---------- Android App：原生目录选择器交回的文件与清单逐项核对 ----------
+{
+  assert.ok(app.pairNativeFolderFiles, "app.js must pair native folder picks with their manifest");
+  const enc = new TextEncoder();
+  const mk = (name, size, content) => ({ name, size, arrayBuffer: async () => enc.encode(content === undefined ? "x".repeat(size) : content).buffer });
+  const sha = (text) => crypto.createHash("sha256").update(text).digest("hex");
+  let seq = 0;
+  const rid = () => `req-${++seq}`;
+  const files = [mk("行程.md", 12), mk("海边.png", 300), mk("车票.txt", 8)];
+  const base = () => ({
+    v: 1,
+    ok: true,
+    token: "tok-1",
+    requestId: rid(),
+    rootName: "旅行相册",
+    files: [
+      { path: "旅行相册/行程.md", name: "行程.md", size: 12 },
+      { path: "旅行相册/照片/海边.png", name: "海边.png", size: 300 },
+      { path: "旅行相册/票据/2026/车票.txt", name: "车票.txt", size: -1 },
+    ],
+    junk: 2,
+    emptyFolders: 1,
+    problems: [],
+  });
+  const manifest = base();
+  const good = await app.pairNativeFolderFiles(files, manifest);
+  assert.equal(good.ok, true);
+  assert.deepEqual(J(good.entries.map((e) => e.relPath)), manifest.files.map((f) => f.path));
+  assert.ok(good.entries.every((e) => e.sourceId === "tok-1"));
+  assert.deepEqual(J(good.meta), { hadFolder: true, junk: 2, emptyFolders: 1 });
+  // 清单路径交给与「选择文件夹 / 拖入文件夹」完全相同的计划器：目录结构保留、路径全部合法
+  const plan = app.planUploadEntries(good.entries, [], {});
+  assert.deepEqual(J(plan.accepted.map((e) => e.path)), ["旅行相册/行程.md", "旅行相册/照片/海边.png", "旅行相册/票据/2026/车票.txt"]);
+  assert.equal(plan.invalid, 0);
+  // 同一次选择的清单只认一次（requestId 绑定），重放即拒绝；缺 requestId 也拒绝
+  assert.equal((await app.pairNativeFolderFiles(files, manifest)).ok, false, "a consumed requestId is never accepted again");
+  assert.equal((await app.pairNativeFolderFiles(files, { ...base(), requestId: undefined })).ok, false);
+
+  // 负向：缺清单 / 失败清单 / 数量不一致 / 顺序或文件名不一致 / 已知大小不一致 / 非文件夹路径，一律整批拒绝，不加任何文件
+  const bad = [
+    [files, null],
+    [files, { v: 1, ok: false, message: "文件夹是空的" }],
+    [files, { ...base(), v: 2 }],
+    [files.slice(0, 2), base()],
+    [[files[1], files[0], files[2]], base()],
+    [[mk("行程.md", 13), files[1], files[2]], base()],
+    [files, (() => { const m = base(); m.files[0] = { ...m.files[0], path: "行程.md" }; return m; })()],
+  ];
+  for (const [fs2, m] of bad) {
+    const r = await app.pairNativeFolderFiles(fs2, m);
+    assert.equal(r.ok, false);
+    assert.ok(/未添加任何文件|请重新选择/.test(r.error), r.error);
+  }
+  // 读不到的条目随清单带回，交给「仅添加可读文件」确认
+  const withProblems = await app.pairNativeFolderFiles(files, { ...base(), problems: [{ path: "旅行相册/锁住", reason: "无法读取" }, null] });
+  assert.equal(withProblems.ok, true);
+  assert.deepEqual(J(withProblems.problems), [{ path: "旅行相册/锁住", reason: "无法读取" }]);
+  ok("Android 原生选文件夹：文件与原生清单逐项核对（数量 / 顺序 / 文件名 / 已知大小），requestId 只认一次，任一不一致整批拒绝；读不到的条目进入确认；路径进同一计划器保留目录结构");
+
+  // P1-2：两个不同子目录里同名、同大小的文件交换了顺序——文件名与大小都对得上，只有内容摘要能发现
+  const a = mk("照片.jpg", 5, "AAAAA");
+  const b = mk("照片.jpg", 5, "BBBBB");
+  const dup = () => ({
+    ...base(),
+    files: [
+      { path: "相册/上午/照片.jpg", name: "照片.jpg", size: 5, sha256: sha("AAAAA") },
+      { path: "相册/下午/照片.jpg", name: "照片.jpg", size: 5, sha256: sha("BBBBB") },
+    ],
+  });
+  const inOrder = await app.pairNativeFolderFiles([a, b], dup());
+  assert.equal(inOrder.ok, true);
+  assert.deepEqual(J(inOrder.entries.map((e) => e.relPath)), ["相册/上午/照片.jpg", "相册/下午/照片.jpg"]);
+  const swapped = await app.pairNativeFolderFiles([b, a], dup());
+  assert.equal(swapped.ok, false, "swapped same-name same-size files must be rejected");
+  assert.match(swapped.error, /与清单不一致，未添加任何文件/);
+  // 清单没给摘要（无法 100% 确认一一对应）也整批拒绝
+  const noDigest = dup();
+  delete noDigest.files[1].sha256;
+  const unconfirmed = await app.pairNativeFolderFiles([a, b], noDigest);
+  assert.equal(unconfirmed.ok, false);
+  assert.match(unconfirmed.error, /同名的文件，无法确认一一对应/);
+  // 同名但内容相同的两份交换顺序：内容一致，结果等价，不会错放
+  const same = mk("说明.txt", 3, "abc");
+  const twins = { ...base(), files: [
+    { path: "R/a/说明.txt", name: "说明.txt", size: 3, sha256: sha("abc") },
+    { path: "R/b/说明.txt", name: "说明.txt", size: 3, sha256: sha("abc") },
+  ] };
+  assert.equal((await app.pairNativeFolderFiles([same, mk("说明.txt", 3, "abc")], twins)).ok, true);
+  // P1-2a：需要核对摘要的行由原生清单本身决定——同名、清单大小未知（-1）、实际 1 B 与 2 B 的两个文件交换顺序，
+  // WebView 报的实际大小不同也必须逐个核对内容，交换即整批拒绝
+  const one = mk("数据.bin", 1, "1");
+  const two = mk("数据.bin", 2, "22");
+  const unknownSizes = () => ({
+    ...base(),
+    files: [
+      { path: "R/甲/数据.bin", name: "数据.bin", size: -1, sha256: sha("1") },
+      { path: "R/乙/数据.bin", name: "数据.bin", size: -1, sha256: sha("22") },
+    ],
+  });
+  assert.equal((await app.pairNativeFolderFiles([one, two], unknownSizes())).ok, true);
+  const swappedUnknown = await app.pairNativeFolderFiles([two, one], unknownSizes());
+  assert.equal(swappedUnknown.ok, false, "same-name unknown-size rows are checked by content even when the real sizes differ");
+  assert.match(swappedUnknown.error, /与清单不一致/);
+  const unknownNoDigest = unknownSizes();
+  delete unknownNoDigest.files[0].sha256;
+  assert.equal((await app.pairNativeFolderFiles([one, two], unknownNoDigest)).ok, false);
+  // 清单里任何带 sha256 的行都要核对（即使名字唯一）
+  const lone = { ...base(), files: [{ path: "R/唯一.txt", name: "唯一.txt", size: 3, sha256: sha("xyz") }] };
+  assert.equal((await app.pairNativeFolderFiles([mk("唯一.txt", 3, "abc")], lone)).ok, false);
+  ok("P1-2：同名同大小文件按内容摘要逐个核对——两个子目录里的同名文件交换顺序必被拒绝，缺摘要同样整批拒绝；需要核对的行由原生清单决定（同名 + 大小未知时实际大小不同也逐个核对），清单带摘要的行一律核对");
 }
 
 // ---------- ZIP 读写工具自检（与 archiver 的条目名清洗一致） ----------

@@ -141,6 +141,21 @@
             </intent-filter>
         </activity>
 
+        <!--
+            「小橘传书」传文件夹：桌面 / 侧屏快捷方式「传文件夹」显式启动。打开系统目录选择器（SAF），
+            把选中的文件夹安全打包成「文件夹名.zip」（≤ 50 MB）后复用分享入口的发送通道；不对外暴露任何 intent-filter。
+        -->
+        <activity
+            android:name=".DropFolderActivity"
+            android:exported="true"
+            android:label="@string/drop_share_label"
+            android:icon="@mipmap/ic_launcher"
+            android:theme="@style/Theme.OrangeHub.DropSheet"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="standard"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode" />
+
         <!-- 下拉快捷开关「小橘传书」：只有系统 SystemUI（持 BIND_QUICK_SETTINGS_TILE）能绑定 -->
         <service
             android:name=".DropClipTileService"
