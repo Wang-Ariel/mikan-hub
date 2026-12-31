@@ -52,8 +52,19 @@ internal static class Program
             return;
         }
 
+        DesktopDataLocation dataLocation;
+        try
+        {
+            dataLocation = DesktopDataLocation.FromEnvironment();
+        }
+        catch (ArgumentException ex)
+        {
+            MessageBox.Show($"数据目录设置无效：{ex.Message}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
         var sendPaths = ParseSendFileArgs(args);
-        using var bridge = new SingleInstanceBridge();
+        using var bridge = new SingleInstanceBridge(dataLocation.InstanceNameSuffix);
         if (!bridge.IsPrimaryInstance)
         {
             var cmd = sendPaths.Length > 0
@@ -71,9 +82,9 @@ internal static class Program
             return;
         }
 
-        var configStore = new JsonConfigStore();
+        var configStore = new JsonConfigStore(dataLocation.DataDirectory);
         var cfg = configStore.Load();
-        var sessionStore = new DpapiSessionStore();
+        var sessionStore = new DpapiSessionStore(dataLocation.DataDirectory);
         using var http = new OrangeHubHttpClient(sessionStore, string.IsNullOrWhiteSpace(cfg.ServerUrl) ? null : cfg.ServerUrl);
         using var coordinator = new DropCoordinator(configStore, http);
         var shellHost = new MainShellHost(configStore, http);
