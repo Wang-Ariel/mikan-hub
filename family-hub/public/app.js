@@ -5130,9 +5130,27 @@
     return n;
   }
 
+  // The Android WebView file chooser cannot pick directories; APKs that advertise `nativeFolderPicker`
+  // open the system folder picker instead (see NATIVE_FOLDER_ACCEPT) and hand back the files in order.
+  const NATIVE_FOLDER_ACCEPT = "application/x-mikanhub-folder";
+  let nativeFolderCapsRequested = false;
+
+  function supportsNativeFolderPicker() {
+    if (!IS_ANDROID_APP) return false;
+    if (androidBridgeCapsCache) return androidBridgeCapsCache.nativeFolderPicker === true;
+    if (!nativeFolderCapsRequested) {
+      nativeFolderCapsRequested = true;
+      getAndroidBridgeCapabilities()
+        .then((caps) => {
+          if (caps && caps.nativeFolderPicker && state.uploadOpen) render();
+        })
+        .catch(() => {});
+    }
+    return false;
+  }
+
   function supportsFolderPicker() {
-    // The Android app's WebView file chooser cannot pick directories.
-    if (IS_ANDROID_APP) return false;
+    if (IS_ANDROID_APP) return supportsNativeFolderPicker();
     try {
       return "webkitdirectory" in document.createElement("input");
     } catch (_e) {
@@ -5609,6 +5627,81 @@
     return addUploadEntries(scanned.entries, meta);
   }
 
+  // Android app: the native folder picker hands the WebView the folder's files in walk order and keeps a
+  // manifest (relative path, original name, size, skipped items). Every file must match its manifest row,
+  // otherwise nothing is added — a mismatch would put files under the wrong paths.
+  function pairNativeFolderFiles(files, manifest) {
+    const list = Array.from(files || []);
+    if (!manifest || manifest.v !== 1 || manifest.ok !== true || !Array.isArray(manifest.files)) {
+      return { ok: false, error: "读取文件夹失败，请重新选择" };
+    }
+    if (manifest.files.length !== list.length) {
+      return { ok: false, error: `文件夹读取不完整（应有 ${manifest.files.length} 个文件，收到 ${list.length} 个），未添加任何文件，请重新选择` };
+    }
+    const sourceId = String(manifest.token || "native");
+    const entries = [];
+    for (let i = 0; i < list.length; i++) {
+      const file = list[i];
+      const m = manifest.files[i];
+      const size = m && typeof m.size === "number" ? m.size : -1;
+      if (!file || !m || typeof m.path !== "string" || !m.path.includes("/") || String(file.name || "") !== String(m.name || "") || (size >= 0 && Number(file.size) !== size)) {
+        return { ok: false, error: "文件夹内容与清单不一致，未添加任何文件，请重新选择" };
+      }
+      entries.push({ file, relPath: m.path, sourceId });
+    }
+    const problems = Array.isArray(manifest.problems) ? manifest.problems.filter((x) => x && typeof x.path === "string") : [];
+    return {
+      ok: true,
+      entries,
+      problems,
+      meta: { hadFolder: true, junk: Number(manifest.junk || 0), emptyFolders: Number(manifest.emptyFolders || 0) },
+    };
+  }
+
+  async function addNativeFolderFiles(picked) {
+    const gen = uploadDraftGen;
+    const target = state.uploadTarget;
+    let manifest = null;
+    try {
+      const raw = await callNative("takePickedFolder", {});
+      manifest = typeof raw === "string" ? JSON.parse(raw || "null") : raw;
+    } catch (_e) {
+      manifest = null;
+    }
+    const isCurrentDraft = () =>
+      gen === uploadDraftGen && state.uploadOpen && !state.uploadBusy && !state.uploadDoneItem && !state.uploadPhotoDone && state.uploadTarget === target;
+    if (!isCurrentDraft()) return false;
+    const paired = pairNativeFolderFiles(picked, manifest);
+    if (!paired.ok) {
+      showToast(paired.error);
+      return false;
+    }
+    if (paired.problems.length) {
+      const sample = paired.problems[0];
+      openConfirmDialog({
+        kind: DROP_PARTIAL_CONFIRM,
+        title: "部分文件读取失败",
+        message: `有 ${paired.problems.length} 项无法读取（如「${sample.path}」${sample.reason ? `：${sample.reason}` : ""}）。可以只添加其余 ${paired.entries.length} 个文件，或取消后重新选择。`,
+        cancelLabel: "取消",
+        confirmLabel: "仅添加可读文件",
+        onConfirm: () => {
+          if (!isCurrentDraft()) {
+            showToast("上传草稿已变化，未添加文件");
+            return;
+          }
+          addUploadEntries(paired.entries, paired.meta);
+        },
+      });
+      return false;
+    }
+    return addUploadEntries(paired.entries, paired.meta);
+  }
+
+  // The native picker reports a folder it could not hand over (empty, over the file limit, unreadable).
+  window.__onNativeFolderPicked__ = function (info) {
+    if (info && info.ok === false && info.message) showToast(String(info.message));
+  };
+
   // Groups the draft into top-level folders (one row each) and plain files, keeping draft order.
   function groupUploadDraft(files) {
     const rows = [];
@@ -5778,6 +5871,7 @@
           sharedFileClearReceipt: parsed.sharedFileClearReceipt === true,
           strictNotifClearBasis: parsed.strictNotifClearBasis === true,
           accountSwitchIsolation: parsed.accountSwitchIsolation === true,
+          nativeFolderPicker: parsed.nativeFolderPicker === true,
         };
         return androidBridgeCapsCache;
       }
@@ -22559,14 +22653,20 @@
               <label class="form-label">选择文件</label>
               <div class="dropzone ${state.uploadBusy ? "is-disabled" : ""}" id="upload-dropzone" aria-disabled="${state.uploadBusy ? "true" : "false"}">
                 <input type="file" id="upload-file-input" multiple style="display:none" ${busyAttr} />
-                ${canPickFolder ? `<input type="file" id="upload-folder-input" webkitdirectory multiple style="display:none" ${busyAttr} />` : ""}
+                ${
+                  canPickFolder
+                    ? IS_ANDROID_APP
+                      ? `<input type="file" id="upload-folder-input" multiple accept="${NATIVE_FOLDER_ACCEPT}" style="display:none" ${busyAttr} />`
+                      : `<input type="file" id="upload-folder-input" webkitdirectory multiple style="display:none" ${busyAttr} />`
+                    : ""
+                }
                 <div style="margin-bottom:6px;color:var(--text-secondary)">${icon("folder", 26)}</div>
                 <div style="font-size:14px;font-weight:600">${state.uploadBusy ? "上传中，已锁定文件列表" : scanning ? "正在读取文件夹…" : "点击选择文件"}</div>
                 ${
                   scanning
                     ? `<div class="dropzone-sub upload-scan-status" role="status" aria-live="polite" id="upload-scan-count">${state.uploadScanFound ? `已发现 ${state.uploadScanFound} 个文件` : ""}</div>`
                     : canPickFolder && !state.uploadBusy
-                    ? `<div class="dropzone-sub">也可拖入文件夹，或<button type="button" class="dropzone-link" data-action="pick-upload-folder">选择文件夹</button></div>`
+                    ? `<div class="dropzone-sub">${IS_ANDROID_APP ? "也可" : "也可拖入文件夹，或"}<button type="button" class="dropzone-link" data-action="pick-upload-folder">选择文件夹</button></div>`
                     : ""
                 }
               </div>
@@ -23016,6 +23116,10 @@
           e.target.value = "";
           if (isFolderIntakeBusy()) {
             showToast(folderIntakeBusyMessage());
+            return;
+          }
+          if (IS_ANDROID_APP && picked.length) {
+            addNativeFolderFiles(picked).catch(() => showToast("读取文件夹失败，请重新选择"));
             return;
           }
           if (picked.length) addUploadFiles(picked);

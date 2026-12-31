@@ -495,7 +495,7 @@ try {
   await m.screenshot({ path: path.join(shotDir, "07-mobile-upload-modal.png") });
   ok("手机网页上传弹窗：「也可拖入文件夹，或选择文件夹」一行提示，无溢出");
 
-  // ---------- Android App 壳：不提供目录选择（WebView 文件选择器不支持），原有上传不受影响 ----------
+  // ---------- 旧版 Android App 壳（未声明 nativeFolderPicker）：不提供目录选择，原有上传不受影响 ----------
   const andr = await browser.newContext({ viewport: { width: 390, height: 844 }, userAgent: "Mozilla/5.0 (Linux; Android 14) MikanHubAndroid/0.1.4", serviceWorkers: "block" });
   await andr.addCookies([{ name: "access_token", value: token, url: proxy.url }]);
   const a = await andr.newPage();
@@ -509,7 +509,136 @@ try {
   assert.equal(await a.locator(".upload-folder-row").count(), 0);
   await a.goto(`${proxy.url}/s/${SID}`);
   await a.waitForSelector(".file-folder-row");
-  ok("Android App 壳：隐藏「选择文件夹」，单文件上传不变，且可正常浏览文件夹分享目录树");
+  ok("旧版 Android App 壳：隐藏「选择文件夹」，单文件上传不变，且可正常浏览文件夹分享目录树");
+
+  // ---------- 新版 Android App（桥接声明 nativeFolderPicker）：系统目录选择器 + 原生清单逐项核对，保留目录结构上传 ----------
+  const NATIVE_SID = `native-folder-${Date.now().toString(36)}`;
+  const nativeOrder = Object.keys(SAMPLE);
+  const nativeManifest = (overrides = {}) => ({
+    v: 1,
+    ok: true,
+    token: "native-tok",
+    rootName: "旅行相册",
+    files: nativeOrder.map((rel) => ({ path: rel, name: rel.split("/").pop(), size: SAMPLE[rel].length })),
+    junk: 3,
+    emptyFolders: 1,
+    problems: [],
+    ...overrides,
+  });
+  const nativePayload = nativeOrder.map((rel) => ({ name: rel.split("/").pop(), mimeType: rel.endsWith(".png") ? "image/png" : "text/plain", buffer: SAMPLE[rel] }));
+  const andNew = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    userAgent: "Mozilla/5.0 (Linux; Android 14) FamilyHubAndroid/0.1.5",
+    serviceWorkers: "block",
+  });
+  await andNew.addCookies([{ name: "access_token", value: token, url: proxy.url }]);
+  // 模拟 APK 的 WebMessage 桥：能力协商声明 nativeFolderPicker，takePickedFolder 交回测试放入的清单（只取一次）
+  await andNew.addInitScript(() => {
+    const listeners = [];
+    window.__nativeCalls = [];
+    window.__nativeManifest = null;
+    const ch = {
+      postMessage(raw) {
+        const req = JSON.parse(raw);
+        window.__nativeCalls.push(req.method);
+        let msg;
+        if (req.method === "getBridgeCapabilities") {
+          msg = { id: req.id, ok: true, result: JSON.stringify({ protocolVersion: 2, nativeFolderPicker: true, sharedFileBatchId: true, sharedFileClearReceipt: true, strictNotifClearBasis: true, accountSwitchIsolation: true }) };
+        } else if (req.method === "takePickedFolder") {
+          const m = window.__nativeManifest;
+          window.__nativeManifest = null;
+          msg = { id: req.id, ok: true, result: m ? JSON.stringify(m) : null };
+        } else if (req.method === "getPendingSharedFiles") {
+          msg = { id: req.id, ok: true, result: "[]" };
+        } else {
+          msg = { id: req.id, ok: false, error: "unknown_method" };
+        }
+        const data = JSON.stringify(msg);
+        setTimeout(() => listeners.forEach((fn) => fn({ data })), 0);
+      },
+      addEventListener(type, fn) {
+        if (type === "message") listeners.push(fn);
+      },
+    };
+    window.FamilyHubNativeChannel = ch;
+  });
+  const an = await andNew.newPage();
+  an.setDefaultTimeout(8000);
+  an.on("pageerror", (err) => errors.push(err.message));
+  const nativeUploads = [];
+  an.on("request", (req) => {
+    const u = new URL(req.url());
+    if (req.method() === "POST" && /\/api\/shares\/[^/]+\/files$/.test(u.pathname)) nativeUploads.push(u.searchParams.get("name"));
+  });
+  await an.goto(`${proxy.url}/#tab=store`);
+  await an.click('.topbar .topbar-upload-btn[data-action="open-upload"]');
+  await an.waitForSelector('#upload-dropzone [data-action="pick-upload-folder"]');
+  const nativeInput = an.locator("#upload-folder-input");
+  assert.equal(await nativeInput.getAttribute("accept"), "application/x-mikanhub-folder", "native folder marker for the APK file chooser");
+  assert.equal(await nativeInput.getAttribute("webkitdirectory"), null, "WebView cannot pick directories itself");
+  assert.equal((await an.locator("#upload-dropzone .dropzone-sub").innerText()).trim(), "也可选择文件夹", "no drag hint inside the app");
+  await assertNoOverflow(an, "android native upload modal");
+  await an.screenshot({ path: path.join(shotDir, "13-android-app-upload-folder-entry.png") });
+
+  const pickNative = async (manifest, files) => {
+    await an.evaluate((m) => {
+      window.__nativeManifest = m;
+    }, manifest);
+    const chooser = an.waitForEvent("filechooser");
+    await an.click('[data-action="pick-upload-folder"]');
+    await (await chooser).setFiles(files);
+  };
+  const lastToast = () => an.evaluate(() => (document.querySelector(".toast")?.textContent || "").trim());
+
+  // 负向 1：WebView 交回的文件比清单少（如中途被系统回收）-> 整批拒绝，草稿里一个也不加
+  await pickNative(nativeManifest(), nativePayload.slice(0, 5));
+  await an.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("文件夹读取不完整"));
+  assert.equal(await an.locator(".upload-folder-row, [data-action=\"remove-upload-file\"]").count(), 0);
+  // 负向 2：文件名与清单不一致（顺序错位）-> 整批拒绝
+  await pickNative(nativeManifest(), [nativePayload[1], nativePayload[0], ...nativePayload.slice(2)]);
+  await an.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("与清单不一致"));
+  assert.equal(await an.locator(".upload-folder-row").count(), 0);
+  // 负向 3：原生已判定不能上传（如超过 5000 个文件）-> 网页如实提示
+  await an.evaluate(() => window.__onNativeFolderPicked__({ v: 1, ok: false, message: "文件夹最多上传 5000 个文件（不含系统文件），请分批上传" }));
+  assert.match(await lastToast(), /最多上传 5000 个文件/);
+  await an.locator(".toast").waitFor({ state: "hidden", timeout: 8000 }).catch(() => {});
+  ok("新版 Android App：「选择文件夹」改走原生目录选择器（accept 标记、无 webkitdirectory）；数量或文件名与原生清单不一致整批拒绝，超限原因如实提示");
+
+  // 部分读不到：确认后只添加可读文件，目录结构与跳过计数如实
+  await pickNative(nativeManifest({ problems: [{ path: "旅行相册/加密保险箱", reason: "无法读取" }] }), nativePayload);
+  await an.waitForSelector('.modal-card[data-modal-id="confirm"]');
+  assert.match(await an.locator('.modal-card[data-modal-id="confirm"]').innerText(), /有 1 项无法读取[\s\S]*旅行相册\/加密保险箱[\s\S]*其余 7 个文件/);
+  await an.screenshot({ path: path.join(shotDir, "14-android-app-folder-partial-confirm.png") });
+  await an.click('.modal-card[data-modal-id="confirm"] [data-action="confirm-dialog-ok"]');
+  await an.waitForSelector(".upload-folder-row");
+  const nativeRow = (await an.locator(".upload-folder-row").innerText()).replace(/\s+/g, " ");
+  assert.match(nativeRow, /旅行相册/);
+  assert.match(nativeRow, new RegExp(`${nativeOrder.length} 个文件`));
+  await an.waitForFunction(() => /已跳过 3 个系统文件、1 个空文件夹/.test(document.querySelector(".toast")?.textContent || ""));
+  await assertNoOverflow(an, "android native folder draft");
+  await an.screenshot({ path: path.join(shotDir, "15-android-app-folder-draft.png") });
+  await an.click('[data-action="toggle-upload-more"]');
+  await an.fill("#up-id", NATIVE_SID);
+  await an.click('[data-action="submit-upload"]');
+  await an.waitForSelector('[data-action="finish-upload"]', { timeout: 20000 });
+  assert.deepEqual(nativeUploads.slice().sort(), nativeOrder.slice().sort(), "native picks are uploaded with their relative paths");
+  await an.click('[data-action="finish-upload"]');
+  await an.waitForSelector(`.card-title[data-id="${NATIVE_SID}"]`);
+  await an.click(`.card-title[data-id="${NATIVE_SID}"]`);
+  await an.waitForSelector('.modal-card[data-modal-id="detail"] .file-folder-row[data-folder="旅行相册"]');
+  await an.screenshot({ path: path.join(shotDir, "16-android-app-folder-detail-tree.png") });
+  let zr = null;
+  for (let i = 0; i < 40; i++) {
+    zr = await fetch(`${proxy.url}/api/shares/${NATIVE_SID}/files/zip`, { headers: { Cookie: ctx.ownerCookie } });
+    if (zr.status === 200) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(zr.status, 200, "folder ZIP becomes downloadable");
+  assert.deepEqual(readZipArchive(Buffer.from(await zr.arrayBuffer())).map((e) => e.name).sort(), nativeOrder.slice().sort());
+  const calls = await an.evaluate(() => window.__nativeCalls.slice());
+  assert.ok(calls.includes("getBridgeCapabilities") && calls.filter((c) => c === "takePickedFolder").length === 3, `bridge calls: ${calls.join(",")}`);
+  ok("新版 Android App：部分读不到先确认「仅添加可读文件」；7 个文件按原生清单的相对路径上传，详情显示目录树，整包 ZIP 目录完整");
 
   assert.deepEqual(errors, [], `page errors: ${errors.join(" | ")}`);
   console.log(`  screenshots: ${shotDir}`);

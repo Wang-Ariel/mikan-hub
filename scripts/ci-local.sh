@@ -132,6 +132,7 @@ node sw-thumb-cache.mjs
 node delete-tombstones.mjs
 node preview-images.mjs
 node share-folder.mjs
+node drop-folder.mjs
 node artifact-token-settings.mjs
 node api-integration.mjs
 
@@ -173,6 +174,7 @@ if [ -d "${REPO_ROOT}/tests/node_modules/playwright" ]; then
   node desktop-auth-ui.mjs
   node oauth-login-ui.mjs
   node share-folder-ui.mjs
+  node drop-folder-ui.mjs
   node artifact-token-settings-ui.mjs
   echo "=== Local CI Summary: Gates 1-4 ALL PASSED ==="
 else

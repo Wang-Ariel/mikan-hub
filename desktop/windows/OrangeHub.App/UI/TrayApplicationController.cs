@@ -192,7 +192,8 @@ public sealed class TrayApplicationController : ApplicationContext
         {
             if (string.Equals(command.Action, "send", StringComparison.OrdinalIgnoreCase) && command.Paths.Length > 0)
             {
-                var existing = command.Paths.Where(File.Exists).ToArray();
+                // 文件与文件夹都转给选择器；文件夹在发送时自动打包成 .zip
+                var existing = command.Paths.Where(p => File.Exists(p) || Directory.Exists(p)).ToArray();
                 if (existing.Length > 0)
                 {
                     if (_http.HasSessionCookies)
@@ -490,7 +491,7 @@ public sealed class TrayApplicationController : ApplicationContext
             foreach (var p in paths)
             {
                 if (!string.IsNullOrWhiteSpace(p) &&
-                    File.Exists(p) &&
+                    (File.Exists(p) || Directory.Exists(p)) &&
                     !_pendingSendFilesQueue.Contains(p, StringComparer.OrdinalIgnoreCase))
                 {
                     _pendingSendFilesQueue.Add(p);

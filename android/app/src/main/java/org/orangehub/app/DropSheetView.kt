@@ -22,7 +22,7 @@ import android.widget.TextView
 /**
  * 瞬传原生底部半屏面板（纯 View，零新增依赖）：遮罩 + 圆角面板 + 拖动条 + 标题 / 摘要 + 可滚动内容区。
  * 内容状态：加载中、发送进度、分组目标列表（上次发送 / 我的设备 / 家人设备 / 家人）、未登录引导、出错重试；
- * 剪贴板 / 选字入口另有发送确认预览（showClipPreview）与发送成功（showDone）。
+ * 剪贴板 / 选字入口另有发送确认预览（showClipPreview）与发送成功（showDone）；传文件夹有读不到的条目时也用确认预览。
  */
 class DropSheetView(
     context: Context,
@@ -131,6 +131,11 @@ class DropSheetView(
         box.addView(bar, LinearLayout.LayoutParams(if (progress) ViewGroup.LayoutParams.MATCH_PARENT else dp(28f), ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12f) })
         progressBar = if (progress) bar else null
         body.addView(box)
+    }
+
+    /** 不重建面板，只换加载中的说明文字（如打包进度）。 */
+    fun updateLoadingLabel(label: String) {
+        progressLabel?.text = label
     }
 
     fun updateProgress(label: String, idx: Int, total: Int, frac: Float) {

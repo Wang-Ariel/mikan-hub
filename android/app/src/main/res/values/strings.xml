@@ -10,4 +10,9 @@
     <string name="drop_shortcut_clip_long">小橘传书 · 传剪贴板</string>
     <string name="drop_send_done">✓ %1$s</string>
     <string name="drop_shortcut_clip_disabled">「传剪贴板」暂不可用，请打开 App 后再试</string>
+
+    <!-- 「小橘传书」传文件夹：桌面 / 侧屏快捷方式，选好文件夹后自动打包成 .zip 发送 -->
+    <string name="drop_shortcut_folder_short">传文件夹</string>
+    <string name="drop_shortcut_folder_long">小橘传书 · 传文件夹</string>
+    <string name="drop_shortcut_folder_disabled">「传文件夹」暂不可用，请打开 App 后再试</string>
 </resources>

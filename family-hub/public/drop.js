@@ -618,7 +618,8 @@
     });
   }
 
-  function uploadFiles(list) {
+  // note：追加到成功提示后的说明（如文件夹打包时跳过的系统文件数）
+  function uploadFiles(list, note) {
     var files = Array.prototype.slice.call(list || []).filter(Boolean);
     if (!files.length || state.sending) return Promise.resolve();
     var t = currentTarget();
@@ -641,13 +642,471 @@
       state.sending = false;
       state.progress = "";
       // 成功与失败一起汇总，失败原因不会被成功提示覆盖
-      if (!errors.length) toast(okCount + " 个文件已发送到 " + t.label);
+      if (!errors.length) toast(okCount + " 个文件已发送到 " + t.label + (note || ""));
       else if (!okCount && errors.length === 1) toast(errors[0]);
       else toast("成功 " + okCount + " 个，失败 " + errors.length + " 个：" + errors[0]);
       if (state.phase === "login") render();
       renderComposerState();
       renderListSlot();
     });
+  }
+
+  // ---------- 拖入文件夹：自动安全打包成「文件夹名.zip」再发送（零依赖 ZIP 写入，UTF-8 文件名） ----------
+  // 规则与 Android / Windows 客户端一致：过滤系统垃圾文件、保留空目录、包内路径按 share-paths.js 校验（防 ZIP Slip）；
+  // 最多 5000 个文件、原始大小 ≤ 256 MB、打包后 ≤ 单次上限。有读不到 / 不合法的条目时整批不发并说明原因，绝不悄悄少发。
+  var FOLDER_MAX_FILES = 5000;
+  var FOLDER_MAX_RAW_BYTES = 256 * 1024 * 1024;
+  var FOLDER_PATH_MAX = 1024;
+  var FOLDER_SEGMENT_MAX = 255;
+  var FOLDER_DEPTH_MAX = 32;
+  var FOLDER_JUNK_FILES = { "desktop.ini": 1, "thumbs.db": 1, "ehthumbs.db": 1, "ehthumbs_vista.db": 1, ".ds_store": 1, ".localized": 1, "icon\r": 1 };
+  var FOLDER_JUNK_DIRS = { __macosx: 1, ".spotlight-v100": 1, ".trashes": 1, ".fseventsd": 1, ".temporaryitems": 1, "$recycle.bin": 1, "system volume information": 1 };
+  // 本身已压缩的格式只存储不再压缩
+  var FOLDER_STORED_RE = /\.(jpe?g|png|gif|webp|heic|heif|avif|mp4|mov|m4v|mkv|webm|3gp|mp3|m4a|aac|ogg|opus|flac|zip|rar|7z|gz|tgz|bz2|xz|apk|docx|xlsx|pptx|pdf)$/i;
+  // eslint-disable-next-line no-control-regex
+  var FOLDER_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+
+  function isFolderJunkFile(name) {
+    var l = String(name || "").toLowerCase();
+    return FOLDER_JUNK_FILES[l] === 1 || l.indexOf("._") === 0;
+  }
+
+  function isFolderJunkDir(name) {
+    return FOLDER_JUNK_DIRS[String(name || "").toLowerCase()] === 1;
+  }
+
+  // 与 family-hub/share-paths.js 的 normalizeShareRelPath(raw).ok 一致
+  function isValidFolderRelPath(raw) {
+    if (typeof raw !== "string" || !raw || raw.length > FOLDER_PATH_MAX) return false;
+    if (FOLDER_CONTROL_RE.test(raw) || raw.indexOf("\\") >= 0 || raw.charAt(0) === "/") return false;
+    var segs = raw.split("/");
+    if (segs.length > FOLDER_DEPTH_MAX) return false;
+    for (var i = 0; i < segs.length; i++) {
+      if (!segs[i] || segs[i] === "." || segs[i] === ".." || segs[i].length > FOLDER_SEGMENT_MAX) return false;
+    }
+    return !(segs.length > 1 && /^[A-Za-z]:$/.test(segs[0]));
+  }
+
+  function nfc(s) {
+    try {
+      return String(s).normalize("NFC");
+    } catch (_e) {
+      return String(s);
+    }
+  }
+
+  // 压缩包与包内顶层目录的名字：去掉路径分隔符与 Windows 不允许的字符，首尾不留点和空格，最长 120 个字符
+  function safeArchiveName(raw) {
+    // eslint-disable-next-line no-control-regex
+    var s = nfc(raw || "").replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, "_").replace(/^[\s.]+|[\s.]+$/g, "");
+    if (!s || /^_+$/.test(s)) s = "文件夹";
+    if (s.length > 120) {
+      s = s.slice(0, 120);
+      if (/[\ud800-\udbff]$/.test(s)) s = s.slice(0, -1);
+      s = s.replace(/[\s.]+$/, "") || "文件夹";
+    }
+    return s;
+  }
+
+  // 同一目录下不分大小写重名（解压到 Windows / macOS 会冲突）时改成「名称 (2).ext」
+  function uniqueFolderName(name, taken, isDir) {
+    if (!taken[name.toLowerCase()]) return name;
+    var dot = isDir ? -1 : name.lastIndexOf(".");
+    var ext = dot > 0 && name.length - dot <= 32 ? name.slice(dot) : "";
+    var base = ext ? name.slice(0, dot) : name;
+    for (var n = 2; n < 100000; n++) {
+      var suffix = " (" + n + ")";
+      var body = base.slice(0, Math.max(1, FOLDER_SEGMENT_MAX - suffix.length - ext.length));
+      if (/[\ud800-\udbff]$/.test(body)) body = body.slice(0, -1);
+      var candidate = body + suffix + ext;
+      if (!taken[candidate.toLowerCase()]) return candidate;
+    }
+    return null;
+  }
+
+  var crcTable = null;
+  function crc32(bytes) {
+    if (!crcTable) {
+      crcTable = new Uint32Array(256);
+      for (var n = 0; n < 256; n++) {
+        var c = n;
+        for (var k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        crcTable[n] = c >>> 0;
+      }
+    }
+    var crc = 0xffffffff;
+    for (var i = 0; i < bytes.length; i++) crc = crcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  function dosTime(ms) {
+    var d = new Date(ms > 0 ? ms : Date.now());
+    if (d.getFullYear() < 1980) d = new Date(1980, 0, 1);
+    return {
+      time: (d.getHours() << 11) | (d.getMinutes() << 5) | Math.floor(d.getSeconds() / 2),
+      date: ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate(),
+    };
+  }
+
+  var canDeflateRaw = (function () {
+    try {
+      return typeof CompressionStream === "function" && typeof Response === "function" && Boolean(new CompressionStream("deflate-raw"));
+    } catch (_e) {
+      return false;
+    }
+  })();
+
+  function deflateRaw(bytes) {
+    var stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate-raw"));
+    return new Response(stream).arrayBuffer().then(function (buf) {
+      return new Uint8Array(buf);
+    });
+  }
+
+  function readFileBytes(file) {
+    if (file && typeof file.arrayBuffer === "function") {
+      return file.arrayBuffer().then(function (b) {
+        return new Uint8Array(b);
+      });
+    }
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onload = function () {
+        resolve(new Uint8Array(r.result));
+      };
+      r.onerror = function () {
+        reject(r.error || new Error("read"));
+      };
+      r.readAsArrayBuffer(file);
+    });
+  }
+
+  // 拖放事件里同步拿到条目（事件结束后就拿不到了）：文件夹走打包，其余文件原样发送，两者都取不到的如实记为失败
+  function captureDroppedFolders(dt) {
+    var items = dt && dt.items ? Array.prototype.slice.call(dt.items) : [];
+    var out = { folders: [], files: [], failures: 0 };
+    items.forEach(function (it) {
+      if (!it || it.kind !== "file") return;
+      var entry = null;
+      try {
+        entry = typeof it.webkitGetAsEntry === "function" ? it.webkitGetAsEntry() : null;
+      } catch (_e) {
+        entry = null;
+      }
+      if (entry && entry.isDirectory) {
+        out.folders.push(entry);
+        return;
+      }
+      var f = null;
+      try {
+        f = typeof it.getAsFile === "function" ? it.getAsFile() : null;
+      } catch (_e) {
+        f = null;
+      }
+      if (f) out.files.push(f);
+      else out.failures++;
+    });
+    return out;
+  }
+
+  function readDirEntries(dir) {
+    return new Promise(function (resolve) {
+      var reader;
+      try {
+        reader = dir.createReader();
+      } catch (_e) {
+        resolve(null);
+        return;
+      }
+      var all = [];
+      // readEntries 每次最多返回约 100 项，读到空批才算读完；出错时如实返回 null
+      (function next() {
+        try {
+          reader.readEntries(
+            function (list) {
+              if (!list || !list.length) resolve(all);
+              else {
+                for (var i = 0; i < list.length; i++) all.push(list[i]);
+                next();
+              }
+            },
+            function () {
+              resolve(null);
+            }
+          );
+        } catch (_e) {
+          resolve(null);
+        }
+      })();
+    });
+  }
+
+  function entryToFile(entry) {
+    return new Promise(function (resolve) {
+      try {
+        entry.file(
+          function (f) {
+            resolve(f || null);
+          },
+          function () {
+            resolve(null);
+          }
+        );
+      } catch (_e) {
+        resolve(null);
+      }
+    });
+  }
+
+  // 广度优先、每层按名称排序（结果与遍历顺序无关）；目录先占名字，文件与目录重名时改文件名
+  function scanDroppedFolder(rootEntry, onCount) {
+    var scan = { rootName: safeArchiveName(rootEntry && rootEntry.name), files: [], emptyDirs: [], junk: 0, problems: [], block: "", rawBytes: 0 };
+    var queue = [{ entry: rootEntry, rel: "" }];
+    function step() {
+      if (!queue.length || scan.block) return Promise.resolve();
+      var cur = queue.shift();
+      return readDirEntries(cur.entry).then(function (children) {
+        if (children === null) {
+          if (!cur.rel) scan.block = "无法读取这个文件夹";
+          else scan.problems.push(cur.rel);
+          return step();
+        }
+        children.sort(function (a, b) {
+          var x = nfc(a.name).toLowerCase();
+          var y = nfc(b.name).toLowerCase();
+          return x < y ? -1 : x > y ? 1 : a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+        });
+        var ordered = children.filter(function (c) {
+          return c.isDirectory;
+        }).concat(
+          children.filter(function (c) {
+            return !c.isDirectory;
+          })
+        );
+        var taken = {};
+        var kept = 0;
+        var files = [];
+        ordered.forEach(function (c) {
+          var shown = cur.rel ? cur.rel + "/" + c.name : c.name;
+          if (c.isDirectory && isFolderJunkDir(c.name)) return;
+          if (!c.isDirectory && isFolderJunkFile(c.name)) {
+            scan.junk++;
+            return;
+          }
+          var name = nfc(c.name);
+          var unique = name && !FOLDER_CONTROL_RE.test(name) && name.indexOf("/") < 0 && name.indexOf("\\") < 0 ? uniqueFolderName(name, taken, c.isDirectory) : null;
+          var rel = unique ? (cur.rel ? cur.rel + "/" + unique : unique) : "";
+          if (!unique || !isValidFolderRelPath(scan.rootName + "/" + rel)) {
+            scan.problems.push(shown);
+            return;
+          }
+          taken[unique.toLowerCase()] = 1;
+          kept++;
+          if (c.isDirectory) queue.push({ entry: c, rel: rel });
+          else files.push({ entry: c, rel: rel, shown: shown });
+        });
+        if (!kept && cur.rel) scan.emptyDirs.push(cur.rel);
+        if (scan.files.length + files.length > FOLDER_MAX_FILES) {
+          scan.block = "超过 " + FOLDER_MAX_FILES + " 个文件，请分批发送";
+          return;
+        }
+        // 文件元数据（大小 / 修改时间）按顺序取，读不到的如实记录
+        var chain = Promise.resolve();
+        files.forEach(function (fe) {
+          chain = chain.then(function () {
+            if (scan.block) return;
+            return entryToFile(fe.entry).then(function (file) {
+              if (!file) {
+                scan.problems.push(fe.shown);
+                return;
+              }
+              scan.rawBytes += Number(file.size || 0);
+              scan.files.push({ path: fe.rel, file: file });
+              if (scan.rawBytes > FOLDER_MAX_RAW_BYTES) scan.block = "原始大小超过 " + formatSize(FOLDER_MAX_RAW_BYTES) + "，请分批发送";
+            });
+          });
+        });
+        return chain.then(function () {
+          if (typeof onCount === "function") onCount(scan.files.length);
+          return step();
+        });
+      });
+    }
+    return step().then(function () {
+      if (!scan.block && !scan.files.length) scan.block = scan.junk ? "里只有系统文件（已跳过 " + scan.junk + " 个）" : "是空的";
+      return scan;
+    });
+  }
+
+  // 只计算本身已压缩的文件就已超过上限时，不必读完整个文件夹
+  function folderSurelyTooLarge(scan, maxBytes) {
+    var stored = 0;
+    for (var i = 0; i < scan.files.length; i++) if (FOLDER_STORED_RE.test(scan.files[i].file.name || "")) stored += Number(scan.files[i].file.size || 0);
+    return stored > maxBytes;
+  }
+
+  // 写出 ZIP：顶层文件夹 + 空目录 + 文件（UTF-8 文件名标志位、CRC32、可压缩的用 deflate-raw）；超过 maxBytes 立即中止
+  function buildFolderZip(scan, maxBytes, onProgress) {
+    var enc = new TextEncoder();
+    var parts = [];
+    var central = [];
+    var offset = 0;
+    function header(size) {
+      var buf = new Uint8Array(size);
+      return { buf: buf, view: new DataView(buf.buffer) };
+    }
+    function add(name, data, crc, rawSize, method, mtime, isDir) {
+      if (!isValidFolderRelPath(name.replace(/\/$/, ""))) throw { code: "unsafe" };
+      var nameBytes = enc.encode(name);
+      var t = dosTime(mtime);
+      var local = header(30 + nameBytes.length);
+      var v = local.view;
+      v.setUint32(0, 0x04034b50, true);
+      v.setUint16(4, 20, true);
+      v.setUint16(6, 0x0800, true);
+      v.setUint16(8, method, true);
+      v.setUint16(10, t.time, true);
+      v.setUint16(12, t.date, true);
+      v.setUint32(14, crc, true);
+      v.setUint32(18, data.length, true);
+      v.setUint32(22, rawSize, true);
+      v.setUint16(26, nameBytes.length, true);
+      v.setUint16(28, 0, true);
+      local.buf.set(nameBytes, 30);
+      if (offset + local.buf.length + data.length > maxBytes) throw { code: "too_large" };
+      var cen = header(46 + nameBytes.length);
+      var c = cen.view;
+      c.setUint32(0, 0x02014b50, true);
+      c.setUint16(4, 20, true);
+      c.setUint16(6, 20, true);
+      c.setUint16(8, 0x0800, true);
+      c.setUint16(10, method, true);
+      c.setUint16(12, t.time, true);
+      c.setUint16(14, t.date, true);
+      c.setUint32(16, crc, true);
+      c.setUint32(20, data.length, true);
+      c.setUint32(24, rawSize, true);
+      c.setUint16(28, nameBytes.length, true);
+      c.setUint32(38, isDir ? 0x10 : 0, true);
+      c.setUint32(42, offset, true);
+      cen.buf.set(nameBytes, 46);
+      parts.push(local.buf, data);
+      central.push(cen.buf);
+      offset += local.buf.length + data.length;
+    }
+    var empty = new Uint8Array(0);
+    add(scan.rootName + "/", empty, 0, 0, 0, Date.now(), true);
+    scan.emptyDirs.forEach(function (d) {
+      add(scan.rootName + "/" + d + "/", empty, 0, 0, 0, Date.now(), true);
+    });
+    var chain = Promise.resolve();
+    scan.files.forEach(function (f, idx) {
+      chain = chain.then(function () {
+        if (typeof onProgress === "function") onProgress(idx, scan.files.length);
+        return readFileBytes(f.file).then(
+          function (bytes) {
+            var crc = crc32(bytes);
+            var finish = function (data, method) {
+              add(scan.rootName + "/" + f.path, data, crc, bytes.length, method, f.file.lastModified || 0, false);
+            };
+            if (!canDeflateRaw || FOLDER_STORED_RE.test(f.file.name || "") || bytes.length < 64) return finish(bytes, 0);
+            return deflateRaw(bytes).then(
+              function (z) {
+                return z.length < bytes.length ? finish(z, 8) : finish(bytes, 0);
+              },
+              function () {
+                return finish(bytes, 0);
+              }
+            );
+          },
+          function () {
+            throw { code: "read", path: f.path };
+          }
+        );
+      });
+    });
+    return chain.then(function () {
+      var cenSize = 0;
+      central.forEach(function (b) {
+        cenSize += b.length;
+      });
+      var end = header(22);
+      var e = end.view;
+      e.setUint32(0, 0x06054b50, true);
+      e.setUint16(8, central.length, true);
+      e.setUint16(10, central.length, true);
+      e.setUint32(12, cenSize, true);
+      e.setUint32(16, offset, true);
+      if (offset + cenSize + 22 > maxBytes) throw { code: "too_large" };
+      return new Blob(parts.concat(central, [end.buf]), { type: "application/zip" });
+    });
+  }
+
+  // 打包拖入的文件夹并与其余文件一起发送；任何一个文件夹不能完整打包，整批都不发
+  function sendDroppedFolders(captured) {
+    if (state.sending || !captured.folders.length) return Promise.resolve();
+    if (!currentTarget()) return Promise.resolve();
+    state.sending = true;
+    state.progress = "正在读取文件夹…";
+    renderComposerState();
+    var zips = [];
+    var errors = [];
+    var junk = 0;
+    var usedNames = {};
+    var chain = Promise.resolve();
+    captured.folders.forEach(function (entry) {
+      chain = chain.then(function () {
+        return scanDroppedFolder(entry, function (n) {
+          state.progress = "正在读取文件夹… 已发现 " + n + " 个文件";
+          renderComposerState();
+        }).then(function (scan) {
+          var label = "「" + scan.rootName + "」";
+          if (scan.block) {
+            errors.push("文件夹" + label + scan.block);
+            return;
+          }
+          if (scan.problems.length) {
+            errors.push(label + "有 " + scan.problems.length + " 项无法读取或名称不合法（如「" + scan.problems[0] + "」）");
+            return;
+          }
+          if (folderSurelyTooLarge(scan, MAX_FILE_BYTES)) {
+            errors.push(label + "打包后会超过 " + formatSize(MAX_FILE_BYTES) + " 上限，请分批发送");
+            return;
+          }
+          junk += scan.junk;
+          return buildFolderZip(scan, MAX_FILE_BYTES, function (done, total) {
+            state.progress = "正在打包" + label + " " + done + "/" + total;
+            renderComposerState();
+          }).then(
+            function (blob) {
+              var zipName = uniqueFolderName(scan.rootName + ".zip", usedNames, false) || scan.rootName + ".zip";
+              usedNames[zipName.toLowerCase()] = 1;
+              zips.push(new File([blob], zipName, { type: "application/zip" }));
+            },
+            function (err) {
+              if (err && err.code === "too_large") errors.push(label + "打包后超过 " + formatSize(MAX_FILE_BYTES) + " 上限，请分批发送");
+              else if (err && err.code === "read") errors.push(label + "里的「" + err.path + "」读取失败");
+              else errors.push(label + "打包失败");
+            }
+          );
+        });
+      });
+    });
+    return chain
+      .then(null, function () {
+        errors.push("读取文件夹失败");
+      })
+      .then(function () {
+        state.sending = false;
+        state.progress = "";
+        renderComposerState();
+        if (captured.failures) errors.push("有 " + captured.failures + " 个拖入项无法读取");
+        if (errors.length) {
+          toast(errors.join("；") + "，未发送任何内容");
+          return;
+        }
+        return uploadFiles(captured.files.concat(zips), junk ? "，已跳过 " + junk + " 个系统文件" : "");
+      });
   }
 
   function deleteItem(id) {
@@ -1695,7 +2154,7 @@
       renderComposer() +
       '<section class="drop-card drop-tools" id="drop-tools" aria-label="通知与分享菜单">' + renderToolsInner() + "</section>" +
       '<div id="drop-list-slot"></div>' +
-      '<div class="drop-dropzone" id="drop-dropzone" hidden><div>' + icon("upload", 28) + "<span>松开即可发送</span></div></div>";
+      '<div class="drop-dropzone" id="drop-dropzone" hidden><div>' + icon("upload", 28) + "<span>松开即可发送 · 文件夹自动打包 .zip</span></div></div>";
     shellBuilt = true;
   }
 
@@ -2015,12 +2474,24 @@
     dragDepth = Math.max(0, dragDepth - 1);
     if (!dragDepth) showZone(false);
   });
+  function hasDroppedFiles(dt) {
+    if (!dt) return false;
+    if (dt.files && dt.files.length) return true;
+    var items = dt.items || [];
+    for (var i = 0; i < items.length; i++) if (items[i] && items[i].kind === "file") return true;
+    return false;
+  }
   document.addEventListener("drop", function (e) {
-    if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
+    var dt = e.dataTransfer;
+    if (!hasDroppedFiles(dt)) return;
     e.preventDefault();
     dragDepth = 0;
     showZone(false);
-    if (state.phase === "ready") uploadFiles(e.dataTransfer.files);
+    if (state.phase !== "ready") return;
+    // 拖入里有文件夹：条目只能在事件里同步取到，取到后再异步打包
+    var captured = captureDroppedFolders(dt);
+    if (captured.folders.length) sendDroppedFolders(captured);
+    else uploadFiles(dt.files);
   });
 
   // 过期倒计时每 30 秒刷新一次；页面回到前台时补拉一次，兜底错过的事件。

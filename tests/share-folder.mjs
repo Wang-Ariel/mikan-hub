@@ -47,8 +47,10 @@ function loadAppFolderHelpers() {
   const code =
     slice("  // === Folder uploads: keep each file's relative path", "  async function addDroppedUploadItems(") +
     slice("  // Groups the draft into top-level folders", "  function isShareFolderOpen(") +
+    (src.includes("  function pairNativeFolderFiles(") ? slice("  function pairNativeFolderFiles(", "  async function addNativeFolderFiles(") : "") +
     "\n({ normalizeShareRelPath, planUploadEntries, groupUploadDraft, buildShareFileTree, shareFolderSummary, uploadRelPaths, getUploadRelPath, sanitizeUploadLeafName, isJunkUploadPath," +
-    " scanDropRoots: typeof scanDropRoots === 'function' ? scanDropRoots : null, captureDropRoots: typeof captureDropRoots === 'function' ? captureDropRoots : null, addUploadEntries, MAX_FOLDER_UPLOAD_FILES });";
+    " scanDropRoots: typeof scanDropRoots === 'function' ? scanDropRoots : null, captureDropRoots: typeof captureDropRoots === 'function' ? captureDropRoots : null, addUploadEntries, MAX_FOLDER_UPLOAD_FILES," +
+    " pairNativeFolderFiles: typeof pairNativeFolderFiles === 'function' ? pairNativeFolderFiles : null });";
   return vm.runInNewContext(code, appSandbox);
 }
 const app = loadAppFolderHelpers();
@@ -405,6 +407,57 @@ const INVALID = [
   assert.equal(sum.rootName, "旅行");
   assert.equal(app.shareFolderSummary({ itemType: "share", files: [{ id: "1", name: "a", size: 1 }] }), null);
   ok("目录树：按层级聚合文件数与大小，根目录散文件保留，平铺 / 非法旧名分享返回 null 走原列表");
+}
+
+// ---------- Android App：原生目录选择器交回的文件与清单逐项核对 ----------
+{
+  assert.ok(app.pairNativeFolderFiles, "app.js must pair native folder picks with their manifest");
+  const mk = (name, size) => ({ name, size });
+  const files = [mk("行程.md", 12), mk("海边.png", 300), mk("车票.txt", 8)];
+  const manifest = {
+    v: 1,
+    ok: true,
+    token: "tok-1",
+    rootName: "旅行相册",
+    files: [
+      { path: "旅行相册/行程.md", name: "行程.md", size: 12 },
+      { path: "旅行相册/照片/海边.png", name: "海边.png", size: 300 },
+      { path: "旅行相册/票据/2026/车票.txt", name: "车票.txt", size: -1 },
+    ],
+    junk: 2,
+    emptyFolders: 1,
+    problems: [],
+  };
+  const good = app.pairNativeFolderFiles(files, manifest);
+  assert.equal(good.ok, true);
+  assert.deepEqual(J(good.entries.map((e) => e.relPath)), manifest.files.map((f) => f.path));
+  assert.ok(good.entries.every((e) => e.sourceId === "tok-1"));
+  assert.deepEqual(J(good.meta), { hadFolder: true, junk: 2, emptyFolders: 1 });
+  // 清单路径交给与「选择文件夹 / 拖入文件夹」完全相同的计划器：目录结构保留、路径全部合法
+  const plan = app.planUploadEntries(good.entries, [], {});
+  assert.deepEqual(J(plan.accepted.map((e) => e.path)), ["旅行相册/行程.md", "旅行相册/照片/海边.png", "旅行相册/票据/2026/车票.txt"]);
+  assert.equal(plan.invalid, 0);
+
+  // 负向：缺清单 / 失败清单 / 数量不一致 / 顺序或文件名不一致 / 已知大小不一致 / 非文件夹路径，一律整批拒绝，不加任何文件
+  const bad = [
+    [files, null],
+    [files, { v: 1, ok: false, message: "文件夹是空的" }],
+    [files, { ...manifest, v: 2 }],
+    [files.slice(0, 2), manifest],
+    [[files[1], files[0], files[2]], manifest],
+    [[mk("行程.md", 13), files[1], files[2]], manifest],
+    [files, { ...manifest, files: manifest.files.map((f, i) => (i === 0 ? { ...f, path: "行程.md" } : f)) }],
+  ];
+  for (const [fs2, m] of bad) {
+    const r = app.pairNativeFolderFiles(fs2, m);
+    assert.equal(r.ok, false);
+    assert.ok(/未添加任何文件|请重新选择/.test(r.error), r.error);
+  }
+  // 读不到的条目随清单带回，交给「仅添加可读文件」确认
+  const withProblems = app.pairNativeFolderFiles(files, { ...manifest, problems: [{ path: "旅行相册/锁住", reason: "无法读取" }, null] });
+  assert.equal(withProblems.ok, true);
+  assert.deepEqual(J(withProblems.problems), [{ path: "旅行相册/锁住", reason: "无法读取" }]);
+  ok("Android 原生选文件夹：文件与原生清单逐项核对（数量 / 顺序 / 文件名 / 已知大小），任一不一致整批拒绝；读不到的条目进入确认；路径进同一计划器保留目录结构");
 }
 
 // ---------- ZIP 读写工具自检（与 archiver 的条目名清洗一致） ----------

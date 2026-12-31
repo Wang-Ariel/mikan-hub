@@ -346,13 +346,17 @@ class DropClipContractTest {
         assertTrue(share.filters().all { "*/*" in it.second })
         // 剪贴板 / 选字入口不抢分享菜单
         assertTrue(clipActivity.filters().none { "android.intent.action.SEND" in it.first || "android.intent.action.SEND_MULTIPLE" in it.first })
+        // 传文件夹入口只由快捷方式显式启动：不声明任何 intent-filter，不进分享菜单
+        val folderActivity = component(m, "activity", ".DropFolderActivity")
+        assertTrue(folderActivity.filters().isEmpty())
+        assertEquals("@style/Theme.OrangeHub.DropSheet", folderActivity.a("theme"))
+        assertEquals("true", folderActivity.a("excludeFromRecents"))
     }
 
     @Test
     fun shortcutsXmlTargetsClipActivityWithSharedAction() {
         val s = xml("src/main/res/xml/shortcuts.xml")
-        val shortcut = s.children("shortcut").single()
-        assertEquals("drop_clipboard", shortcut.a("shortcutId"))
+        val shortcut = s.children("shortcut").single { it.a("shortcutId") == "drop_clipboard" }
         assertEquals("@string/drop_shortcut_clip_short", shortcut.a("shortcutShortLabel"))
         assertEquals("@string/drop_shortcut_clip_long", shortcut.a("shortcutLongLabel"))
         assertEquals("@drawable/ic_shortcut_clip", shortcut.a("icon"))
@@ -361,21 +365,34 @@ class DropClipContractTest {
         assertEquals("org.orangehub.app.DropClipActivity", intent.a("targetClass"))
         assertEquals("@string/drop_shortcut_target_package", intent.a("targetPackage"))
         assertEquals(DropClipEntry.CLIPBOARD, DropClipEntries.entryFor(intent.a("action")))
+
+        // 「传文件夹」快捷方式：显式指向 DropFolderActivity，与剪贴板入口互不干扰
+        val folder = s.children("shortcut").single { it.a("shortcutId") == "drop_folder" }
+        assertEquals("@string/drop_shortcut_folder_short", folder.a("shortcutShortLabel"))
+        assertEquals("@string/drop_shortcut_folder_long", folder.a("shortcutLongLabel"))
+        assertEquals("@drawable/ic_shortcut_folder", folder.a("icon"))
+        val folderIntent = folder.children("intent").single()
+        assertEquals(DropFolderActivity.ACTION_DROP_FOLDER, folderIntent.a("action"))
+        assertEquals("org.orangehub.app.DropFolderActivity", folderIntent.a("targetClass"))
+        assertEquals("@string/drop_shortcut_target_package", folderIntent.a("targetPackage"))
+        assertNull(DropClipEntries.entryFor(folderIntent.a("action")))
+        assertEquals(2, s.children("shortcut").size)
     }
 
     @Test
     fun gradleVersionAndShortcutPackageWiring() {
         val g = moduleFile("build.gradle.kts").readText()
-        assertTrue(g.contains("val baseVersionCode = 5\n") || g.contains("val baseVersionCode = 5\r\n"))
-        assertTrue(g.contains("versionName = \"0.1.4\""))
+        assertTrue(g.contains("val baseVersionCode = 6\n") || g.contains("val baseVersionCode = 6\r\n"))
+        assertTrue(g.contains("versionName = \"0.1.5\""))
         assertTrue(g.contains("resValue(\"string\", \"drop_shortcut_target_package\", appId)"))
         assertTrue(g.contains("namespace = \"org.orangehub.app\""))
         val strings = moduleFile("src/main/res/values/strings.xml").readText()
-        for (k in listOf("drop_tile_label", "drop_tile_subtitle", "drop_tile_description", "drop_shortcut_clip_short", "drop_shortcut_clip_long", "drop_shortcut_clip_disabled")) {
+        for (k in listOf("drop_tile_label", "drop_tile_subtitle", "drop_tile_description", "drop_shortcut_clip_short", "drop_shortcut_clip_long", "drop_shortcut_clip_disabled",
+            "drop_shortcut_folder_short", "drop_shortcut_folder_long", "drop_shortcut_folder_disabled")) {
             assertTrue(k, strings.contains("name=\"$k\""))
         }
         assertFalse(strings.contains("name=\"drop_shortcut_target_package\""))
-        for (d in listOf("ic_tile_drop.xml", "ic_shortcut_clip.xml", "ic_shortcut_clip_foreground.xml")) {
+        for (d in listOf("ic_tile_drop.xml", "ic_shortcut_clip.xml", "ic_shortcut_clip_foreground.xml", "ic_shortcut_folder.xml", "ic_shortcut_folder_foreground.xml")) {
             assertTrue(d, moduleFile("src/main/res/drawable/$d").isFile)
         }
     }
@@ -404,7 +421,7 @@ class DropClipContractTest {
 
         val share = moduleFile("$dir/DropShareActivity.kt").readText()
         assertTrue(share.contains("open class DropShareActivity : Activity()"))
-        assertTrue(share.contains("DropShareParser.parse(readShareInput(intent))"))
+        assertTrue(share.contains("val input = readShareInput(intent)") && share.contains("startWithBatch(DropShareParser.parse(input))"))
     }
 
     @Test

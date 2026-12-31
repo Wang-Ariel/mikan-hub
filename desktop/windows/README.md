@@ -30,12 +30,13 @@ dotnet publish desktop/windows/OrangeHub.App/OrangeHub.App.csproj `
 | Flag | Purpose |
 | --- | --- |
 | *(no args)* | Start resident tray client (prompts first-run PKCE login if unauthenticated) |
-| `--send <file1> [file2 ...]` | Forward files to running tray instance (or launch) and open 「小橘传书」 picker |
-| `--register-sendto` | Register user-level `shell:sendto` shortcut (`小橘传书.lnk`, no admin required) |
+| `--send <path1> [path2 ...]` | Forward files and/or folders to running tray instance (or launch) and open 「小橘传书」 picker; folders are packed into `<folder>.zip` (junk files skipped, links never followed, ≤ 50 MB after packing) when sent |
+| `--register-sendto` | Register user-level `shell:sendto` shortcut (`小橘传书.lnk`, no admin required; works for files and folders) |
 | `--unregister-sendto` | Remove `shell:sendto` shortcut |
 | `--demo-login` | Preview native first-run login window without connecting to a server |
 | `--demo-picker` | Preview native 「小橘传书」 device picker with sample devices |
 | `--demo-picker --demo-target-lost` | Preview disappeared-target safety guard banner |
+| `--demo-picker --demo-folder <dir>` | Preview the folder payload (name, file count, size → `<folder>.zip`) for a local folder |
 | `--demo-toast` | Preview native corner incoming notification toast |
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for layering and Phase 2+ WebView2 / background auto-backup extension points.
