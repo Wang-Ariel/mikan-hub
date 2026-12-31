@@ -269,7 +269,7 @@ final class InboxAndSyncTests: XCTestCase {
         XCTAssertNotNil(itemsIdx)
         XCTAssertLessThan(eventsIdx ?? 99, itemsIdx ?? -1, "先建立 SSE 订阅，收到 ready 后才补收，补收与订阅之间没有漏收窗口")
         XCTAssertTrue(c.updates.contains(.state(.connected)))
-        XCTAssertEqual(c.updates.last, .state(.deviceRemoved), "本机被移除后停止，不自动重新登记")
+        XCTAssertEqual(c.updates.last, .deviceRemoved(persistError: nil), "本机被移除后停止，不自动重新登记")
         XCTAssertEqual(h.transport.requests(path: "/api/drop/devices/register").count, 1)
         XCTAssertTrue(h.store.load().deviceDisabled, "被移除状态持久化")
     }
@@ -338,7 +338,7 @@ final class InboxAndSyncTests: XCTestCase {
         let before = h.transport.requests.count
         let (second, c, _) = makeEngine(h)
         await second.run()
-        XCTAssertEqual(c.updates, [.state(.deviceRemoved)], "重启后直接停在已移除状态")
+        XCTAssertEqual(c.updates, [.deviceRemoved(persistError: nil)], "重启后直接停在已移除状态")
         XCTAssertEqual(h.transport.requests.count, before, "绝不偷偷重新登记或连接")
     }
 
@@ -350,7 +350,7 @@ final class InboxAndSyncTests: XCTestCase {
         }
         let (engine, c, _) = makeEngine(h)
         await engine.run()
-        XCTAssertEqual(c.updates.last, .state(.deviceRemoved))
+        XCTAssertEqual(c.updates.last, .deviceRemoved(persistError: nil))
         XCTAssertTrue(h.store.load().deviceDisabled)
         XCTAssertEqual(h.transport.requests(path: "/api/drop/devices/register").count, 1)
         XCTAssertEqual(h.transport.requests(path: "/api/drop/events").count, 1, "不会循环重试")
@@ -403,7 +403,7 @@ final class InboxAndSyncTests: XCTestCase {
         await engine.run()
         XCTAssertTrue(h.transport.requests(path: "/api/drop/devices/register").isEmpty, "冷启动恢复绝不新建登记")
         XCTAssertTrue(h.transport.requests(path: "/api/drop/events").isEmpty)
-        XCTAssertEqual(c.updates.last, .state(.deviceRemoved))
+        XCTAssertEqual(c.updates.last, .deviceRemoved(persistError: nil))
         XCTAssertTrue(h.store.load().deviceDisabled, "离线期间被移除：重启后停用并持久化")
     }
 
@@ -462,7 +462,9 @@ final class InboxAndSyncTests: XCTestCase {
         h.transport.linesHandler = { _ in (HTTPResponse(status: 200), ["event: device_removed", "data: {}", ""]) }
         let (engine, c, _) = makeEngine(h, store: FailingSaveStore(h.store))
         await engine.run()
-        XCTAssertTrue(c.updates.contains { if case let .warning(msg) = $0 { return msg.contains("磁盘已满") } else { return false } }, "写盘失败必须明确告警")
-        XCTAssertEqual(c.updates.last, .state(.deviceRemoved))
+        XCTAssertEqual(c.updates.last, .deviceRemoved(persistError: "磁盘已满"), "写盘失败原因随移除事件一次性投递")
+        let removals = c.updates.filter { if case .deviceRemoved = $0 { return true } else { return false } }
+        XCTAssertEqual(removals.count, 1, "只投递一条移除事件，不拆成两条互相覆盖")
+        XCTAssertFalse(c.updates.contains(.state(.deviceRemoved)))
     }
 }

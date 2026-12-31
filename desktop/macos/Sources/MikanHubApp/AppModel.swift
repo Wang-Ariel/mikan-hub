@@ -93,6 +93,8 @@ final class AppModel: ObservableObject {
     private var currentAccount: String?
     private var directory: DropDirectory?
     var onRequestShowPanel: () -> Void = {}
+    /// 启动时补齐默认配置写盘失败的原因（设备标识未能保存时必须告诉用户）。
+    private var startupConfigError: String?
 
     init(bundleId: String) {
         self.bundleId = bundleId
@@ -100,7 +102,13 @@ final class AppModel: ObservableObject {
         supportDirectory = support
         let store = JSONFileConfigStore(fileURL: support.appendingPathComponent("config.json"))
         var cfg = store.load()
-        if cfg.ensureDefaults() { try? store.save(cfg) }
+        if cfg.ensureDefaults() {
+            do {
+                try store.save(cfg)
+            } catch {
+                startupConfigError = "无法保存本机配置（\(error.localizedDescription)），设备标识可能在下次启动时改变；请检查磁盘空间与权限后重启 Mikan Hub。"
+            }
+        }
         configStore = store
         config = cfg
         serverDraft = cfg.serverUrl
@@ -125,6 +133,9 @@ final class AppModel: ObservableObject {
         FolderArchiver.purgeStale()
         notifications.configure()
         refreshIntegrations()
+        if let err = startupConfigError {
+            show(.error, err)
+        }
         guard !config.serverUrl.isEmpty else {
             auth = .signedOut
             return
@@ -228,15 +239,21 @@ final class AppModel: ObservableObject {
             return
         }
         let name = deviceNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        deactivateSession()
-        persist { c in
-            if c.serverUrl != normalized {
-                c.lastTarget = nil
-                c.lastTargetAccount = nil
+        // 新服务器地址必须先成功落盘才发起授权：写盘失败立即中止，绝不拿磁盘上的旧服务器去授权
+        do {
+            try persistStrict { c in
+                if c.serverUrl != normalized {
+                    c.lastTarget = nil
+                    c.lastTargetAccount = nil
+                }
+                c.serverUrl = normalized
+                c.deviceName = name.isEmpty ? AppConfig.defaultDeviceName() : name
             }
-            c.serverUrl = normalized
-            c.deviceName = name.isEmpty ? AppConfig.defaultDeviceName() : name
+        } catch {
+            show(.error, "无法保存服务器地址（\(error.localizedDescription)），已取消授权。请检查磁盘空间与权限后重试。")
+            return
         }
+        deactivateSession()
         serverDraft = normalized
         authTask?.cancel()
         authAttempt += 1
@@ -264,11 +281,17 @@ final class AppModel: ObservableObject {
                         self.show(.error, "授权结果缺少登录会话，请重试")
                         return
                     }
+                    // 用户亲自重新授权：先解除「本机已被移除」的停用状态——写盘失败立即中止，不写钥匙串、不报登录成功
+                    do {
+                        try self.persistStrict { $0.deviceDisabled = false }
+                    } catch {
+                        self.auth = .signedOut
+                        self.show(.error, "登录未完成：无法保存本机状态（\(error.localizedDescription)）。请检查磁盘空间与权限后重新授权。")
+                        return
+                    }
                     // 原子提交：持锁再次核对本次授权仍是最新一次，才写入钥匙串（绝不先写后验）
                     let committed = try self.vault.save(session) { self.authAttempt == attempt }
                     guard committed else { return }
-                    // 用户亲自重新授权：解除「本机已被移除」的停用状态，并允许登记本机
-                    self.persist { $0.deviceDisabled = false }
                     self.activateSession(session, displayName: result.userDisplayName ?? "已登录", allowRegistration: true)
                     self.show(.success, "登录成功，「小橘传书」已就绪")
                 case .denied, .expired, .pending:
@@ -337,16 +360,20 @@ final class AppModel: ObservableObject {
         switch update {
         case let .state(s):
             connection = s
-            if s == .deviceRemoved {
-                // 推进代际、停止同步、取消在途发送，并彻底清空收件 / 目录 / 选择 / 待发送内容
-                epoch.invalidate()
-                cancelInFlightWork()
-                stopSync()
-                clearAccountState()
-                connection = .deviceRemoved
-                config = configStore.load()
-                show(.warning, "本机已在 Mikan Hub 中被移除，「小橘传书」已停用且不会自动重新登记。如需继续使用，请在设置里点「重新授权登录…」。")
+        case let .deviceRemoved(persistError):
+            // 已通过 epoch 校验：推进代际、停止同步、取消在途发送，彻底清空收件 / 目录 / 选择 / 待发送内容，
+            // 然后一次性给出包含写盘失败原因（如有）的最终告警
+            epoch.invalidate()
+            cancelInFlightWork()
+            stopSync()
+            clearAccountState()
+            connection = .deviceRemoved
+            config = configStore.load()
+            var message = "本机已在 Mikan Hub 中被移除，「小橘传书」已停用且不会自动重新登记。如需继续使用，请在设置里点「重新授权登录…」。"
+            if let err = persistError {
+                message += "\n注意：停用状态未能保存到磁盘（\(err)），在重新授权前请不要重启 Mikan Hub。"
             }
+            show(persistError == nil ? .warning : .error, message)
         case let .directory(dir):
             directory = dir
             selection.directoryRefreshed(dir, remembered: rememberedTarget)
@@ -364,8 +391,6 @@ final class AppModel: ObservableObject {
             show(.warning, "离线期间收到的传书超过 \(limit) 条，更早的条目没有补收到，请在网页版 Mikan Hub 中查看。")
         case .unauthorized:
             handleUnauthorized()
-        case let .warning(message):
-            show(.warning, message)
         }
     }
 
@@ -807,15 +832,24 @@ final class AppModel: ObservableObject {
     }
 
     /// 读-改-写最新落盘配置（同步引擎也会写 deviceDisabled，不能用内存里的旧副本覆盖它）。
-    private func persist(_ mutate: (inout AppConfig) -> Void) {
+    /// 关键配置（服务器地址、停用状态）用这个版本：写盘失败直接抛错，由调用方中止流程。
+    private func persistStrict(_ mutate: (inout AppConfig) -> Void) throws {
         var next = configStore.load()
         mutate(&next)
+        try configStore.save(next)
+        config = next
+        rebuildSections()
+    }
+
+    /// 非关键偏好（下载目录、上次发送等）：写盘失败明确提示，不中止当前操作。
+    @discardableResult
+    private func persist(_ mutate: (inout AppConfig) -> Void) -> Bool {
         do {
-            try configStore.save(next)
-            config = next
-            rebuildSections()
+            try persistStrict(mutate)
+            return true
         } catch {
             show(.error, "保存设置失败：\(error.localizedDescription)")
+            return false
         }
     }
 }

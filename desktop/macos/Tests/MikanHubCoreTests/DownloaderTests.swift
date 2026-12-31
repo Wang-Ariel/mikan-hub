@@ -182,4 +182,20 @@ final class DownloaderTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("a.txt").path), "回滚刚建立的硬链接，不留两份")
         XCTAssertTrue(FileManager.default.fileExists(atPath: src.path))
     }
+    func testRollbackFailureIsReportedHonestly() throws {
+        let dir = try makeTempDir("rollbackfail")
+        let src = dir.appendingPathComponent(".src.part")
+        try write("new", to: src)
+        let primitives = RenamePrimitives(
+            renameExclusive: { _, _ in ENOTSUP },
+            hardLink: { s, d in RenamePrimitives.system.hardLink(s, d) },
+            unlink: { _ in EBUSY } // 删源失败，回滚删目标也失败
+        )
+        XCTAssertThrowsError(try AtomicDownloader.moveExclusive(src, into: dir, name: "a.txt", primitives: primitives)) { error in
+            let msg = (error as? MikanHubError)?.errorDescription ?? ""
+            XCTAssertTrue(msg.contains("回滚也失败"), msg)
+            XCTAssertFalse(msg.contains("已回滚"), "双失败时绝不宣称已回滚")
+            XCTAssertTrue(msg.contains("a.txt"), "告诉用户哪个文件可能需要手动处理")
+        }
+    }
 }

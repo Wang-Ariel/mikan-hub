@@ -197,7 +197,10 @@ public enum AtomicDownloader {
             let urc = primitives.unlink(src)
             guard urc == 0 else {
                 // 源 .part 删不掉：回滚刚建立的硬链接，明确报错，不留下两份同一文件
-                _ = primitives.unlink(dst)
+                let rollback = primitives.unlink(dst)
+                guard rollback == 0 else {
+                    return .failed("保存文件失败：无法移除临时文件（\(String(cString: strerror(urc)))），且回滚也失败（\(String(cString: strerror(rollback)))），「\(dst.lastPathComponent)」可能需要手动删除")
+                }
                 return .failed("保存文件失败：无法移除临时文件（\(String(cString: strerror(urc)))），已回滚")
             }
             return .success

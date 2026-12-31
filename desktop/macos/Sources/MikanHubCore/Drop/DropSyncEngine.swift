@@ -30,8 +30,9 @@ public enum DropSyncUpdate: Equatable, Sendable {
     /// 离线补收触达服务端上限：更早的条目可能没补收到，需要明确告诉用户。
     case catchUpTruncated(limit: Int)
     case unauthorized
-    /// 需要明确告诉用户的问题（例如停用状态写盘失败）。
-    case warning(String)
+    /// 本机已被服务端移除，同步已停止。停用状态写盘失败时 `persistError` 带上原因，与移除事件一次性投递，
+    /// App 只需处理这一条事件：清理状态后给出一条完整告警，不会被拆成两条互相覆盖。
+    case deviceRemoved(persistError: String?)
 }
 
 /// 已通知记录的持久化（JSON，放在 Application Support，不含任何内容正文）。
@@ -171,7 +172,7 @@ public final class DropSyncEngine: @unchecked Sendable {
     /// 常驻循环，直到任务被取消、401 或本机被移除。
     public func run() async {
         if configStore.load().deviceDisabled {
-            emit(.state(.deviceRemoved))
+            emit(.deviceRemoved(persistError: nil))
             return
         }
         var backoff = ReconnectBackoff()
@@ -237,13 +238,14 @@ public final class DropSyncEngine: @unchecked Sendable {
 
     /// 持久化停用：重启后 `run()` 直接停在「本机已被移除」，只有用户重新授权登录才会清除。
     private func markDeviceRemoved() {
+        var persistError: String?
         do {
             try configStore.update { $0.deviceDisabled = true }
         } catch {
-            // 写盘失败绝不静默：本次仍然停止，并明确告诉用户停用状态没能保存
-            emit(.warning("本机已被移除，但停用状态未能保存（\(error.localizedDescription)）。在恢复前请不要重启 Mikan Hub，或重新授权登录。"))
+            // 写盘失败绝不静默：本次仍然停止，并把原因随移除事件一起交给 App
+            persistError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
-        emit(.state(.deviceRemoved))
+        emit(.deviceRemoved(persistError: persistError))
     }
 
     enum StreamOutcome {
