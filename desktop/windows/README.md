@@ -25,6 +25,10 @@ dotnet publish desktop/windows/OrangeHub.App/OrangeHub.App.csproj `
   -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false
 ```
 
+Official release publishes must pass `-r win-x64`. Without a runtime identifier the
+WebView2 package copies `WebView2Loader.dll` for all three architectures (about 0.53 MB
+more). With `-r win-x64` the WebView2 reference adds about 0.95 MB to the publish output.
+
 ## CLI & System Integration Flags
 
 | Flag | Purpose |
