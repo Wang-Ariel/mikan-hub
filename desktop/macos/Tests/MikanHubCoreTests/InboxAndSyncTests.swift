@@ -1,0 +1,286 @@
+import Foundation
+@testable import MikanHubCore
+import XCTest
+
+final class InboxAndSyncTests: XCTestCase {
+    // MARK: NotifiedLedger
+
+    func testLedgerDeduplicatesWithTTLAndBound() {
+        var now = Date(timeIntervalSince1970: 1_000)
+        let ledger = NotifiedLedger(ttl: 60, maxEntries: 3, clock: { now })
+        XCTAssertTrue(ledger.markIfNew("a"))
+        XCTAssertFalse(ledger.markIfNew("a"), "同一条目不重复通知")
+        XCTAssertFalse(ledger.markIfNew(""))
+        XCTAssertTrue(ledger.markIfNew("b"))
+        XCTAssertTrue(ledger.markIfNew("c"))
+        XCTAssertTrue(ledger.markIfNew("d"))
+        XCTAssertEqual(ledger.count, 3, "超过上限淘汰最旧记录")
+        XCTAssertFalse(ledger.contains("a"))
+        now = now.addingTimeInterval(61)
+        XCTAssertEqual(ledger.count, 0, "TTL 到期自动清理")
+        XCTAssertTrue(ledger.markIfNew("b"))
+    }
+
+    func testLedgerSnapshotRestoreSurvivesRestart() {
+        let now = Date()
+        let first = NotifiedLedger(ttl: 3600, clock: { now })
+        _ = first.markIfNew("x")
+        first.remember("y")
+        let snap = first.snapshot()
+        let second = NotifiedLedger(ttl: 3600, clock: { now })
+        second.restore(snap + [NotifiedLedger.Entry(id: "old", expiresAt: now.addingTimeInterval(-1))])
+        XCTAssertFalse(second.markIfNew("x"))
+        XCTAssertFalse(second.markIfNew("y"))
+        XCTAssertTrue(second.markIfNew("old"), "已过期的快照条目不恢复")
+    }
+
+    // MARK: IncomingFilter
+
+    func testIncomingFilterMatchesWindowsSemantics() {
+        let me = Fixtures.thisDevice
+        let toAny = Fixtures.parsedItem(Fixtures.item(toDevice: nil))
+        XCTAssertTrue(IncomingFilter.shouldNotify(toAny, currentDeviceId: me), "发给我（不限设备）→ 通知")
+        let toThis = Fixtures.parsedItem(Fixtures.item(toDevice: me))
+        XCTAssertTrue(IncomingFilter.shouldNotify(toThis, currentDeviceId: me))
+        let toOtherOwn = Fixtures.parsedItem(Fixtures.item(toDevice: Fixtures.phoneDevice, toThisDevice: false))
+        XCTAssertFalse(IncomingFilter.shouldNotify(toOtherOwn, currentDeviceId: me), "定向发给我另一台设备 → 本机不弹")
+        let echo = Fixtures.parsedItem(Fixtures.item(fromUser: Fixtures.meId, fromDevice: me, toUser: Fixtures.momId, outgoing: true, incoming: false, toThisDevice: false))
+        XCTAssertFalse(IncomingFilter.shouldNotify(echo, currentDeviceId: me), "自己发出的回声不弹")
+        let selfToPhone = Fixtures.parsedItem(Fixtures.item(fromUser: Fixtures.meId, fromDevice: me, toUser: Fixtures.meId, toDevice: Fixtures.phoneDevice, outgoing: true, incoming: true, toThisDevice: false))
+        XCTAssertFalse(IncomingFilter.shouldNotify(selfToPhone, currentDeviceId: me))
+        let fromPhoneToMac = Fixtures.parsedItem(Fixtures.item(fromUser: Fixtures.meId, fromDevice: Fixtures.phoneDevice, toUser: Fixtures.meId, toDevice: me, outgoing: true, incoming: true, toThisDevice: true))
+        XCTAssertTrue(IncomingFilter.shouldNotify(fromPhoneToMac, currentDeviceId: me), "手机发给本机 → 通知")
+    }
+
+    // MARK: SSE
+
+    func testSSEParserDispatchesEventsAndHeartbeats() {
+        var p = SSEParser()
+        XCTAssertNil(p.feed("retry: 3000"))
+        XCTAssertNil(p.feed(""))
+        XCTAssertEqual(p.retryMillis, 3000)
+        XCTAssertNil(p.feed("event: ready"))
+        XCTAssertNil(p.feed("data: {\"user\":{\"id\":\"user-me\"},\"deviceId\":\"\(Fixtures.thisDevice)\"}"))
+        XCTAssertEqual(p.feed(""), .ready(userId: Fixtures.meId, deviceId: Fixtures.thisDevice))
+        XCTAssertEqual(p.feed(": ping 123"), .heartbeat)
+
+        let itemJSON = String(data: try! JSONSerialization.data(withJSONObject: Fixtures.item()), encoding: .utf8)!
+        XCTAssertNil(p.feed("event: drop"))
+        XCTAssertNil(p.feed("data:" + itemJSON))
+        guard case let .drop(item)? = p.feed("") else { return XCTFail("应解析出 drop 事件") }
+        XCTAssertEqual(item.id, Fixtures.itemId)
+
+        XCTAssertNil(p.feed("event: delete"))
+        XCTAssertNil(p.feed("data: {\"id\":\"\(Fixtures.itemId)\"}"))
+        XCTAssertEqual(p.feed(""), .delete(id: Fixtures.itemId))
+
+        XCTAssertNil(p.feed("event: devices"))
+        XCTAssertNil(p.feed("data: {\"at\":1}"))
+        XCTAssertEqual(p.feed(""), .devicesChanged)
+
+        XCTAssertNil(p.feed("event: device_removed"))
+        XCTAssertNil(p.feed("data: {\"deviceId\":\"\(Fixtures.thisDevice)\"}"))
+        XCTAssertEqual(p.feed(""), .deviceRemoved(deviceId: Fixtures.thisDevice))
+
+        XCTAssertNil(p.feed("event: drop"))
+        XCTAssertNil(p.feed("data: {not json"))
+        XCTAssertNil(p.feed(""), "损坏的 data 被忽略，不崩溃")
+    }
+
+    func testSSEMultilineDataIsJoined() {
+        var p = SSEParser()
+        _ = p.feed("event: delete")
+        _ = p.feed("data: {\"id\":")
+        _ = p.feed("data: \"\(Fixtures.itemId)\"}")
+        XCTAssertEqual(p.feed(""), .delete(id: Fixtures.itemId))
+    }
+
+    func testLineSplitterHandlesAllNewlineStylesAndKeepsEmptyLines() {
+        var s = LineSplitter()
+        var lines: [String] = []
+        for b in Array("a\r\n\r\nb\rc\n\nd".utf8) {
+            if let l = s.push(b) { lines.append(l) }
+        }
+        if let l = s.flush() { lines.append(l) }
+        XCTAssertEqual(lines, ["a", "", "b", "c", "", "d"])
+    }
+
+    func testBackoffGrowsAndCaps() {
+        var b = ReconnectBackoff(base: 1, cap: 8)
+        XCTAssertEqual((0..<6).map { _ in b.nextDelay() }, [1, 2, 4, 8, 8, 8])
+        b.reset()
+        XCTAssertEqual(b.nextDelay(), 1)
+    }
+
+    // MARK: DropSyncEngine
+
+    private final class Collector {
+        var updates: [DropSyncUpdate] = []
+        var incoming: [IncomingDelivery] {
+            updates.compactMap { update -> IncomingDelivery? in
+                if case let .incoming(d) = update { return d }
+                return nil
+            }
+        }
+    }
+
+    private func makeEngine(_ h: Harness, ledger: LedgerState = LedgerState()) -> (DropSyncEngine, Collector, InMemoryLedgerPersistence) {
+        let persistence = InMemoryLedgerPersistence(ledger)
+        let engine = DropSyncEngine(client: DropClient(api: h.api), configStore: h.store, persistence: persistence)
+        let c = Collector()
+        engine.onUpdate = { c.updates.append($0) }
+        engine.sleeper = { _ in }
+        return (engine, c, persistence)
+    }
+
+    func testFirstCatchUpEstablishesBaselineWithoutNotifying() async throws {
+        let h = Harness()
+        h.transport.handler = { _ in Fixtures.json(200, ["items": [Fixtures.item()]]) }
+        let (engine, c, persistence) = makeEngine(h)
+        try await engine.catchUp()
+        XCTAssertTrue(c.incoming.isEmpty, "首次运行不弹历史传书")
+        XCTAssertTrue(persistence.state.baselineDone)
+        XCTAssertEqual(persistence.state.entries.map(\.id), [Fixtures.itemId])
+        guard case let .inbox(items)? = c.updates.first else { return XCTFail("应先推送收件列表") }
+        XCTAssertEqual(items.count, 1)
+    }
+
+    func testLaterCatchUpNotifiesOnlyNewItemsOnce() async throws {
+        let h = Harness()
+        let newId = "fedcba9876543210fedcba9876543210"
+        h.transport.handler = { _ in Fixtures.json(200, ["items": [Fixtures.item(), Fixtures.item(id: newId, text: "新消息")]]) }
+        let seen = LedgerState(baselineDone: true, entries: [NotifiedLedger.Entry(id: Fixtures.itemId, expiresAt: Date().addingTimeInterval(3600))])
+        let (engine, c, _) = makeEngine(h, ledger: seen)
+        try await engine.catchUp()
+        XCTAssertEqual(c.incoming.map(\.item.id), [newId])
+        try await engine.catchUp()
+        XCTAssertEqual(c.incoming.count, 1, "重复补收不会重复通知")
+        await engine.process(.drop(Fixtures.parsedItem(Fixtures.item(id: newId))))
+        XCTAssertEqual(c.incoming.count, 1, "SSE 推送与补收之间也去重")
+    }
+
+    func testSentItemsAreNotEchoedAsIncoming() async {
+        let h = Harness()
+        let (engine, c, _) = makeEngine(h)
+        let sent = Fixtures.parsedItem(Fixtures.item(fromUser: Fixtures.meId, fromDevice: Fixtures.thisDevice, toUser: Fixtures.meId, toDevice: nil, outgoing: true, incoming: true, toThisDevice: true))
+        engine.rememberSent(sent)
+        await engine.process(.drop(sent))
+        XCTAssertTrue(c.incoming.isEmpty)
+    }
+
+    func testIncomingFileIsAutoDownloadedIntoConfiguredDirectory() async throws {
+        let dl = try makeTempDir("dl")
+        let h = Harness(downloadDirectory: dl.path)
+        let fileId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        h.transport.downloadHandler = { r in
+            XCTAssertEqual(r.path, "/api/drop/items/\(fileId)/file")
+            XCTAssertEqual(r.header("Cookie"), "access_token=session-token")
+            return (Data("12345".utf8), HTTPResponse(status: 200, headers: ["Content-Length": "5"]))
+        }
+        let (engine, c, _) = makeEngine(h, ledger: LedgerState(baselineDone: true))
+        await engine.process(.drop(Fixtures.parsedItem(Fixtures.item(id: fileId, kind: "file", filename: "../../照片.jpg", size: 5))))
+        let delivery = try XCTUnwrap(c.incoming.first)
+        XCTAssertNil(delivery.downloadError)
+        XCTAssertEqual(delivery.localFileURL?.lastPathComponent, "照片.jpg", "路径穿越被清洗为单个文件名")
+        XCTAssertEqual(delivery.localFileURL?.deletingLastPathComponent().standardizedFileURL.path, dl.standardizedFileURL.path)
+        XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(delivery.localFileURL)), Data("12345".utf8))
+    }
+
+    func testDownloadFailureIsReportedNotSilent() async throws {
+        let dl = try makeTempDir("dlfail")
+        let h = Harness(downloadDirectory: dl.path)
+        h.transport.downloadHandler = { _ in (nil, Fixtures.json(410, ["statusCode": 410, "error": "gone", "message": "文件已被清理"])) }
+        let (engine, c, _) = makeEngine(h, ledger: LedgerState(baselineDone: true))
+        await engine.process(.drop(Fixtures.parsedItem(Fixtures.item(id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", kind: "file", filename: "a.zip", size: 5))))
+        XCTAssertEqual(c.incoming.first?.downloadError, "文件已被清理")
+        XCTAssertNil(c.incoming.first?.localFileURL)
+    }
+
+    func testDeleteAndDevicesEvents() async {
+        let h = Harness()
+        h.transport.handler = { _ in Fixtures.json(200, Fixtures.devicesResponse()) }
+        let (engine, c, _) = makeEngine(h)
+        await engine.process(.delete(id: Fixtures.itemId))
+        await engine.process(.devicesChanged)
+        XCTAssertEqual(c.updates.first, .deleted(Fixtures.itemId))
+        guard case let .directory(dir)? = c.updates.last else { return XCTFail("devices 事件应刷新目录") }
+        XCTAssertEqual(dir.myDevices.count, 2)
+        XCTAssertTrue(engine.isDirectoryFresh)
+        XCTAssertNotNil(engine.directory)
+    }
+
+    func testDirectoryFailureKeepsPreviousDirectory() async {
+        let h = Harness()
+        h.transport.handler = { _ in Fixtures.json(200, Fixtures.devicesResponse()) }
+        let (engine, c, _) = makeEngine(h)
+        await engine.refreshDirectory()
+        h.transport.handler = { _ in Fixtures.json(503, ["statusCode": 503, "error": "family_unavailable", "message": "家人列表暂时无法加载，请稍后重试"]) }
+        await engine.refreshDirectory()
+        XCTAssertEqual(c.updates.last, .directoryFailed("家人列表暂时无法加载，请稍后重试"))
+        XCTAssertEqual(engine.directory?.familyMembers.count, 2, "加载失败不清空旧目录，不会把家人误判为已移除")
+    }
+
+    func testRunStopsOnUnauthorized() async {
+        let h = Harness()
+        h.transport.handler = { _ in Fixtures.json(401, ["statusCode": 401, "error": "auth_required", "message": "请先登录家庭账号"]) }
+        let (engine, c, _) = makeEngine(h)
+        await engine.run()
+        XCTAssertTrue(c.updates.contains(.unauthorized))
+        XCTAssertEqual(c.updates.last, .state(.signedOut))
+    }
+
+    func testRunRegistersCatchesUpStreamsAndStopsWhenDeviceRemoved() async {
+        let h = Harness()
+        h.transport.handler = { r in
+            switch r.path {
+            case "/api/drop/devices/register": return Fixtures.json(200, ["device": ["id": Fixtures.thisDevice, "name": "Mac"], "created": false])
+            case "/api/drop/devices": return Fixtures.json(200, Fixtures.devicesResponse())
+            case "/api/drop/items": return Fixtures.json(200, ["items": [Fixtures.item()]])
+            default: return HTTPResponse(status: 404)
+            }
+        }
+        h.transport.linesHandler = { r in
+            XCTAssertEqual(r.query["deviceId"], Fixtures.thisDevice)
+            return (HTTPResponse(status: 200, headers: ["Content-Type": "text/event-stream"]), [
+                "retry: 3000", "",
+                "event: ready", "data: {\"user\":{\"id\":\"user-me\"},\"deviceId\":\"\(Fixtures.thisDevice)\"}", "",
+                ": ping 1",
+                "event: device_removed", "data: {\"deviceId\":\"\(Fixtures.thisDevice)\"}", "",
+            ])
+        }
+        let (engine, c, _) = makeEngine(h)
+        await engine.run()
+        XCTAssertEqual(h.transport.requests.first?.path, "/api/drop/devices/register")
+        XCTAssertTrue(c.updates.contains(.state(.connected)))
+        XCTAssertEqual(c.updates.last, .state(.deviceRemoved), "本机被移除后停止，不自动重新登记")
+        XCTAssertEqual(h.transport.requests(path: "/api/drop/devices/register").count, 1)
+    }
+
+    func testRunReconnectsWithBackoffAfterStreamEnds() async {
+        let h = Harness()
+        h.transport.handler = { r in
+            switch r.path {
+            case "/api/drop/devices/register": return Fixtures.json(200, ["created": false])
+            case "/api/drop/devices": return Fixtures.json(200, Fixtures.devicesResponse())
+            case "/api/drop/items": return Fixtures.json(200, ["items": []])
+            default: return HTTPResponse(status: 404)
+            }
+        }
+        var streams = 0
+        h.transport.linesHandler = { _ in
+            streams += 1
+            if streams >= 3 {
+                return (HTTPResponse(status: 200), ["event: device_removed", "data: {}", ""])
+            }
+            return (HTTPResponse(status: 200), ["event: ready", "data: {}", ""])
+        }
+        let (engine, c, _) = makeEngine(h)
+        await engine.run()
+        let reconnects = c.updates.filter { update -> Bool in
+            if case .state(.reconnecting) = update { return true }
+            return false
+        }
+        XCTAssertEqual(reconnects.count, 2)
+        XCTAssertEqual(h.transport.requests(path: "/api/drop/items").count, 3, "每次重连前都补收一次")
+    }
+}

@@ -205,7 +205,18 @@ python upload_here.py "/path/to/photos" --album-by-folder --no-raw
 
 The [uploader](family-hub/desktop-uploader/upload_here.py) scans subfolders for images and video, supports `--include-raw`, and resumes using a local SQLite ledger and Immich checksum checks. **The ZIP and configuration contain your personal key.** Keep both out of shared folders and source control.
 
-### 5. Invite someone to an album
+### 5. Mac menu-bar client (小橘传书)
+
+A native SwiftUI + AppKit menu-bar app (macOS 13+, no Dock icon, zero third-party dependencies). Source and architecture notes live in [`desktop/macos/`](desktop/macos/README.md).
+
+- **Get it.** Download `MikanHub-macOS-<version>.zip` from a run of the **macOS Menu Bar Client** workflow (or a Release asset), unzip it and drag `MikanHub.app` into Applications. To build it yourself on a Mac with Xcode 15+, run `bash desktop/macos/scripts/build-app.sh`.
+- **First launch (not notarized).** The app is only ad-hoc signed; there is no paid ($99/year) Developer ID notarization, so Gatekeeper blocks it once. In Applications, **right-click MikanHub → Open → Open**. On macOS 15 and later, double-click once, then choose **Open Anyway** in **System Settings → Privacy & Security**. Alternatively run `xattr -dr com.apple.quarantine /Applications/MikanHub.app`. Only do this for a build you know came from this repository's CI or your own machine.
+- **Sign in.** Click the orange menu-bar icon, enter the server (for example `hub.example.com`) and a name for this Mac, choose **在浏览器中授权登录**, then **允许登录** in a signed-in browser. No token is copied by hand; the session cookie is stored only in the macOS Keychain.
+- **Send.** Drop files or folders on the menu-bar icon: if the last target is still valid it sends immediately, otherwise the panel opens so you can choose. The panel also offers **发剪贴板** (global shortcut ⌥⌘V; text, images and files are always previewed first), **选文件** and **选文件夹**. Targets are grouped as 上次发送 / 我的设备 / 家人设备 / 家人; a vanished last target triggers an explicit warning and is never silently swapped for another device. Folders become `<folder name>.zip`, skipping `.DS_Store`, `__MACOSX`, `._*` and `Thumbs.db`. Symlinks, unsafe names (ZIP Slip), unreadable files, totals over 50 MB or more than 1,000 files stop the send with the reason instead of silently leaving files out.
+- **Receive.** A persistent SSE connection delivers new items live and catches up on anything missed while offline. Each item raises a native notification: text has a one-click **复制**; files are saved to `~/Downloads/MikanHub/` (change the folder or turn auto-save off in settings) and can be opened or shown in Finder from the notification.
+- **Settings** (gear menu): re-authorize, launch at login (`SMAppService`), install or remove the Finder **Quick Actions → 小橘传书** service (`~/Library/Services/小橘传书.workflow`), change the download folder, and sign out (which also deletes the Keychain session). `mikanhub://open` opens the panel and `mikanhub://clipboard` previews the clipboard; deep links never accept file paths, so a web page cannot make the app send local files.
+
+### 6. Invite someone to an album
 
 Admit the member through your configured Pingvin account or SSO policy. Provision their own Immich account and have them bind it. As album owner open **相册 → album → 成员**, choose **仅查看** (viewer) or **可编辑** (editor), then **添加** beside the correct Immich user. Remove the member there to revoke album access. A shared cat album can supply reference photos, but only editable albums can receive suggested additions. Members review their own candidates, not another person's private library.
 
@@ -255,6 +266,7 @@ bash scripts/ci-local.sh
 | 4 | Change-gated Playwright Chromium: 390×844 and 1280×800. Force locally with `bash scripts/ci-local.sh --full` |
 | 5 | Android changes: Gradle unit tests, debug APK, instrumentation build and emulator checks |
 | 6 | Optional post-deploy [live smoke tests](scripts/smoke-test.sh) and promotion or rollback |
+| Mac | Changes under `desktop/macos/**` run the [macOS workflow](.github/workflows/macos-client.yml): `swift test` on `macos-14`, then a universal `MikanHub.app` is packaged, self-checked and uploaded as a build artifact (attached automatically when a Release is published) |
 
 Before pushing, check both Web and Android impact and follow the [design guidelines](DESIGN_GUIDELINES.md) and [engineering guide](AGENTS.md). **Auto-CD is off by default**: eligible `main` pushes require `vars.ENABLE_AUTO_CD == 'true'` and a configured host. The [deployment helper](scripts/ci-deploy-to-vm.py) uses `VM_SSH_KEY`, pinned `VM_SSH_KNOWN_HOSTS`, an exclusive host lock, candidate validation and rollback.
 
