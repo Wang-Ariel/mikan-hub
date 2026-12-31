@@ -8,6 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -26,7 +27,9 @@ class DropFolderPackTest {
         val links: Map<String, String> = emptyMap(),
         val unopenable: Set<String> = emptySet(),
         val failMidRead: Set<String> = emptySet(),
-        val unknownSize: Set<String> = emptySet()
+        val unknownSize: Set<String> = emptySet(),
+        /** 打开时读到的内容与列目录时的大小不一致（读取期间被截断 / 改写）。 */
+        val changedOnRead: Map<String, ByteArray> = emptyMap()
     ) : FolderSource<String> {
         private fun real(p: String): String = links[p] ?: p
 
@@ -60,6 +63,7 @@ class DropFolderPackTest {
 
         fun open(path: String): InputStream? {
             if (path in unopenable) return null
+            changedOnRead[path]?.let { return ByteArrayInputStream(it) }
             val bytes = files[path] ?: return null
             if (path in failMidRead) {
                 return object : InputStream() {
@@ -434,5 +438,141 @@ class DropFolderPackTest {
         val f = NativeFolderPick.failure("文件夹是空的")
         assertFalse(f.getBoolean("ok"))
         assertNotNull(f.optString("message"))
+    }
+
+    // ---------- 复审修复（P1 / P2） ----------
+
+    @Test
+    fun safUriRootStartsAtTheSharedSubfolderNotTheTreeRoot() {
+        // 选择器给的 tree URI：从树根开始
+        assertEquals(SafUriRoot.Root(true, "primary:相册", "primary:相册"), SafUriRoot.parse(listOf("tree", "primary:相册")))
+        // 树里分享的子目录：必须从子目录开始，绝不扩大到整棵授权树
+        val sub = SafUriRoot.parse(listOf("tree", "primary:相册", "document", "primary:相册/2026/旅行"))!!
+        assertTrue(sub.isTree)
+        assertEquals("primary:相册", sub.treeId)
+        assertEquals("primary:相册/2026/旅行", sub.documentId)
+        // 普通文档 URI
+        assertEquals(SafUriRoot.Root(false, null, "primary:Download/资料"), SafUriRoot.parse(listOf("document", "primary:Download/资料")))
+        for (bad in listOf(emptyList(), listOf("tree"), listOf("tree", ""), listOf("tree", "a", "document"), listOf("tree", "a", "children", "b"), listOf("x", "y"))) {
+            assertNull(bad.toString(), SafUriRoot.parse(bad))
+        }
+        // 从子目录开始遍历时，兄弟目录里的内容不会被打包进来
+        val tree = MemTree(files = mapOf("相册/2026/旅行/a.jpg" to b("a"), "相册/2026/工作/机密.txt" to b("s"), "相册/根.txt" to b("r")))
+        val scan = FolderWalker.scan(tree, sub.documentId.removePrefix("primary:"), "旅行")
+        assertEquals(listOf("a.jpg"), scan.files.map { it.relPath })
+    }
+
+    @Test
+    fun allUnreadableReportsTheReasonInsteadOfEmpty() {
+        val scan = FolderWalker.scan(MemTree(files = mapOf("锁1/a" to b("a"), "锁2/b" to b("b")), unreadableDirs = setOf("锁1", "锁2")), "", "R")
+        val block = scan.block
+        assertTrue(block is FolderBlock.AllUnreadable)
+        assertEquals("文件夹里的 2 项都无法读取（如「锁1」：无法读取），没有可发送的内容", block!!.message)
+        assertEquals("文件夹里的 2 项都无法读取（如「锁1」），未添加任何文件", NativeFolderPick.uploadMessage(block))
+        val virtualOnly = FolderWalker.scan(MemTree(files = mapOf("云.docx" to b("v")), virtualFiles = setOf("云.docx")), "", "R")
+        assertTrue(virtualOnly.block is FolderBlock.AllUnreadable)
+    }
+
+    @Test
+    fun zipEntriesIncludingEmptyFoldersStayWithinTheLimit() {
+        val dirs = (1..6).map { "d$it" }.toSet()
+        val tree = MemTree(files = mapOf("f.txt" to b("x")), dirs = dirs)
+        val blocked = FolderWalker.scan(tree, "", "R", maxFiles = 5)
+        assertTrue(blocked.block is FolderBlock.TooManyEntries)
+        assertEquals("文件与空文件夹合计超过 5 项，请分批发送", blocked.block!!.message)
+        // 网页上传不保留空文件夹：不计条目上限
+        assertTrue(FolderWalker.scan(tree, "", "R", maxFiles = 5, maxEntries = Int.MAX_VALUE).ok)
+    }
+
+    @Test
+    fun zipAbortsWhenTheBytesReadDoNotMatchTheListedSize() {
+        for (changed in listOf(b("ab"), b("abcdefgh"))) {
+            val tree = MemTree(files = mapOf("ok.txt" to b("ok"), "改了.txt" to b("abcd")), changedOnRead = mapOf("改了.txt" to changed))
+            val scan = FolderWalker.scan(tree, "", "R")
+            try {
+                FolderZipper.write(ByteArrayOutputStream(), scan, open = { tree.open(it) })
+                fail("expected size mismatch abort")
+            } catch (e: FolderChangedException) {
+                assertEquals("改了.txt", e.path)
+                assertTrue(e.message!!.contains("大小发生了变化"))
+            }
+        }
+        // 大小未知的条目不做这项比较
+        val unknown = MemTree(files = mapOf("u.txt" to b("abcd")), unknownSize = setOf("u.txt"), changedOnRead = mapOf("u.txt" to b("ab")))
+        val r = FolderZipper.write(ByteArrayOutputStream(), FolderWalker.scan(unknown, "", "R"), open = { unknown.open(it) })
+        assertEquals(1, r.packedFiles)
+    }
+
+    @Test
+    fun sameNameSameSizeFilesMustCarryContentDigests() {
+        val tree = MemTree(
+            files = mapOf("上午/照片.jpg" to b("AAAAA"), "下午/照片.jpg" to b("BBBBB"), "唯一.txt" to b("x"), "其他/照片.jpg" to b("CCCCCC")),
+            unknownSize = setOf()
+        )
+        val scan = FolderWalker.scan(tree, "", "相册")
+        val amb = NativeFolderPick.ambiguousIndices(scan).map { scan.files[it].relPath }.toSet()
+        assertEquals(setOf("上午/照片.jpg", "下午/照片.jpg"), amb)
+        try {
+            NativeFolderPick.manifest("tok", scan, "req-1")
+            fail("ambiguous rows without digests must not produce a manifest")
+        } catch (_: IllegalArgumentException) {
+        }
+        val digests = NativeFolderPick.ambiguousIndices(scan).associateWith { NativeFolderPick.sha256Hex(tree.open(scan.files[it].handle)!!) }
+        val m = NativeFolderPick.manifest("tok", scan, "req-1", digests)
+        assertEquals("req-1", m.getString("requestId"))
+        val rows = m.getJSONArray("files")
+        val byPath = (0 until rows.length()).associate { rows.getJSONObject(it).getString("path") to rows.getJSONObject(it) }
+        assertEquals(64, byPath["相册/上午/照片.jpg"]!!.getString("sha256").length)
+        assertEquals(NativeFolderPick.sha256Hex(ByteArrayInputStream(b("AAAAA"))), byPath["相册/上午/照片.jpg"]!!.getString("sha256"))
+        assertFalse(byPath["相册/唯一.txt"]!!.has("sha256"))
+        assertFalse(byPath["相册/其他/照片.jpg"]!!.has("sha256"))
+        // SHA-256 已知值
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", NativeFolderPick.sha256Hex(ByteArrayInputStream(b("abc"))))
+        // 大小未知的同名文件与任何同名文件都算分不清
+        val unk = MemTree(files = mapOf("a/x.bin" to b("1"), "b/x.bin" to b("22")), unknownSize = setOf("a/x.bin"))
+        val us = FolderWalker.scan(unk, "", "R")
+        assertEquals(2, NativeFolderPick.ambiguousIndices(us).size)
+        // 失败 / 取消 / 忙碌的回报都带上这次选择的 requestId
+        val busy = NativeFolderPick.failure("正在读取上一个文件夹，请稍候", "req-9", busy = true)
+        assertEquals("req-9", busy.getString("requestId"))
+        assertTrue(busy.getBoolean("busy"))
+        assertTrue(NativeFolderPick.failure("", "req-8", cancelled = true).getBoolean("cancelled"))
+    }
+
+    @Test
+    fun packDirCleanerRetriesFailedDeletesAndNeverLeavesItsRoot() {
+        val root = kotlin.io.path.createTempDirectory("pack-root").toFile()
+        val outside = kotlin.io.path.createTempDirectory("outside").toFile()
+        try {
+            val s1 = File(root, "s1").apply { mkdirs(); File(this, "a.zip").writeText("z") }
+            assertTrue(PackDirCleaner.delete(root, s1))
+            assertFalse(s1.exists())
+
+            val stuck = File(root, "stuck").apply { mkdirs(); File(this, "b.zip").writeText("z") }
+            assertFalse(PackDirCleaner.delete(root, stuck) { false })
+            assertTrue(File(root, PackDirCleaner.PENDING_FILE).readText().contains("stuck"))
+            assertFalse("outside the root is never touched", PackDirCleaner.delete(root, outside))
+            assertTrue(outside.exists())
+
+            val fresh = File(root, "fresh").apply { mkdirs() }
+            val old = File(root, "old").apply { mkdirs(); setLastModified(1_000L) }
+            val now = System.currentTimeMillis()
+            // 待清理清单里的目录不论新旧都重试；旧会话目录按年龄清理；新会话目录保留
+            assertEquals(2, PackDirCleaner.sweep(root, now, 6L * 60 * 60 * 1000))
+            assertFalse(stuck.exists())
+            assertFalse(old.exists())
+            assertTrue(fresh.exists())
+            assertFalse(File(root, PackDirCleaner.PENDING_FILE).exists())
+
+            // 清扫时也删不掉的旧目录：记账，下次再试
+            fresh.deleteRecursively()
+            val locked = File(root, "locked").apply { mkdirs(); setLastModified(1_000L) }
+            assertEquals(0, PackDirCleaner.sweep(root, now, 1L) { it != locked && it.deleteRecursively() })
+            assertTrue(File(root, PackDirCleaner.PENDING_FILE).readText().contains("locked"))
+            assertEquals(1, PackDirCleaner.sweep(root, now, 1L))
+        } finally {
+            root.deleteRecursively()
+            outside.deleteRecursively()
+        }
     }
 }

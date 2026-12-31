@@ -29,7 +29,7 @@ const TRIP = {
 // 在页面里构造与 Chrome / Safari 一致的拖放：webkitGetAsEntry 目录项（readEntries 分批），条目里是真实 File
 async function dropFolder(page, spec, opts = {}) {
   await page.evaluate(
-    ({ spec, failDirs, extraFiles }) => {
+    ({ spec, failDirs, extraFiles, delay }) => {
       const tree = {};
       for (const [rel, content] of Object.entries(spec)) {
         const segs = rel.split("/");
@@ -58,7 +58,7 @@ async function dropFolder(page, spec, opts = {}) {
                   const batch = kids.slice(pos, pos + 2);
                   pos += 2;
                   cb(batch);
-                }, 0),
+                }, delay),
             };
           },
         };
@@ -72,7 +72,7 @@ async function dropFolder(page, spec, opts = {}) {
       Object.defineProperty(ev, "dataTransfer", { value: dt });
       document.body.dispatchEvent(ev);
     },
-    { spec, failDirs: opts.failDirs || [], extraFiles: opts.extraFiles || [] }
+    { spec, failDirs: opts.failDirs || [], extraFiles: opts.extraFiles || [], delay: opts.delay || 0 }
   );
 }
 
@@ -151,6 +151,24 @@ try {
   await phone.locator(".drop-item", { hasText: "资料.zip" }).waitFor();
   await phone.locator(".drop-item", { hasText: "便签.txt" }).waitFor();
   ok("文件夹与普通文件混拖：便签.txt 原样发送、资料 打包成 资料.zip，一次送达");
+
+  // P0-1：拖入时选中手机 → 打包期间尝试改选家人「member」→ 按钮已锁定，最终只发给手机，家人收不到
+  await desk.locator("#drop-toast").waitFor({ state: "hidden", timeout: 8000 }).catch(() => {});
+  const memberChip = desk.locator('.drop-person', { hasText: "member" });
+  const memberId = await memberChip.getAttribute("data-user");
+  await dropFolder(desk, { "冻结目标/a.txt": "a", "冻结目标/子/b.txt": "b", "冻结目标/子/孙/c.txt": "c" }, { delay: 400 });
+  await desk.waitForFunction(() => document.querySelector('[data-op="target"]')?.disabled === true);
+  assert.equal(await memberChip.isDisabled(), true, "target chips are locked while packing");
+  await desk.evaluate(() => document.querySelector(".drop-person").click());
+  assert.equal(await chip.getAttribute("aria-pressed"), "true", "the frozen target stays selected");
+  await desk.waitForFunction(() => /1 个文件已发送到/.test(document.querySelector("#drop-toast")?.textContent || ""), null, { timeout: 15000 });
+  await phone.locator(".drop-item", { hasText: "冻结目标.zip" }).waitFor();
+  const famList = await (await fetch(`${base}/api/drop/items?device=`, { headers: { Cookie: ctx.ownerCookie } })).json();
+  const frozenItem = famList.items.find((x) => x.filename === "冻结目标.zip");
+  assert.ok(frozenItem && frozenItem.to && frozenItem.to.deviceId === phone.deviceId, `sent to the frozen device only: ${JSON.stringify(frozenItem && frozenItem.to)}`);
+  assert.notEqual(frozenItem.to.userId, memberId);
+  assert.equal(await memberChip.isDisabled(), false, "chips unlock after sending");
+  ok("P0-1：拖入时冻结收件人；打包期间目标按钮锁定、强点也无效，最终只发给原目标，结束后自动解锁");
 
   // 负向：子目录读不到 → 整批不发，如实说明
   const before = (await (await fetch(`${base}/api/drop/items?device=${encodeURIComponent(phone.deviceId)}`, { headers: { Cookie: ctx.ownerCookie } })).json()).items.length;

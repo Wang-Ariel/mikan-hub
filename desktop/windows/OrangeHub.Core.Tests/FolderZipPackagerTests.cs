@@ -336,7 +336,7 @@ public sealed class FolderZipPackagerTests : IDisposable
                 sent.Add((Path.GetFileName(p), File.ReadAllBytes(p)));
                 return Task.CompletedTask;
             },
-            _ => throw new InvalidOperationException("no confirmation expected"),
+            (_, _) => throw new InvalidOperationException("no confirmation expected"),
             store,
             statuses.Add);
         Assert.True(result.AllSucceeded);
@@ -363,7 +363,7 @@ public sealed class FolderZipPackagerTests : IDisposable
                 sent++;
                 return Task.CompletedTask;
             },
-            _ => Task.FromResult(true),
+            (_, _) => Task.FromResult(true),
             store));
         Assert.Equal("文件夹「空的」是空的，没有可发送的内容；本次未发送任何内容", ex.Message);
         Assert.Equal(0, sent);
@@ -386,7 +386,7 @@ public sealed class FolderZipPackagerTests : IDisposable
                 sent.Add(p);
                 return Task.CompletedTask;
             },
-            q =>
+            (q, _) =>
             {
                 asked = q;
                 return Task.FromResult(false);
@@ -405,7 +405,7 @@ public sealed class FolderZipPackagerTests : IDisposable
                 sent.Add(Path.GetFileName(p));
                 return Task.CompletedTask;
             },
-            _ => Task.FromResult(true),
+            (_, _) => Task.FromResult(true),
             store);
         Assert.True(accepted.AllSucceeded);
         Assert.Equal(new[] { "锁.zip" }, sent);
@@ -420,7 +420,7 @@ public sealed class FolderZipPackagerTests : IDisposable
         var result = await FolderAwareSendBatch.SendAsync(
             new[] { folder },
             (_, _) => throw new HttpRequestException("网络断开"),
-            _ => Task.FromResult(true),
+            (_, _) => Task.FromResult(true),
             store);
         Assert.False(result.AllSucceeded);
         Assert.Equal(new[] { folder }, result.RemainingOriginalPaths);
@@ -462,7 +462,7 @@ public sealed class FolderZipPackagerTests : IDisposable
         var result = await FolderAwareSendBatch.SendAsync(
             new[] { folder },
             (p, ct) => client.SendFileAsync("dev-win-1234567890abcdef", target, p, ct),
-            _ => Task.FromResult(true),
+            (_, _) => Task.FromResult(true),
             temp);
         Assert.True(result.AllSucceeded);
         Assert.NotNull(body);
@@ -483,6 +483,166 @@ public sealed class FolderZipPackagerTests : IDisposable
             if (haystack.AsSpan(i, needle.Length).SequenceEqual(needle)) return i;
         }
         return -1;
+    }
+
+    // ---------- 复审修复（P1 / P2） ----------
+
+    [Fact]
+    public void Pack_SubfolderSwappedForAJunctionAfterScan_IsRejectedAtHandleLevel()
+    {
+        Write("相册/子/a.txt", "inside");
+        Write("相册/b.txt", "b");
+        var outside = Path.GetDirectoryName(Write("机密/a.txt", "SECRET"))!;
+        var folder = Path.Combine(_tempDir, "相册");
+        var scan = FolderZipPackager.Scan(folder);
+        Assert.False(scan.IsBlocked);
+        Assert.NotNull(scan.RootFinalPath);
+        // TOCTOU：扫描之后把子目录换成指向外部的联接点（里面有同名、同大小的文件）
+        Directory.Move(Path.Combine(folder, "子"), Path.Combine(_tempDir, "子-原来的"));
+        if (!TryJunction(Path.Combine(folder, "子"), outside)) return;
+        var zipPath = Path.Combine(_tempDir, "out", "相册.zip");
+        var result = FolderZipPackager.Pack(scan, zipPath);
+        var p = Assert.Single(result.Problems);
+        Assert.Equal("子/a.txt", p.RelativePath);
+        Assert.Contains("位置发生了变化", p.Reason);
+        var entries = ReadZip(zipPath);
+        Assert.DoesNotContain(entries, e => Encoding.UTF8.GetString(e.Data).Contains("SECRET"));
+        Assert.Equal(new[] { "相册/", "相册/b.txt" }, entries.Select(e => e.Name));
+    }
+
+    [Fact]
+    public void Pack_RootMovedOrSwappedAfterScan_IsRefused()
+    {
+        Write("根/a.txt", "a");
+        var elsewhere = Path.GetDirectoryName(Write("别处/a.txt", "x"))!;
+        var folder = Path.Combine(_tempDir, "根");
+        var scan = FolderZipPackager.Scan(folder);
+        Directory.Move(folder, Path.Combine(_tempDir, "根-搬走了"));
+        if (!TryJunction(folder, elsewhere)) return;
+        var zipPath = Path.Combine(_tempDir, "out", "根.zip");
+        var ex = Assert.Throws<FolderPackException>(() => FolderZipPackager.Pack(scan, zipPath));
+        Assert.Equal("在检查后被移动或替换，已取消打包", ex.Message);
+        Assert.False(File.Exists(zipPath));
+    }
+
+    [Fact]
+    public void Pack_FileChangedSizeAfterScan_AbortsTheWholeArchive()
+    {
+        var f = Write("变/a.txt", "abcd");
+        Write("变/b.txt", "b");
+        var scan = FolderZipPackager.Scan(Path.Combine(_tempDir, "变"));
+        var zipPath = Path.Combine(_tempDir, "out", "变.zip");
+        foreach (var changed in new[] { "ab", "abcdefgh" })
+        {
+            File.WriteAllText(f, changed);
+            var ex = Assert.Throws<FolderPackException>(() => FolderZipPackager.Pack(scan, zipPath));
+            Assert.Equal("里的「a.txt」在读取时大小发生了变化（可能正在被修改），已取消打包", ex.Message);
+            Assert.False(File.Exists(zipPath));
+        }
+    }
+
+    [Fact]
+    public void Scan_AllUnreadableReportsTheReason_AndEntriesIncludeEmptyFolders()
+    {
+        var target = Path.GetDirectoryName(Write("目标/x.txt", "x"))!;
+        Dir("只有链接");
+        if (TryJunction(Path.Combine(_tempDir, "只有链接", "链接1"), target) && TryJunction(Path.Combine(_tempDir, "只有链接", "链接2"), target))
+        {
+            var scan = FolderZipPackager.Scan(Path.Combine(_tempDir, "只有链接"));
+            Assert.Equal("文件夹「只有链接」里的 2 项都无法读取（如「链接1」：快捷链接（符号链接 / 联接点），不跟随），没有可发送的内容", scan.DisplayBlockMessage);
+        }
+        Write("条目/f.txt", "f");
+        Dir("条目/d1");
+        Dir("条目/d2");
+        Dir("条目/d3");
+        var tooMany = FolderZipPackager.Scan(Path.Combine(_tempDir, "条目"), new FolderPackLimits(MaxFiles: 4));
+        Assert.Equal("文件夹「条目」文件与空文件夹合计超过 4 项，请分批发送", tooMany.DisplayBlockMessage);
+    }
+
+    [Fact]
+    public async Task SendBatch_MissingPathsAreListedAsFailures_NotDropped()
+    {
+        var real = Write("在.txt", "here");
+        var missing = Path.Combine(_tempDir, "不在了.txt");
+        var store = new FolderPackTempStore(Path.Combine(_tempDir, "store"));
+        var sent = new List<string>();
+        var result = await FolderAwareSendBatch.SendAsync(
+            new[] { missing, real },
+            (p, _) =>
+            {
+                sent.Add(Path.GetFileName(p));
+                return Task.CompletedTask;
+            },
+            (_, _) => Task.FromResult(true),
+            store);
+        Assert.Equal(new[] { "在.txt" }, sent);
+        var failed = Assert.Single(result.Batch.FailedFiles);
+        Assert.Equal(missing, failed.FilePath);
+        Assert.Contains("找不到或无法访问", failed.ErrorMessage);
+        Assert.Equal(new[] { missing }, result.RemainingOriginalPaths);
+        Assert.Contains("不在了.txt", result.BuildSummaryMessage());
+    }
+
+    [Fact]
+    public async Task SendBatch_CancelWhileTheConfirmationIsOpen_CleansUpAndSendsNothing()
+    {
+        Write("锁/a.txt", "a");
+        var locked = Write("锁/b.txt", "b");
+        var store = new FolderPackTempStore(Path.Combine(_tempDir, "store"));
+        using var hold = new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.None);
+        using var cts = new CancellationTokenSource();
+        var sent = 0;
+        var asked = new TaskCompletionSource();
+        var run = FolderAwareSendBatch.SendAsync(
+            new[] { Path.Combine(_tempDir, "锁") },
+            (_, _) =>
+            {
+                sent++;
+                return Task.CompletedTask;
+            },
+            async (_, token) =>
+            {
+                asked.SetResult();
+                await Task.Delay(Timeout.Infinite, token);
+                return true;
+            },
+            store,
+            ct: cts.Token);
+        await asked.Task;
+        Assert.NotEmpty(Directory.EnumerateDirectories(store.Root));
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.Equal(0, sent);
+        Assert.Empty(Directory.EnumerateDirectories(store.Root));
+    }
+
+    [Fact]
+    public void TempStore_FailedDeleteIsRecorded_AndRetriedOnTheNextSweep()
+    {
+        var store = new FolderPackTempStore(Path.Combine(_tempDir, "store"));
+        var session = store.CreateSessionDirectory();
+        var zip = Path.Combine(session, "旅行.zip");
+        File.WriteAllText(zip, "z");
+        using (new FileStream(zip, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.False(store.DeleteSession(session));
+            Assert.Contains(Path.GetFileName(session), File.ReadAllText(Path.Combine(store.Root, FolderPackTempStore.PendingFileName)));
+            Assert.True(Directory.Exists(session));
+        }
+        // 下次启动：不论新旧，记过账的残留都会重试
+        Assert.Equal(1, store.SweepStale(TimeSpan.FromDays(365)));
+        Assert.False(Directory.Exists(session));
+        Assert.False(File.Exists(Path.Combine(store.Root, FolderPackTempStore.PendingFileName)));
+    }
+
+    [Fact]
+    public void FinalPathPrefixesAreStripped()
+    {
+        Assert.Equal(@"C:\Users\me\旅行", NativePaths.StripPrefix(@"\\?\C:\Users\me\旅行"));
+        Assert.Equal(@"\\server\share\x", NativePaths.StripPrefix(@"\\?\UNC\server\share\x"));
+        Assert.Equal(@"C:\x", NativePaths.StripPrefix(@"C:\x"));
+        var dir = Dir("真实路径");
+        Assert.Equal(Path.GetFullPath(dir), NativePaths.FinalPathOfDirectory(dir), ignoreCase: true);
     }
 
     private sealed class SyncProgress : IProgress<(int Done, int Total)>

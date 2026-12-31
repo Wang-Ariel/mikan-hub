@@ -1,5 +1,9 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 using System.Text.RegularExpressions;
 
 namespace OrangeHub.Core.Drop;
@@ -27,7 +31,9 @@ public sealed record FolderScanResult(
     int JunkSkipped,
     IReadOnlyList<FolderPackProblem> Problems,
     string? BlockMessage,
-    long RawBytes)
+    long RawBytes,
+    /// <summary>Final path of the folder as resolved by the file system at scan time (all links resolved).</summary>
+    string? RootFinalPath = null)
 {
     public bool IsBlocked => BlockMessage is not null;
 
@@ -155,12 +161,15 @@ public static class FolderZipPackager
         var junk = 0;
         long total = 0;
 
+        string? rootFinal = null;
         FolderScanResult Result(string? block) =>
-            new(root.FullName, rootName, block is null ? files : Array.Empty<FolderScanFile>(), emptyDirs, junk, problems, block, total);
+            new(root.FullName, rootName, block is null ? files : Array.Empty<FolderScanFile>(), emptyDirs, junk, problems, block, total, rootFinal);
 
         if (!root.Exists) return Result("不存在或已被移走");
         if (IsLink(root)) return Result("本身是快捷链接（符号链接 / 联接点），为安全起见不跟随，请直接选择真实文件夹");
         if (root.Parent is null) return Result("是整个磁盘，请选择其中的文件夹");
+        rootFinal = NativePaths.FinalPathOfDirectory(root.FullName);
+        if (rootFinal is null) return Result("无法确认真实位置，请检查权限");
 
         var rootPrefix = root.FullName.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         var queue = new Queue<(DirectoryInfo Dir, string Rel)>();
@@ -249,10 +258,17 @@ public static class FolderZipPackager
                 if (total > limits.MaxRawBytes) return Result($"原始大小超过 {FormatSize(limits.MaxRawBytes)} 上限，请分批发送");
             }
             if (kept == 0 && rel.Length > 0) emptyDirs.Add(rel);
+            // ZIP entries = files + empty folders + the top folder
+            if ((long)files.Count + emptyDirs.Count + 1 > limits.MaxFiles) return Result($"文件与空文件夹合计超过 {limits.MaxFiles} 项，请分批发送");
         }
 
         if (files.Count == 0)
         {
+            // Nothing readable: report why, never "empty"
+            if (problems.Count > 0)
+            {
+                return Result($"里的 {problems.Count} 项都无法读取（如「{problems[0].RelativePath}」：{problems[0].Reason}），没有可发送的内容");
+            }
             return Result(junk > 0 ? $"里只有系统文件（已跳过 {junk} 个），没有可发送的内容" : "是空的，没有可发送的内容");
         }
         return Result(null);
@@ -282,6 +298,14 @@ public static class FolderZipPackager
         ArgumentNullException.ThrowIfNull(scan);
         if (scan.IsBlocked) throw new FolderPackException(scan.BlockMessage!);
         limits ??= FolderPackLimits.Default;
+        // The folder must still be the one that was scanned (not moved or swapped for a link since).
+        var rootFinal = scan.RootFinalPath;
+        var rootNow = NativePaths.FinalPathOfDirectory(scan.FolderPath);
+        if (rootFinal is null || rootNow is null || !string.Equals(rootFinal, rootNow, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new FolderPackException("在检查后被移动或替换，已取消打包");
+        }
+        var rootPrefix = rootFinal.TrimEnd('\\') + "\\";
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(zipPath))!);
         var unreadable = new List<FolderPackProblem>();
         var packed = 0;
@@ -320,12 +344,22 @@ public static class FolderZipPackager
                             unreadable.Add(new FolderPackProblem(f.RelativePath, "无法读取"));
                             continue;
                         }
+                        // Handle-level boundary check: whatever was actually opened (after every link and directory
+                        // swap since the scan) must resolve strictly inside the chosen folder; otherwise skip it.
+                        var opened = NativePaths.FinalPathOfHandle(input.SafeFileHandle);
+                        if (opened is null || !opened.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            input.Dispose();
+                            unreadable.Add(new FolderPackProblem(f.RelativePath, "检查后位置发生了变化（可能被替换为链接），已跳过"));
+                            continue;
+                        }
                         using (input)
                         {
                             var level = StoredExtensions.Contains(Path.GetExtension(f.RelativePath)) ? CompressionLevel.NoCompression : CompressionLevel.Optimal;
                             var entry = zip.CreateEntry(entryName, level);
                             entry.LastWriteTime = ClampZipTime(f.LastWriteTimeUtc);
                             using var output = entry.Open();
+                            long read = 0;
                             while (true)
                             {
                                 ct.ThrowIfCancellationRequested();
@@ -339,7 +373,14 @@ public static class FolderZipPackager
                                     throw new FolderPackException($"里的「{f.RelativePath}」读取出错，已取消打包", ex);
                                 }
                                 if (n <= 0) break;
+                                read += n;
+                                if (read > f.Length) break;
                                 output.Write(buffer, 0, n);
+                            }
+                            // Truncated or rewritten while reading: the archive would not represent the file.
+                            if (read != f.Length)
+                            {
+                                throw new FolderPackException($"里的「{f.RelativePath}」在读取时大小发生了变化（可能正在被修改），已取消打包");
                             }
                         }
                         packed++;
@@ -481,34 +522,160 @@ public sealed class FolderPackTempStore
         return path;
     }
 
-    public void DeleteSession(string? sessionDirectory)
+    public const string PendingFileName = ".pending-cleanup";
+
+    private string PendingFile => Path.Combine(_root, PendingFileName);
+
+    private bool IsInside(string full) =>
+        full.StartsWith(Path.GetFullPath(_root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+    private static bool TryDeleteDirectory(string dir, int attempts)
     {
-        if (string.IsNullOrEmpty(sessionDirectory)) return;
-        var full = Path.GetFullPath(sessionDirectory);
-        // Only ever delete our own session folders.
-        if (!full.StartsWith(Path.GetFullPath(_root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return;
-        try { Directory.Delete(full, recursive: true); } catch { }
+        for (var i = 0; i < attempts; i++)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) return true;
+                Directory.Delete(dir, recursive: true);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (i + 1 < attempts) Thread.Sleep(150);
+            }
+        }
+        return !Directory.Exists(dir);
     }
 
+    private readonly object _pendingLock = new();
+
+    private void RecordPending(string dirName)
+    {
+        lock (_pendingLock)
+        {
+            try
+            {
+                Directory.CreateDirectory(_root);
+                File.AppendAllText(PendingFile, dirName + Environment.NewLine);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Trace.TraceWarning($"MikanHubDrop: could not record pending cleanup: {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Deletes our own session folder (retrying briefly while files are still being released). A folder that still
+    /// cannot be deleted is recorded and retried by <see cref="SweepStale"/> on the next start.
+    /// </summary>
+    public bool DeleteSession(string? sessionDirectory)
+    {
+        if (string.IsNullOrEmpty(sessionDirectory)) return true;
+        var full = Path.GetFullPath(sessionDirectory);
+        // Only ever delete our own session folders.
+        if (!IsInside(full)) return false;
+        if (TryDeleteDirectory(full, attempts: 3)) return true;
+        Trace.TraceWarning($"MikanHubDrop: temporary folder archive could not be deleted yet ({Path.GetFileName(full)}); will retry on next start");
+        RecordPending(Path.GetFileName(full));
+        return false;
+    }
+
+    /// <summary>Retries every recorded leftover (regardless of age), then removes sessions older than <paramref name="maxAge"/>.</summary>
     public int SweepStale(TimeSpan maxAge)
     {
         if (!Directory.Exists(_root)) return 0;
         var removed = 0;
-        foreach (var dir in Directory.EnumerateDirectories(_root))
+        var still = new List<string>();
+        lock (_pendingLock)
         {
-            try
+            if (File.Exists(PendingFile))
             {
-                if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(dir) > maxAge)
+                foreach (var name in File.ReadAllLines(PendingFile).Select(l => l.Trim()).Where(l => l.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
                 {
-                    Directory.Delete(dir, recursive: true);
-                    removed++;
+                    var dir = Path.GetFullPath(Path.Combine(_root, name));
+                    if (!IsInside(dir) || !Directory.Exists(dir)) continue;
+                    if (TryDeleteDirectory(dir, attempts: 1)) removed++;
+                    else still.Add(name);
+                }
+                try
+                {
+                    if (still.Count == 0) File.Delete(PendingFile);
+                    else File.WriteAllLines(PendingFile, still);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Trace.TraceWarning($"MikanHubDrop: could not update pending cleanup list: {ex.Message}");
                 }
             }
-            catch
+        }
+        foreach (var dir in Directory.EnumerateDirectories(_root))
+        {
+            var name = Path.GetFileName(dir);
+            if (still.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
+            try
             {
-                // In use by another picker or already gone.
+                if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(dir) <= maxAge) continue;
             }
+            catch (IOException)
+            {
+                continue;
+            }
+            if (TryDeleteDirectory(dir, attempts: 1)) removed++;
+            else RecordPending(name);
         }
         return removed;
+    }
+}
+
+/// <summary>Win32 final-path resolution, used to check where an opened handle really points.</summary>
+internal static class NativePaths
+{
+    private const uint FILE_NAME_NORMALIZED = 0x0;
+    private const uint VOLUME_NAME_DOS = 0x0;
+    private const uint FILE_READ_ATTRIBUTES = 0x80;
+    private const uint FILE_SHARE_ALL = 0x1 | 0x2 | 0x4;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, [Out] char[] lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    /// <summary>Final path of an open handle without the long-path prefix; null when it cannot be resolved.</summary>
+    public static string? FinalPathOfHandle(SafeFileHandle handle)
+    {
+        if (handle.IsInvalid || handle.IsClosed) return null;
+        var buf = new char[1024];
+        while (true)
+        {
+            var n = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            if (n == 0) return null;
+            if (n < buf.Length) return StripPrefix(new string(buf, 0, (int)n));
+            if (n > 32768) return null;
+            buf = new char[n + 1];
+        }
+    }
+
+    /// <summary>Final path of a directory, with every link on the way resolved by the file system.</summary>
+    public static string? FinalPathOfDirectory(string path)
+    {
+        using var h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
+        if (h.IsInvalid)
+        {
+            Trace.TraceWarning($"MikanHubDrop: cannot open folder handle ({new Win32Exception(Marshal.GetLastWin32Error()).Message})");
+            return null;
+        }
+        return FinalPathOfHandle(h);
+    }
+
+    internal static string StripPrefix(string p)
+    {
+        if (p.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + p[8..];
+        if (p.StartsWith(@"\\?\", StringComparison.Ordinal)) return p[4..];
+        return p;
     }
 }

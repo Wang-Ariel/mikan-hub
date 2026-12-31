@@ -36,6 +36,8 @@ public sealed class SendPickerForm : Form
     private readonly FolderPackTempStore _packStore = new();
     private readonly Dictionary<string, FolderPreview> _folderPreviews = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _previewCts;
+    // 当前内容里有不能发送的文件夹（空 / 超限 / 读不出）：发送入口全部禁用，直到换了内容
+    private string? _payloadBlockMessage;
     private DropTarget? _rememberedTarget;
     private CancellationTokenSource? _sendCts;
     private bool _isSending;
@@ -326,11 +328,11 @@ public sealed class SendPickerForm : Form
         {
             if (e.Data?.GetData(DataFormats.FileDrop) is string[] files)
             {
-                // 文件与文件夹都收；文件夹在发送时自动打包成「文件夹名.zip」
-                var existing = files.Where(p => File.Exists(p) || Directory.Exists(p)).ToArray();
-                if (existing.Length > 0)
+                // 文件与文件夹都收（文件夹在发送时自动打包成「文件夹名.zip」）；找不到的路径照样列出并在发送时计入失败
+                var dropped = files.Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
+                if (dropped.Length > 0)
                 {
-                    _payload = new DropPayload(DropPayloadKind.Files, FilePaths: existing);
+                    _payload = new DropPayload(DropPayloadKind.Files, FilePaths: dropped);
                     ApplyPayloadToUi();
                 }
             }
@@ -549,9 +551,23 @@ public sealed class SendPickerForm : Form
         return card;
     }
 
+    /// <summary>发送入口（设备卡片与「立即发送」）只在没有发送中、内容也没被拦下时可用。</summary>
+    private void UpdateSendEnabled()
+    {
+        if (IsDisposed) return;
+        var enabled = !_isSending && _payloadBlockMessage is null;
+        _targetsFlow.Enabled = enabled;
+        _quickSendBtn.Enabled = enabled;
+    }
+
     private async Task SendToTargetAsync(DropTarget target)
     {
         if (_isSending) return;
+        if (_payloadBlockMessage is not null)
+        {
+            SetFooter(_payloadBlockMessage, isError: true);
+            return;
+        }
 
         if (_payload.Kind is DropPayloadKind.Empty or DropPayloadKind.Text)
         {
@@ -653,8 +669,7 @@ public sealed class SendPickerForm : Form
 
             if (!IsDisposed)
             {
-                _targetsFlow.Enabled = true;
-                _quickSendBtn.Enabled = true;
+                UpdateSendEnabled();
                 _refreshBtn.Enabled = true;
                 _cancelSendBtn.Visible = false;
             }
@@ -680,8 +695,16 @@ public sealed class SendPickerForm : Form
             var fileCount = 0;
             var names = new List<string>();
             var folders = new List<string>();
+            var missing = 0;
             foreach (var p in _payload.FilePaths)
             {
+                if (!File.Exists(p) && !Directory.Exists(p))
+                {
+                    // 找不到 / 无法访问：照样列出，发送时计入失败，不悄悄去掉
+                    missing++;
+                    names.Add($"「{Path.GetFileName(p.TrimEnd('\\', '/'))}」找不到或无法访问");
+                    continue;
+                }
                 if (FolderAwareSendBatch.IsFolder(p))
                 {
                     folders.Add(p);
@@ -697,14 +720,22 @@ public sealed class SendPickerForm : Form
             var parts = new List<string>();
             if (fileCount > 0) parts.Add($"{fileCount} 个文件");
             if (folders.Count > 0) parts.Add($"{folders.Count} 个文件夹");
+            if (missing > 0) parts.Add($"{missing} 个找不到");
             _filesSummaryLabel.Text = fileCount > 0
                 ? $"已选 {string.Join("、", parts)} · 文件共 {FormatSize(totalBytes)}"
                 : $"已选 {string.Join("、", parts)}";
             _filesNamesLabel.Text = string.Join("、", names);
+            _payloadBlockMessage = folders.Select(f => _folderPreviews.TryGetValue(f, out var fp) ? fp : null)
+                .FirstOrDefault(fp => fp is { IsBlocked: true })?.BlockMessage;
+            UpdateSendEnabled();
+            if (_payloadBlockMessage is not null) SetFooter(_payloadBlockMessage, isError: true);
+            else if (missing > 0) SetFooter($"有 {missing} 个路径找不到或无法访问，发送时会列为失败。", isError: true);
             if (folders.Any(f => !_folderPreviews.ContainsKey(f))) _ = RefreshFolderPreviewsAsync(folders);
         }
         else if (_payload.Kind == DropPayloadKind.Image && _payload.ImagePngBytes is { Length: > 0 })
         {
+            _payloadBlockMessage = null;
+            UpdateSendEnabled();
             _payloadHeaderLabel.Text = "待发送剪贴板截图";
             _messageBox.Visible = false;
             _filesSummaryPanel.Visible = true;
@@ -714,6 +745,8 @@ public sealed class SendPickerForm : Form
         }
         else
         {
+            _payloadBlockMessage = null;
+            UpdateSendEnabled();
             _payloadHeaderLabel.Text = "待发送文字 / 链接";
             _filesSummaryPanel.Visible = false;
             _messageBox.Visible = true;
@@ -751,9 +784,10 @@ public sealed class SendPickerForm : Form
             }
             if (IsDisposed || cts.IsCancellationRequested) return;
             ApplyPayloadToUi();
-            var blocked = folders.Select(f => _folderPreviews[f]).FirstOrDefault(p => p.IsBlocked);
-            if (blocked is not null) SetFooter(blocked.BlockMessage!, isError: true);
-            else if (folders.Any(f => _folderPreviews[f].ProblemCount > 0)) SetFooter("文件夹里有无法打包的条目，发送前会列出并请你确认。", isError: false);
+            if (_payloadBlockMessage is null && folders.Any(f => _folderPreviews[f].ProblemCount > 0))
+            {
+                SetFooter("文件夹里有无法打包的条目，发送前会列出并请你确认。", isError: false);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -775,12 +809,15 @@ public sealed class SendPickerForm : Form
     }
 
     /// <summary>有读不到 / 链接等被跳过的条目时，在界面线程上让用户确认是否仍发送其余内容。</summary>
-    private Task<bool> ConfirmSkippedOnUiAsync(string question)
+    private Task<bool> ConfirmSkippedOnUiAsync(string question, CancellationToken ct)
     {
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // 关闭窗口 / 取消发送 / 退出登录时立即结束等待，发送流程随即进入确定的清理
+        var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+        _ = tcs.Task.ContinueWith(_ => reg.Dispose(), TaskScheduler.Default);
         void Ask()
         {
-            if (IsDisposed)
+            if (IsDisposed || ct.IsCancellationRequested)
             {
                 tcs.TrySetResult(false);
                 return;

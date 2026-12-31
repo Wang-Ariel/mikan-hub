@@ -1,5 +1,6 @@
 package org.orangehub.app
 
+import java.io.File
 import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -129,6 +130,14 @@ sealed class FolderBlock(val message: String) {
     class Empty(val junk: Int) : FolderBlock(if (junk > 0) "文件夹里只有系统文件（已跳过 $junk 个），没有可发送的内容" else "文件夹是空的，没有可发送的内容")
     class TooManyFiles(val limit: Int) : FolderBlock("文件夹超过 $limit 个文件，请分批发送")
     class TooLarge(total: Long, limit: Long) : FolderBlock("文件夹原始大小 ${DropFormat.bytes(total)} 超过 ${DropFormat.bytes(limit)} 上限，请分批发送")
+
+    /** 一个可读的文件都没有，但有读不到 / 名称不合法的条目：报读不到的原因，不误报「空文件夹」。 */
+    class AllUnreadable(val problems: List<FolderProblem>) : FolderBlock(
+        "文件夹里的 ${problems.size} 项都无法读取（如「${problems.first().path}」：${problems.first().reason}），没有可发送的内容"
+    )
+
+    /** 压缩包条目（文件 + 空文件夹 + 顶层文件夹）超过上限。 */
+    class TooManyEntries(val limit: Int) : FolderBlock("文件与空文件夹合计超过 $limit 项，请分批发送")
 }
 
 data class FolderScan<H>(
@@ -155,7 +164,9 @@ object FolderWalker {
         rootDisplayName: String?,
         maxFiles: Int = FolderRules.MAX_FILES,
         maxTotalBytes: Long = FolderRules.MAX_TOTAL_BYTES,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        /** 压缩包条目上限（文件 + 空文件夹 + 顶层文件夹）；网页上传不保留空文件夹，传 Int.MAX_VALUE。 */
+        maxEntries: Int = maxFiles
     ): FolderScan<H> {
         val rootName = FolderRules.safeArchiveName(rootDisplayName)
         val files = ArrayList<FolderFileEntry<H>>()
@@ -225,8 +236,9 @@ object FolderWalker {
             }
             // 一项都没留下的目录作为空目录保留（父目录由路径隐含）
             if (kept == 0 && dirRel.isNotEmpty()) emptyDirs.add(dirRel)
+            if (maxEntries != Int.MAX_VALUE && files.size.toLong() + emptyDirs.size + 1 > maxEntries) return result(FolderBlock.TooManyEntries(maxEntries))
         }
-        if (files.isEmpty()) return result(FolderBlock.Empty(junk))
+        if (files.isEmpty()) return result(if (problems.isNotEmpty()) FolderBlock.AllUnreadable(problems.toList()) else FolderBlock.Empty(junk))
         return result(null)
     }
 }
@@ -235,6 +247,9 @@ class FolderCancelledException : IOException("已取消")
 
 /** 打包后超过服务器单次上限：已写出的部分作废。 */
 class FolderZipTooLargeException(val limit: Long) : IOException("打包后超过 ${DropFormat.bytes(limit)} 上限，请分批发送")
+
+/** 读完后的字节数与列目录时的大小不一致：文件在读取中被截断或改写，压缩包不能代表它，只能整体作废。 */
+class FolderChangedException(val path: String) : IOException("「$path」在读取时大小发生了变化（可能正在被修改），已取消打包")
 
 /** 文件夹里的文件一个都打不开。 */
 class FolderNothingReadableException : IOException("文件夹里的文件都无法读取，已取消打包")
@@ -321,6 +336,7 @@ object FolderZipper {
                     val entry = ZipEntry(name)
                     if (f.lastModified > 0) entry.time = f.lastModified
                     zip.putNextEntry(entry)
+                    var read = 0L
                     while (true) {
                         if (isCancelled()) throw FolderCancelledException()
                         val n = try {
@@ -329,8 +345,11 @@ object FolderZipper {
                             throw FolderReadAbortException(f.relPath, e)
                         }
                         if (n < 0) break
+                        read += n
+                        if (f.size >= 0 && read > f.size) throw FolderChangedException(f.relPath)
                         zip.write(buf, 0, n)
                     }
+                    if (f.size >= 0 && read != f.size) throw FolderChangedException(f.relPath)
                     zip.closeEntry()
                 }
                 packed++
@@ -460,16 +479,55 @@ object NativeFolderPick {
     fun isFolderRequest(acceptTypes: Array<String>?): Boolean =
         acceptTypes.orEmpty().flatMap { it.split(',') }.any { it.trim().lowercase(Locale.ROOT) == ACCEPT_MARKER }
 
-    /** 网页用的清单：path 含顶层文件夹名（同 webkitRelativePath），顺序与交给 WebView 的 URI 一一对应。 */
-    fun <H> manifest(token: String, scan: FolderScan<H>): org.json.JSONObject {
+    /** 需要逐个核对内容摘要的同名同大小文件，合计最多读这么多字节；更多就整批拒绝（无法 100% 确认一一对应）。 */
+    const val MAX_DIGEST_BYTES = 256L * 1024 * 1024
+
+    /**
+     * 只凭文件名与大小分不清的条目（同名且同大小，或大小未知的同名文件）：它们在 WebView 交回的顺序里若被调换，
+     * 网页的逐项核对无法发现，所以这些条目必须再带上 SHA-256，由网页逐个比对文件内容。
+     */
+    fun <H> ambiguousIndices(scan: FolderScan<H>): Set<Int> {
+        val names = scan.files.map { FolderRules.nfc(it.rawName) }
+        val sameName = names.groupingBy { it }.eachCount()
+        val keys = scan.files.mapIndexed { i, f -> names[i] + "\u0000" + (if (f.size >= 0) f.size.toString() else "?") }
+        val sameKey = keys.groupingBy { it }.eachCount()
+        // 大小未知的文件与任何同名文件都可能混淆
+        val unknownNames = scan.files.indices.filter { scan.files[it].size < 0 }.map { names[it] }.toSet()
+        val out = HashSet<Int>()
+        for (i in scan.files.indices) {
+            if ((sameKey[keys[i]] ?: 0) > 1) out.add(i)
+            else if ((sameName[names[i]] ?: 0) > 1 && names[i] in unknownNames) out.add(i)
+        }
+        return out
+    }
+
+    /** 读完整个流的 SHA-256（十六进制小写）。 */
+    fun sha256Hex(input: InputStream): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            md.update(buf, 0, n)
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * 网页用的清单：path 含顶层文件夹名（同 webkitRelativePath），顺序与交给 WebView 的 URI 一一对应；
+     * requestId 绑定这一次选择，网页只认一次；digests 给 ambiguousIndices 里的每一项都必须提供。
+     */
+    fun <H> manifest(token: String, scan: FolderScan<H>, requestId: String = token, digests: Map<Int, String> = emptyMap()): org.json.JSONObject {
+        val need = ambiguousIndices(scan)
+        require(need.all { digests[it]?.matches(Regex("^[0-9a-f]{64}$")) == true }) { "missing digest for ambiguous entries" }
         val files = org.json.JSONArray()
-        for (f in scan.files) {
-            files.put(
-                org.json.JSONObject()
-                    .put("path", "${scan.rootName}/${f.relPath}")
-                    .put("name", f.rawName)
-                    .put("size", f.size)
-            )
+        for ((i, f) in scan.files.withIndex()) {
+            val o = org.json.JSONObject()
+                .put("path", "${scan.rootName}/${f.relPath}")
+                .put("name", f.rawName)
+                .put("size", f.size)
+            digests[i]?.let { o.put("sha256", it) }
+            files.put(o)
         }
         val problems = org.json.JSONArray()
         for (p in scan.problems) problems.put(org.json.JSONObject().put("path", "${scan.rootName}/${p.path}").put("reason", p.reason))
@@ -477,6 +535,7 @@ object NativeFolderPick {
             .put("v", 1)
             .put("ok", true)
             .put("token", token)
+            .put("requestId", requestId)
             .put("rootName", scan.rootName)
             .put("files", files)
             .put("junk", scan.junkSkipped)
@@ -487,10 +546,84 @@ object NativeFolderPick {
     /** 上传场景的说法（与网页文件夹上传的提示一致）；发送场景沿用 FolderBlock.message。 */
     fun uploadMessage(block: FolderBlock): String = when (block) {
         is FolderBlock.TooManyFiles -> "文件夹最多上传 ${block.limit} 个文件（不含系统文件），请分批上传"
+        is FolderBlock.AllUnreadable -> "文件夹里的 ${block.problems.size} 项都无法读取（如「${block.problems.first().path}」），未添加任何文件"
         is FolderBlock.Empty -> if (block.junk > 0) "只有系统文件，已跳过 ${block.junk} 个" else "文件夹是空的"
         else -> block.message
     }
 
     /** 选了却不能用（空 / 超限 / 读不出）：告诉网页原因，网页 Toast 提示。 */
-    fun failure(message: String): org.json.JSONObject = org.json.JSONObject().put("v", 1).put("ok", false).put("message", message)
+    fun failure(message: String, requestId: String? = null, cancelled: Boolean = false, busy: Boolean = false): org.json.JSONObject =
+        org.json.JSONObject().put("v", 1).put("ok", false).put("message", message).put("requestId", requestId ?: org.json.JSONObject.NULL)
+            .put("cancelled", cancelled).put("busy", busy)
+}
+
+/**
+ * SAF 的 URI 落在哪个目录上：选择器给的 tree URI（/tree/{id}）从树根开始；树里某个子目录的文档 URI
+ * （/tree/{treeId}/document/{docId}，分享子目录时常见）必须从这个子目录开始，绝不扩大到整棵授权树；
+ * 普通文档 URI（/document/{id}）从该文档开始。
+ */
+object SafUriRoot {
+    data class Root(val isTree: Boolean, val treeId: String?, val documentId: String)
+
+    fun parse(pathSegments: List<String>): Root? = when {
+        pathSegments.size == 2 && pathSegments[0] == "tree" && pathSegments[1].isNotEmpty() -> Root(true, pathSegments[1], pathSegments[1])
+        pathSegments.size == 4 && pathSegments[0] == "tree" && pathSegments[2] == "document" && pathSegments[1].isNotEmpty() && pathSegments[3].isNotEmpty() ->
+            Root(true, pathSegments[1], pathSegments[3])
+        pathSegments.size == 2 && pathSegments[0] == "document" && pathSegments[1].isNotEmpty() -> Root(false, null, pathSegments[1])
+        else -> null
+    }
+}
+
+/**
+ * 临时打包目录的清理：删除失败（文件仍被占用等）时记进待清理清单，下次清扫时不论新旧都会重试；
+ * 清扫只处理打包根目录里的条目，绝不越界删除。
+ */
+object PackDirCleaner {
+    const val PENDING_FILE = ".pending-cleanup"
+
+    private fun inside(root: File, f: File): Boolean = try {
+        f.canonicalPath.startsWith(root.canonicalPath + File.separator)
+    } catch (_: IOException) {
+        false
+    }
+
+    fun delete(root: File, dir: File, deleter: (File) -> Boolean = { it.deleteRecursively() }): Boolean {
+        if (!inside(root, dir)) return false
+        val ok = !dir.exists() || deleter(dir)
+        if (!ok) recordPending(root, dir)
+        return ok
+    }
+
+    @Synchronized
+    private fun recordPending(root: File, dir: File) {
+        root.mkdirs()
+        File(root, PENDING_FILE).appendText(dir.name + "\n")
+    }
+
+    /** 先重试待清理清单，再删掉超过 staleMs 的旧会话目录；返回删掉的目录数。 */
+    @Synchronized
+    fun sweep(root: File, now: Long, staleMs: Long, deleter: (File) -> Boolean = { it.deleteRecursively() }): Int {
+        if (!root.isDirectory) return 0
+        var removed = 0
+        val pending = File(root, PENDING_FILE)
+        val still = ArrayList<String>()
+        if (pending.isFile) {
+            for (name in pending.readLines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()) {
+                val d = File(root, name)
+                if (!inside(root, d) || !d.exists()) continue
+                if (deleter(d)) removed++ else still.add(name)
+            }
+            if (still.isEmpty()) pending.delete() else pending.writeText(still.joinToString("\n", postfix = "\n"))
+        }
+        root.listFiles()?.forEach {
+            if (it.name == PENDING_FILE || it.name in still) return@forEach
+            if (now - it.lastModified() > staleMs) {
+                if (deleter(it)) removed++ else {
+                    still.add(it.name)
+                    recordPending(root, it)
+                }
+            }
+        }
+        return removed
+    }
 }

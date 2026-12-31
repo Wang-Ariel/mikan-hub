@@ -5528,12 +5528,19 @@
     return false;
   }
 
+  // Android app folder pick: "" | "picking" (system picker open / native scan) | "pairing" (checking the returned files)
+  const nativeFolderPick = { phase: "", startedAt: 0 };
+
   const DROP_PARTIAL_CONFIRM = "drop-partial-read";
 
   // A new folder must wait while another one is still being read or its partial-read dialog is open;
   // otherwise the second batch could replace the first one's confirmation and lose its files.
   function isFolderIntakeBusy() {
-    return isUploadScanning() || Boolean(state.confirmDialog && state.confirmDialog.kind === DROP_PARTIAL_CONFIRM);
+    return (
+      isUploadScanning() ||
+      Boolean(state.confirmDialog && state.confirmDialog.kind === DROP_PARTIAL_CONFIRM) ||
+      nativeFolderPick.phase === "pairing"
+    );
   }
 
   function folderIntakeBusyMessage() {
@@ -5628,26 +5635,75 @@
   }
 
   // Android app: the native folder picker hands the WebView the folder's files in walk order and keeps a
-  // manifest (relative path, original name, size, skipped items). Every file must match its manifest row,
-  // otherwise nothing is added — a mismatch would put files under the wrong paths.
-  function pairNativeFolderFiles(files, manifest) {
+  // manifest (relative path, original name, size, skipped items) bound to one pick (requestId). Every file must
+  // match its manifest row, otherwise nothing is added — a mismatch would put files under the wrong paths.
+  // Name + size cannot tell apart two same-name, same-size files from different folders, so the native side adds
+  // a SHA-256 for exactly those rows and every such file is checked by content; if any of them cannot be checked
+  // the whole pick is rejected.
+  const consumedNativePickIds = new Set();
+  const NATIVE_FOLDER_PICK_STALE_MS = 10 * 60 * 1000;
+
+  function nativeFolderPickBusy() {
+    if (!nativeFolderPick.phase) return false;
+    if (Date.now() - nativeFolderPick.startedAt > NATIVE_FOLDER_PICK_STALE_MS) {
+      nativeFolderPick.phase = "";
+      return false;
+    }
+    return true;
+  }
+
+  async function sha256HexOfFile(file) {
+    const subtle = globalThis.crypto && globalThis.crypto.subtle;
+    if (!subtle || !file || typeof file.arrayBuffer !== "function") return null;
+    const digest = await subtle.digest("SHA-256", await file.arrayBuffer());
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function pairNativeFolderFiles(files, manifest) {
     const list = Array.from(files || []);
     if (!manifest || manifest.v !== 1 || manifest.ok !== true || !Array.isArray(manifest.files)) {
       return { ok: false, error: "读取文件夹失败，请重新选择" };
     }
+    const requestId = typeof manifest.requestId === "string" ? manifest.requestId : "";
+    if (!requestId || consumedNativePickIds.has(requestId)) {
+      return { ok: false, error: "文件夹选择已过期，未添加任何文件，请重新选择" };
+    }
+    consumedNativePickIds.add(requestId);
     if (manifest.files.length !== list.length) {
       return { ok: false, error: `文件夹读取不完整（应有 ${manifest.files.length} 个文件，收到 ${list.length} 个），未添加任何文件，请重新选择` };
     }
-    const sourceId = String(manifest.token || "native");
+    const mismatch = { ok: false, error: "文件夹内容与清单不一致，未添加任何文件，请重新选择" };
+    const sourceId = String(manifest.token || requestId);
     const entries = [];
+    const groups = new Map();
     for (let i = 0; i < list.length; i++) {
       const file = list[i];
       const m = manifest.files[i];
       const size = m && typeof m.size === "number" ? m.size : -1;
       if (!file || !m || typeof m.path !== "string" || !m.path.includes("/") || String(file.name || "") !== String(m.name || "") || (size >= 0 && Number(file.size) !== size)) {
-        return { ok: false, error: "文件夹内容与清单不一致，未添加任何文件，请重新选择" };
+        return mismatch;
       }
+      const key = `${String(file.name).normalize("NFC")}\u0000${Number(file.size)}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(i);
       entries.push({ file, relPath: m.path, sourceId });
+    }
+    // Rows that name + size cannot tell apart are confirmed by content; one unconfirmable row rejects the pick.
+    for (const idx of groups.values()) {
+      if (idx.length < 2) continue;
+      for (const i of idx) {
+        const want = manifest.files[i].sha256;
+        if (typeof want !== "string" || !/^[0-9a-f]{64}$/.test(want)) {
+          return { ok: false, error: "文件夹里有同名同大小的文件，无法确认一一对应，未添加任何文件，请重新选择" };
+        }
+        let got = null;
+        try {
+          got = await sha256HexOfFile(list[i]);
+        } catch (_e) {
+          got = null;
+        }
+        if (got !== want) return mismatch;
+      }
     }
     const problems = Array.isArray(manifest.problems) ? manifest.problems.filter((x) => x && typeof x.path === "string") : [];
     return {
@@ -5671,7 +5727,7 @@
     const isCurrentDraft = () =>
       gen === uploadDraftGen && state.uploadOpen && !state.uploadBusy && !state.uploadDoneItem && !state.uploadPhotoDone && state.uploadTarget === target;
     if (!isCurrentDraft()) return false;
-    const paired = pairNativeFolderFiles(picked, manifest);
+    const paired = await pairNativeFolderFiles(picked, manifest);
     if (!paired.ok) {
       showToast(paired.error);
       return false;
@@ -5699,6 +5755,8 @@
 
   // The native picker reports a folder it could not hand over (empty, over the file limit, unreadable).
   window.__onNativeFolderPicked__ = function (info) {
+    // A pick that ended without files (cancelled / refused) frees the picker; "busy" refers to the one still running.
+    if (info && info.ok === false && !info.busy && nativeFolderPick.phase === "picking") nativeFolderPick.phase = "";
     if (info && info.ok === false && info.message) showToast(String(info.message));
   };
 
@@ -23110,6 +23168,10 @@
         }
       });
       if (folderInput) {
+        // Chromium fires "cancel" when the chooser returns nothing.
+        folderInput.addEventListener("cancel", () => {
+          if (nativeFolderPick.phase === "picking") nativeFolderPick.phase = "";
+        });
         folderInput.addEventListener("change", (e) => {
           if (state.uploadBusy) return;
           const picked = e.target.files ? Array.from(e.target.files) : [];
@@ -23119,7 +23181,12 @@
             return;
           }
           if (IS_ANDROID_APP && picked.length) {
-            addNativeFolderFiles(picked).catch(() => showToast("读取文件夹失败，请重新选择"));
+            nativeFolderPick.phase = "pairing";
+            addNativeFolderFiles(picked)
+              .catch(() => showToast("读取文件夹失败，请重新选择"))
+              .finally(() => {
+                nativeFolderPick.phase = "";
+              });
             return;
           }
           if (picked.length) addUploadFiles(picked);
@@ -25157,7 +25224,17 @@
         return;
       }
       const folderInput = document.getElementById("upload-folder-input");
-      if (folderInput) folderInput.click();
+      if (!folderInput) return;
+      if (IS_ANDROID_APP) {
+        // One native folder pick at a time: its manifest belongs to exactly this pick.
+        if (nativeFolderPickBusy()) {
+          showToast("正在读取上一个文件夹，请稍候");
+          return;
+        }
+        nativeFolderPick.phase = "picking";
+        nativeFolderPick.startedAt = Date.now();
+      }
+      folderInput.click();
     } else if (action === "remove-upload-folder") {
       if (state.uploadBusy) return;
       const root = el.getAttribute("data-folder") || "";

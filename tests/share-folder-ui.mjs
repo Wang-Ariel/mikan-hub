@@ -514,10 +514,12 @@ try {
   // ---------- 新版 Android App（桥接声明 nativeFolderPicker）：系统目录选择器 + 原生清单逐项核对，保留目录结构上传 ----------
   const NATIVE_SID = `native-folder-${Date.now().toString(36)}`;
   const nativeOrder = Object.keys(SAMPLE);
+  let nativeSeq = 0;
   const nativeManifest = (overrides = {}) => ({
     v: 1,
     ok: true,
     token: "native-tok",
+    requestId: `native-req-${++nativeSeq}`,
     rootName: "旅行相册",
     files: nativeOrder.map((rel) => ({ path: rel, name: rel.split("/").pop(), size: SAMPLE[rel].length })),
     junk: 3,
@@ -603,7 +605,15 @@ try {
   await an.evaluate(() => window.__onNativeFolderPicked__({ v: 1, ok: false, message: "文件夹最多上传 5000 个文件（不含系统文件），请分批上传" }));
   assert.match(await lastToast(), /最多上传 5000 个文件/);
   await an.locator(".toast").waitFor({ state: "hidden", timeout: 8000 }).catch(() => {});
-  ok("新版 Android App：「选择文件夹」改走原生目录选择器（accept 标记、无 webkitdirectory）；数量或文件名与原生清单不一致整批拒绝，超限原因如实提示");
+  // 一次只允许一个原生选择：选择器还开着时再点「选择文件夹」被拦下；原生回报取消后恢复
+  const firstChooser = an.waitForEvent("filechooser");
+  await an.click('[data-action="pick-upload-folder"]');
+  await firstChooser;
+  await an.click('[data-action="pick-upload-folder"]');
+  await an.waitForFunction(() => (document.querySelector(".toast")?.textContent || "").includes("正在读取上一个文件夹"));
+  await an.evaluate(() => window.__onNativeFolderPicked__({ v: 1, ok: false, message: "", cancelled: true, requestId: "native-cancelled" }));
+  await an.locator(".toast").waitFor({ state: "hidden", timeout: 8000 }).catch(() => {});
+  ok("新版 Android App：「选择文件夹」改走原生目录选择器（accept 标记、无 webkitdirectory）；数量或文件名与原生清单不一致整批拒绝，超限原因如实提示；同一时间只允许一次选择，取消后恢复");
 
   // 部分读不到：确认后只添加可读文件，目录结构与跳过计数如实
   await pickNative(nativeManifest({ problems: [{ path: "旅行相册/加密保险箱", reason: "无法读取" }] }), nativePayload);

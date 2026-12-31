@@ -92,6 +92,8 @@ open class DropShareActivity : Activity() {
         window.navigationBarColor = sheet.sheetColor
         setContentView(sheet)
         sheet.animateIn()
+        // 清扫上次异常退出留下的临时 .zip（只删超过 6 小时的会话目录与记过账的残留）
+        DropFolderPacker.sweepAsync(this)
         onSheetReady()
     }
 
@@ -121,7 +123,6 @@ open class DropShareActivity : Activity() {
         sheet.showLoading("正在读取文件夹…")
         var lastUi = 0L
         val submitted = submitIo {
-            DropFolderPacker.sweepStale(this)
             val outcomes = ArrayList<DropFolderPackOutcome>(jobs.size)
             try {
                 for (job in jobs) {
@@ -270,9 +271,9 @@ open class DropShareActivity : Activity() {
 
     override fun onDestroy() {
         packCancelled = true
+        // 打包出的临时 .zip 只活在本面板里：等后台线程真正退出后再删（串行），删不掉的下次启动重试
         io.shutdownNow()
-        // 打包出的临时 .zip 只活在本面板里：发完、取消或被系统回收都删掉（后台线程看到取消标记后不会再写）
-        packDir?.let { dir -> Thread { dir.deleteRecursively() }.start() }
+        packDir?.let { DropFolderPacker.cleanupAfter(this, io, it) }
         super.onDestroy()
     }
 

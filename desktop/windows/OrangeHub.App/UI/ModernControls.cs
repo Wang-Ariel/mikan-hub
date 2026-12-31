@@ -191,13 +191,22 @@ public sealed class DeviceTargetCard : Control
         base.OnMouseLeave(e);
     }
 
+    // 发送中或内容被拦下（如空文件夹）时整组卡片禁用：不响应悬停，「发送 →」变灰
+    protected override void OnEnabledChanged(EventArgs e)
+    {
+        _hovered = false;
+        Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+        Invalidate();
+        base.OnEnabledChanged(e);
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-        var bg = _hovered ? OrangeTheme.AccentOrangeSoft : OrangeTheme.CardBg;
+        var bg = _hovered && Enabled ? OrangeTheme.AccentOrangeSoft : OrangeTheme.CardBg;
         var border = _hovered ? OrangeTheme.AccentOrange : OrangeTheme.BorderHairline;
 
         using var cardPath = OrangeTheme.CreateRoundedRect(ClientRectangle, 11);
@@ -250,7 +259,7 @@ public sealed class DeviceTargetCard : Control
         // Right "发送 →"
         using var actionFont = OrangeTheme.UiFont(8.8f, FontStyle.Bold);
         var actionRect = new Rectangle(Width - rightActionWidth, 0, rightActionWidth - 12, Height);
-        TextRenderer.DrawText(g, "发送 →", actionFont, actionRect, OrangeTheme.AccentOrange,
+        TextRenderer.DrawText(g, "发送 →", actionFont, actionRect, Enabled ? OrangeTheme.AccentOrange : OrangeTheme.OfflineGray,
             TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
     }
 }

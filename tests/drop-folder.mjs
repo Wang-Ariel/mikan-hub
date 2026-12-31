@@ -52,12 +52,13 @@ const sandbox = {
   Array,
   Object,
   MAX_FILE_BYTES: 50 * 1024 * 1024,
-  state: { sending: false, progress: "" },
+  state: { sending: false, progress: "", target: { userId: "u-me", deviceId: "dev-pc", label: "我的电脑" } },
   toast: (m) => toasts.push(m),
   renderComposerState() {},
-  currentTarget: () => ({ label: "我的电脑" }),
-  uploadFiles: (list, note) => {
-    uploads.push({ list: Array.from(list), note });
+  // 与 drop.js 一致：每次调用都读「当前选中」的目标（测试里可在打包途中改掉它）
+  currentTarget: () => (sandbox.state.target ? Object.assign({}, sandbox.state.target) : null),
+  uploadFiles: (list, note, frozen) => {
+    uploads.push({ list: Array.from(list), note, frozen: frozen ? Object.assign({}, frozen) : null });
     return Promise.resolve();
   },
   formatSize: (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${n} B`),
@@ -277,6 +278,66 @@ await test("发送编排：文件夹打包后与其余拖入文件一起发送�
   await F.sendDroppedFolders({ folders: [fakeTree(stored)], files: [], failures: 0 });
   assert.match(toasts.at(-1), /「R」打包后会超过 50\.0 MB 上限/);
   assert.equal(uploads.length, 0);
+});
+
+await test("P0-1：拖入那一刻冻结收件人，打包途中改选别的目标也只发给原目标", async () => {
+  uploads.length = 0;
+  sandbox.state.target = { userId: "u-me", deviceId: "dev-pc", label: "我的电脑" };
+  const slow = fakeTree(TRIP);
+  const pending = F.sendDroppedFolders({ folders: [slow], files: [], failures: 0 });
+  // 打包进行中：模拟目标被切到家人 B（界面已锁定，这里直接改状态，验证编排本身也不会改读）
+  sandbox.state.target = { userId: "u-family", deviceId: "dev-b", label: "家人 B 的手机" };
+  await pending;
+  assert.equal(uploads.length, 1);
+  eq(uploads[0].frozen, { userId: "u-me", deviceId: "dev-pc", label: "我的电脑" });
+  sandbox.state.target = { userId: "u-me", deviceId: "dev-pc", label: "我的电脑" };
+});
+
+await test("P0-1：冻结的目标在打包后已不可用时整批不发，绝不改发给当前选中的目标", async () => {
+  const sent = [];
+  const box = {
+    state: { sending: false, progress: "", phase: "ready", target: { userId: "u-family", deviceId: "dev-b" } },
+    toasts: [],
+    toast: (m) => box.toasts.push(m),
+    findDevice: (u, d) => (u === "u-family" && d === "dev-b" ? { device: { id: d } } : null),
+    currentTarget: () => ({ userId: "u-family", deviceId: "dev-b", label: "家人 B 的手机" }),
+    uploadFile: (f, t) => {
+      sent.push({ name: f.name, to: t.deviceId });
+      return Promise.resolve({ ok: true });
+    },
+    renderComposerState() {},
+    renderListSlot() {},
+    render() {},
+    Promise,
+    Array,
+  };
+  const uploadFiles = vm.runInNewContext(sliceBetween(DROP_JS, "  function uploadFiles(list, note, frozen) {", "  // ---------- 拖入文件夹") + "\nuploadFiles", box);
+  await uploadFiles([new File(["z"], "旅行相册.zip")], "", { userId: "u-me", deviceId: "dev-pc-gone", label: "我的电脑" });
+  eq(sent, [], "a vanished frozen target sends nothing");
+  assert.match(box.toasts.at(-1), /发送目标「我的电脑」已不可用，未发送任何内容/);
+  await uploadFiles([new File(["z"], "旅行相册.zip")], "", { userId: "u-family", deviceId: "dev-b", label: "家人 B 的手机" });
+  eq(sent, [{ name: "旅行相册.zip", to: "dev-b" }]);
+  // 文件夹打包 / 上传期间目标按钮锁定（renderComposerState 按 targetLocked 禁用 data-op="target"，点击处理同样拦截）；
+  // 文字与普通文件在提交时冻结目标，发送在途时仍可改选（drop-ui.mjs 覆盖）
+  assert.match(DROP_JS, /chips\[j\]\.disabled = Boolean\(state\.targetLocked\)/);
+  assert.match(DROP_JS, /if \(op === "target"\) \{\s*\/\/[^\n]*\n\s*if \(state\.targetLocked\) \{/);
+});
+
+await test("P2：全部条目都读不到时报读不到的原因而不是「空文件夹」；文件 + 空文件夹总条目不超过 5000（16 位计数绝不回绕）", async () => {
+  const allBad = await F.scanDroppedFolder(fakeTree({ R: { a: { b: "1" }, c: { d: "2" } } }, { failDirs: ["/R/a", "/R/c"] }));
+  assert.equal(allBad.block, "里的 2 项都无法读取或名称不合法（如「a」）");
+  const dirs = {};
+  for (let i = 0; i < F.FOLDER_MAX_FILES; i++) dirs[`d${i}`] = {};
+  dirs["一个文件.txt"] = "x";
+  const tooMany = await F.scanDroppedFolder(fakeTree({ R: dirs }));
+  assert.match(tooMany.block, /文件与空文件夹合计超过 5000 项/);
+  const crafted = { rootName: "R", emptyDirs: Array.from({ length: 65536 }, (_, i) => `d${i}`), files: [] };
+  await assert.rejects(F.buildFolderZip(crafted, 50 * 1024 * 1024), (e) => e && e.code === "too_many");
+});
+
+await test("P1-4：读到的字节数与文件大小不一致（读取中被截断 / 修改）时整包作废", async () => {
+  const lying = { name: "变了.txt", size: 10, lastModified: 0, arrayBuffer: () => Promise.resolve(new TextEncoder().encode("abc").buffer) };
+  await assert.rejects(F.buildFolderZip({ rootName: "R", emptyDirs: [], files: [{ path: "变了.txt", file: lying }] }, 1024 * 1024), (e) => e && e.code === "changed" && e.path === "变了.txt");
 });
 
 await test("拖放捕获：文件夹条目走打包，普通文件取 getAsFile，二者都取不到的计为失败", () => {

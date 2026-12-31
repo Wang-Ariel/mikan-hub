@@ -49,7 +49,7 @@ public static class FolderAwareSendBatch
     public static async Task<FolderAwareSendResult> SendAsync(
         IReadOnlyList<string> paths,
         Func<string, CancellationToken, Task> sendSingleAsync,
-        Func<string, Task<bool>> confirmSkippedAsync,
+        Func<string, CancellationToken, Task<bool>> confirmSkippedAsync,
         FolderPackTempStore tempStore,
         Action<string>? onStatus = null,
         FolderPackLimits? limits = null,
@@ -65,10 +65,14 @@ public static class FolderAwareSendBatch
             try { onStatus?.Invoke(s); } catch { /* UI callbacks must never break the batch */ }
         }
 
+        // A path that no longer exists (or cannot be reached) is reported as a failed item, never dropped silently.
+        var sendChecked = new Func<string, CancellationToken, Task>((path, token) =>
+            File.Exists(path) ? sendSingleAsync(path, token) : throw new FileNotFoundException("找不到或无法访问", path));
+
         var folders = paths.Where(IsFolder).ToList();
         if (folders.Count == 0)
         {
-            var plain = await MultiFileSendBatch.SendFilesAsync(paths, sendSingleAsync,
+            var plain = await MultiFileSendBatch.SendFilesAsync(paths, sendChecked,
                 (i, n, name) => Status($"正在发送 ({i}/{n})：{name}"), ct).ConfigureAwait(false);
             return new FolderAwareSendResult(plain, plain.RemainingUnsentFiles, Array.Empty<FolderPackResult>(), DeclinedByUser: false);
         }
@@ -105,7 +109,10 @@ public static class FolderAwareSendBatch
             {
                 var lines = problems.Select(p => $"「{p.RootName}」有 {p.Problems.Count} 项无法打包：{FolderZipPackager.DescribeProblems(p.Problems)}");
                 var question = string.Join("\n", lines) + "\n\n这些条目不会发送。仍然发送其余内容吗？";
-                if (!await confirmSkippedAsync(question).ConfigureAwait(false))
+                var go = await confirmSkippedAsync(question, ct).ConfigureAwait(false);
+                // Closing the picker / logging out while the question is open cancels the batch; temp zips are removed below.
+                ct.ThrowIfCancellationRequested();
+                if (!go)
                 {
                     var none = new MultiFileSendResult(Array.Empty<string>(), Array.Empty<FailedFileSend>(), paths.ToList(), Cancelled: true);
                     return new FolderAwareSendResult(none, paths.ToList(), packed, DeclinedByUser: true);
@@ -113,7 +120,7 @@ public static class FolderAwareSendBatch
             }
 
             var actual = paths.Select(p => IsFolder(p) ? packed[folders.IndexOf(p)].ZipPath : p).ToList();
-            var batch = await MultiFileSendBatch.SendFilesAsync(actual, sendSingleAsync,
+            var batch = await MultiFileSendBatch.SendFilesAsync(actual, sendChecked,
                 (i, n, name) => Status($"正在发送 ({i}/{n})：{name}"), ct).ConfigureAwait(false);
             var remaining = batch.RemainingUnsentFiles.Select(p => zipToFolder.TryGetValue(p, out var f) ? f : p).ToList();
             return new FolderAwareSendResult(batch, remaining, packed, DeclinedByUser: false);

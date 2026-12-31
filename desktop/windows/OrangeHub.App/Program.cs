@@ -241,10 +241,18 @@ internal static class Program
                 continue;
             }
             if (arg.StartsWith("--", StringComparison.Ordinal)) continue;
-            // 文件与文件夹都可以（右键文件夹「发送到 → 小橘传书」）；文件夹在发送时自动打包成 .zip
-            if (File.Exists(arg) || (inSendMode && Directory.Exists(arg)))
+            // 文件与文件夹都可以（右键文件夹「发送到 → 小橘传书」）；文件夹在发送时自动打包成 .zip。
+            // --send 之后的路径即使找不到 / 无法访问也保留，由选择窗口如实列出并计入失败，绝不悄悄丢掉
+            if (inSendMode || File.Exists(arg))
             {
-                files.Add(Path.GetFullPath(arg));
+                try
+                {
+                    files.Add(Path.GetFullPath(arg));
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    files.Add(arg);
+                }
             }
         }
         return files.ToArray();

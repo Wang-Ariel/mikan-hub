@@ -141,6 +141,7 @@
     targetInitialized: false, // 首次自动选默认目标后置为 true，之后只由用户点选改变
     targetLost: false, // 当前目标设备已从列表消失，需重新选择
     targetLostOnLoad: false, // 上次会话里目标已被移除（localStorage 哨兵），刷新后仍需用户显式重新选择
+    targetLocked: false, // 拖入文件夹打包 / 上传期间锁定目标按钮，这一批只发给拖入时选中的目标
     items: [],
     sending: false,
     progress: "",
@@ -619,10 +620,15 @@
   }
 
   // note：追加到成功提示后的说明（如文件夹打包时跳过的系统文件数）
-  function uploadFiles(list, note) {
+  // frozen：调用方在操作开始时冻结的目标（拖入文件夹时），整批只发给它；它若已从列表消失就整批不发，绝不改读当前选中的目标
+  function uploadFiles(list, note, frozen) {
     var files = Array.prototype.slice.call(list || []).filter(Boolean);
     if (!files.length || state.sending) return Promise.resolve();
-    var t = currentTarget();
+    if (frozen && !findDevice(frozen.userId, frozen.deviceId)) {
+      toast("发送目标「" + frozen.label + "」已不可用，未发送任何内容，请重新选择设备后再拖入");
+      return Promise.resolve();
+    }
+    var t = frozen || currentTarget();
     if (!t) return Promise.resolve();
     state.sending = true;
     state.progress = "上传中…";
@@ -910,6 +916,11 @@
           scan.block = "超过 " + FOLDER_MAX_FILES + " 个文件，请分批发送";
           return;
         }
+        // 压缩包条目（文件 + 空文件夹 + 顶层文件夹）同样不超过上限，ZIP 目录区的 16 位计数绝不回绕
+        if (scan.files.length + files.length + scan.emptyDirs.length + 1 > FOLDER_MAX_FILES) {
+          scan.block = "文件与空文件夹合计超过 " + FOLDER_MAX_FILES + " 项，请分批发送";
+          return;
+        }
         // 文件元数据（大小 / 修改时间）按顺序取，读不到的如实记录
         var chain = Promise.resolve();
         files.forEach(function (fe) {
@@ -933,7 +944,10 @@
       });
     }
     return step().then(function () {
-      if (!scan.block && !scan.files.length) scan.block = scan.junk ? "里只有系统文件（已跳过 " + scan.junk + " 个）" : "是空的";
+      if (!scan.block && !scan.files.length) {
+        if (scan.problems.length) scan.block = "里的 " + scan.problems.length + " 项都无法读取或名称不合法（如「" + scan.problems[0] + "」）";
+        else scan.block = scan.junk ? "里只有系统文件（已跳过 " + scan.junk + " 个）" : "是空的";
+      }
       return scan;
     });
   }
@@ -957,6 +971,7 @@
     }
     function add(name, data, crc, rawSize, method, mtime, isDir) {
       if (!isValidFolderRelPath(name.replace(/\/$/, ""))) throw { code: "unsafe" };
+      if (central.length >= FOLDER_MAX_FILES) throw { code: "too_many" };
       var nameBytes = enc.encode(name);
       var t = dosTime(mtime);
       var local = header(30 + nameBytes.length);
@@ -995,16 +1010,23 @@
       offset += local.buf.length + data.length;
     }
     var empty = new Uint8Array(0);
-    add(scan.rootName + "/", empty, 0, 0, 0, Date.now(), true);
-    scan.emptyDirs.forEach(function (d) {
-      add(scan.rootName + "/" + d + "/", empty, 0, 0, 0, Date.now(), true);
-    });
+    try {
+      add(scan.rootName + "/", empty, 0, 0, 0, Date.now(), true);
+      scan.emptyDirs.forEach(function (d) {
+        add(scan.rootName + "/" + d + "/", empty, 0, 0, 0, Date.now(), true);
+      });
+    } catch (err) {
+      // 目录条目阶段的中止（条目超限 / 路径不安全）同样以失败的 Promise 交给调用方
+      return Promise.reject(err);
+    }
     var chain = Promise.resolve();
     scan.files.forEach(function (f, idx) {
       chain = chain.then(function () {
         if (typeof onProgress === "function") onProgress(idx, scan.files.length);
         return readFileBytes(f.file).then(
           function (bytes) {
+            // 读到的字节数必须与文件大小一致（读取中被截断或修改则整包作废）
+            if (typeof f.file.size === "number" && bytes.length !== f.file.size) throw { code: "changed", path: f.path };
             var crc = crc32(bytes);
             var finish = function (data, method) {
               add(scan.rootName + "/" + f.path, data, crc, bytes.length, method, f.file.lastModified || 0, false);
@@ -1045,7 +1067,10 @@
   // 打包拖入的文件夹并与其余文件一起发送；任何一个文件夹不能完整打包，整批都不发
   function sendDroppedFolders(captured) {
     if (state.sending || !captured.folders.length) return Promise.resolve();
-    if (!currentTarget()) return Promise.resolve();
+    // 拖入那一刻冻结收件人与设备，贯穿打包与上传；期间目标按钮锁定
+    var frozen = currentTarget();
+    if (!frozen) return Promise.resolve();
+    state.targetLocked = true;
     state.sending = true;
     state.progress = "正在读取文件夹…";
     renderComposerState();
@@ -1085,6 +1110,8 @@
             },
             function (err) {
               if (err && err.code === "too_large") errors.push(label + "打包后超过 " + formatSize(MAX_FILE_BYTES) + " 上限，请分批发送");
+              else if (err && err.code === "too_many") errors.push(label + "条目超过 " + FOLDER_MAX_FILES + " 项，请分批发送");
+              else if (err && err.code === "changed") errors.push(label + "里的「" + err.path + "」在读取时发生了变化");
               else if (err && err.code === "read") errors.push(label + "里的「" + err.path + "」读取失败");
               else errors.push(label + "打包失败");
             }
@@ -1105,8 +1132,19 @@
           toast(errors.join("；") + "，未发送任何内容");
           return;
         }
-        return uploadFiles(captured.files.concat(zips), junk ? "，已跳过 " + junk + " 个系统文件" : "");
-      });
+        return uploadFiles(captured.files.concat(zips), junk ? "，已跳过 " + junk + " 个系统文件" : "", frozen);
+      })
+      .then(
+        function () {
+          state.targetLocked = false;
+          renderComposerState();
+        },
+        function () {
+          state.targetLocked = false;
+          state.sending = false;
+          renderComposerState();
+        }
+      );
   }
 
   function deleteItem(id) {
@@ -2166,6 +2204,8 @@
     el.innerHTML = renderTargetsInner();
     var next = document.getElementById("drop-rename-input");
     if (next && draft !== null) next.value = draft;
+    // 设备列表在发送期间刷新（SSE）时，重新渲染的目标按钮同样保持锁定
+    renderComposerState();
   }
 
   function renderListSlot() {
@@ -2248,6 +2288,8 @@
     if (p) p.textContent = state.progress || "";
     var btns = root ? root.querySelectorAll('[data-op="send"], [data-op="pick"]') : [];
     for (var i = 0; i < btns.length; i++) btns[i].disabled = Boolean(state.sending);
+    var chips = root ? root.querySelectorAll('[data-op="target"]') : [];
+    for (var j = 0; j < chips.length; j++) chips[j].disabled = Boolean(state.targetLocked);
   }
 
   // 只更新相对时间；有条目过期时才重排列表。
@@ -2294,6 +2336,11 @@
     var op = el.getAttribute("data-op");
     var id = el.getAttribute("data-id") || "";
     if (op === "target") {
+      // 文件夹打包 / 上传期间锁定目标：这一批只发给拖入时选中的那一个（文字与普通文件在提交时即冻结目标，不受影响）
+      if (state.targetLocked) {
+        toast("正在打包发送文件夹，完成后再切换目标");
+        return;
+      }
       setTarget(el.getAttribute("data-user") || "", el.getAttribute("data-device") || "");
       renderTargets();
     } else if (op === "send") {
