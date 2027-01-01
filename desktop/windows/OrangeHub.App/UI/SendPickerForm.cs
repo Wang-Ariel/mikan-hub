@@ -518,6 +518,19 @@ public sealed class SendPickerForm : Form
     internal IReadOnlyList<string> E2eTargetTitles =>
         _targetsFlow.Controls.OfType<DeviceTargetCard>().Select(c => c.DeviceTitle ?? string.Empty).ToList();
 
+    /// <summary>E2E hook: the same handler as clicking the target card with this title.</summary>
+    internal bool E2eClickTarget(string title)
+    {
+        var card = _targetsFlow.Controls.OfType<DeviceTargetCard>().FirstOrDefault(c => c.DeviceTitle == title);
+        if (card is null || !card.Enabled)
+        {
+            return false;
+        }
+
+        InvokeOnClick(card, EventArgs.Empty);
+        return true;
+    }
+
     private void DisposeDynamicTargets()
     {
         var oldControls = _targetsFlow.Controls.Cast<Control>().ToArray();

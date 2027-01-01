@@ -28,6 +28,12 @@ public enum WebShellE2eAction
 
     /// <summary>A trusted mouse click at page CSS coordinates (DevTools Input.dispatchMouseEvent).</summary>
     Click,
+
+    /// <summary>Click the open login window's authorize button (same handler as a real click).</summary>
+    LoginClick,
+
+    /// <summary>Click a target card of the open 小橘传书 window by its title (same handler as a real click).</summary>
+    PickerClick,
 }
 
 /// <summary>
@@ -81,6 +87,12 @@ public sealed partial record WebShellE2eCommand(WebShellE2eAction Action, string
                 return true;
             case "click" when args.Count == 3 && TryCoordinate(args[1]) && TryCoordinate(args[2]):
                 command = new(WebShellE2eAction.Click, null, $"{args[1]},{args[2]}");
+                return true;
+            case "login-click" when args.Count == 1:
+                command = new(WebShellE2eAction.LoginClick, null, null);
+                return true;
+            case "picker-click" when args.Count == 2 && !string.IsNullOrWhiteSpace(args[1]) && args[1].Length <= 100:
+                command = new(WebShellE2eAction.PickerClick, null, args[1]);
                 return true;
             case "capture-web" when args.Count == 2 && IsSafeOutputName(args[1]) && args[1].EndsWith(".png", StringComparison.OrdinalIgnoreCase):
                 command = new(WebShellE2eAction.CaptureWeb, args[1], null);

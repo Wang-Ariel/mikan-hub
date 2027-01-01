@@ -128,8 +128,11 @@ internal static class Program
             log.Warn("Isolated data directory: Send To, the HKCU context menu and the global hotkey are left untouched.");
         }
 
+        Action<Uri>? loginBrowserOverride = testSwitches.ExternalBrowserLogOnly
+            ? uri => log.Info($"[test] External browser suppressed (login authorization): {uri}")
+            : null;
         using var trayController = new TrayApplicationController(
-            configStore, http, coordinator, shellHost, systemIntegrationEnabled: !dataLocation.IsIsolated);
+            configStore, http, coordinator, shellHost, systemIntegrationEnabled: !dataLocation.IsIsolated, loginBrowserOverride);
 
         var e2eHooks = testSwitches.E2eHooks ? new E2eTestHooks(trayController, mainWindow, http, dataLocation, log) : null;
         mainWindow.SignedOutInWeb += trayController.HandleWebSignedOut;

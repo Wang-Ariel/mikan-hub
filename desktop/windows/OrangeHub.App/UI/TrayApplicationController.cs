@@ -34,6 +34,7 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private Icon? _currentIcon;
     private SendPickerForm? _activePicker;
+    private readonly Action<Uri>? _loginBrowserOverride;
     private LoginForm? _activeLogin;
     private string? _hotkeyConflictMessage;
 
@@ -49,9 +50,11 @@ public sealed class TrayApplicationController : ApplicationContext
         OrangeHubHttpClient http,
         DropCoordinator coordinator,
         MainShellHost shellHost,
-        bool systemIntegrationEnabled = true)
+        bool systemIntegrationEnabled = true,
+        Action<Uri>? loginBrowserOverride = null)
     {
         _systemIntegrationEnabled = systemIntegrationEnabled;
+        _loginBrowserOverride = loginBrowserOverride;
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _http = http ?? throw new ArgumentNullException(nameof(http));
         _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
@@ -543,7 +546,7 @@ public sealed class TrayApplicationController : ApplicationContext
             return;
         }
 
-        var form = new LoginForm(_configStore, _http, demoMode: false, initialNotice: initialNotice);
+        var form = new LoginForm(_configStore, _http, demoMode: false, initialNotice: initialNotice, openBrowser: _loginBrowserOverride);
         _activeLogin = form;
         form.FormClosed += async (_, _) =>
         {
@@ -805,6 +808,11 @@ public sealed class TrayApplicationController : ApplicationContext
     }
 
     internal void E2eDoubleClick() => OnTrayDoubleClick();
+
+    internal bool E2eClickLogin() => _activeLogin is { IsDisposed: false } login && login.E2eClickAuthorize();
+
+    internal bool E2eClickPickerTarget(string title) =>
+        _activePicker is { IsDisposed: false } picker && picker.E2eClickTarget(title);
 
     internal void E2eShowMenu()
     {

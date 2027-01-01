@@ -25,6 +25,20 @@ public sealed class WebShellE2eCommandTests
         Assert.Equal("120,48.5", click2!.Argument);
         Assert.True(WebShellE2eCommand.TryParse(new[] { "capture-web", "page.png" }, out var capture));
         Assert.Equal(WebShellE2eAction.CaptureWeb, capture!.Action);
+        Assert.True(WebShellE2eCommand.TryParse(new[] { "login-click" }, out var login));
+        Assert.Equal(new WebShellE2eCommand(WebShellE2eAction.LoginClick, null, null), login);
+        Assert.True(WebShellE2eCommand.TryParse(new[] { "picker-click", "客厅 PC" }, out var picker));
+        Assert.Equal(new WebShellE2eCommand(WebShellE2eAction.PickerClick, null, "客厅 PC"), picker);
+    }
+
+    [Fact]
+    public void BadLoginAndPickerClicks_AreRejected()
+    {
+        Assert.False(WebShellE2eCommand.TryParse(new[] { "login-click", "x" }, out _));
+        Assert.False(WebShellE2eCommand.TryParse(new[] { "picker-click" }, out _));
+        Assert.False(WebShellE2eCommand.TryParse(new[] { "picker-click", " " }, out _));
+        Assert.False(WebShellE2eCommand.TryParse(new[] { "picker-click", new string('x', 101) }, out _));
+        Assert.False(WebShellE2eCommand.TryParse(new[] { "picker-click", "a", "b" }, out _));
     }
 
     [Theory]

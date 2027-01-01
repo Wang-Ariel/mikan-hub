@@ -64,9 +64,9 @@ All are off by default and are honoured only together with `MIKANHUB_DESKTOP_DAT
 | Variable | Effect |
 | --- | --- |
 | `MIKANHUB_DESKTOP_DATA_DIR=<absolute dir>` | Keep all data under this directory (required for the switches below) |
-| `MIKANHUB_TEST_EXTERNAL_BROWSER=log` | Write cross-origin URLs to the log instead of opening the default browser |
+| `MIKANHUB_TEST_EXTERNAL_BROWSER=log` | Write cross-origin URLs and the login authorization page to the log instead of opening the default browser |
 | `MIKANHUB_TEST_THEME=dark` / `light` | Force the main window theme |
 | `MIKANHUB_TEST_WEBVIEW2_UNAVAILABLE=1` | Start WebView2 from a missing runtime folder to show the unavailable-runtime dialog |
-| `MIKANHUB_TEST_E2E_HOOKS=1` | Accept `MikanHub.exe --e2e <action> ...` from a second instance: `tray-click <menu text>` (打开 Mikan Hub, 发送剪贴板, 退出登录 and 退出 only) and `tray-doubleclick` run the real tray handlers, `click <x> <y>` is a trusted page click, `tray-menu-show`/`tray-menu-hide` show the tray menu for screenshots, `state <name>` and `eval <name> <script>` write JSON and `capture-web <name>.png` writes the page pixels to `<data dir>\e2e\<name>` |
+| `MIKANHUB_TEST_E2E_HOOKS=1` | Accept `MikanHub.exe --e2e <action> ...` from a second instance: `tray-click <menu text>` (打开 Mikan Hub, 发送剪贴板, 退出登录 and 退出 only) and `tray-doubleclick` run the real tray handlers, `click <x> <y>` is a trusted page click, `login-click` clicks 浏览器一键授权登录 in an open login window, `picker-click <title>` clicks a target card of an open 小橘传书 window, `tray-menu-show`/`tray-menu-hide` show the tray menu for screenshots, `state <name>` and `eval <name> <script>` write JSON and `capture-web <name>.png` writes the page pixels to `<data dir>\e2e\<name>` |
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for layering, the session bridge and the navigation and failure policies.

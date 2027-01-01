@@ -78,6 +78,20 @@ internal sealed class E2eTestHooks
             case WebShellE2eAction.TrayDoubleClick:
                 _tray.E2eDoubleClick();
                 break;
+            case WebShellE2eAction.LoginClick:
+                if (!_tray.E2eClickLogin())
+                {
+                    _log.Warn("[test] No login window is open.");
+                }
+
+                break;
+            case WebShellE2eAction.PickerClick:
+                if (!_tray.E2eClickPickerTarget(command.Argument!))
+                {
+                    _log.Warn($"[test] No 小橘传书 target card titled {command.Argument}.");
+                }
+
+                break;
             case WebShellE2eAction.TrayMenuShow:
                 _tray.E2eShowMenu();
                 break;

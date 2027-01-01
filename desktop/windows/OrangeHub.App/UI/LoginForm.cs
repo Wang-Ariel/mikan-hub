@@ -32,8 +32,12 @@ public sealed class LoginForm : Form
 
     public bool LoginSucceeded { get; private set; }
 
-    public LoginForm(IConfigStore configStore, OrangeHubHttpClient http, bool demoMode = false, string? initialNotice = null)
+    private readonly Action<Uri>? _openBrowser;
+
+    /// <param name="openBrowser">Replaces the system browser launch (E2E test switch only).</param>
+    public LoginForm(IConfigStore configStore, OrangeHubHttpClient http, bool demoMode = false, string? initialNotice = null, Action<Uri>? openBrowser = null)
     {
+        _openBrowser = openBrowser;
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _http = http ?? throw new ArgumentNullException(nameof(http));
         _authClient = new DesktopAuthClient(http);
@@ -343,8 +347,26 @@ public sealed class LoginForm : Form
         }
     }
 
-    private static void OpenBrowser(Uri uri)
+    /// <summary>E2E hook: the same handler as clicking the authorize button.</summary>
+    internal bool E2eClickAuthorize()
     {
+        if (!_authorizeBtn.Enabled)
+        {
+            return false;
+        }
+
+        InvokeOnClick(_authorizeBtn, EventArgs.Empty);
+        return true;
+    }
+
+    private void OpenBrowser(Uri uri)
+    {
+        if (_openBrowser is not null)
+        {
+            _openBrowser(uri);
+            return;
+        }
+
         Process.Start(new ProcessStartInfo
         {
             FileName = uri.AbsoluteUri,
