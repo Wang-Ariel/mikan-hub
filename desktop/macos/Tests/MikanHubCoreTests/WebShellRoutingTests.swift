@@ -56,6 +56,16 @@ final class WebShellRoutingTests: XCTestCase {
         XCTAssertEqual(WebShellRouting.actionVerdict(url: dataURL, isMainFrame: true, shouldPerformDownload: false, policy: p), .cancel)
     }
 
+    func testTrailingDotHostIsCrossOriginForActionsResponsesAndNewWindows() throws {
+        let p: WebNavigationPolicy = try policy()
+        let dotted: URL = try url("https://mikanhub.local./family")
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: dotted, isMainFrame: true, shouldPerformDownload: false, policy: p), .openExternally(dotted))
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: dotted, isMainFrame: false, shouldPerformDownload: false, policy: p), .cancel)
+        XCTAssertEqual(WebShellRouting.responseVerdict(url: dotted, isMainFrame: true, canShowMIMEType: true, contentDisposition: nil, policy: p), .cancel)
+        XCTAssertEqual(WebShellRouting.newWindowVerdict(url: dotted, policy: p), .openExternally(dotted))
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: try url("blob:https://mikanhub.local./abc"), isMainFrame: true, shouldPerformDownload: true, policy: p), .cancel)
+    }
+
     // MARK: Navigation responses
 
     func testResponseDownloadsAttachmentsAndUndisplayableTypes() throws {

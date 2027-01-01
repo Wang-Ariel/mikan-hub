@@ -10,11 +10,20 @@ final class WebShellNavigationTests: XCTestCase {
         return p
     }
 
-    func testSameOriginAllowedWithDefaultPortCaseAndTrailingDot() {
+    func testSameOriginAllowedWithDefaultPortAndCase() {
         let p: WebNavigationPolicy = policy("https://mikanhub.local")
         XCTAssertEqual(p.decide(URL(string: "https://mikanhub.local/inbox")!), .allowInApp)
         XCTAssertEqual(p.decide(URL(string: "HTTPS://MikanHub.Local:443/a")!), .allowInApp)
-        XCTAssertEqual(p.decide(URL(string: "https://mikanhub.local./a")!), .allowInApp)
+    }
+
+    /// 尾点主机是不同的 Web 源（WebKit 各自保存 Cookie 与存储），必须按跨源处理。
+    func testTrailingDotHostIsADifferentOrigin() {
+        let p: WebNavigationPolicy = policy("https://mikanhub.local")
+        let dotted: URL = URL(string: "https://mikanhub.local./a")!
+        XCTAssertEqual(p.decide(dotted), .openExternally(dotted))
+        XCTAssertFalse(p.isSameOrigin(dotted))
+        let reverse: WebNavigationPolicy = policy("https://mikanhub.local.")
+        XCTAssertEqual(reverse.decide(URL(string: "https://mikanhub.local/a")!), .openExternally(URL(string: "https://mikanhub.local/a")!))
     }
 
     func testDifferentPortSchemeOrHostOpensExternally() {

@@ -1,7 +1,8 @@
 import Foundation
 
-/// 同源三元组（scheme / host / port），与 Windows 端 WebNavigationPolicy 语义一致：
-/// scheme 与 host 不区分大小写、去掉尾点，默认端口（http 80 / https 443）归一。
+/// 同源三元组（scheme / host / port），按 WebKit 的 Web 源语义：scheme 与 host 不区分大小写，
+/// 默认端口（http 80 / https 443）归一；主机尾点保留——`mikanhub.local.` 与 `mikanhub.local` 是不同的源
+/// （Cookie、存储都各自独立），不得合并。
 public struct WebOrigin: Equatable, Hashable, Sendable {
     public let scheme: String
     public let host: String
@@ -11,9 +12,8 @@ public struct WebOrigin: Equatable, Hashable, Sendable {
         guard let rawScheme = url.scheme?.lowercased() else { return nil }
         guard rawScheme == "http" || rawScheme == "https" else { return nil }
         guard let rawHost = url.host?.lowercased() else { return nil }
-        var host: String = rawHost
-        while host.hasSuffix(".") { host.removeLast() }
-        guard !host.isEmpty else { return nil }
+        let host: String = rawHost
+        guard !host.isEmpty, host != "." else { return nil }
         let defaultPort: Int = rawScheme == "https" ? 443 : 80
         self.scheme = rawScheme
         self.host = host
