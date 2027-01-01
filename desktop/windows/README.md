@@ -1,13 +1,13 @@
-# Mikan Hub Windows Desktop Client (Phase 1: Foundation + 「小橘传书」)
+# Mikan Hub Windows Desktop Client
 
-Lightweight native Windows client for Mikan Hub built with **.NET 8 (`net8.0-windows`) WinForms + double-buffered GDI+**, featuring **「小橘传书」** (cross-device instant drop) and an extensible `MainShellHost` foundation for the full desktop app (~345 KB framework-dependent single-file `.exe`).
+Lightweight native Windows client for Mikan Hub built with **.NET 8 (`net8.0-windows`) WinForms + double-buffered GDI+**: a tray app with **「小橘传书」** (cross-device instant drop) and a **main window** that shows the full Hub in the system Edge WebView2 Runtime, already signed in with the tray session.
 
 ## Toolchain & Runtime Requirements
 
 - **Build / CI (`windows-latest`)**: .NET 8 SDK (`8.0.x`)
 - **End-user Runtime (Framework-Dependent build)**:
   - Microsoft Windows Desktop Runtime 8.0 (x64)
-  - System built-in Microsoft Edge WebView2 Runtime (preinstalled on Windows 11, reserved for Phase 2 Main Window)
+  - Microsoft Edge WebView2 Runtime for the main window (preinstalled on Windows 11; not bundled). Without it the main window shows an explicit dialog offering 用系统浏览器打开 or 取消, and the tray features keep working.
 - **Privileges**: Standard user (`asInvoker`), zero administrator privileges required.
 
 ## Build & Test
@@ -34,6 +34,7 @@ more). With `-r win-x64` the WebView2 reference adds about 0.95 MB to the publis
 | Flag | Purpose |
 | --- | --- |
 | *(no args)* | Start resident tray client (prompts first-run PKCE login if unauthenticated) |
+| `--open <route>` | Open the main window at a site-relative route (`/`, `/drop`, `/?tab=photos`); forwarded to the running instance. Absolute or protocol-relative URLs are rejected |
 | `--send <path1> [path2 ...]` | Forward files and/or folders to running tray instance (or launch) and open 「小橘传书」 picker; folders are packed into `<folder>.zip` (junk files skipped, links never followed, ≤ 50 MB after packing) when sent |
 | `--register-sendto` | Register user-level `shell:sendto` shortcut (`小橘传书.lnk`, no admin required; works for files and folders) |
 | `--unregister-sendto` | Remove `shell:sendto` shortcut |
@@ -43,4 +44,26 @@ more). With `-r win-x64` the WebView2 reference adds about 0.95 MB to the publis
 | `--demo-picker --demo-folder <dir>` | Preview the folder payload (name, file count, size → `<folder>.zip`) for a local folder |
 | `--demo-toast` | Preview native corner incoming notification toast |
 
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) for layering and Phase 2+ WebView2 / background auto-backup extension points.
+## Main Window (WebView2)
+
+- **Open it** from the tray menu **打开 Mikan Hub**, by double-clicking the tray icon, by starting `MikanHub.exe` again, or with `--open <route>`. Signed-out users get the login window instead. Reopening shows the window as it was left.
+- **Already signed in**: the tray's DPAPI session cookies for the server origin are injected into the WebView2 cookie store before navigation, so the Hub never shows its login page. Renewals made in the page are written back to DPAPI; signing out in the page signs the tray out (and vice versa). Cookies of any other site are deleted from the WebView2 profile.
+- **Private and hardened**: own user data folder (`<data dir>\WebView2`, isolated from Edge), no DevTools in Release, no default context menu, password saving / autofill and the status bar off. Logs go to `<data dir>\logs`.
+- **Links**: pages of the Mikan Hub server stay in the window (including `target=_blank`); other http(s) links open in the default browser; `javascript:`, `file:`, `data:` and other schemes are blocked and logged.
+- **Files**: downloads are saved to the receive folder (same as 「小橘传书」, `Downloads\MikanHub` by default) with a prompt to open the folder; upload buttons, including folder upload, use the normal Windows file and folder pickers.
+- **Close = hide**: the close button hides the window and the app stays in the tray; only **退出 Mikan Hub** in the tray really quits.
+- **Theme**: the title bar and page follow the Windows light/dark app theme and update when it changes.
+- **Inside the window, 小橘传书 is this PC**: the Hub `/drop` page uses the tray client's device id, so the PC is registered once and never listed as its own send target.
+
+## Test Switches (E2E only)
+
+All are off by default and are honoured only together with `MIKANHUB_DESKTOP_DATA_DIR` (an isolated data directory that also isolates config, session, WebView2 data, logs and the single-instance names). Without it they are ignored and a warning is logged.
+
+| Variable | Effect |
+| --- | --- |
+| `MIKANHUB_DESKTOP_DATA_DIR=<absolute dir>` | Keep all data under this directory (required for the switches below) |
+| `MIKANHUB_TEST_EXTERNAL_BROWSER=log` | Write cross-origin URLs to the log instead of opening the default browser |
+| `MIKANHUB_TEST_THEME=dark` / `light` | Force the main window theme |
+| `MIKANHUB_TEST_WEBVIEW2_UNAVAILABLE=1` | Start WebView2 from a missing runtime folder to show the unavailable-runtime dialog |
+
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for layering, the session bridge and the navigation and failure policies.

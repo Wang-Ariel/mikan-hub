@@ -2,7 +2,7 @@
 
 ## 1. Design Goals
 
-- **Native & Ultra-Light**: Built on **C# / .NET 8 (`net8.0-windows`) WinForms (`NotifyIcon` + double-buffered GDI+ modern controls)**, avoiding Electron and even WPF runtime bloat (~345 KB framework-dependent single-file executable, zero paid dependencies, works identically on active desktops, RDP, and headless Windows CI).
+- **Native & Ultra-Light**: Built on **C# / .NET 8 (`net8.0-windows`) WinForms (`NotifyIcon` + double-buffered GDI+ modern controls)**, avoiding Electron and even WPF runtime bloat (framework-dependent build; the main window uses the system WebView2 Runtime, whose SDK adds about 0.95 MB to a `-r win-x64` publish; zero paid dependencies, works identically on active desktops, RDP, and headless Windows CI).
 - **Zero-Admin User Experience**: Runs strictly as `asInvoker`. All configuration, DPAPI-encrypted session storage, `shell:sendto` shortcuts (`小橘传书.lnk`), and optional `HKCU` context menus operate per-user without UAC elevation.
 - **Single Source of Truth for Auth & Transport**: All future full-desktop capabilities reuse `OrangeHub.Core` (one `AppConfig`, one `DpapiSessionStore`, one `OrangeHubHttpClient` + `CookieContainer`).
 - **Clear Separation Between Core Logic and UI Shell**: `OrangeHub.Core` has zero UI dependencies and runs automated end-to-end tests (`OrangeHub.Core.Tests`) via `dotnet test` on both developer machines and GitHub Actions `windows-latest`.
@@ -18,13 +18,16 @@ desktop/windows/
 │   ├── Auth/                     # Browser one-click PKCE flow (/api/desktop/auth/start & /poll & logout)
 │   ├── Drop/                     # 「小橘传书」: DropClient, SSE DropEventStreamClient, EchoDeduplicator,
 │   │                             # AtomicFileDownloader (.part + length check), TargetSelectionGuard, DropCoordinator
-│   └── Shell/                    # Phase 2+ contracts: IMainShellHost, IWebShellSurface, IBackgroundSyncWorker
+│   └── Shell/                    # Main-window contracts and pure policies: IMainShellHost, IWebShellSurface,
+│                                 # WebShellCookieBridge, WebShellNavigationPolicy, WebShellRoute,
+│                                 # WebShellAvailability/FailurePrompt, WebShellDownloadPathPolicy/Report,
+│                                 # MainWindowPolicies (close, theme), WebShellDeviceIdentity, WebShellTestSwitches
 │
 ├── OrangeHub.App/                # Native Windows tray + desktop shell host (WinForms + GDI+ modern controls)
 │   ├── Native/                   # GlobalHotkeyManager (Ctrl+Alt+V), ClipboardInspector, SendToIntegrator,
 │   │                             # SingleInstanceBridge (Mutex + NamedPipe), TrayIconFactory
 │   ├── Notifications/            # NativeNotificationToast (one-click copy / open file / reveal folder)
-│   ├── Shell/                    # MainShellHost (Phase 2+ module registry)
+│   ├── Shell/                    # MainShellHost (module registry), WebView2MainForm, DesktopLog
 │   └── UI/                       # ModernControls, LoginForm, SendPickerForm (「小橘传书」), TrayApplicationController
 │
 └── OrangeHub.Core.Tests/         # xUnit automated E2E tests against local TCP HTTP/1.1 + SSE mock server
@@ -52,18 +55,44 @@ desktop/windows/
   - `EchoDeduplicator` (30-minute TTL, 500-entry bounded FIFO) suppresses echo notifications for own sent items and duplicate pushes.
   - `AtomicFileDownloader` (`GET /api/drop/items/:id/file`) writes strictly to `.part` temp files inside `%USERPROFILE%\Downloads\MikanHub`, verifies `Content-Length` / expected byte size, deletes `.part` on any failure/truncation/404 (zero leftover artifacts), sanitizes path traversal & reserved Windows device names, and atomically moves into collision-safe names (`file (1).ext`, `file (2).ext`).
 
-## 4. Phase 2+ Extension Roadmap (`MainShellHost`)
+## 4. Main Window (`WebView2MainForm : IWebShellSurface`)
 
-`OrangeHub.Core.Shell.MainShellContracts` and `OrangeHub.App.Shell.MainShellHost` reserve clean extension slots without cluttering Phase 1 with unfinished buttons:
+The Hub web app runs in the system Microsoft Edge WebView2 Runtime (`Microsoft.Web.WebView2.WinForms`; the runtime is not bundled, the package adds about 0.95 MB to a `-r win-x64` publish). All decisions live in pure `OrangeHub.Core.Shell` classes with xUnit tests; `WebView2MainForm` only wires them to WebView2 events.
 
-1. **System Built-in WebView2 Main Window (`IWebShellSurface`)**:
-   - Windows 10/11 ships with Microsoft Edge WebView2 Runtime preinstalled (no Chromium bundling required).
-   - Phase 2 creates a `WebView2MainForm : IWebShellSurface` module (`Microsoft.Web.WebView2.WinForms`) that reads `MainShellContext.ConfigStore` (`ServerUrl`) and mirrors `MainShellContext.HttpClient.GetCurrentCookiesSnapshot()` into `CoreWebView2.CookieManager` so Cloud Photos, Family Square, and Albums open already signed in.
-   - Once registered via `shellHost.RegisterMainSurface(...)`, `TrayApplicationController` automatically exposes the **"打开 Mikan Hub 主界面"** menu entry.
-2. **Background Desktop Workers (`IBackgroundSyncWorker`)**:
+### 4.1 Lifecycle and entry points
+- `Program` creates the form once on the UI thread (handle created, window hidden) and registers it with `shellHost.RegisterMainSurface(...)`. The tray item **打开 Mikan Hub**, a tray double-click, the single-instance `activate` IPC (second launch) and `open` IPC (`--open <route>`) all go through `MainShellHost`; calls from other threads are marshalled with `BeginInvoke`/`Invoke`. Signed-out users get the login window.
+- Routes are site-relative only (`WebShellRoute`); an absolute or protocol-relative route is rejected, so a route can never leave the server origin.
+- `CoreWebView2Environment.CreateAsync(null, <data dir>\WebView2)`: a private profile isolated from Edge. Release builds disable DevTools; default context menus, password autosave, general autofill and the status bar are off.
+- **Close = hide** (`MainWindowClosePolicy`): a user close (`CloseReason.UserClosing`) hides the window and keeps the process in the tray. Only the tray's **退出 Mikan Hub** (`IWebShellSurfaceLifecycle.Shutdown`), Windows shutdown or Task Manager really close it and release WebView2. Reopening shows the page as it was left; a second launch calls `AllowSetForegroundWindow` so the running instance can take the foreground.
+- **Theme** (`WebShellThemePolicy`): `AppsUseLightTheme` drives the title bar (`DwmSetWindowAttribute` attribute 20) and `Profile.PreferredColorScheme`; `SystemEvents.UserPreferenceChanged` re-applies it and is unsubscribed on dispose.
+
+### 4.2 Session bridge (`WebShellCookieBridge`)
+- Before each navigation the tray's DPAPI session (`OrangeHubHttpClient.GetCurrentCookiesSnapshot()`) is filtered to cookies that apply to the server origin (scheme, host/domain, path, not expired, no `Secure` cookie on http) and added through `CoreWebView2.CookieManager` (HttpOnly/Secure/expiry kept, SameSite=Lax). No usable cookie is an explicit error.
+- Cookies are read back after every navigation, every 60 seconds and when the window is hidden. `CompareWithSession` only looks at cookies the tray session holds: a changed value or expiry is **Renewed** and written back with `ReplaceAndPersistSessionCookies` (DPAPI first); a missing session cookie is **SignedOutInWeb**, which clears DPAPI, stops 小橘传书 and returns the tray to signed-out. Other cookies the page sets are never persisted; `SelectCookiesOutsideOrigin` deletes third-party and other-host cookies from the profile. WebView2 may report an injected host-only cookie as `.host` and keep sub-second expiry; both compare equal.
+- A tray sign-out, an expired session (401), a new tray sign-in or a server switch clears the WebView2 cookies and resets the window.
+
+### 4.3 Navigation (`WebShellNavigationPolicy`)
+- `NavigationStarting`: same-origin (scheme, host, effective port) http(s) stays; other http(s) URLs are cancelled and opened with `Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })`; every other scheme is blocked and logged (scheme and host only). A failed browser launch is shown to the user.
+- `NewWindowRequested` is always handled: same-origin targets load in the main window, nothing opens a second WebView2 window.
+- `FrameNavigationStarting`: `about:blank`/`about:srcdoc` and same-origin frames load; cross-origin frames never load, and only a user click in them opens the default browser.
+
+### 4.4 Downloads, uploads and 小橘传书
+- `DownloadStarting` saves to the configured receive folder (`WebShellDownloadReport.ChooseFolder`) under a sanitized, non-colliding name (`WebShellDownloadPathPolicy`), hides the WebView2 flyout and asks whether to open the folder when done. Every interruption except a user cancel is shown with its reason; no safe target path cancels the download with an error dialog.
+- `<input type=file>` (including `webkitdirectory`) is not intercepted and uses WebView2's native file and folder pickers.
+- The Hub `/drop` page keeps a random device id in `localStorage`. A document-created script (`WebShellDeviceIdentity`, server origin only) seeds it with the tray client's device id, so the PC is registered once, shown as 本机 and never offered as its own target.
+
+### 4.5 Failure handling (no silent fallback)
+- Startup probes `GetAvailableBrowserVersionString` (`WebShellAvailability.FromRuntimeProbe`), creates the user data folder, then initializes CoreWebView2; an exception is mapped by `WebShellFailureClassifier`. Each failure is logged and shown in a Chinese task dialog (`WebShellFailurePrompt`) with the reason, technical detail and the buttons **用系统浏览器打开** and **取消**; cancel is the default and closing the dialog also cancels. The system browser is used only after an explicit click. A failed control is replaced so the next open retries.
+
+### 4.6 Test switches (`WebShellTestSwitches`)
+Off by default and honoured only with an isolated data directory; otherwise ignored with a logged warning. `MIKANHUB_TEST_EXTERNAL_BROWSER=log` logs cross-origin URLs instead of opening the browser, `MIKANHUB_TEST_THEME=dark|light` forces the theme, `MIKANHUB_TEST_WEBVIEW2_UNAVAILABLE=1` points WebView2 at a missing runtime folder.
+
+## 5. Extension Slots (`MainShellHost`)
+
+1. **Background Desktop Workers (`IBackgroundSyncWorker`)**:
    - Future local folder auto-backup (e.g., DSLR / NAS / Desktop photo folder watcher) implements `IBackgroundSyncWorker` and registers via `shellHost.RegisterBackgroundWorker(...)`.
    - Workers start/stop cleanly with the tray lifecycle and share the exact authenticated `OrangeHubHttpClient` and DPAPI session without duplicating login flows.
 
-## 5. Isolated Data Directory (`MIKANHUB_DESKTOP_DATA_DIR`)
+## 6. Isolated Data Directory (`MIKANHUB_DESKTOP_DATA_DIR`)
 
-For tests and portable runs only; off by default. When the environment variable `MIKANHUB_DESKTOP_DATA_DIR` is set to an absolute path, `DesktopDataLocation.FromEnvironment()` makes the app keep everything under it: config (`JsonConfigStore`), the DPAPI session (`DpapiSessionStore`), and exposes `WebViewUserDataFolder` (`<dir>/WebView2`) and `LogsDirectory` (`<dir>/logs`), which the WebView2 main window and log writer must use. It also appends a suffix derived from the path to the single-instance mutex and named-pipe names, so an isolated instance never forwards commands to, or receives them from, the user's normal instance. An invalid value shows an explicit error dialog and the app exits; it does not fall back to the default directory.
+For tests and portable runs only; off by default. When the environment variable `MIKANHUB_DESKTOP_DATA_DIR` is set to an absolute path, `DesktopDataLocation.FromEnvironment()` makes the app keep everything under it: config (`JsonConfigStore`), the DPAPI session (`DpapiSessionStore`), the WebView2 profile (`WebViewUserDataFolder`, `<dir>/WebView2`) and the logs (`LogsDirectory`, `<dir>/logs`). It also appends a suffix derived from the path to the single-instance mutex and named-pipe names, so an isolated instance never forwards commands to, or receives them from, the user's normal instance. An invalid value shows an explicit error dialog and the app exits; it does not fall back to the default directory.
