@@ -41,6 +41,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     private var isTornDown: Bool = false
     private var sheetQueue: [MainWindowSheet] = []
     private var isPresentingSheet: Bool = false
+    private var presentingFailure: WebShellFailurePresentation?
     private var downloads: [ObjectIdentifier: WKDownload] = [:]
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
 
@@ -103,7 +104,8 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         }
         guard launchTask == nil else { return }
         launchTask = Task { [weak self] in
-            await self?.launch(route: MainWindowController.defaultRoute)
+            guard let self else { return }
+            await self.launch(route: MainWindowController.defaultRoute)
         }
     }
 
@@ -196,8 +198,8 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         cookieSyncTask?.cancel()
         cookieSyncTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: MainWindowController.cookieSyncDebounceNanoseconds)
-            guard !Task.isCancelled else { return }
-            await self?.syncCookiesNow()
+            guard !Task.isCancelled, let self else { return }
+            await self.syncCookiesNow()
         }
     }
 
@@ -408,9 +410,9 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     private func enqueueFailure(_ failure: WebShellFailure, fallbackURL: URL) {
         guard !isTornDown else { return }
         guard let presentation = WebShellAvailability.presentation(for: failure, serverURL: fallbackURL) else { return }
-        // 同一类失败已在排队或正在显示时不重复堆叠。
+        // 同一个失败已在排队或正在显示时不重复堆叠。
         let alreadyQueued: Bool = sheetQueue.contains { $0.failurePresentation == presentation }
-        guard !alreadyQueued else { return }
+        guard !alreadyQueued, presentingFailure != presentation else { return }
         sheetQueue.append(.failure(presentation))
         presentNextSheet()
     }
@@ -430,6 +432,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         let alert: NSAlert = NSAlert()
         switch next {
         case .failure(let presentation):
+            presentingFailure = presentation
             alert.alertStyle = .warning
             alert.messageText = presentation.title
             alert.informativeText = presentation.message
@@ -459,6 +462,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
 
     private func sheetDidEnd(performing action: WebShellFallbackAction?) {
         isPresentingSheet = false
+        presentingFailure = nil
         if let action = action {
             perform(action)
         }
@@ -495,22 +499,19 @@ private enum MainWindowSheet {
     }
 }
 
-/// WKHTTPCookieStoreObserver 单独成类：回调只负责转到主线程，不在 WebKit 回调里直接碰主窗状态。
-/// `cookiesDidChange(in:)` 显式 nonisolated，无论 SDK 是否给该协议标注 @MainActor 都能满足要求。
-final class WebCookieStoreObserver: NSObject {
-    private let onChange: @MainActor @Sendable () -> Void
+/// WKHTTPCookieStoreObserver 单独成类，只把变化通知转给主窗（由主窗去抖后再读取 Cookie）。
+/// SDK 中该协议与 WKHTTPCookieStore 均为 @MainActor，这里与之一致，回调在主线程同步执行。
+/// WKHTTPCookieStore 对观察者是弱引用，由 MainWindowController 持有并在 tearDown 时移除。
+@MainActor
+final class WebCookieStoreObserver: NSObject, WKHTTPCookieStoreObserver {
+    private let onChange: @MainActor () -> Void
 
-    init(onChange: @escaping @MainActor @Sendable () -> Void) {
+    init(onChange: @escaping @MainActor () -> Void) {
         self.onChange = onChange
         super.init()
     }
-}
 
-extension WebCookieStoreObserver: WKHTTPCookieStoreObserver {
-    nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
-        let handler: @MainActor @Sendable () -> Void = onChange
-        Task { @MainActor in
-            handler()
-        }
+    func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+        onChange()
     }
 }
