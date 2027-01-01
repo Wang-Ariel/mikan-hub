@@ -822,9 +822,9 @@ public sealed class TrayApplicationController : ApplicationContext
 
     internal void E2eHideMenu() => _menu.Close();
 
-    internal (bool IconVisible, string Status, string Tooltip, IReadOnlyList<string>? PickerTargets) E2eTrayState() =>
+    internal (bool IconVisible, string Status, string Tooltip, IReadOnlyList<string>? PickerTargets, bool SigningOut) E2eTrayState() =>
         (_notifyIcon.Visible, _statusItem.Text ?? string.Empty, _notifyIcon.Text ?? string.Empty,
-            _activePicker is { IsDisposed: false, Visible: true } picker ? picker.E2eTargetTitles : null);
+            _activePicker is { IsDisposed: false, Visible: true } picker ? picker.E2eTargetTitles : null, _signingOut);
 
     private static ToolStripMenuItem? FindMenuItem(ToolStripItemCollection items, string text)
     {

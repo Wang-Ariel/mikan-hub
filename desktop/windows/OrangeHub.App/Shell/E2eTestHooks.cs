@@ -139,7 +139,7 @@ internal sealed class E2eTestHooks
                 title = main.Title,
                 url = main.Url,
             },
-            tray = new { iconVisible = tray.IconVisible, status = tray.Status, tooltip = tray.Tooltip, pickerTargets = tray.PickerTargets },
+            tray = new { iconVisible = tray.IconVisible, status = tray.Status, tooltip = tray.Tooltip, pickerTargets = tray.PickerTargets, signingOut = tray.SigningOut },
             session = new
             {
                 signedIn = _http.HasSessionCookies,
