@@ -169,6 +169,36 @@ final class DropSyncRecoveryTests: XCTestCase {
         XCTAssertEqual(h.transport.requests(path: "/api/drop/events").count, 1)
     }
 
+    /// review R6-01：建连前的目录刷新返回 401，复核确认失效，并像 App 一样同步取消引擎任务：本轮不再建立事件流。
+    func testConfirmedSignOutDuringPreStreamRefreshNeverOpensTheStream() async {
+        let h: Harness = Harness()
+        let devicesCalls: Box<Int> = Box(0)
+        h.transport.handler = { r in
+            switch r.path {
+            case "/api/drop/devices":
+                devicesCalls.mutate { $0 += 1 }
+                // 第 1 次冷启动核验成功；第 2 次（建连前刷新）返回 401。
+                return devicesCalls.value >= 2 ? self.unauthorized() : Fixtures.json(200, Fixtures.devicesResponse())
+            case "/api/drop/items": return Fixtures.json(200, ["items": []])
+            default: return HTTPResponse(status: 404)
+            }
+        }
+        h.transport.linesHandler = { _ in (HTTPResponse(status: 200), ["event: ready", "data: {}", ""]) }
+        // 复核在引擎任务内执行：确认失效时取消当前任务，模拟 App 结束会话时同步取消同步任务。
+        let recheck: RecheckScript = RecheckScript([.endSession], onCall: { withUnsafeCurrentTask { $0?.cancel() } })
+        let sleeps: SleepScript = SleepScript(stopAfter: 1)
+        let updates: Box<[DropSyncUpdate]> = Box([])
+        let engine: DropSyncEngine = makeEngine(h, allowRegistration: false, recheck: recheck, sleeps: sleeps, updates: updates)
+        let run: Task<Void, Never> = Task.detached { await engine.run() }
+        await run.value
+
+        XCTAssertEqual(devicesCalls.value, 2)
+        XCTAssertEqual(recheck.recordedAttempts, [1])
+        XCTAssertEqual(count(updates.value, .unauthorized), 1)
+        XCTAssertEqual(h.transport.requests(path: "/api/drop/events").count, 0, "会话已结束，不再建立事件流")
+        XCTAssertTrue(sleeps.recorded.isEmpty)
+    }
+
     // MARK: R4-02 退避只在补收成功、且正常结束或稳定连接后清零
 
     /// 每轮都先 ready、随后补收 401：复核通过后按 1、2、4、8、16 秒退避，不会以 0 秒原地重连。

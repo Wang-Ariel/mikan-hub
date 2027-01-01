@@ -216,6 +216,8 @@ public final class DropSyncEngine: @unchecked Sendable {
                     registered = true
                 }
                 await refreshDirectory()
+                // 目录刷新的 401 复核若确认失效，App 已同步取消本任务：不再建立事件流（review R6-01）。
+                if Task.isCancelled { return }
                 let outcome = try await streamEvents(deviceId: cfg.deviceId) { caughtUpAt = self.now() }
                 disconnectedAt = now()
                 switch outcome {
