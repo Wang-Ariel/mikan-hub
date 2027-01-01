@@ -66,7 +66,7 @@ public sealed class SessionStateVersionTests
         var e1 = http.GetSessionState().Epoch;
         Assert.True(e1 > s0.Epoch);
 
-        Assert.True(http.InvalidateSessionOnUnauthorized(http.GetSessionState().Epoch).Invalidated);
+        Assert.True(http.InvalidateSessionOnUnauthorized(http.GetSessionState().Version).Invalidated);
         var e2 = http.GetSessionState().Epoch;
         Assert.True(e2 > e1);
 

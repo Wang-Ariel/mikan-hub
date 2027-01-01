@@ -50,6 +50,9 @@ public sealed class LateUnauthorizedTests : IDisposable
         public string PausePath { get; init; } = string.Empty;
         public string PauseMethod { get; init; } = "GET";
         public bool OfferIncomingFile { get; init; }
+
+        /// <summary>When set, the paused request is answered 200 with this Set-Cookie instead of 401.</summary>
+        public string? PauseSetCookie { get; init; }
         public TaskCompletionSource Arrived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<string?> SseCookies { get; } = new();
@@ -69,6 +72,12 @@ public sealed class LateUnauthorizedTests : IDisposable
             {
                 Arrived.TrySetResult();
                 await Release.Task.WaitAsync(ct);
+                if (PauseSetCookie is { } setCookie)
+                {
+                    await ctx.WriteJsonAsync(200, "OK", "{\"devices\":[]}", new[] { ("Set-Cookie", setCookie) });
+                    return;
+                }
+
                 await ctx.WriteJsonAsync(401, "Unauthorized", "{\"error\":\"auth_required\"}");
                 return;
             }
@@ -126,6 +135,122 @@ public sealed class LateUnauthorizedTests : IDisposable
         Assert.Equal(epochB, http.GetSessionState().Epoch);
         Assert.Equal("B", Assert.Single(http.GetSessionState().Cookies).Value);
         Assert.Equal("B", Assert.Single(store.Saved!.Cookies).Value);
+    }
+
+    /// <summary>The same sign-in's cookies renewed in the main window and written back (same epoch, new revision).</summary>
+    private static long RenewTo(OrangeHubHttpClient http, Server server, string value)
+    {
+        var before = http.GetSessionState();
+        var renewed = http.TryRenewSession(before, new[] { Token(server, value) });
+        Assert.NotNull(renewed);
+        Assert.Equal(before.Epoch, renewed!.Epoch);
+        Assert.True(renewed.Revision > before.Revision);
+        return renewed.Epoch;
+    }
+
+    private static void AssertStillSignedInWith(OrangeHubHttpClient http, TestSessionStore store, string value, long epoch, int expiredEvents)
+    {
+        Assert.Equal(0, expiredEvents);
+        Assert.True(http.HasSessionCookies);
+        Assert.Equal(epoch, http.GetSessionState().Epoch);
+        Assert.Equal(value, Assert.Single(http.GetSessionState().Cookies).Value);
+        Assert.Equal(value, Assert.Single(store.Saved!.Cookies).Value);
+    }
+
+    // ---- R5-03: a late 401 of the cookies a renewal replaced (same sign-in, same epoch) keeps the renewal ----
+
+    [Fact]
+    public async Task LateDeviceList401_AfterARenewalOfTheSameSignIn_KeepsTheRenewedCookies()
+    {
+        await using var server = await Server.StartAsync(new Server { PausePath = "/api/drop/devices" });
+        var (http, store, config) = SignedInAsA(server);
+        using var _ = http;
+        using var coordinator = new DropCoordinator(config, http);
+        var expired = 0;
+        coordinator.AuthenticationExpired += _ => expired++;
+
+        var list = coordinator.FetchDevicesAsync();
+        await server.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));   // sent with A
+        var epoch = RenewTo(http, server, "A2");
+        server.Release.SetResult();                                       // A's 401 arrives after the renewal
+
+        var ex = await Assert.ThrowsAsync<ApiException>(() => list);
+        Assert.Equal(epoch, ex.SessionEpoch);
+        Assert.True(ex.RequestSession!.Value.Revision < http.GetSessionState().Revision);
+        AssertStillSignedInWith(http, store, "A2", epoch, expired);
+    }
+
+    [Fact]
+    public async Task LateSse401_AfterARenewalOfTheSameSignIn_ReconnectsWithTheRenewedCookie()
+    {
+        await using var server = await Server.StartAsync(new Server { PausePath = "/api/drop/events" });
+        var (http, store, _) = SignedInAsA(server);
+        using var __ = http;
+        var stream = new DropEventStreamClient(http) { InitialReconnectDelay = TimeSpan.FromMilliseconds(20) };
+        var unauthorized = 0;
+        stream.UnauthorizedEncountered += _ => unauthorized++;
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        stream.ConnectionStateChanged += s => { if (s == DropConnectionState.Connected) connected.TrySetResult(); };
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var run = stream.RunAsync("dev-late-00001111", cts.Token);
+        await server.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var epoch = RenewTo(http, server, "A2");
+        server.Release.SetResult();
+
+        await connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+        await run;
+
+        Assert.Equal(0, unauthorized);
+        Assert.Contains("access_token=A2", Assert.Single(server.SseCookies));
+        AssertStillSignedInWith(http, store, "A2", epoch, 0);
+    }
+
+    [Fact]
+    public async Task A401OfTheRenewedCookiesThemselves_StillSignsOut()
+    {
+        await using var server = await Server.StartAsync(new Server { PausePath = "/api/drop/devices" });
+        var (http, store, config) = SignedInAsA(server);
+        using var _ = http;
+        using var coordinator = new DropCoordinator(config, http);
+        var expired = 0;
+        coordinator.AuthenticationExpired += _ => expired++;
+        RenewTo(http, server, "A2");
+
+        server.Release.SetResult();                                       // sent with A2, answered 401
+        await Assert.ThrowsAsync<ApiException>(() => coordinator.FetchDevicesAsync());
+
+        Assert.Equal(1, expired);
+        Assert.False(http.HasSessionCookies);
+        Assert.Null(store.Saved);
+    }
+
+    [Fact]
+    public async Task LateResponseRemovingTheOldCookie_AfterARenewal_DoesNotEndTheSession()
+    {
+        await using var server = await Server.StartAsync(new Server
+        {
+            PausePath = "/api/drop/devices",
+            PauseSetCookie = "access_token=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly",
+        });
+        var (http, store, _) = SignedInAsA(server);
+        using var __ = http;
+        var ended = 0;
+        http.SessionEndedByServer += _ => ended++;
+
+        var send = Task.Run(async () =>
+        {
+            using var req = http.CreateRequest(HttpMethod.Get, "/api/drop/devices");
+            using var resp = await http.SendAsync(req);
+        });
+        await server.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));   // sent with A
+        var epoch = RenewTo(http, server, "A2");
+        server.Release.SetResult();                                       // the server clears A's cookie
+        await send;
+
+        Assert.Equal(0, ended);
+        AssertStillSignedInWith(http, store, "A2", epoch, 0);
     }
 
     [Fact]

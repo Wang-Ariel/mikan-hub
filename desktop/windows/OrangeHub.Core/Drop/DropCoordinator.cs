@@ -155,7 +155,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized(ex.SessionEpoch);
+            HandleUnauthorized(ex.RequestSession);
             throw;
         }
     }
@@ -171,7 +171,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized(ex.SessionEpoch);
+            HandleUnauthorized(ex.RequestSession);
             throw;
         }
 
@@ -190,7 +190,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized(ex.SessionEpoch);
+            HandleUnauthorized(ex.RequestSession);
             throw;
         }
 
@@ -209,7 +209,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized(ex.SessionEpoch);
+            HandleUnauthorized(ex.RequestSession);
             throw;
         }
 
@@ -249,7 +249,7 @@ public sealed class DropCoordinator : IDisposable
             {
                 if (IsCurrentGeneration(generation))
                 {
-                    HandleUnauthorized(ex.SessionEpoch);
+                    HandleUnauthorized(ex.RequestSession);
                 }
                 return;
             }
@@ -328,15 +328,16 @@ public sealed class DropCoordinator : IDisposable
         SetState(next, null);
     }
 
-    private void OnUnauthorized(long? requestEpoch) => HandleUnauthorized(requestEpoch);
+    private void OnUnauthorized(SessionVersion? used) => HandleUnauthorized(used);
 
     /// <summary>
-    /// A 401 ends only the session its request was sent with (review R4-02): a late 401 of an earlier session
-    /// (after a new sign-in or a sign-out) changes nothing, so it can never clear a newer sign-in.
+    /// A 401 ends the session only while the credentials its request used are current (reviews R4-02, R5-03): a
+    /// late 401 of an earlier session, or of cookies replaced since by a rotation or an adopted renewal, changes
+    /// nothing, so it can never clear newer credentials.
     /// </summary>
-    private void HandleUnauthorized(long? requestEpoch)
+    private void HandleUnauthorized(SessionVersion? used)
     {
-        var handling = _http.InvalidateSessionOnUnauthorized(requestEpoch);
+        var handling = _http.InvalidateSessionOnUnauthorized(used);
         if (!handling.Invalidated)
         {
             return;
@@ -438,7 +439,7 @@ public sealed class DropCoordinator : IDisposable
         {
             if (IsCurrentGeneration(generation))
             {
-                HandleUnauthorized(ex.SessionEpoch);
+                HandleUnauthorized(ex.RequestSession);
             }
         }
         catch (Exception ex)

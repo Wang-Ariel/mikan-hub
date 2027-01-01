@@ -22,6 +22,25 @@ public sealed record SessionStateSnapshot(long Epoch, long Revision, Uri? BaseUr
 
     public bool IsSameVersion(SessionStateSnapshot other) =>
         other is not null && Epoch == other.Epoch && Revision == other.Revision;
+
+    public SessionVersion Version => new(Epoch, Revision);
+}
+
+/// <summary>
+/// The credentials a request was sent with: who was signed in (<see cref="Epoch"/>) and which sign-in cookies
+/// (<see cref="Revision"/>; a rotation or an adopted renewal is a new revision of the same epoch).
+/// </summary>
+public readonly record struct SessionVersion(long Epoch, long Revision);
+
+/// <summary>
+/// Identity verification was abandoned because the tray session or server it was bound to is no longer current;
+/// no request was sent.
+/// </summary>
+public sealed class SessionChangedException : InvalidOperationException
+{
+    public SessionChangedException(string message) : base(message)
+    {
+    }
 }
 
 /// <summary>A sign-out in progress: the session of <see cref="Epoch"/> is no longer usable locally.</summary>
@@ -60,7 +79,7 @@ public sealed class OrangeHubHttpClient : IDisposable
     /// <summary>The cookies family-hub uses for a sign-in (see ARCHITECTURE 4.2).</summary>
     public static readonly IReadOnlyCollection<string> AuthCookieNames = new[] { "access_token", "refresh_token" };
 
-    private static readonly HttpRequestOptionsKey<long> SessionEpochOption = new("OrangeHub.SessionEpoch");
+    private static readonly HttpRequestOptionsKey<SessionVersion> SessionVersionOption = new("OrangeHub.SessionVersion");
 
     public TimeSpan DefaultRequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public TimeSpan TransferTimeout { get; set; } = TimeSpan.FromMinutes(10);
@@ -129,9 +148,12 @@ public sealed class OrangeHubHttpClient : IDisposable
         }
     }
 
+    /// <summary>The credentials a request was sent with (set by <see cref="SendAsync"/>), if any.</summary>
+    public static SessionVersion? SessionVersionOf(HttpRequestMessage? request) =>
+        request is not null && request.Options.TryGetValue(SessionVersionOption, out var version) ? version : null;
+
     /// <summary>The session epoch a request was sent with (set by <see cref="SendAsync"/>), if any.</summary>
-    public static long? SessionEpochOf(HttpRequestMessage? request) =>
-        request is not null && request.Options.TryGetValue(SessionEpochOption, out var epoch) ? epoch : null;
+    public static long? SessionEpochOf(HttpRequestMessage? request) => SessionVersionOf(request)?.Epoch;
 
     /// <summary>True while <paramref name="ticket"/> is the sign-out in progress and nothing was committed since.</summary>
     public bool IsCurrentSignOut(SignOutTicket ticket)
@@ -598,16 +620,18 @@ public sealed class OrangeHubHttpClient : IDisposable
     }
 
     /// <summary>
-    /// Invalidates the local session upon a 401 to a request sent with <paramref name="requestEpoch"/>, so all UI
-    /// entry points switch to unauthenticated state. A 401 of a request of an earlier session (late response after
-    /// a new sign-in, or after a sign-out) changes nothing. Returns whether the session was invalidated and a
-    /// cleanup warning if deleting the DPAPI file failed.
+    /// Invalidates the local session upon a 401 to a request sent with the credentials <paramref name="used"/>, so
+    /// all UI entry points switch to unauthenticated state. Only the credentials the request used are judged: a 401
+    /// of a request of an earlier session (late response after a new sign-in, or after a sign-out) or of earlier
+    /// cookies of the same sign-in (before a rotation or an adopted renewal, review R5-03) changes nothing; the
+    /// current cookies decide on their own next request. Returns whether the session was invalidated and a cleanup
+    /// warning if deleting the DPAPI file failed.
     /// </summary>
-    public UnauthorizedHandling InvalidateSessionOnUnauthorized(long? requestEpoch)
+    public UnauthorizedHandling InvalidateSessionOnUnauthorized(SessionVersion? used)
     {
         lock (_sync)
         {
-            if (requestEpoch is not { } epoch || epoch != _sessionEpoch || _signingOut is not null)
+            if (used is not { } version || !IsCurrentVersionLocked(version) || _signingOut is not null)
             {
                 return new UnauthorizedHandling(false, null);
             }
@@ -664,13 +688,13 @@ public sealed class OrangeHubHttpClient : IDisposable
         ArgumentNullException.ThrowIfNull(request);
 
         // The Cookie header comes from the container of the current session; the response's Set-Cookie is
-        // applied only if that session is still current when it arrives.
-        long sentEpoch;
+        // applied only if the credentials it was sent with are still current when it arrives.
+        SessionVersion sent;
         lock (_sync)
         {
-            sentEpoch = _sessionEpoch;
-            // Every response (and every ApiException built from it) tells which session its request used.
-            request.Options.Set(SessionEpochOption, sentEpoch);
+            sent = new SessionVersion(_sessionEpoch, _sessionRevision);
+            // Every response (and every ApiException built from it) tells which credentials its request used.
+            request.Options.Set(SessionVersionOption, sent);
             if (request.RequestUri is { } uri)
             {
                 var header = _cookieContainer.GetCookieHeader(uri);
@@ -686,14 +710,14 @@ public sealed class OrangeHubHttpClient : IDisposable
         if (effectiveTimeout == Timeout.InfiniteTimeSpan)
         {
             var resp = await _httpClient.SendAsync(request, completionOption, ct).ConfigureAwait(false);
-            ApplyResponseCookies(resp, sentEpoch, allowAutoPersistCookies);
+            ApplyResponseCookies(resp, sent, allowAutoPersistCookies);
             return resp;
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(effectiveTimeout);
         var response = await _httpClient.SendAsync(request, completionOption, timeoutCts.Token).ConfigureAwait(false);
-        ApplyResponseCookies(response, sentEpoch, allowAutoPersistCookies);
+        ApplyResponseCookies(response, sent, allowAutoPersistCookies);
         return response;
     }
 
@@ -701,7 +725,7 @@ public sealed class OrangeHubHttpClient : IDisposable
     /// Applies Set-Cookie to the container in the same critical section that bumps the revision (when the cookie
     /// content changed) and publishes the new state; persists a rotation of a confirmed session.
     /// </summary>
-    private void ApplyResponseCookies(HttpResponseMessage response, long sentEpoch, bool allowAutoPersistCookies)
+    private void ApplyResponseCookies(HttpResponseMessage response, SessionVersion sent, bool allowAutoPersistCookies)
     {
         var uri = response.RequestMessage?.RequestUri;
         if (uri is null || !response.Headers.TryGetValues("Set-Cookie", out var values))
@@ -713,10 +737,10 @@ public sealed class OrangeHubHttpClient : IDisposable
         var ended = false;
         lock (_sync)
         {
-            if (_sessionEpoch != sentEpoch)
+            if (!IsCurrentVersionLocked(sent))
             {
-                // The response belongs to a session that has ended or been replaced: its cookies must not leak
-                // into the current one.
+                // The response answers credentials that are no longer current (another session, or earlier cookies
+                // of this one): its cookies must not replace or delete the current ones.
                 return;
             }
 
@@ -819,6 +843,9 @@ public sealed class OrangeHubHttpClient : IDisposable
             ? present.Contains("access_token")
             : _credentialNames.Any(present.Contains);
     }
+
+    private bool IsCurrentVersionLocked(SessionVersion version) =>
+        version.Epoch == _sessionEpoch && version.Revision == _sessionRevision;
 
     private void BumpEpochLocked()
     {

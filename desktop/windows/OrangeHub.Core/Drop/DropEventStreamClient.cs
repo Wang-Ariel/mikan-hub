@@ -24,9 +24,9 @@ public sealed class DropEventStreamClient
     public event Action? DevicesChanged;
     public event Action<DateTimeOffset>? HeartbeatObserved;
     /// <summary>The stream got a 401 for the session it connected with (the argument is that session's epoch).</summary>
-    public event Action<long?>? UnauthorizedEncountered;
+    public event Action<SessionVersion?>? UnauthorizedEncountered;
 
-    private long? _unauthorizedEpoch;
+    private SessionVersion? _unauthorizedSession;
 
     public DropEventStreamClient(OrangeHubHttpClient http)
     {
@@ -58,7 +58,7 @@ public sealed class DropEventStreamClient
 
             if (outcome == StreamStopReason.Unauthorized)
             {
-                UnauthorizedEncountered?.Invoke(_unauthorizedEpoch);
+                UnauthorizedEncountered?.Invoke(_unauthorizedSession);
                 ConnectionStateChanged?.Invoke(DropConnectionState.Unauthenticated);
                 return;
             }
@@ -121,15 +121,16 @@ public sealed class DropEventStreamClient
 
             if (resp.StatusCode == HttpStatusCode.Unauthorized)
             {
-                // A 401 for a session that is no longer current (the tray signed in again meanwhile) is not the
-                // current session expiring: reconnect, which uses the current session's cookies.
-                var epoch = OrangeHubHttpClient.SessionEpochOf(resp.RequestMessage);
-                if (epoch != _http.GetSessionState().Epoch)
+                // A 401 for credentials that are no longer current (the tray signed in again, or the cookies were
+                // rotated or renewed meanwhile) is not the current session expiring: reconnect, which uses the
+                // current cookies.
+                var used = OrangeHubHttpClient.SessionVersionOf(resp.RequestMessage);
+                if (used != _http.GetSessionState().Version)
                 {
                     return StreamStopReason.RetryableError;
                 }
 
-                _unauthorizedEpoch = epoch;
+                _unauthorizedSession = used;
                 return StreamStopReason.Unauthorized;
             }
 
