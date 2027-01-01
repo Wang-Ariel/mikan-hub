@@ -29,10 +29,20 @@ public struct WebShellDownloadStaging: Sendable, Equatable {
         try AtomicDownloader.moveExclusive(fileURL, into: destinationDirectory, name: fileName, primitives: primitives)
     }
 
-    /// 失败 / 取消：只删除本次的暂存目录。
+    /// 失败 / 取消：只删除本次的暂存目录。重复调用安全（已删除时什么都不做）。
     public func discard(fileManager: FileManager = .default) throws {
         if fileManager.fileExists(atPath: directory.path) {
             try fileManager.removeItem(at: directory)
+        }
+    }
+
+    /// 同 `discard()`，但把失败转成给用户看的说明（nil 表示已清理），供窗口已关闭时的取消回调使用。
+    public func discardReportingFailure(fileManager: FileManager = .default) -> String? {
+        do {
+            try discard(fileManager: fileManager)
+            return nil
+        } catch {
+            return "未能清理下载「\(fileName)」的临时文件（\(error.localizedDescription)）：\(directory.path)"
         }
     }
 }

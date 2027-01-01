@@ -166,6 +166,25 @@ public final class SessionVault: @unchecked Sendable {
         return updated
     }
 
+    /// 重试删除上一次没删掉的会话：直接读取存储里实际保存的内容（内存缓存可能已清空），
+    /// 只有它仍是 `expected` 这场登录时才删除并返回 true；存储里已是新的登录或已为空则什么都不做。
+    @discardableResult
+    public func deleteStoredSession(matching expected: StoredSession) throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let data = try store.read(), !data.isEmpty else { return false }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        guard let stored = try? decoder.decode(StoredSession.self, from: data) else {
+            throw MikanHubError.keychain("钥匙串中的登录信息无法读取，无法确认是否应删除")
+        }
+        guard StoredSession.sameLogin(stored, expected) else { return false }
+        if let cachedSession = cached, StoredSession.sameLogin(cachedSession, expected) {
+            cached = nil
+        }
+        try store.delete()
+        return true
+    }
+
     public func cookieHeader(for url: URL, now: Date = Date()) -> String? {
         guard let s = current else { return nil }
         return CookieJar.cookieHeader(for: url, cookies: s.cookies, now: now)
