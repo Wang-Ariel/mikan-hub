@@ -92,7 +92,16 @@ final class AppModel: ObservableObject {
     private var authAttempt = 0
     private var currentAccount: String?
     private var directory: DropDirectory?
+    /// 当前会话的固定客户端（发送 / 下载 / SSE 共用）：主窗续期时就地轮换它的内存凭据，不重建同步引擎。
+    private var sessionAPI: APIClient?
+    /// 主窗内登出 / 换账号时删除钥匙串失败的那场登录：与主窗口是否还在无关，退出前会重试，仍失败就询问用户。
+    private var pendingKeychainCleanup: StoredSession?
+    private(set) var pendingKeychainCleanupError: String?
     var onRequestShowPanel: () -> Void = {}
+    /// 菜单栏「打开 Mikan Hub」：由 AppDelegate 打开 WKWebView 主窗口。
+    var onRequestOpenMainWindow: () -> Void = {}
+    /// 会话结束（退出登录 / 401 / 重新授权 / 主窗口内登出）：主窗口必须关闭并清空其数据存储。
+    var onSessionEnded: () -> Void = {}
     /// 启动时补齐默认配置写盘失败的原因（设备标识未能保存时必须告诉用户）。
     private var startupConfigError: String?
 
@@ -165,7 +174,9 @@ final class AppModel: ObservableObject {
         let account = AppConfig.accountKey(serverUrl: session.serverUrl, userId: session.userId)
         currentAccount = account
         sessionSnapshot = session
-        let client = DropClient(api: api.pinned(to: session))
+        let pinnedAPI: APIClient = api.pinned(to: session)
+        sessionAPI = pinnedAPI
+        let client = DropClient(api: pinnedAPI)
         sessionClient = client
         if config.lastTargetAccount != account, config.lastTarget != nil {
             // 换了账号：上一个账号的「上次发送」作废，绝不拿来预选或直发
@@ -185,7 +196,9 @@ final class AppModel: ObservableObject {
         currentAccount = nil
         sessionSnapshot = nil
         sessionClient = nil
+        sessionAPI = nil
         connection = .signedOut
+        onSessionEnded()
     }
 
     /// 取消在途发送：发送循环每项发送前也会核对代际，取消后剩余项一律不发。
@@ -205,11 +218,17 @@ final class AppModel: ObservableObject {
 
     private func startSync(token: SessionEpoch.Token, account: String, client: DropClient, allowRegistration: Bool) {
         let ledgerName = "notified-" + String(SHA256Digest.hex(Array(account.utf8)).prefix(16)) + ".json"
+        let recheckGate = makeRecheckGate(token: token)
         let engine = DropSyncEngine(
             client: client,
             configStore: configStore,
             persistence: FileLedgerPersistence(url: supportDirectory.appendingPathComponent(ledgerName)),
-            allowRegistration: allowRegistration
+            allowRegistration: allowRegistration,
+            // 401 的复核与恢复都在引擎自己的循环里完成（同一个引擎实例、同一条订阅），App 只提供「用当前凭据复核」。
+            // 闸门确认失效时已在同一段主线程代码里结束会话，引擎随后的 `.unauthorized` 只是通知。
+            recheckCredentials: { attempt in
+                await recheckGate.recheck(attempt: attempt)
+            }
         )
         engine.onUpdate = { [weak self] update in
             Task { @MainActor in self?.apply(update, token: token) }
@@ -339,7 +358,59 @@ final class AppModel: ObservableObject {
     }
 
     /// 401：只清除「出问题的那次登录」——如果钥匙串里已经是新的登录，什么都不删。
-    private func handleUnauthorized() {
+    /// `failed` 是发出该请求时固定的会话：主窗续期后，旧凭据请求晚到的 401 不会清掉续期后的新会话。
+    private func handleUnauthorized(using failed: StoredSession?) {
+        guard SessionCredentialPolicy.unauthorizedEndsSession(failed: failed, current: sessionSnapshot) else {
+            recheckAfterStaleRequest()
+            return
+        }
+        endUnauthorizedSession()
+    }
+
+    /// 401 复核闸门（同步引擎与单个请求共用）：复核返回后，「当前是否仍是被复核的那场登录」的比较与结束会话
+    /// 在同一段不含 await 的主线程代码里完成，复核期间提交的续期不会被误删（review R5-01）。
+    /// 代次变化（退出 / 换账号）后 `currentSession` 为 nil，一律按已结束处理，引擎随之停止。
+    private func makeRecheckGate(token: SessionEpoch.Token) -> CredentialRecheckGate {
+        CredentialRecheckGate(hooks: CredentialRecheckHooks(
+            currentSession: { [weak self] in
+                guard let model = self, model.epoch.isCurrent(token) else { return nil }
+                return model.sessionSnapshot
+            },
+            check: { [weak self] session in
+                guard let model = self else { return .failure(CancellationError()) }
+                let checker = DesktopAuthClient(api: model.api.pinned(to: session))
+                do {
+                    return .success(try await checker.checkSession())
+                } catch {
+                    return .failure(error)
+                }
+            },
+            endSession: { [weak self] checked in
+                self?.endConfirmedUnauthorizedSession(checked)
+            }
+        ))
+    }
+
+    /// 单个请求（发送 / 下载 / 删除 / 改名）用续期前的旧凭据收到 401：复核一次；当前凭据也失效时闸门已结束会话。
+    private func recheckAfterStaleRequest() {
+        let token = epoch.current
+        let gate = makeRecheckGate(token: token)
+        Task { [weak self] in
+            let verdict: UnauthorizedRecheckVerdict = await gate.recheck(attempt: 1)
+            guard let model = self, model.epoch.isCurrent(token) else { return }
+            if case let .retry(_, reason) = verdict {
+                model.show(.warning, "暂时无法确认登录状态（\(reason)），请稍后重试刚才的操作")
+            }
+        }
+    }
+
+    /// 闸门在同一段同步代码里确认 `checked` 仍是当前登录且已失效：结束它（不会是复核期间续期出的新会话）。
+    private func endConfirmedUnauthorizedSession(_ checked: StoredSession) {
+        guard let current = sessionSnapshot, StoredSession.sameLogin(current, checked) else { return }
+        endUnauthorizedSession()
+    }
+
+    private func endUnauthorizedSession() {
         let snapshot = sessionSnapshot
         deactivateSession()
         auth = .signedOut
@@ -390,7 +461,15 @@ final class AppModel: ObservableObject {
         case let .catchUpTruncated(limit):
             show(.warning, "离线期间收到的传书超过 \(limit) 条，更早的条目没有补收到，请在网页版 Mikan Hub 中查看。")
         case .unauthorized:
-            handleUnauthorized()
+            // 只是通知：复核闸门确认失效时已在同一段主线程代码里结束了会话（代次随之失效，这条更新通常已被上面的
+            // 代次检查丢弃）。这里绝不再结束会话——它是异步送达的，当前会话可能已是复核之后续期出的新会话（review R5-01）。
+            break
+        case let .credentialRecheckFailed(reason, syncWillRetry):
+            if syncWillRetry {
+                show(.warning, "暂时无法确认登录状态（\(reason)），收件同步会自动重试")
+            } else {
+                show(.warning, "暂时无法确认登录状态（\(reason)），设备列表这次没有刷新；收件同步不受影响")
+            }
         }
     }
 
@@ -548,6 +627,7 @@ final class AppModel: ObservableObject {
         let token = epoch.current
         let engine = self.engine
         let deviceId = config.deviceId
+        let usedSession: StoredSession? = sessionSnapshot
         sendTask = Task { [weak self] in
             let result = await AppModel.performSend(job, to: target, client: client, engine: engine, deviceId: deviceId) { @Sendable in
                 // 每一项发送前都确认会话仍是发起时那一个、任务没被取消
@@ -572,7 +652,7 @@ final class AppModel: ObservableObject {
                 if let clipErr = result.clipboardError { lines.insert("剪贴板：\(clipErr)", at: 0) }
                 let more = result.files.failed.count > 3 ? "\n…另有 \(result.files.failed.count - 3) 项失败" : ""
                 self.show(.error, "已发送 \(result.sentCount) 项，失败 \(result.files.failed.count + (result.clipboardError == nil ? 0 : 1)) 项（面板里只保留失败项，可直接重试）：\n\(lines.joined(separator: "\n"))\(more)")
-                if result.unauthorized { self.handleUnauthorized() }
+                if result.unauthorized { self.handleUnauthorized(using: usedSession) }
             }
         }
     }
@@ -669,6 +749,7 @@ final class AppModel: ObservableObject {
     private func download(_ entry: InboxEntry, then action: @escaping @MainActor (URL) -> Void) {
         guard let client = sessionClient else { return }
         let token = epoch.current
+        let usedSession: StoredSession? = sessionSnapshot
         let dir = URL(fileURLWithPath: config.downloadDirectory, isDirectory: true)
         show(.info, "正在下载「\(entry.item.filename ?? "文件")」…")
         Task { [weak self] in
@@ -684,7 +765,7 @@ final class AppModel: ObservableObject {
             } catch {
                 guard let self, self.epoch.isCurrent(token) else { return }
                 self.show(.error, (error as? LocalizedError)?.errorDescription ?? "下载失败")
-                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized() }
+                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized(using: usedSession) }
             }
         }
     }
@@ -692,6 +773,7 @@ final class AppModel: ObservableObject {
     func delete(_ entry: InboxEntry) {
         guard let client = sessionClient else { return }
         let token = epoch.current
+        let usedSession: StoredSession? = sessionSnapshot
         Task { [weak self] in
             do {
                 try await client.deleteItem(id: entry.id)
@@ -700,7 +782,7 @@ final class AppModel: ObservableObject {
             } catch {
                 guard let self, self.epoch.isCurrent(token) else { return }
                 self.show(.error, (error as? LocalizedError)?.errorDescription ?? "删除失败")
-                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized() }
+                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized(using: usedSession) }
             }
         }
     }
@@ -716,6 +798,121 @@ final class AppModel: ObservableObject {
             NSWorkspace.shared.activateFileViewerSelecting([url])
         case .showPanel:
             onRequestShowPanel()
+        }
+    }
+
+    // MARK: Main window (WKWebView)
+
+    /// 只有已登录、会话快照与服务器地址都有效时才能打开主窗口（免二次登录）。
+    var canOpenMainWindow: Bool {
+        mainWindowSession() != nil
+    }
+
+    /// 主窗口要沿用的会话与服务器地址；会话必须与当前配置的服务器同源（由 Core 再次核验）。
+    func mainWindowSession() -> (session: StoredSession, serverURL: URL)? {
+        guard case .signedIn = auth, let session = sessionSnapshot, let server = config.serverBaseURL else { return nil }
+        return (session, server)
+    }
+
+    var webDownloadDirectory: URL {
+        URL(fileURLWithPath: config.downloadDirectory, isDirectory: true)
+    }
+
+    func openMainWindow() {
+        guard canOpenMainWindow else {
+            show(.warning, "请先登录，再打开 Mikan Hub 主窗口")
+            onRequestShowPanel()
+            return
+        }
+        onRequestOpenMainWindow()
+    }
+
+    /// 菜单栏当前是否仍是 `baseline` 这场登录（续期后以续期后的会话为准）。
+    func isCurrentLogin(_ baseline: StoredSession) -> Bool {
+        guard case .signedIn = auth, let current = sessionSnapshot else { return false }
+        return StoredSession.sameLogin(current, baseline)
+    }
+
+    /// 用候选会话调 `GET /api/family/me`：只读，不改任何状态。
+    func verifyWebRenewal(_ candidate: StoredSession) async throws -> SessionCheckResult {
+        let checker = DesktopAuthClient(api: api.pinned(to: candidate))
+        return try await checker.checkSession()
+    }
+
+    /// 写回已核实的续期（调用方已在同一段主线程代码里确认代次仍有效）：先原子写钥匙串，
+    /// 再就地轮换固定客户端的内存凭据——发送、下载与 SSE 继续用同一个同步引擎，收件去重记录不受影响。
+    func commitWebRenewal(_ cookies: [StoredCookie], basedOn baseline: StoredSession) -> WebShellCommitResult {
+        guard isCurrentLogin(baseline) else { return .stale }
+        let renewed: StoredSession
+        do {
+            guard let written = try vault.replaceCookies(ifMatching: baseline, with: cookies) else { return .stale }
+            renewed = written
+        } catch {
+            let reason: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            show(.error, "主窗口中的登录续期未能写入钥匙串（\(reason)），下次启动可能需要重新授权登录。")
+            return .failed("登录续期未能写入钥匙串（\(reason)），下次启动可能需要重新授权登录")
+        }
+        sessionSnapshot = renewed
+        do {
+            if try sessionAPI?.vault.replaceCookies(ifMatching: baseline, with: cookies) == nil {
+                show(.warning, "登录已续期，但收发通道仍在使用续期前的凭据；如遇到登录失效提示，请重新打开 Mikan Hub。")
+            }
+        } catch {
+            let reason: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            show(.warning, "登录已续期，但收发通道未能切换到新凭据（\(reason)）；如遇到登录失效提示，请重新打开 Mikan Hub。")
+        }
+        return .committed(renewed)
+    }
+
+    /// 主窗口里的会话结束（网页内登出 / 换了账号 / 服务端已不认可）：菜单栏同步退出并删除钥匙串会话。
+    /// 返回 nil 表示已删除；删除失败时记下这场登录，退出 App 前会重试，并把失败原因返回给调用方。
+    func endSessionFromWeb(baseline: StoredSession, reason: WebShellSessionEndReason) -> String? {
+        guard let current = sessionSnapshot, StoredSession.sameLogin(current, baseline) else { return nil }
+        let message: String
+        let tone: Banner.Tone
+        switch reason {
+        case .webSignedOut:
+            message = "已在 Mikan Hub 主窗口中退出登录，菜单栏也已同步退出"
+            tone = .info
+        case .accountChanged:
+            message = "主窗口中登录了另一个账号。为避免把它当成当前账号保存，菜单栏已退出登录，请重新授权登录。"
+            tone = .warning
+        case .serverSignedOut:
+            message = "主窗口中的登录已失效，菜单栏也已同步退出"
+            tone = .info
+        }
+        deactivateSession()
+        auth = .signedOut
+        do {
+            try vault.clear(ifMatching: baseline)
+        } catch {
+            let detail: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let failure: String = "删除钥匙串会话失败：\(detail)"
+            pendingKeychainCleanup = baseline
+            pendingKeychainCleanupError = failure
+            show(.error, "菜单栏已退出登录，但\(failure)。退出 Mikan Hub 前会再试一次。")
+            onRequestShowPanel()
+            return failure
+        }
+        show(tone, message)
+        onRequestShowPanel()
+        return nil
+    }
+
+    /// 重试删除之前没删掉的会话（读取钥匙串里实际保存的内容，绝不删除之后建立的新登录）。
+    /// 返回 nil 表示已无待清理项；否则为仍然失败的原因。
+    func retryPendingKeychainCleanup() -> String? {
+        guard let pending = pendingKeychainCleanup else { return nil }
+        do {
+            try vault.deleteStoredSession(matching: pending)
+            pendingKeychainCleanup = nil
+            pendingKeychainCleanupError = nil
+            return nil
+        } catch {
+            let detail: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let failure: String = "删除钥匙串会话失败：\(detail)"
+            pendingKeychainCleanupError = failure
+            return failure
         }
     }
 
@@ -754,6 +951,7 @@ final class AppModel: ObservableObject {
         guard let client = sessionClient else { return }
         let token = epoch.current
         let deviceId = config.deviceId
+        let usedSession: StoredSession? = sessionSnapshot
         Task { [weak self] in
             do {
                 let device = try await client.renameDevice(deviceId: deviceId, name: name)
@@ -765,7 +963,7 @@ final class AppModel: ObservableObject {
             } catch {
                 guard let self, self.epoch.isCurrent(token) else { return }
                 self.show(.error, (error as? LocalizedError)?.errorDescription ?? "改名失败")
-                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized() }
+                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized(using: usedSession) }
             }
         }
         onRequestShowPanel()

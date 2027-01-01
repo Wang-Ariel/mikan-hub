@@ -148,6 +148,43 @@ public final class SessionVault: @unchecked Sendable {
         return true
     }
 
+    /// 主窗口 WebView 续期写回（比较并替换，原子）：只有钥匙串里仍是 `expected` 这次登录时才换上新 Cookie，
+    /// 返回写入后的会话；已退出或已被新的登录替换时什么都不做并返回 nil。空 Cookie 一律拒绝（登出走 `clear(ifMatching:)`）。
+    public func replaceCookies(ifMatching expected: StoredSession, with cookies: [StoredCookie], now: Date = Date()) throws -> StoredSession? {
+        guard !cookies.isEmpty else { return nil }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        lock.lock(); defer { lock.unlock() }
+        guard let current = cached, StoredSession.sameLogin(current, expected) else { return nil }
+        var updated: StoredSession = current
+        updated.cookies = cookies
+        updated.savedAt = now
+        let data: Data = try encoder.encode(updated)
+        try store.write(data)
+        cached = updated
+        loaded = true
+        return updated
+    }
+
+    /// 重试删除上一次没删掉的会话：直接读取存储里实际保存的内容（内存缓存可能已清空），
+    /// 只有它仍是 `expected` 这场登录时才删除并返回 true；存储里已是新的登录或已为空则什么都不做。
+    @discardableResult
+    public func deleteStoredSession(matching expected: StoredSession) throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let data = try store.read(), !data.isEmpty else { return false }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        guard let stored = try? decoder.decode(StoredSession.self, from: data) else {
+            throw MikanHubError.keychain("钥匙串中的登录信息无法读取，无法确认是否应删除")
+        }
+        guard StoredSession.sameLogin(stored, expected) else { return false }
+        if let cachedSession = cached, StoredSession.sameLogin(cachedSession, expected) {
+            cached = nil
+        }
+        try store.delete()
+        return true
+    }
+
     public func cookieHeader(for url: URL, now: Date = Date()) -> String? {
         guard let s = current else { return nil }
         return CookieJar.cookieHeader(for: url, cookies: s.cookies, now: now)
