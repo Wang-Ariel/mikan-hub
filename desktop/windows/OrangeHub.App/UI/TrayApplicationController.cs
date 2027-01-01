@@ -37,12 +37,21 @@ public sealed class TrayApplicationController : ApplicationContext
     private LoginForm? _activeLogin;
     private string? _hotkeyConflictMessage;
 
+    private readonly bool _systemIntegrationEnabled;
+
+    /// <param name="systemIntegrationEnabled">
+    /// False for an isolated (test/portable) data directory: the per-user Windows integration (Send To shortcut,
+    /// HKCU context menu, global hotkey) is neither migrated, registered nor toggled, so such a run never
+    /// changes the user's real setup.
+    /// </param>
     public TrayApplicationController(
         IConfigStore configStore,
         OrangeHubHttpClient http,
         DropCoordinator coordinator,
-        MainShellHost shellHost)
+        MainShellHost shellHost,
+        bool systemIntegrationEnabled = true)
     {
+        _systemIntegrationEnabled = systemIntegrationEnabled;
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _http = http ?? throw new ArgumentNullException(nameof(http));
         _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
@@ -71,7 +80,12 @@ public sealed class TrayApplicationController : ApplicationContext
         _menu.Items.Add(_downloadDirItem);
         _menu.Items.Add(new ToolStripSeparator());
 
-        var integrationMenu = new ToolStripMenuItem("系统右键集成（免管理员）");
+        var integrationMenu = new ToolStripMenuItem(_systemIntegrationEnabled
+            ? "系统右键集成（免管理员）"
+            : "系统右键集成（隔离数据目录下已停用）")
+        {
+            Enabled = _systemIntegrationEnabled,
+        };
         _sendToToggleItem = new ToolStripMenuItem(string.Empty, null, (_, _) => ToggleSendToShortcut());
         _contextMenuToggleItem = new ToolStripMenuItem(string.Empty, null, (_, _) => ToggleContextMenu());
         integrationMenu.DropDownItems.Add(_sendToToggleItem);
@@ -127,14 +141,21 @@ public sealed class TrayApplicationController : ApplicationContext
                 RunOnUi(() => ShowBalloon("Mikan Hub", loadResult.WarningMessage, ToolTipIcon.Warning));
             }
 
-            // 改名升级：已启用的「发送到」/右键菜单若仍指向旧版 exe，就地改指向当前程序
-            foreach (var warning in SendToIntegrator.RefreshStaleRegistrations())
+            if (_systemIntegrationEnabled)
             {
-                RunOnUi(() => ShowBalloon("小橘传书", warning, ToolTipIcon.Warning));
+                // 改名升级：已启用的「发送到」/右键菜单若仍指向旧版 exe，就地改指向当前程序
+                foreach (var warning in SendToIntegrator.RefreshStaleRegistrations())
+                {
+                    RunOnUi(() => ShowBalloon("小橘传书", warning, ToolTipIcon.Warning));
+                }
             }
 
             // P2-04: Never ignore global hotkey registration conflicts
-            if (!_hotkeyManager.TryRegister(cfg.HotkeyModifiers, cfg.HotkeyVirtualKey))
+            if (!_systemIntegrationEnabled)
+            {
+                _hotkeyConflictMessage = "隔离数据目录：未注册全局快捷键与系统右键集成";
+            }
+            else if (!_hotkeyManager.TryRegister(cfg.HotkeyModifiers, cfg.HotkeyVirtualKey))
             {
                 _hotkeyConflictMessage = "提示：快捷键 Ctrl+Alt+V 已被其他程序占用，可使用托盘菜单或右键「发送到 → 小橘传书」";
                 RunOnUi(() => ShowBalloon("小橘传书", _hotkeyConflictMessage, ToolTipIcon.Warning));
@@ -380,6 +401,13 @@ public sealed class TrayApplicationController : ApplicationContext
         _hotkeyNoticeItem.Text = _hotkeyConflictMessage ?? string.Empty;
         _downloadDirItem.Text = DownloadMenuText();
 
+        if (!_systemIntegrationEnabled)
+        {
+            _sendToToggleItem.Text = "（隔离数据目录下不可用）";
+            _contextMenuToggleItem.Text = "（隔离数据目录下不可用）";
+            return;
+        }
+
         _sendToToggleItem.Text = SendToIntegrator.IsSendToRegistered()
             ? "✓ 已注册「发送到 → 小橘传书」（点击移除）"
             : "注册「发送到 → 小橘传书」快捷方式";
@@ -579,6 +607,11 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private void ToggleSendToShortcut()
     {
+        if (!_systemIntegrationEnabled)
+        {
+            return;
+        }
+
         try
         {
             if (SendToIntegrator.IsSendToRegistered())
@@ -600,6 +633,11 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private void ToggleContextMenu()
     {
+        if (!_systemIntegrationEnabled)
+        {
+            return;
+        }
+
         try
         {
             if (SendToIntegrator.IsContextMenuRegistered())

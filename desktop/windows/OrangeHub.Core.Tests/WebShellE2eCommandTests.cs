@@ -21,6 +21,8 @@ public sealed class WebShellE2eCommandTests
         Assert.True(WebShellE2eCommand.TryParse(new[] { "tray-doubleclick" }, out _));
         Assert.True(WebShellE2eCommand.TryParse(new[] { "tray-menu-show" }, out _));
         Assert.True(WebShellE2eCommand.TryParse(new[] { "tray-menu-hide" }, out _));
+        Assert.True(WebShellE2eCommand.TryParse(new[] { "click", "120", "48.5" }, out var click2));
+        Assert.Equal("120,48.5", click2!.Argument);
         Assert.True(WebShellE2eCommand.TryParse(new[] { "capture-web", "page.png" }, out var capture));
         Assert.Equal(WebShellE2eAction.CaptureWeb, capture!.Action);
     }
@@ -36,11 +38,22 @@ public sealed class WebShellE2eCommandTests
     [InlineData("capture-web", "page.json")]
     [InlineData("capture-web", "..\\page.png")]
     [InlineData("unknown", "x")]
+    [InlineData("tray-click", "注册「发送到 → 小橘传书」快捷方式")]
+    [InlineData("tray-click", "注册文件右键菜单「通过小橘传书发送」")]
+    [InlineData("tray-click", "登录 / 切换服务器…")]
+    [InlineData("tray-click", "anything")]
     public void InvalidCommands_AreRejected(string action, string arg)
     {
         Assert.False(WebShellE2eCommand.TryParse(new[] { action, arg }, out var command));
         Assert.Null(command);
     }
+
+    [Theory]
+    [InlineData("-1", "5")]
+    [InlineData("x", "5")]
+    [InlineData("1e9", "5")]
+    public void BadClickCoordinates_AreRejected(string x, string y) =>
+        Assert.False(WebShellE2eCommand.TryParse(new[] { "click", x, y }, out _));
 
     [Fact]
     public void EmptyArgs_AreRejected() => Assert.False(WebShellE2eCommand.TryParse(Array.Empty<string>(), out _));

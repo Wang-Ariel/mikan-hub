@@ -91,6 +91,12 @@ internal sealed class E2eTestHooks
                 var resultJson = await _mainWindow.E2eEvalAsync(command.Argument!);
                 Write(command.OutputName!, new { result = JsonDocument.Parse(resultJson).RootElement });
                 break;
+            case WebShellE2eAction.Click:
+                var xy = command.Argument!.Split(',');
+                await _mainWindow.E2eClickAsync(
+                    double.Parse(xy[0], System.Globalization.CultureInfo.InvariantCulture),
+                    double.Parse(xy[1], System.Globalization.CultureInfo.InvariantCulture));
+                break;
             case WebShellE2eAction.CaptureWeb:
                 var png = Path.Combine(OutputDirectory(), command.OutputName!);
                 await using (var stream = File.Create(png + ".tmp"))

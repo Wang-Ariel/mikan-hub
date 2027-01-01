@@ -119,7 +119,13 @@ internal static class Program
 
         using var mainWindow = new WebView2MainForm(dataLocation, log, testSwitches);
         shellHost.RegisterMainSurface(mainWindow);
-        using var trayController = new TrayApplicationController(configStore, http, coordinator, shellHost);
+        if (dataLocation.IsIsolated)
+        {
+            log.Warn("Isolated data directory: Send To, the HKCU context menu and the global hotkey are left untouched.");
+        }
+
+        using var trayController = new TrayApplicationController(
+            configStore, http, coordinator, shellHost, systemIntegrationEnabled: !dataLocation.IsIsolated);
 
         var e2eHooks = testSwitches.E2eHooks ? new E2eTestHooks(trayController, mainWindow, http, dataLocation, log) : null;
         mainWindow.SignedOutInWeb += trayController.HandleWebSignedOut;
