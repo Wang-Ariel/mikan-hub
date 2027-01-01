@@ -21,15 +21,28 @@ internal static class Program
     {
         ApplicationConfiguration.Initialize();
 
-        if (args.Contains("--register-sendto", StringComparer.OrdinalIgnoreCase))
+        DesktopDataLocation dataLocation;
+        try
         {
-            SendToIntegrator.RegisterSendTo();
+            dataLocation = DesktopDataLocation.FromEnvironment();
+        }
+        catch (ArgumentException ex)
+        {
+            MessageBox.Show($"数据目录设置无效：{ex.Message}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
-        if (args.Contains("--unregister-sendto", StringComparer.OrdinalIgnoreCase))
+        // System integration commands run only once the data directory is known, never for an isolated one,
+        // and only from the allowlist as the sole argument.
+        if (SystemIntegrationCommandLine.Mentions(args))
         {
-            SendToIntegrator.UnregisterSendTo();
+            var result = SystemIntegrationCommandLine.Run(args, dataLocation, new SendToActions());
+            if (result.Status != SystemIntegrationCommandStatus.Done)
+            {
+                MessageBox.Show(result.Message, "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+
+            Environment.ExitCode = result.ExitCode;
             return;
         }
 
@@ -50,17 +63,6 @@ internal static class Program
         if (args.Contains("--demo-toast", StringComparer.OrdinalIgnoreCase))
         {
             RunDemoToast(screenshotPath);
-            return;
-        }
-
-        DesktopDataLocation dataLocation;
-        try
-        {
-            dataLocation = DesktopDataLocation.FromEnvironment();
-        }
-        catch (ArgumentException ex)
-        {
-            MessageBox.Show($"数据目录设置无效：{ex.Message}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
@@ -285,6 +287,13 @@ internal static class Program
             };
             timer.Start();
         };
+    }
+
+    private sealed class SendToActions : ISystemIntegrationActions
+    {
+        public void RegisterSendTo() => SendToIntegrator.RegisterSendTo();
+
+        public void UnregisterSendTo() => SendToIntegrator.UnregisterSendTo();
     }
 
     private const int AsfwAny = -1;
