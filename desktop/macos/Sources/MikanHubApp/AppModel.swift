@@ -92,6 +92,11 @@ final class AppModel: ObservableObject {
     private var authAttempt = 0
     private var currentAccount: String?
     private var directory: DropDirectory?
+    /// 当前会话的固定客户端（发送 / 下载 / SSE 共用）：主窗续期时就地轮换它的内存凭据，不重建同步引擎。
+    private var sessionAPI: APIClient?
+    /// 主窗内登出 / 换账号时删除钥匙串失败的那场登录：与主窗口是否还在无关，退出前会重试，仍失败就询问用户。
+    private var pendingKeychainCleanup: StoredSession?
+    private(set) var pendingKeychainCleanupError: String?
     var onRequestShowPanel: () -> Void = {}
     /// 菜单栏「打开 Mikan Hub」：由 AppDelegate 打开 WKWebView 主窗口。
     var onRequestOpenMainWindow: () -> Void = {}
@@ -169,7 +174,9 @@ final class AppModel: ObservableObject {
         let account = AppConfig.accountKey(serverUrl: session.serverUrl, userId: session.userId)
         currentAccount = account
         sessionSnapshot = session
-        let client = DropClient(api: api.pinned(to: session))
+        let pinnedAPI: APIClient = api.pinned(to: session)
+        sessionAPI = pinnedAPI
+        let client = DropClient(api: pinnedAPI)
         sessionClient = client
         if config.lastTargetAccount != account, config.lastTarget != nil {
             // 换了账号：上一个账号的「上次发送」作废，绝不拿来预选或直发
@@ -189,6 +196,7 @@ final class AppModel: ObservableObject {
         currentAccount = nil
         sessionSnapshot = nil
         sessionClient = nil
+        sessionAPI = nil
         connection = .signedOut
         onSessionEnded()
     }
@@ -347,7 +355,33 @@ final class AppModel: ObservableObject {
     /// 401：只清除「出问题的那次登录」——如果钥匙串里已经是新的登录，什么都不删。
     /// `failed` 是发出该请求时固定的会话：主窗续期后，旧凭据请求晚到的 401 不会清掉续期后的新会话。
     private func handleUnauthorized(using failed: StoredSession?) {
-        guard SessionCredentialPolicy.unauthorizedEndsSession(failed: failed, current: sessionSnapshot) else { return }
+        guard SessionCredentialPolicy.unauthorizedEndsSession(failed: failed, current: sessionSnapshot) else {
+            recheckAfterStaleUnauthorized()
+            return
+        }
+        endUnauthorizedSession()
+    }
+
+    /// 401 来自续期前的旧凭据：不直接清除，用当前凭据向服务端复核一次，只有当前登录也失效时才退出。
+    private func recheckAfterStaleUnauthorized() {
+        guard let current = sessionSnapshot else { return }
+        let checker = DesktopAuthClient(api: api.pinned(to: current))
+        Task { [weak self] in
+            let check: SessionCheckResult
+            do {
+                check = try await checker.checkSession()
+            } catch {
+                // 复核请求本身失败（离线等）：保持当前登录，之后的请求会再次暴露问题。
+                return
+            }
+            guard let self, let now = self.sessionSnapshot, StoredSession.sameLogin(now, current) else { return }
+            if !check.authenticated {
+                self.endUnauthorizedSession()
+            }
+        }
+    }
+
+    private func endUnauthorizedSession() {
         let snapshot = sessionSnapshot
         deactivateSession()
         auth = .signedOut
@@ -756,80 +790,93 @@ final class AppModel: ObservableObject {
         onRequestOpenMainWindow()
     }
 
-    private func isCurrentLogin(_ baseline: StoredSession) -> Bool {
+    /// 菜单栏当前是否仍是 `baseline` 这场登录（续期后以续期后的会话为准）。
+    func isCurrentLogin(_ baseline: StoredSession) -> Bool {
         guard case .signedIn = auth, let current = sessionSnapshot else { return false }
         return StoredSession.sameLogin(current, baseline)
     }
 
-    /// 主窗口 WebView 内续期：先用新 Cookie 调 `/api/family/me` 核实仍是同一账号，再原子写回钥匙串；
-    /// 写回后重新绑定原生收发与 SSE，让之后的请求都用新凭据（账号、收件、待发送内容保持不变）。
-    func applyWebRenewal(_ cookies: [StoredCookie], basedOn baseline: StoredSession) async -> WebRenewalResult {
+    /// 用候选会话调 `GET /api/family/me`：只读，不改任何状态。
+    func verifyWebRenewal(_ candidate: StoredSession) async throws -> SessionCheckResult {
+        let checker = DesktopAuthClient(api: api.pinned(to: candidate))
+        return try await checker.checkSession()
+    }
+
+    /// 写回已核实的续期（调用方已在同一段主线程代码里确认代次仍有效）：先原子写钥匙串，
+    /// 再就地轮换固定客户端的内存凭据——发送、下载与 SSE 继续用同一个同步引擎，收件去重记录不受影响。
+    func commitWebRenewal(_ cookies: [StoredCookie], basedOn baseline: StoredSession) -> WebShellCommitResult {
         guard isCurrentLogin(baseline) else { return .stale }
-        var candidate: StoredSession = baseline
-        candidate.cookies = cookies
-        let checker: DesktopAuthClient = DesktopAuthClient(api: api.pinned(to: candidate))
-        let check: SessionCheckResult
+        let renewed: StoredSession
         do {
-            check = try await checker.checkSession()
+            guard let written = try vault.replaceCookies(ifMatching: baseline, with: cookies) else { return .stale }
+            renewed = written
         } catch {
             let reason: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            return .failed("无法向服务器核实主窗口中的新登录（\(reason)），本次续期没有写入钥匙串，菜单栏继续使用原来的登录。")
+            show(.error, "主窗口中的登录续期未能写入钥匙串（\(reason)），下次启动可能需要重新授权登录。")
+            return .failed("登录续期未能写入钥匙串（\(reason)），下次启动可能需要重新授权登录")
         }
-        // 核验期间可能已经退出或换了账号。
-        guard isCurrentLogin(baseline) else { return .stale }
-        switch WebShellRenewal.verdict(baseline: baseline, check: check) {
-        case .commit:
-            do {
-                guard let renewed = try vault.replaceCookies(ifMatching: baseline, with: cookies) else { return .stale }
-                rebindSession(renewed)
-                return .committed(renewed)
-            } catch {
-                let reason: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                show(.error, "主窗口中的登录续期未能写入钥匙串（\(reason)），下次启动可能需要重新授权登录。")
-                return .failed("登录续期未能写入钥匙串（\(reason)），下次启动可能需要重新授权登录。")
-            }
-        case .accountChanged:
-            _ = endSessionFromWeb(baseline: baseline, message: "主窗口中登录了另一个账号。为避免把它当成当前账号保存，菜单栏已退出登录，请重新授权登录。", tone: .warning)
-            return .ended
-        case .signedOut:
-            _ = endSessionFromWeb(baseline: baseline, message: "主窗口中的登录已失效，菜单栏也已同步退出", tone: .info)
-            return .ended
-        case .unverifiable:
-            return .failed("当前登录缺少用户标识，无法核实主窗口中的新登录是否属于同一账号，本次续期没有写入钥匙串。")
-        }
-    }
-
-    /// 续期后重新绑定固定会话的客户端与同步引擎：在途的旧请求仍用旧凭据完成，之后的请求一律用新凭据。
-    private func rebindSession(_ renewed: StoredSession) {
-        guard let account = currentAccount else { return }
         sessionSnapshot = renewed
-        let client = DropClient(api: api.pinned(to: renewed))
-        sessionClient = client
-        stopSync()
-        startSync(token: epoch.current, account: account, client: client, allowRegistration: false)
+        do {
+            if try sessionAPI?.vault.replaceCookies(ifMatching: baseline, with: cookies) == nil {
+                show(.warning, "登录已续期，但收发通道仍在使用续期前的凭据；如遇到登录失效提示，请重新打开 Mikan Hub。")
+            }
+        } catch {
+            let reason: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            show(.warning, "登录已续期，但收发通道未能切换到新凭据（\(reason)）；如遇到登录失效提示，请重新打开 Mikan Hub。")
+        }
+        return .committed(renewed)
     }
 
-    /// 主窗口 WebView 内登出：菜单栏同步退出（清空钥匙串会话、停止同步），主窗口随会话结束关闭。
-    /// 返回 nil 表示已完成；否则为钥匙串删除失败的原因（退出 App 前需要让用户知道）。
-    func handleWebLogout(basedOn baseline: StoredSession) -> String? {
-        endSessionFromWeb(baseline: baseline, message: "已在 Mikan Hub 主窗口中退出登录，菜单栏也已同步退出", tone: .info)
-    }
-
-    private func endSessionFromWeb(baseline: StoredSession, message: String, tone: Banner.Tone) -> String? {
+    /// 主窗口里的会话结束（网页内登出 / 换了账号 / 服务端已不认可）：菜单栏同步退出并删除钥匙串会话。
+    /// 返回 nil 表示已删除；删除失败时记下这场登录，退出 App 前会重试，并把失败原因返回给调用方。
+    func endSessionFromWeb(baseline: StoredSession, reason: WebShellSessionEndReason) -> String? {
         guard let current = sessionSnapshot, StoredSession.sameLogin(current, baseline) else { return nil }
+        let message: String
+        let tone: Banner.Tone
+        switch reason {
+        case .webSignedOut:
+            message = "已在 Mikan Hub 主窗口中退出登录，菜单栏也已同步退出"
+            tone = .info
+        case .accountChanged:
+            message = "主窗口中登录了另一个账号。为避免把它当成当前账号保存，菜单栏已退出登录，请重新授权登录。"
+            tone = .warning
+        case .serverSignedOut:
+            message = "主窗口中的登录已失效，菜单栏也已同步退出"
+            tone = .info
+        }
         deactivateSession()
         auth = .signedOut
         do {
             try vault.clear(ifMatching: baseline)
         } catch {
-            let reason: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            show(.error, "菜单栏已退出登录，但删除钥匙串会话失败：\(reason)")
+            let detail: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let failure: String = "删除钥匙串会话失败：\(detail)"
+            pendingKeychainCleanup = baseline
+            pendingKeychainCleanupError = failure
+            show(.error, "菜单栏已退出登录，但\(failure)。退出 Mikan Hub 前会再试一次。")
             onRequestShowPanel()
-            return "删除钥匙串会话失败：\(reason)"
+            return failure
         }
         show(tone, message)
         onRequestShowPanel()
         return nil
+    }
+
+    /// 重试删除之前没删掉的会话（读取钥匙串里实际保存的内容，绝不删除之后建立的新登录）。
+    /// 返回 nil 表示已无待清理项；否则为仍然失败的原因。
+    func retryPendingKeychainCleanup() -> String? {
+        guard let pending = pendingKeychainCleanup else { return nil }
+        do {
+            try vault.deleteStoredSession(matching: pending)
+            pendingKeychainCleanup = nil
+            pendingKeychainCleanupError = nil
+            return nil
+        } catch {
+            let detail: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let failure: String = "删除钥匙串会话失败：\(detail)"
+            pendingKeychainCleanupError = failure
+            return failure
+        }
     }
 
     // MARK: Settings

@@ -7,7 +7,7 @@ public enum WebShellActionVerdict: Equatable, Sendable {
     case cancel
     /// 取消应用内导航，并用 `NSWorkspace.shared.open` 在默认浏览器中打开。
     case openExternally(URL)
-    /// 取消应用内导航，改由 Mac 原生「小橘传书」承接（网页版 /drop 会另行登记设备，见 WebShellLaunch.nativeDropPath）。
+    /// 取消应用内导航，改由 Mac 原生「小橘传书」承接（网页版 /drop 会另行登记设备，见 WebShellLaunch.nativeDropPaths）。
     case openNativeDrop
 }
 
@@ -40,9 +40,9 @@ public enum WebShellRouting {
         case other
     }
 
-    public static func actionVerdict(url: URL?, isMainFrame: Bool, shouldPerformDownload: Bool, policy: WebNavigationPolicy, nativeDropPath: String? = nil) -> WebShellActionVerdict {
+    public static func actionVerdict(url: URL?, isMainFrame: Bool, shouldPerformDownload: Bool, policy: WebNavigationPolicy, nativeDropPaths: [String] = []) -> WebShellActionVerdict {
         guard let url = url else { return .cancel }
-        if isNativeDropRoute(url, policy: policy, nativeDropPath: nativeDropPath) {
+        if isNativeDropRoute(url, policy: policy, nativeDropPaths: nativeDropPaths) {
             return .openNativeDrop
         }
         switch schemeKind(of: url) {
@@ -96,9 +96,9 @@ public enum WebShellRouting {
         return .allow
     }
 
-    public static func newWindowVerdict(url: URL?, policy: WebNavigationPolicy, nativeDropPath: String? = nil) -> WebShellNewWindowVerdict {
+    public static func newWindowVerdict(url: URL?, policy: WebNavigationPolicy, nativeDropPaths: [String] = []) -> WebShellNewWindowVerdict {
         guard let url = url, !url.absoluteString.isEmpty else { return .ignore }
-        if isNativeDropRoute(url, policy: policy, nativeDropPath: nativeDropPath) {
+        if isNativeDropRoute(url, policy: policy, nativeDropPaths: nativeDropPaths) {
             return .openNativeDrop
         }
         switch schemeKind(of: url) {
@@ -129,14 +129,25 @@ public enum WebShellRouting {
         return token == "attachment"
     }
 
-    /// 同源且路径（去掉结尾斜杠）恰为 `nativeDropPath` 的地址；查询串与片段不影响判断。
-    public static func isNativeDropRoute(_ url: URL, policy: WebNavigationPolicy, nativeDropPath: String?) -> Bool {
-        guard let dropPath = nativeDropPath, policy.isSameOrigin(url) else { return false }
+    /// 同源且路径（去掉结尾斜杠）恰为 `nativeDropPaths` 之一的地址；查询串与片段不影响判断。
+    public static func isNativeDropRoute(_ url: URL, policy: WebNavigationPolicy, nativeDropPaths: [String]) -> Bool {
+        guard !nativeDropPaths.isEmpty, policy.isSameOrigin(url) else { return false }
         var path: String = url.path
         while path.count > 1 && path.hasSuffix("/") {
             path.removeLast()
         }
-        return path == dropPath
+        return nativeDropPaths.contains(path)
+    }
+
+    /// 重新加载用的地址：优先用本次失败的地址（仅限同源 http(s)），否则当前页面（仅限同源），否则首次打开的地址。
+    public static func retryURL(failingURL: URL?, currentURL: URL?, initialURL: URL, policy: WebNavigationPolicy) -> URL {
+        if let failing = failingURL, policy.isSameOrigin(failing) {
+            return failing
+        }
+        if let current = currentURL, policy.isSameOrigin(current) {
+            return current
+        }
+        return initialURL
     }
 
     private static func schemeKind(of url: URL) -> SchemeKind {
@@ -197,14 +208,16 @@ public enum WebShellLaunch {
         return url
     }
 
-    /// 网页版「小橘传书」的路由（服务器路径前缀 + `/drop`）。它在非持久化存储里会生成并登记一台新的设备、
-    /// 还会把本机当作可选目标，所以主窗不加载它，改由菜单栏原生面板承接。
-    public static func nativeDropPath(serverUrl: URL) -> String {
+    /// 网页版「小橘传书」的路由。它在非持久化存储里会生成并登记一台新的设备、还会把本机当作可选目标，
+    /// 所以主窗不加载它，改由菜单栏原生面板承接。网页里的入口写死为根路径 `/drop`，
+    /// 因此服务器带路径前缀时同时接管根路径与「前缀 + /drop」。
+    public static func nativeDropPaths(serverUrl: URL) -> [String] {
         var base: String = serverUrl.path
         while base.hasSuffix("/") {
             base.removeLast()
         }
-        return base + "/drop"
+        let prefixed: String = base + "/drop"
+        return prefixed == "/drop" ? ["/drop"] : ["/drop", prefixed]
     }
 
     /// 已登录时打开主窗的前置检查：路由合法、会话属于该服务器、且至少有一个可注入的未过期同源 Cookie。

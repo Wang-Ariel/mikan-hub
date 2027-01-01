@@ -2,18 +2,6 @@ import AppKit
 import MikanHubCore
 import WebKit
 
-/// 主窗口 WebView 续期交给 AppModel 处理后的结果。
-enum WebRenewalResult {
-    /// 已核实是同一账号并写回钥匙串，主窗以此为新的基线。
-    case committed(StoredSession)
-    /// 会话在处理期间已变化（退出、换账号、已被别处续期），不做任何事。
-    case stale
-    /// 核实后发现账号已变或已登出：会话已结束，主窗随之关闭。
-    case ended
-    /// 核验或写入失败：钥匙串保持原样，需要明确告诉用户。
-    case failed(String)
-}
-
 /// 主窗口与 AppDelegate / AppModel 之间的回调。全部在主线程（MainActor）上调用。
 @MainActor
 protocol MainWindowControllerDelegate: AnyObject {
@@ -21,10 +9,14 @@ protocol MainWindowControllerDelegate: AnyObject {
     func mainWindowControllerWillShow(_ controller: MainWindowController)
     /// 窗口已隐藏（关窗 = 隐藏）：回到 `.accessory` 菜单栏驻留。
     func mainWindowControllerDidHide(_ controller: MainWindowController)
-    /// WebView 内续期：先向服务端核实账号，再写回钥匙串。
-    func mainWindowController(_ controller: MainWindowController, didRenewCookies cookies: [StoredCookie], basedOn baseline: StoredSession) async -> WebRenewalResult
-    /// WebView 内登出（会话 Cookie 全部消失）。返回 nil 表示菜单栏已同步退出；否则为失败原因。
-    func mainWindowController(_ controller: MainWindowController, didDetectWebLogoutOf baseline: StoredSession) -> String?
+    /// 用候选会话（WebView 里的新 Cookie）调 `GET /api/family/me`，不产生任何副作用。
+    func mainWindowController(_ controller: MainWindowController, verifyRenewalCandidate candidate: StoredSession) async throws -> SessionCheckResult
+    /// 菜单栏当前是否仍是 `baseline` 这场登录。
+    func mainWindowController(_ controller: MainWindowController, isCurrentLogin baseline: StoredSession) -> Bool
+    /// 同步写回已核实的续期（钥匙串 + 原生客户端凭据）。
+    func mainWindowController(_ controller: MainWindowController, commitRenewal cookies: [StoredCookie], basedOn baseline: StoredSession) -> WebShellCommitResult
+    /// 同步结束会话（菜单栏退出、清除钥匙串）。返回 nil 表示钥匙串已清除；否则为失败原因。
+    func mainWindowController(_ controller: MainWindowController, endSessionFor baseline: StoredSession, reason: WebShellSessionEndReason) -> String?
     /// 网页要打开 /drop：改由菜单栏原生「小橘传书」面板承接。
     func mainWindowControllerDidRequestNativeDrop(_ controller: MainWindowController)
     /// 窗口已被用户关闭（隐藏）时产生了需要用户看到的提示：只在菜单栏提示，不主动重开窗口。
@@ -32,8 +24,8 @@ protocol MainWindowControllerDelegate: AnyObject {
 }
 
 /// Mikan Hub 主窗口：NSWindow + WKWebView（非持久化数据存储）。
-/// 开窗前把菜单栏登录的同源 Cookie 注入 WebView 并读回核验（免二次登录），之后双向同步；
-/// 关窗只是隐藏，真正销毁只发生在会话结束（菜单栏登出、授权失效、切换账号）时。
+/// 开窗前把菜单栏登录的同源 Cookie 注入 WebView 并读回核验（免二次登录），之后由
+/// `WebShellCookieSyncCoordinator` 双向同步；关窗只是隐藏，真正销毁只发生在会话结束时。
 @MainActor
 final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     static let windowID: String = "main"
@@ -42,9 +34,9 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     static let defaultRoute: String = "/"
 
     let serverURL: URL
-    private(set) var baseline: StoredSession
+    private let initialSession: StoredSession
     private let navigationPolicy: WebNavigationPolicy
-    private let nativeDropPath: String
+    private let nativeDropPaths: [String]
     /// 每次开始下载时读取当前设置（在途下载保持开始时的目录）。
     private let downloadsDirectory: @MainActor () -> URL
     private weak var delegate: MainWindowControllerDelegate?
@@ -52,9 +44,9 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     private let window: NSWindow
     private let webView: WKWebView
     private let dataStore: WKWebsiteDataStore
+    private var coordinator: WebShellCookieSyncCoordinator?
     private var cookieObserver: WebCookieStoreObserver?
     private var cookieSyncTask: Task<Void, Never>?
-    private var syncSequencer: WebCookieSyncSequencer = WebCookieSyncSequencer()
     private var lastRejectedCookieReason: String?
     private var launchTask: Task<Void, Never>?
     private var initialURL: URL?
@@ -69,9 +61,9 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
 
     init(session: StoredSession, serverURL: URL, navigationPolicy: WebNavigationPolicy, downloadsDirectory: @escaping @MainActor () -> URL, delegate: MainWindowControllerDelegate) {
         self.serverURL = serverURL
-        self.baseline = session
+        self.initialSession = session
         self.navigationPolicy = navigationPolicy
-        self.nativeDropPath = WebShellLaunch.nativeDropPath(serverUrl: serverURL)
+        self.nativeDropPaths = WebShellLaunch.nativeDropPaths(serverUrl: serverURL)
         self.downloadsDirectory = downloadsDirectory
         self.delegate = delegate
 
@@ -107,6 +99,40 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         window.delegate = self
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        coordinator = WebShellCookieSyncCoordinator(baseline: session, serverUrl: serverURL, hooks: makeSessionHooks())
+    }
+
+    /// 协调器与菜单栏之间的会话动作：全部转给委托（AppModel），控制器销毁后一律视为「已不是当前登录」。
+    private func makeSessionHooks() -> WebShellSessionHooks {
+        WebShellSessionHooks(
+            readCookies: { [weak self] in
+                guard let self else { return [] }
+                let cookies: [HTTPCookie] = await self.dataStore.httpCookieStore.allCookies()
+                return MainWindowController.records(from: cookies)
+            },
+            verify: { [weak self] candidate in
+                guard let self, let delegate = self.delegate else { throw CancellationError() }
+                return try await delegate.mainWindowController(self, verifyRenewalCandidate: candidate)
+            },
+            isCurrentLogin: { [weak self] baseline in
+                guard let self, !self.isTornDown, let delegate = self.delegate else { return false }
+                return delegate.mainWindowController(self, isCurrentLogin: baseline)
+            },
+            commitRenewal: { [weak self] cookies, baseline in
+                guard let self, let delegate = self.delegate else { return .stale }
+                return delegate.mainWindowController(self, commitRenewal: cookies, basedOn: baseline)
+            },
+            endSession: { [weak self] baseline, reason in
+                guard let self, let delegate = self.delegate else { return "菜单栏已不可用，未能结束会话" }
+                return delegate.mainWindowController(self, endSessionFor: baseline, reason: reason)
+            },
+            now: { Date() }
+        )
+    }
+
+    /// 当前基线会话（续期写回后随之更新）。
+    var baseline: StoredSession {
+        coordinator?.baseline ?? initialSession
     }
 
     /// 同一场登录、同一服务器才复用现有主窗；否则调用方应先 `tearDown()` 再新建。
@@ -139,14 +165,14 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             plan = prepared
         case .failure(let failure):
             launchTask = nil
-            enqueueFailure(failure, fallbackURL: serverURL)
+            enqueueFailure(failure, failingURL: serverURL)
             return
         }
         let cookieStore: WKHTTPCookieStore = dataStore.httpCookieStore
         for record in plan.cookies {
             guard let cookie: HTTPCookie = WebCookieBridge.httpCookie(for: record) else {
                 launchTask = nil
-                enqueueFailure(.sessionInjectionFailed(detail: "无法构造登录 Cookie「\(record.name)」"), fallbackURL: plan.targetURL)
+                enqueueFailure(.sessionInjectionFailed(detail: "无法构造登录 Cookie「\(record.name)」"), failingURL: plan.targetURL)
                 return
             }
             await cookieStore.setCookie(cookie)
@@ -158,7 +184,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         let verification: WebCookieSyncDecision = WebCookieBridge.reconcile(session: baseline, webCookies: Self.records(from: readBack), serverUrl: serverURL, now: Date())
         guard verification == .unchanged else {
             launchTask = nil
-            enqueueFailure(.sessionInjectionFailed(detail: "写入后读回的登录 Cookie 与菜单栏的登录不一致"), fallbackURL: plan.targetURL)
+            enqueueFailure(.sessionInjectionFailed(detail: "写入后读回的登录 Cookie 与菜单栏的登录不一致"), failingURL: plan.targetURL)
             return
         }
         let observer: WebCookieStoreObserver = WebCookieStoreObserver { [weak self] in
@@ -176,7 +202,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
 
     private func startLoading(_ url: URL) {
         if webView.load(URLRequest(url: url)) == nil {
-            enqueueFailure(.loadFailed(code: 0, domain: "WKWebView", description: "无法开始加载页面"), fallbackURL: url)
+            enqueueFailure(.loadFailed(code: 0, domain: "WKWebView", description: "无法开始加载页面"), failingURL: url)
         }
     }
 
@@ -197,7 +223,9 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     }
 
     /// 会话结束：停止同步、取消下载、关闭窗口并清空整个非持久化数据存储。调用后此实例不可再用。
-    func tearDown() {
+    /// 取消中的下载在 WebKit 确认停止写入后（cancel 的完成回调）清理各自的暂存目录；
+    /// 控制器此时可能已释放，清理失败通过 `reportCleanupFailure`（由仍存活的菜单栏提供）告诉用户。
+    func tearDown(reportCleanupFailure: @escaping @MainActor @Sendable (String) -> Void) {
         guard !isTornDown else { return }
         isTornDown = true
         launchTask?.cancel()
@@ -208,8 +236,18 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             dataStore.httpCookieStore.remove(observer)
         }
         cookieObserver = nil
-        for download in downloads.values {
-            download.cancel(nil)
+        let activeDownloads: [ObjectIdentifier: WKDownload] = downloads
+        let stagings: [ObjectIdentifier: WebShellDownloadStaging] = downloadStagings
+        downloads.removeAll()
+        downloadStagings.removeAll()
+        for (key, download) in activeDownloads {
+            let staging: WebShellDownloadStaging? = stagings[key]
+            download.cancel { _ in
+                guard let staging else { return }
+                if let failure = staging.discardReportingFailure() {
+                    reportCleanupFailure(failure)
+                }
+            }
         }
         sheetQueue.removeAll()
         if let sheet = window.attachedSheet {
@@ -243,8 +281,8 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     }
 
     private func scheduleCookieSync() {
-        guard !isTornDown else { return }
-        let generation: UInt64 = syncSequencer.next()
+        guard !isTornDown, let coordinator = coordinator else { return }
+        let generation: UInt64 = coordinator.noteChange()
         cookieSyncTask?.cancel()
         cookieSyncTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: MainWindowController.cookieSyncDebounceNanoseconds)
@@ -253,52 +291,32 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         }
     }
 
-    /// 退出前立即同步一次：取消待执行的去抖任务，读取最新 Cookie 并处理完（含核验与写钥匙串）才返回。
+    /// 退出前立即同步一次：作废所有进行中的轮次（含正在等待服务端核验的），读取最新 Cookie 并处理完才返回。
     func flushCookieSync() async -> WebShellFlushOutcome {
-        guard !isTornDown, cookieObserver != nil else { return .synced }
+        guard !isTornDown, cookieObserver != nil, let coordinator = coordinator else { return .synced }
         cookieSyncTask?.cancel()
         cookieSyncTask = nil
-        let generation: UInt64 = syncSequencer.next()
+        let generation: UInt64 = coordinator.noteChange()
         return await runCookieSync(generation: generation)
     }
 
     private func runCookieSync(generation: UInt64) async -> WebShellFlushOutcome {
-        guard !isTornDown else { return .synced }
-        let cookies: [HTTPCookie] = await dataStore.httpCookieStore.allCookies()
-        guard !isTornDown else { return .synced }
-        // 挂起期间又有新的变化（或被立即同步取代）：这份读取结果已过期，交给更新的那一轮处理。
-        guard syncSequencer.isCurrent(generation) else { return .superseded }
-        let decision: WebCookieSyncDecision = WebCookieBridge.reconcile(session: baseline, webCookies: Self.records(from: cookies), serverUrl: serverURL, now: Date())
-        switch decision {
-        case .unchanged:
+        guard let coordinator = coordinator else { return .synced }
+        let outcome: WebShellFlushOutcome = await coordinator.run(generation: generation)
+        switch outcome {
+        case .synced:
             lastRejectedCookieReason = nil
-            return .synced
-        case .loggedOut:
-            if let failure = delegate?.mainWindowController(self, didDetectWebLogoutOf: baseline) {
-                return .failed(failure)
-            }
-            return .synced
+        case .superseded:
+            break
         case .rejected(let reason):
             if lastRejectedCookieReason != reason {
                 lastRejectedCookieReason = reason
                 enqueueNotice(title: "已拒绝保存主窗口中的登录变化", message: "\(reason)。为安全起见没有写入钥匙串，菜单栏继续使用原来的登录。", revealURL: nil)
             }
-            return .synced
-        case .renewed(let renewedCookies):
-            guard let delegate = delegate else { return .synced }
-            let result: WebRenewalResult = await delegate.mainWindowController(self, didRenewCookies: renewedCookies, basedOn: baseline)
-            switch result {
-            case .committed(let renewed):
-                baseline = renewed
-                lastRejectedCookieReason = nil
-                return .synced
-            case .stale, .ended:
-                return .synced
-            case .failed(let reason):
-                enqueueNotice(title: "登录续期未保存", message: reason, revealURL: nil)
-                return .failed(reason)
-            }
+        case .failed(let reason):
+            enqueueNotice(title: "登录状态未能同步", message: reason, revealURL: nil)
         }
+        return outcome
     }
 
     // MARK: WKNavigationDelegate
@@ -312,7 +330,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             isMainFrame: isMainFrame,
             shouldPerformDownload: navigationAction.shouldPerformDownload,
             policy: navigationPolicy,
-            nativeDropPath: nativeDropPath
+            nativeDropPaths: nativeDropPaths
         )
         switch verdict {
         case .allow:
@@ -355,7 +373,8 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         case .failHTTP(let status):
             decisionHandler(.cancel)
             let text: String = HTTPURLResponse.localizedString(forStatusCode: status)
-            enqueueFailure(.loadFailed(code: status, domain: "HTTP", description: text), fallbackURL: response.url ?? currentSameOriginURL())
+            // 重新加载回到这个失败的页面本身，而不是取消后仍停留的上一页。
+            enqueueFailure(.loadFailed(code: status, domain: "HTTP", description: text), failingURL: response.url)
         }
     }
 
@@ -376,32 +395,25 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        enqueueFailure(.webContentProcessTerminated, fallbackURL: currentSameOriginURL())
+        enqueueFailure(.webContentProcessTerminated, failingURL: nil)
     }
 
     private func reportLoadFailure(_ error: Error) {
         let nsError: NSError = error as NSError
+        let failingURL: URL? = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL
         let failure: WebShellFailure = .loadFailed(code: nsError.code, domain: nsError.domain, description: nsError.localizedDescription)
-        enqueueFailure(failure, fallbackURL: currentSameOriginURL())
-    }
-
-    /// 重试 / 外部打开用的地址：当前页面（仅限同源），否则回到首次打开的地址。
-    private func currentSameOriginURL() -> URL {
-        if let current = webView.url, navigationPolicy.isSameOrigin(current) {
-            return current
-        }
-        return initialURL ?? serverURL
+        enqueueFailure(failure, failingURL: failingURL)
     }
 
     // MARK: WKUIDelegate
 
     /// target=_blank / window.open：绝不创建新的 WebView，按同一套同源策略处理。
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        let verdict: WebShellNewWindowVerdict = WebShellRouting.newWindowVerdict(url: navigationAction.request.url, policy: navigationPolicy, nativeDropPath: nativeDropPath)
+        let verdict: WebShellNewWindowVerdict = WebShellRouting.newWindowVerdict(url: navigationAction.request.url, policy: navigationPolicy, nativeDropPaths: nativeDropPaths)
         switch verdict {
-        case .loadInPlace:
+        case .loadInPlace(let url):
             if webView.load(navigationAction.request) == nil {
-                enqueueFailure(.loadFailed(code: 0, domain: "WKWebView", description: "无法开始加载页面"), fallbackURL: currentSameOriginURL())
+                enqueueFailure(.loadFailed(code: 0, domain: "WKWebView", description: "无法开始加载页面"), failingURL: url)
             }
         case .openExternally(let url):
             openExternally(url)
@@ -444,12 +456,8 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
 
     /// 清理本次下载独占的暂存目录；返回给用户看的附加说明（清理失败时），绝不静默吞掉。
     private func discardStaging(_ staging: WebShellDownloadStaging) -> String {
-        do {
-            try staging.discard()
-            return ""
-        } catch {
-            return "\n未能清理临时文件（\(error.localizedDescription)）：\(staging.directory.path)"
-        }
+        guard let failure = staging.discardReportingFailure() else { return "" }
+        return "\n" + failure
     }
 
     /// WebKit 写入本次下载独占的暂存目录（与下载目录同一卷），完成后再独占移入下载目录。
@@ -516,13 +524,15 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
 
     // MARK: Sheets (explicit failures & notices, one at a time)
 
-    private func enqueueFailure(_ failure: WebShellFailure, fallbackURL: URL) {
+    /// `failingURL` 是本次失败的地址：重新加载与「在默认浏览器中打开」都用它（仅限同源，否则退回当前页 / 首页）。
+    private func enqueueFailure(_ failure: WebShellFailure, failingURL: URL?) {
         guard !isTornDown else { return }
-        guard let presentation = WebShellAvailability.presentation(for: failure, serverURL: fallbackURL) else { return }
+        let retryURL: URL = WebShellRouting.retryURL(failingURL: failingURL, currentURL: webView.url, initialURL: initialURL ?? serverURL, policy: navigationPolicy)
+        guard let presentation = WebShellAvailability.presentation(for: failure, serverURL: retryURL) else { return }
         // 同一个失败已在排队或正在显示时不重复堆叠。
         let alreadyQueued: Bool = sheetQueue.contains { $0.failurePresentation == presentation }
         guard !alreadyQueued, presentingFailure != presentation else { return }
-        sheetQueue.append(.failure(presentation))
+        sheetQueue.append(.failure(presentation, retryURL: retryURL))
         announceIfHidden(presentation.title)
         presentNextSheet()
     }
@@ -549,7 +559,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         present()
         let alert: NSAlert = NSAlert()
         switch next {
-        case .failure(let presentation):
+        case .failure(let presentation, let retryURL):
             presentingFailure = presentation
             alert.alertStyle = .warning
             alert.messageText = presentation.title
@@ -559,7 +569,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             }
             alert.beginSheetModal(for: window) { [weak self] response in
                 let index: Int = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-                self?.sheetDidEnd(performing: presentation.action(forButtonIndex: index))
+                self?.sheetDidEnd(performing: presentation.action(forButtonIndex: index), retryURL: retryURL)
             }
         case .notice(let title, let message, let revealURL):
             alert.alertStyle = .informational
@@ -573,21 +583,21 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
                 if let url = revealURL, response == .alertFirstButtonReturn {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
-                self?.sheetDidEnd(performing: nil)
+                self?.sheetDidEnd(performing: nil, retryURL: nil)
             }
         }
     }
 
-    private func sheetDidEnd(performing action: WebShellFallbackAction?) {
+    private func sheetDidEnd(performing action: WebShellFallbackAction?, retryURL: URL?) {
         isPresentingSheet = false
         presentingFailure = nil
         if let action = action {
-            perform(action)
+            perform(action, retryURL: retryURL)
         }
         presentNextSheet()
     }
 
-    private func perform(_ action: WebShellFallbackAction) {
+    private func perform(_ action: WebShellFallbackAction, retryURL: URL?) {
         guard !isTornDown else { return }
         switch action {
         case .openInDefaultBrowser(let url):
@@ -596,7 +606,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             if initialURL == nil {
                 show()
             } else {
-                startLoading(currentSameOriginURL())
+                startLoading(retryURL ?? initialURL ?? serverURL)
             }
         case .dismiss:
             break
@@ -606,11 +616,11 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
 
 /// 主窗口里排队显示的提示。
 private enum MainWindowSheet {
-    case failure(WebShellFailurePresentation)
+    case failure(WebShellFailurePresentation, retryURL: URL)
     case notice(title: String, message: String, revealURL: URL?)
 
     var failurePresentation: WebShellFailurePresentation? {
-        if case .failure(let presentation) = self {
+        if case .failure(let presentation, _) = self {
             return presentation
         }
         return nil

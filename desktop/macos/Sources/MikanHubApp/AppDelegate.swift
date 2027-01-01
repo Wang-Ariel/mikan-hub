@@ -115,9 +115,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mai
     /// 退出前先把主窗口里的登录变化（网页内登出 / 续期）同步到钥匙串：等待中的去抖同步立即执行并等它完成；
     /// 超时或失败时询问用户是否仍要退出，绝不静默丢掉网页内的登出。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let controller = mainWindowController else { return .terminateNow }
         // 上一次退出请求还在等待同步：这次请求不重复处理（上一次会给出结果）。
         guard !quitFlushInProgress else { return .terminateCancel }
+        guard let controller = mainWindowController else {
+            // 主窗已关闭，但之前主窗内登出时钥匙串没删掉：先重试，仍失败就询问，绝不静默退出。
+            let cleanupFailure: String? = model?.retryPendingKeychainCleanup()
+            let decision: WebShellQuitDecision = WebShellQuitPolicy.decision(after: .synced, pendingCleanup: cleanupFailure)
+            return confirmQuit(decision) ? .terminateNow : .terminateCancel
+        }
         quitFlushInProgress = true
         quitAttempt &+= 1
         let attempt: UInt64 = quitAttempt
@@ -143,9 +148,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mai
     private func finishQuit(after outcome: WebShellFlushOutcome, attempt: UInt64) {
         guard quitFlushInProgress, attempt == quitAttempt else { return }
         quitFlushInProgress = false
-        switch WebShellQuitPolicy.decision(after: outcome) {
+        // 同步里若有删除钥匙串失败的登出，这里再重试一次；仍失败就与同步结果一起交给用户决定。
+        let cleanupFailure: String? = model?.retryPendingKeychainCleanup()
+        let decision: WebShellQuitDecision = WebShellQuitPolicy.decision(after: outcome, pendingCleanup: cleanupFailure)
+        NSApp.reply(toApplicationShouldTerminate: confirmQuit(decision))
+    }
+
+    /// `.quit` 直接同意；`.askUser` 弹出确认框，只有用户选「仍然退出」才退出。
+    private func confirmQuit(_ decision: WebShellQuitDecision) -> Bool {
+        switch decision {
         case .quit:
-            NSApp.reply(toApplicationShouldTerminate: true)
+            return true
         case .askUser(let message):
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -155,7 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mai
             alert.addButton(withTitle: "仍然退出")
             NSApp.activate(ignoringOtherApps: true)
             let response = alert.runModal()
-            NSApp.reply(toApplicationShouldTerminate: response == .alertSecondButtonReturn)
+            return response == .alertSecondButtonReturn
         }
     }
 
@@ -227,7 +240,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mai
     private func closeMainWindowForEndedSession() {
         guard let controller = mainWindowController else { return }
         mainWindowController = nil
-        controller.tearDown()
+        // 取消中的下载在 WebKit 确认停止后才清理暂存目录；那时主窗可能已释放，失败由菜单栏提示。
+        let reporter: @MainActor @Sendable (String) -> Void = { [weak model] message in
+            model?.show(.error, message)
+        }
+        controller.tearDown(reportCleanupFailure: reporter)
     }
 
     private func applyActivation(_ output: MainWindowActivationOutput) {
@@ -254,14 +271,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mai
         applyActivation(activation.handle(.windowHidden(MainWindowController.windowID)))
     }
 
-    func mainWindowController(_ controller: MainWindowController, didRenewCookies cookies: [StoredCookie], basedOn baseline: StoredSession) async -> WebRenewalResult {
-        guard controller === mainWindowController else { return .stale }
-        return await model.applyWebRenewal(cookies, basedOn: baseline)
+    func mainWindowController(_ controller: MainWindowController, verifyRenewalCandidate candidate: StoredSession) async throws -> SessionCheckResult {
+        try await model.verifyWebRenewal(candidate)
     }
 
-    func mainWindowController(_ controller: MainWindowController, didDetectWebLogoutOf baseline: StoredSession) -> String? {
+    func mainWindowController(_ controller: MainWindowController, isCurrentLogin baseline: StoredSession) -> Bool {
+        guard controller === mainWindowController else { return false }
+        return model.isCurrentLogin(baseline)
+    }
+
+    func mainWindowController(_ controller: MainWindowController, commitRenewal cookies: [StoredCookie], basedOn baseline: StoredSession) -> WebShellCommitResult {
+        guard controller === mainWindowController else { return .stale }
+        return model.commitWebRenewal(cookies, basedOn: baseline)
+    }
+
+    func mainWindowController(_ controller: MainWindowController, endSessionFor baseline: StoredSession, reason: WebShellSessionEndReason) -> String? {
         guard controller === mainWindowController else { return nil }
-        return model.handleWebLogout(basedOn: baseline)
+        return model.endSessionFromWeb(baseline: baseline, reason: reason)
     }
 
     /// 网页版 /drop 会在主窗口的临时存储里另行登记一台设备、还会把本机列为可选目标，所以改用原生面板。

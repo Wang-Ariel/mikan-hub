@@ -66,41 +66,65 @@ final class WebShellRoutingTests: XCTestCase {
         XCTAssertEqual(WebShellRouting.actionVerdict(url: try url("blob:https://mikanhub.local./abc"), isMainFrame: true, shouldPerformDownload: true, policy: p), .cancel)
     }
 
-    // MARK: Native /drop takeover (review M05)
+    // MARK: Native /drop takeover (review M05, R2-04)
 
     func testWebDropRouteIsTakenOverNatively() throws {
         let p: WebNavigationPolicy = try policy()
-        let dropPath: String = WebShellLaunch.nativeDropPath(serverUrl: server)
-        XCTAssertEqual(dropPath, "/drop")
+        let dropPaths: [String] = WebShellLaunch.nativeDropPaths(serverUrl: server)
+        XCTAssertEqual(dropPaths, ["/drop"])
         for raw in ["https://mikanhub.local/drop", "https://mikanhub.local/drop/", "https://mikanhub.local/drop?from=settings#x"] {
             let target: URL = try url(raw)
-            XCTAssertEqual(WebShellRouting.actionVerdict(url: target, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPath: dropPath), .openNativeDrop, raw)
-            XCTAssertEqual(WebShellRouting.newWindowVerdict(url: target, policy: p, nativeDropPath: dropPath), .openNativeDrop, raw)
+            XCTAssertEqual(WebShellRouting.actionVerdict(url: target, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPaths: dropPaths), .openNativeDrop, raw)
+            XCTAssertEqual(WebShellRouting.newWindowVerdict(url: target, policy: p, nativeDropPaths: dropPaths), .openNativeDrop, raw)
         }
-        XCTAssertEqual(WebShellRouting.actionVerdict(url: try url("https://mikanhub.local/drop"), isMainFrame: false, shouldPerformDownload: false, policy: p, nativeDropPath: dropPath), .openNativeDrop)
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: try url("https://mikanhub.local/drop"), isMainFrame: false, shouldPerformDownload: false, policy: p, nativeDropPaths: dropPaths), .openNativeDrop)
     }
 
     func testOnlyTheExactSameOriginDropPageIsTakenOver() throws {
         let p: WebNavigationPolicy = try policy()
-        let dropPath: String = WebShellLaunch.nativeDropPath(serverUrl: server)
+        let dropPaths: [String] = WebShellLaunch.nativeDropPaths(serverUrl: server)
         let manifest: URL = try url("https://mikanhub.local/drop/manifest.webmanifest")
-        XCTAssertEqual(WebShellRouting.actionVerdict(url: manifest, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPath: dropPath), .allow)
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: manifest, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPaths: dropPaths), .allow)
         let api: URL = try url("https://mikanhub.local/api/drop/devices")
-        XCTAssertEqual(WebShellRouting.actionVerdict(url: api, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPath: dropPath), .allow)
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: api, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPaths: dropPaths), .allow)
         let droplet: URL = try url("https://mikanhub.local/droplet")
-        XCTAssertEqual(WebShellRouting.actionVerdict(url: droplet, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPath: dropPath), .allow)
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: droplet, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPaths: dropPaths), .allow)
         let foreign: URL = try url("https://example.com/drop")
-        XCTAssertEqual(WebShellRouting.actionVerdict(url: foreign, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPath: dropPath), .openExternally(foreign))
-        XCTAssertEqual(WebShellRouting.actionVerdict(url: try url("https://mikanhub.local/drop"), isMainFrame: true, shouldPerformDownload: false, policy: p), .allow, "未提供 nativeDropPath 时不接管")
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: foreign, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPaths: dropPaths), .openExternally(foreign))
+        XCTAssertEqual(WebShellRouting.newWindowVerdict(url: foreign, policy: p, nativeDropPaths: dropPaths), .openExternally(foreign))
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: try url("https://mikanhub.local/drop"), isMainFrame: true, shouldPerformDownload: false, policy: p), .allow, "未提供 nativeDropPaths 时不接管")
     }
 
-    func testDropPathFollowsServerPathPrefix() throws {
+    /// 网页设置页的入口是根相对链接 `<a href="/drop" target="_blank">`：服务器带路径前缀时，根路径与前缀路径都要接管。
+    func testDropIsTakenOverAtRootAndUnderServerPathPrefix() throws {
         let prefixed: URL = try url("https://example.com/hub/")
         let p: WebNavigationPolicy = try XCTUnwrap(WebNavigationPolicy(serverUrl: prefixed))
-        let dropPath: String = WebShellLaunch.nativeDropPath(serverUrl: prefixed)
-        XCTAssertEqual(dropPath, "/hub/drop")
-        XCTAssertEqual(WebShellRouting.actionVerdict(url: try url("https://example.com/hub/drop"), isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPath: dropPath), .openNativeDrop)
-        XCTAssertEqual(WebShellRouting.actionVerdict(url: try url("https://example.com/drop"), isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPath: dropPath), .allow)
+        let dropPaths: [String] = WebShellLaunch.nativeDropPaths(serverUrl: prefixed)
+        XCTAssertEqual(dropPaths, ["/drop", "/hub/drop"])
+        // 页面 https://example.com/hub/ 里的 href="/drop" 解析后的真实地址。
+        let linkTarget: URL = try XCTUnwrap(URL(string: "/drop", relativeTo: try url("https://example.com/hub/"))?.absoluteURL)
+        XCTAssertEqual(linkTarget.absoluteString, "https://example.com/drop")
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: linkTarget, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPaths: dropPaths), .openNativeDrop)
+        XCTAssertEqual(WebShellRouting.newWindowVerdict(url: linkTarget, policy: p, nativeDropPaths: dropPaths), .openNativeDrop)
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: try url("https://example.com/hub/drop"), isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPaths: dropPaths), .openNativeDrop)
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: try url("https://example.com/hub/api/drop/items"), isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPaths: dropPaths), .allow)
+        let foreign: URL = try url("https://example.org/drop")
+        XCTAssertEqual(WebShellRouting.actionVerdict(url: foreign, isMainFrame: true, shouldPerformDownload: false, policy: p, nativeDropPaths: dropPaths), .openExternally(foreign))
+    }
+
+    // MARK: Retry target (review R2-06)
+
+    func testRetryUsesTheFailedSameOriginPage() throws {
+        let p: WebNavigationPolicy = try policy()
+        let initial: URL = try url("https://mikanhub.local/")
+        let pageA: URL = try url("https://mikanhub.local/family")
+        let pageB: URL = try url("https://mikanhub.local/store?tab=apps")
+        // 从 A 导航到 B，B 返回 503：webView.url 仍是 A，重新加载应回到 B。
+        XCTAssertEqual(WebShellRouting.retryURL(failingURL: pageB, currentURL: pageA, initialURL: initial, policy: p), pageB)
+        XCTAssertEqual(WebShellRouting.retryURL(failingURL: nil, currentURL: pageA, initialURL: initial, policy: p), pageA)
+        XCTAssertEqual(WebShellRouting.retryURL(failingURL: try url("https://example.com/x"), currentURL: pageA, initialURL: initial, policy: p), pageA)
+        XCTAssertEqual(WebShellRouting.retryURL(failingURL: nil, currentURL: try url("about:blank"), initialURL: initial, policy: p), initial)
+        XCTAssertEqual(WebShellRouting.retryURL(failingURL: nil, currentURL: nil, initialURL: initial, policy: p), initial)
     }
 
     // MARK: Main document HTTP errors (review M06)
