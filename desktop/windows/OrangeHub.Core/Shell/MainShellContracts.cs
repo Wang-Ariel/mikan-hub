@@ -24,6 +24,25 @@ public interface IWebShellSurface
 }
 
 /// <summary>
+/// Optional lifecycle hooks of a main surface, driven by the tray.
+/// </summary>
+public interface IWebShellSurfaceLifecycle
+{
+    /// <summary>Shows an already created window in the foreground; false when none has been opened yet.</summary>
+    bool TryActivateExisting();
+
+    /// <summary>The tray's session ended or changed: end the web session and hide or reset the window.</summary>
+    void OnTraySignedOut();
+
+    /// <summary>
+    /// The app is exiting: while the message loop still runs, flush the session state (asking the user when
+    /// that cannot be confirmed), then close the window and release the web engine. False when the user
+    /// cancelled the exit (the window keeps running).
+    /// </summary>
+    Task<bool> ShutdownAsync();
+}
+
+/// <summary>
 /// Extension slot for future background desktop services (e.g., local folder auto-backup worker).
 /// </summary>
 public interface IBackgroundSyncWorker : IAsyncDisposable

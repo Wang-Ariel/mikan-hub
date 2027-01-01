@@ -182,12 +182,20 @@ public sealed class DesktopAuthClient
     }
 
     /// <summary>
-    /// Best-effort server logout followed by mandatory local DPAPI session deletion.
-    /// Throws if deleting the local DPAPI file fails so callers never falsely claim logout succeeded.
+    /// Sign-out: the session is made unusable locally first (<see cref="OrangeHubHttpClient.BeginSignOut"/>, which a
+    /// caller may already have done), then revoked on the server (best effort), then cleared locally, unless
+    /// another session was committed meanwhile. Throws if deleting the local DPAPI file fails so callers never
+    /// falsely claim logout succeeded.
     /// </summary>
-    public async Task LogoutAsync(CancellationToken ct = default)
+    /// <remarks>
+    /// One sign-out uses one ticket from start to end (review R4-06): pass the ticket of
+    /// <see cref="OrangeHubHttpClient.BeginSignOut"/> if the caller started the sign-out; the remote revoke is sent
+    /// only while that ticket is still the sign-out in progress.
+    /// </remarks>
+    public async Task LogoutAsync(SignOutTicket? ticket = null, CancellationToken ct = default)
     {
-        if (_http.BaseUri is not null && _http.HasSessionCookies)
+        ticket ??= _http.BeginSignOut();
+        if (_http.BaseUri is not null && ticket.HadSession && _http.IsCurrentSignOut(ticket))
         {
             try
             {
@@ -205,7 +213,7 @@ public sealed class DesktopAuthClient
             }
         }
 
-        _http.ClearSession();
+        _http.EndSignOut(ticket);
     }
 
     public static Uri ResolveSafeAuthorizeUri(Uri baseUri, string rawAuthorizeUrl)

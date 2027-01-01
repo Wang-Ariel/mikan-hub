@@ -441,7 +441,7 @@ public sealed class SendPickerForm : Form
         }
 
         var cardWidth = _targetsFlow.ClientSize.Width - 20;
-        var myOther = directory.MyDevices.Where(d => !d.IsThis).ToList();
+        var myOther = TargetSelectionGuard.SelectableOwnDevices(directory);
         var any = false;
 
         if (myOther.Count > 0)
@@ -512,6 +512,23 @@ public sealed class SendPickerForm : Form
         }
 
         _targetsFlow.ResumeLayout();
+    }
+
+    /// <summary>Titles of the listed target cards (E2E state hook only).</summary>
+    internal IReadOnlyList<string> E2eTargetTitles =>
+        _targetsFlow.Controls.OfType<DeviceTargetCard>().Select(c => c.DeviceTitle ?? string.Empty).ToList();
+
+    /// <summary>E2E hook: the same handler as clicking the target card with this title.</summary>
+    internal bool E2eClickTarget(string title)
+    {
+        var card = _targetsFlow.Controls.OfType<DeviceTargetCard>().FirstOrDefault(c => c.DeviceTitle == title);
+        if (card is null || !card.Enabled)
+        {
+            return false;
+        }
+
+        InvokeOnClick(card, EventArgs.Empty);
+        return true;
     }
 
     private void DisposeDynamicTargets()

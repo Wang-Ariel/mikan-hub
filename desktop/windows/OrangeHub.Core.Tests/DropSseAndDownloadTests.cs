@@ -443,8 +443,11 @@ public sealed class DropSseAndDownloadTests : IDisposable
         var gap1 = timestamps[1] - timestamps[0];
         var gap2 = timestamps[2] - timestamps[1];
         var gap3 = timestamps[3] - timestamps[2];
-        Assert.True(gap2 > gap1, $"Expected rapid flap backoff to escalate: gap1={gap1}ms, gap2={gap2}ms");
-        Assert.True(gap3 > gap2, $"Expected rapid flap backoff to escalate: gap2={gap2}ms, gap3={gap3}ms");
+        // The delays double deterministically (70, 140, 280 ms). Lower bounds, not gap comparisons: a cold first
+        // reconnect (JIT) can make gap1 longer than gap2 without the backoff being reset.
+        Assert.True(gap1 >= 60, $"Expected the first backoff >= 60ms, got {gap1}ms");
+        Assert.True(gap2 >= 130, $"Expected rapid flap backoff to escalate: gap1={gap1}ms, gap2={gap2}ms");
+        Assert.True(gap3 >= 260, $"Expected rapid flap backoff to escalate: gap2={gap2}ms, gap3={gap3}ms");
     }
 
     [Fact]

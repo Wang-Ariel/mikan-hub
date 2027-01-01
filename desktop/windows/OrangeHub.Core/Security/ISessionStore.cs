@@ -85,12 +85,15 @@ public static class CookieSnapshotHelper
                 continue;
             }
 
-            var cookie = new Cookie(item.Name, item.Value, string.IsNullOrEmpty(item.Path) ? "/" : item.Path,
-                string.IsNullOrEmpty(item.Domain) ? baseUri.Host : item.Domain)
-            {
-                Secure = item.Secure,
-                HttpOnly = item.HttpOnly
-            };
+            // A host-only cookie is added without an explicit domain, exactly as the server's Set-Cookie creates it:
+            // with an explicit domain the container keys it as a domain cookie, and a later Set-Cookie from the
+            // server (a rotation or a deletion) would address a different entry instead of replacing this one.
+            var path = string.IsNullOrEmpty(item.Path) ? "/" : item.Path;
+            var hostOnly = string.IsNullOrEmpty(item.Domain)
+                || string.Equals(item.Domain, baseUri.Host, StringComparison.OrdinalIgnoreCase);
+            var cookie = hostOnly ? new Cookie(item.Name, item.Value, path) : new Cookie(item.Name, item.Value, path, item.Domain);
+            cookie.Secure = item.Secure;
+            cookie.HttpOnly = item.HttpOnly;
             if (item.ExpiresUtc.HasValue)
             {
                 cookie.Expires = item.ExpiresUtc.Value.UtcDateTime;

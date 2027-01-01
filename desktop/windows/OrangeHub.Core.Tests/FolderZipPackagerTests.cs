@@ -51,6 +51,27 @@ public sealed class FolderZipPackagerTests : IDisposable
         return path;
     }
 
+    /// <summary>
+    /// A rename the test needs to succeed (the "someone moved it after the scan" step). Right after files were
+    /// written, another process on the machine (search indexer, antivirus) can briefly hold them open and the rename
+    /// fails with "access denied"; it is retried for up to 5 s instead of failing the test on that.
+    /// </summary>
+    private static void MoveDirectory(string from, string to)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                Directory.Move(from, to);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 100)
+            {
+                Thread.Sleep(50);
+            }
+        }
+    }
+
     private static bool TryJunction(string link, string target)
     {
         try
@@ -498,7 +519,7 @@ public sealed class FolderZipPackagerTests : IDisposable
         Assert.False(scan.IsBlocked);
         Assert.NotNull(scan.RootFinalPath);
         // TOCTOU：扫描之后把子目录换成指向外部的联接点（里面有同名、同大小的文件）
-        Directory.Move(Path.Combine(folder, "子"), Path.Combine(_tempDir, "子-原来的"));
+        MoveDirectory(Path.Combine(folder, "子"), Path.Combine(_tempDir, "子-原来的"));
         if (!TryJunction(Path.Combine(folder, "子"), outside)) return;
         var zipPath = Path.Combine(_tempDir, "out", "相册.zip");
         var result = FolderZipPackager.Pack(scan, zipPath);
@@ -517,7 +538,7 @@ public sealed class FolderZipPackagerTests : IDisposable
         var elsewhere = Path.GetDirectoryName(Write("别处/a.txt", "x"))!;
         var folder = Path.Combine(_tempDir, "根");
         var scan = FolderZipPackager.Scan(folder);
-        Directory.Move(folder, Path.Combine(_tempDir, "根-搬走了"));
+        MoveDirectory(folder, Path.Combine(_tempDir, "根-搬走了"));
         if (!TryJunction(folder, elsewhere)) return;
         var zipPath = Path.Combine(_tempDir, "out", "根.zip");
         var ex = Assert.Throws<FolderPackException>(() => FolderZipPackager.Pack(scan, zipPath));
@@ -533,7 +554,7 @@ public sealed class FolderZipPackagerTests : IDisposable
         var scan = FolderZipPackager.Scan(folder);
         Assert.NotNull(scan.RootFileId);
         // 扫描后把目录挪走，在同一路径新建一个普通目录，内容、文件名、大小都一样：最终路径完全相同，只有文件标识不同
-        Directory.Move(folder, Path.Combine(_tempDir, "同路径-原来的"));
+        MoveDirectory(folder, Path.Combine(_tempDir, "同路径-原来的"));
         Write("同路径/a.txt", "same");
         Assert.Equal(scan.RootFinalPath, NativePaths.FinalPathOfDirectory(folder), ignoreCase: true);
         var zipPath = Path.Combine(_tempDir, "out", "同路径.zip");
@@ -555,7 +576,7 @@ public sealed class FolderZipPackagerTests : IDisposable
             Assert.NotNull(NativePaths.FileId(h!));
             Assert.ThrowsAny<IOException>(() => Directory.Move(dir, Path.Combine(_tempDir, "持有中-改名")));
         }
-        Directory.Move(dir, Path.Combine(_tempDir, "持有中-改名"));
+        MoveDirectory(dir, Path.Combine(_tempDir, "持有中-改名"));
     }
 
     [Fact]
