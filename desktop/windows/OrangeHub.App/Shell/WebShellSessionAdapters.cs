@@ -9,8 +9,16 @@ namespace OrangeHub.App.Shell;
 internal sealed class WebViewCookieJar : IWebShellCookieJar
 {
     private readonly Func<CoreWebView2?> _core;
+    private readonly Func<Task> _freeze;
 
-    public WebViewCookieJar(Func<CoreWebView2?> core) => _core = core;
+    /// <param name="freeze">Stops the current page (the main window navigates it to about:blank and waits).</param>
+    public WebViewCookieJar(Func<CoreWebView2?> core, Func<Task> freeze)
+    {
+        _core = core;
+        _freeze = freeze;
+    }
+
+    public Task FreezeAsync() => _freeze();
 
     public bool IsReady => _core() is not null;
 
@@ -80,5 +88,17 @@ internal sealed class TraySessionAdapter : IWebShellTraySession
     {
         var http = _http() ?? throw new InvalidOperationException("No tray session.");
         return Task.Run(() => http.TryClearSession(epoch));
+    }
+
+    public Task<string?> IdentifyAsync(IReadOnlyList<StoredCookie> cookies)
+    {
+        var http = _http() ?? throw new InvalidOperationException("No tray session.");
+        return http.IdentifyUserAsync(cookies);
+    }
+
+    public Task<SessionStateSnapshot?> TryRenewAsync(SessionStateSnapshot expected, IReadOnlyList<StoredCookie> renewed)
+    {
+        var http = _http() ?? throw new InvalidOperationException("No tray session.");
+        return Task.Run(() => http.TryRenewSession(expected, renewed));
     }
 }

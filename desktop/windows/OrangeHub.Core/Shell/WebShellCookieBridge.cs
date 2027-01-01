@@ -21,6 +21,29 @@ public sealed record WebShellCookieDescriptor(
     bool HttpOnly,
     WebShellCookieSameSite SameSite);
 
+/// <summary>What the page did with the tray session it was given.</summary>
+public enum WebShellPageSessionKind
+{
+    /// <summary>It still holds exactly the injected cookies.</summary>
+    Held,
+
+    /// <summary>
+    /// It holds the injected cookies with a new value or a later expiry, in the same scope and without losing
+    /// HttpOnly or Secure: a renewal candidate, to be verified (same user) before it is written to the tray.
+    /// </summary>
+    Renewed,
+
+    /// <summary>It no longer holds the session: signed out, expired, or replaced by a cookie of a wider or weaker kind.</summary>
+    Left,
+}
+
+/// <summary>The page's state; <see cref="Cookies"/> are the page's values in tray form (same name, path, domain as injected).</summary>
+public sealed record WebShellPageSession(WebShellPageSessionKind Kind, IReadOnlyList<StoredCookie> Cookies)
+{
+    /// <summary>True when only expiries changed (same values): no identity check is needed.</summary>
+    public bool OnlyExpiryChanged { get; init; }
+}
+
 /// <summary>
 /// Pure cookie bridge between the DPAPI-backed tray session and the WebView2 main shell.
 /// Only the server's authentication cookies (<see cref="SessionCookieNames"/>) cross the bridge, and only as
@@ -74,40 +97,61 @@ public sealed class WebShellCookieBridge
         new(c.Name, c.Value, c.Domain.Trim(), NormalizePath(c.Path), c.ExpiresUtc, c.Secure, c.HttpOnly, WebShellCookieSameSite.Lax);
 
     /// <summary>
-    /// True while the page still holds every cookie injected from the tray session: same name and path, the
-    /// server host (WebView2 may report an injected host-only cookie as ".host"), the same value, unexpired.
-    /// The page cannot renew the tray's session (family-hub issues it only at sign-in, with no refresh token;
-    /// see ARCHITECTURE 4.2), so any other state means the page left that session: it signed out, or signed in
-    /// on its own. Cookies the page holds besides the injected ones do not matter.
+    /// What the page did with the injected cookies, per injected cookie: the page's cookie of the same name and
+    /// path on the server host (WebView2 may report an injected host-only cookie as ".host"), unexpired.
+    /// Missing, or HttpOnly/Secure dropped → <see cref="WebShellPageSessionKind.Left"/>; same value and expiry →
+    /// held; a new value or a later expiry → <see cref="WebShellPageSessionKind.Renewed"/>. Cookies the page holds
+    /// besides the injected ones do not matter.
     /// </summary>
-    public bool PageHoldsSession(
+    public WebShellPageSession Classify(
         IReadOnlyList<StoredCookie> injected,
         IReadOnlyList<WebShellCookieDescriptor> webViewCookies,
         DateTimeOffset nowUtc)
     {
         ArgumentNullException.ThrowIfNull(injected);
         ArgumentNullException.ThrowIfNull(webViewCookies);
+        var left = new WebShellPageSession(WebShellPageSessionKind.Left, Array.Empty<StoredCookie>());
         if (injected.Count == 0)
         {
-            return false;
+            return left;
         }
 
+        var current = new List<StoredCookie>(injected.Count);
+        var valueChanged = false;
+        var expiryChanged = false;
         foreach (var t in injected)
         {
-            var held = webViewCookies.Any(w =>
-                w.Name == t.Name
-                && NormalizePath(w.Path) == NormalizePath(t.Path)
-                && IsServerHostDomain(w.Domain)
-                && w.Value == t.Value
-                && AppliesToOrigin(new StoredCookie(w.Name, w.Value, w.Domain, w.Path, w.Expires, w.Secure, w.HttpOnly), nowUtc));
-            if (!held)
+            var w = webViewCookies
+                .Where(c => c.Name == t.Name
+                    && NormalizePath(c.Path) == NormalizePath(t.Path)
+                    && IsServerHostDomain(c.Domain)
+                    && AppliesToOrigin(new StoredCookie(c.Name, c.Value, c.Domain, c.Path, c.Expires, c.Secure, c.HttpOnly), nowUtc))
+                .OrderBy(c => c.Domain.Trim().StartsWith('.') ? 1 : 0)
+                .FirstOrDefault();
+            if (w is null || (t.HttpOnly && !w.HttpOnly) || (t.Secure && !w.Secure))
             {
-                return false;
+                return left;
             }
+
+            valueChanged |= w.Value != t.Value;
+            expiryChanged |= Later(w.Expires, t.ExpiresUtc);
+            current.Add(t with { Value = w.Value, ExpiresUtc = w.Expires ?? t.ExpiresUtc, Secure = w.Secure, HttpOnly = w.HttpOnly });
         }
 
-        return true;
+        return valueChanged || expiryChanged
+            ? new WebShellPageSession(WebShellPageSessionKind.Renewed, current) { OnlyExpiryChanged = !valueChanged }
+            : new WebShellPageSession(WebShellPageSessionKind.Held, current);
     }
+
+    /// <summary>True while the page still holds exactly the injected cookies (<see cref="Classify"/> is Held).</summary>
+    public bool PageHoldsSession(
+        IReadOnlyList<StoredCookie> injected,
+        IReadOnlyList<WebShellCookieDescriptor> webViewCookies,
+        DateTimeOffset nowUtc) => Classify(injected, webViewCookies, nowUtc).Kind == WebShellPageSessionKind.Held;
+
+    /// <summary>A later expiry by at least a second (WebView2 keeps sub-second precision the tray does not).</summary>
+    private static bool Later(DateTimeOffset? page, DateTimeOffset? tray) =>
+        page is { } p && (tray is not { } t || p - t >= TimeSpan.FromSeconds(1));
 
     /// <summary>
     /// Cookies WebView2 holds that do not belong to the server origin (third-party, other hosts, expired).

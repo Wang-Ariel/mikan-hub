@@ -7,8 +7,9 @@ namespace OrangeHub.Core.Tests;
 
 /// <summary>
 /// The session synchronizer with in-memory sides. Timing tests pause the page read (<see cref="FakeJar.Gate"/>,
-/// after the page cookies were taken) or the tray clear (<see cref="FakeTray.ClearGate"/>) and commit tray or page
-/// changes in between, in the orders of reviews R2 and R3.
+/// after the page cookies were taken), the page freeze, the identity check or the tray clear and commit tray or
+/// page changes in between, in the orders of reviews R2, R3 and R4. A frozen page (stopped, about:blank) cannot
+/// change its cookies until a new session is injected into it.
 /// </summary>
 public sealed class WebShellSessionSyncTests
 {
@@ -28,10 +29,31 @@ public sealed class WebShellSessionSyncTests
         public Exception? SetError { get; set; }
         public int Reads { get; private set; }
         public int DeleteAllCalls { get; private set; }
+        public bool Frozen { get; private set; }
+        public TaskCompletionSource? FreezeGate { get; set; }
+        public Exception? FreezeError { get; set; }
+        public List<string> Log { get; } = new();
+
+        public async Task FreezeAsync()
+        {
+            Log.Add("freeze");
+            if (FreezeGate is { } gate)
+            {
+                await gate.Task;
+            }
+
+            if (FreezeError is { } error)
+            {
+                throw error;
+            }
+
+            Frozen = true;
+        }
 
         public async Task<IReadOnlyList<WebShellCookieDescriptor>> GetAllAsync()
         {
             Reads++;
+            Log.Add("read");
             var snapshot = Cookies.ToList();
             if (Gate is { } gate)
             {
@@ -53,6 +75,7 @@ public sealed class WebShellSessionSyncTests
         {
             if (SetError is { } e) throw e;
             OnSet?.Invoke(cookie);
+            Frozen = false; // the window navigates to the new session's page
             Cookies.RemoveAll(c => c.Name == cookie.Name && c.Path == cookie.Path);
             Cookies.Add(cookie);
         }
@@ -69,15 +92,30 @@ public sealed class WebShellSessionSyncTests
 
         public string? Value(string name = "access_token") => Cookies.FirstOrDefault(c => c.Name == name)?.Value;
 
-        /// <summary>The page itself sets a cookie (as WebView2 reports it back).</summary>
-        public void PageSets(string value, string name = "access_token", string path = "/")
+        /// <summary>The page itself sets a cookie (as WebView2 reports it back); a stopped page cannot.</summary>
+        public bool PageSets(string value, string name = "access_token", string path = "/", bool httpOnly = true, DateTimeOffset? expires = null)
         {
+            if (Frozen)
+            {
+                return false;
+            }
+
             Cookies.RemoveAll(c => c.Name == name && c.Path == path);
-            Cookies.Add(new WebShellCookieDescriptor(name, value, ".hub.mikanhub.local", path, Now.AddDays(30), false, true, WebShellCookieSameSite.Lax));
+            Cookies.Add(new WebShellCookieDescriptor(name, value, ".hub.mikanhub.local", path, expires ?? Now.AddDays(30), false, httpOnly, WebShellCookieSameSite.Lax));
+            return true;
         }
 
-        /// <summary>The page signs out (the server cleared the session cookies).</summary>
-        public void PageSignsOut() => Cookies.RemoveAll(c => c.Name is "access_token" or "refresh_token");
+        /// <summary>The page signs out (the server cleared the session cookies); a stopped page cannot.</summary>
+        public bool PageSignsOut()
+        {
+            if (Frozen)
+            {
+                return false;
+            }
+
+            Cookies.RemoveAll(c => c.Name is "access_token" or "refresh_token");
+            return true;
+        }
 
         public void Release()
         {
@@ -100,6 +138,14 @@ public sealed class WebShellSessionSyncTests
         public Exception? ClearError { get; set; }
         public int Clears { get; private set; }
         public List<long> ClearedEpochs { get; } = new();
+
+        /// <summary>Which user each token value signs in (unknown values sign in nobody).</summary>
+        public Dictionary<string, string> Users { get; } = new() { ["A"] = "u-owner" };
+        public TaskCompletionSource? IdentifyGate { get; set; }
+        public Exception? IdentifyError { get; set; }
+        public int Identifies { get; private set; }
+        public Exception? RenewError { get; set; }
+        public int Renews { get; private set; }
 
         public long Epoch => _epoch;
 
@@ -155,7 +201,42 @@ public sealed class WebShellSessionSyncTests
             return _epoch;
         }
 
+        public async Task<string?> IdentifyAsync(IReadOnlyList<StoredCookie> cookies)
+        {
+            Identifies++;
+            if (IdentifyGate is { } gate) await gate.Task;
+            if (IdentifyError is { } e) throw e;
+            var value = cookies.FirstOrDefault(c => c.Name == "access_token")?.Value;
+            return value is not null && Users.TryGetValue(value, out var user) ? user : null;
+        }
+
+        public Task<SessionStateSnapshot?> TryRenewAsync(SessionStateSnapshot expected, IReadOnlyList<StoredCookie> renewed)
+        {
+            if (expected.Epoch != _epoch || expected.Revision != _revision || _signingOut)
+            {
+                return Task.FromResult<SessionStateSnapshot?>(null);
+            }
+
+            if (RenewError is { } e) throw e;
+            foreach (var cookie in renewed)
+            {
+                Cookies.RemoveAll(c => c.Name == cookie.Name && c.Path == cookie.Path);
+                Cookies.Add(cookie);
+            }
+
+            _revision++;
+            Renews++;
+            return Task.FromResult<SessionStateSnapshot?>(Read());
+        }
+
         public string? Value(string name = "access_token") => Cookies.FirstOrDefault(c => c.Name == name)?.Value;
+
+        public void ReleaseIdentify()
+        {
+            var gate = IdentifyGate;
+            IdentifyGate = null;
+            gate?.TrySetResult();
+        }
 
         public void ReleaseClear()
         {
@@ -644,6 +725,211 @@ public sealed class WebShellSessionSyncTests
         Assert.False(begin.Started);
         Assert.Equal(WebShellSyncOutcomeKind.PageUpdateFailed, begin.Outcome.Kind);
         Assert.False(h.Sync.IsActive);
+    }
+
+    // ---- R4-01: a page is stopped before its final read; an unverified page keeps everything closed ----
+
+    [Fact]
+    public async Task RetiringAPage_StopsItBeforeTheFinalRead_SoALaterSignOutCannotSlipIn()
+    {
+        var h = await Started();
+        h.Tray.Rotate(Token("A2"));
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.Gate = new TaskCompletionSource();
+        var reopen = h.Open();                     // retiring: stopped, then reading (paused)
+
+        Assert.Equal(new[] { "freeze", "read" }, h.Jar.Log);
+        Assert.False(h.Jar.PageSignsOut());        // the stopped page can no longer sign out
+        h.Jar.Release();
+
+        var begin = await reopen;
+        Assert.True(begin.Started);
+        Assert.Equal("A2", Assert.Single(h.Jar.Cookies).Value);
+        Assert.Equal(0, h.Tray.Clears);
+    }
+
+    [Fact]
+    public async Task RetiringAPage_ThatSignedOutBeforeTheStop_IsASignOut_AndNothingIsInjected()
+    {
+        var h = await Started();
+        h.Tray.Rotate(Token("A2"));
+        h.Jar.PageSignsOut();
+        var begin = await h.Open();
+
+        Assert.False(begin.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, begin.Outcome.Kind);
+        Assert.Empty(h.Jar.Cookies);
+        Assert.Empty(h.Tray.Cookies);
+    }
+
+    [Fact]
+    public async Task FailedStop_OpensNothing_AndTheNextOpenStopsTheRealPageFirst()
+    {
+        var h = await Started();
+        h.Tray.Rotate(Token("A2"));
+        h.Jar.FreezeError = new TimeoutException("page did not stop");
+        var first = await h.Open();
+        Assert.False(first.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.ReadFailed, first.Outcome.Kind);
+        Assert.Equal("A", h.Jar.Value());          // nothing injected
+        Assert.False(h.Jar.Frozen);
+
+        h.Jar.PageSignsOut();                      // the page was still running and signs out
+        h.Jar.FreezeError = null;
+        var second = await h.Open();
+        Assert.False(second.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, second.Outcome.Kind);
+        Assert.Empty(h.Tray.Cookies);
+    }
+
+    [Fact]
+    public async Task FailedFinalRead_KeepsThePagePending_BlocksExit_AndIsReadAgain()
+    {
+        var h = await Started();
+        h.Tray.Rotate(Token("A2"));
+        h.Jar.ReadError = new InvalidOperationException("read failed");
+        var first = await h.Open();
+        Assert.False(first.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.ReadFailed, first.Outcome.Kind);
+        Assert.True(h.Sync.HasPendingVerification);
+        Assert.False(h.Sync.IsActive);
+        var final = await h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WebShellSyncOutcomeKind.ReadFailed, final.Kind);
+        Assert.True(final.BlocksExit);
+        Assert.Equal("A", h.Jar.Value());
+
+        h.Jar.ReadError = null;
+        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(h.Sync.SyncAsync()));
+        Assert.False(h.Sync.HasPendingVerification);
+        var reopen = await h.Open();
+        Assert.True(reopen.Started);
+        Assert.Equal("A2", Assert.Single(h.Jar.Cookies).Value);
+    }
+
+    // ---- R4-03: verified renewal written back; another user never adopted ----
+
+    [Fact]
+    public async Task PageRenewal_OfTheSameUser_IsWrittenBack_AndThePageStaysActive()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+
+        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal("A2", h.Tray.Value());
+        Assert.True(h.Sync.IsActive);
+        Assert.Equal(2, h.Tray.Identifies);        // the old and the new cookie were both asked about
+        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(h.Sync.SyncAsync()));
+    }
+
+    [Fact]
+    public async Task ExpiryOnlyRenewal_IsWrittenBack_WithoutAnIdentityCheck()
+    {
+        var h = await Started();
+        h.Jar.PageSets("A", expires: Now.AddDays(60));
+
+        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal(0, h.Tray.Identifies);
+        Assert.Equal(Now.AddDays(60), h.Tray.Cookies.Single().ExpiresUtc);
+        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(h.Sync.SyncAsync()));
+    }
+
+    [Fact]
+    public async Task AnotherUsersCookie_IsNeverAdopted_ItIsASignOut()
+    {
+        var h = await Started();
+        h.Tray.Users["B"] = "u-other";
+        h.Jar.PageSets("B");
+
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(h.Sync.SyncAsync()));
+        Assert.Empty(h.Tray.Cookies);
+        Assert.Equal(0, h.Tray.Renews);
+        Assert.Empty(h.Jar.Cookies);
+    }
+
+    [Fact]
+    public async Task RenewalThatCannotBeConfirmed_ChangesNothing_AndIsRetried()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        h.Tray.IdentifyError = new HttpRequestException("offline");
+
+        var outcome = await h.Sync.SyncAsync();
+        Assert.Equal(WebShellSyncOutcomeKind.RenewalUnconfirmed, outcome.Kind);
+        Assert.True(outcome.NeedsUserAttention);
+        Assert.Equal("A", h.Tray.Value());
+        Assert.Equal("A2", h.Jar.Value());
+        Assert.Equal(0, h.Tray.Clears);
+
+        h.Tray.IdentifyError = null;
+        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal("A2", h.Tray.Value());
+    }
+
+    [Fact]
+    public async Task DowngradedCookie_IsASignOut_WithoutAnyIdentityCheck()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2", httpOnly: false);
+
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal(0, h.Tray.Identifies);
+        Assert.Empty(h.Tray.Cookies);
+    }
+
+    [Fact]
+    public async Task SignInCommittedDuringTheIdentityCheck_TheRenewalIsNotWritten()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        h.Tray.IdentifyGate = new TaskCompletionSource();
+        var readBack = h.Sync.SyncAsync();
+
+        h.Tray.CommitSignIn(Token("B"));
+        h.Tray.ReleaseIdentify();
+
+        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(readBack));
+        Assert.Equal("B", h.Tray.Value());
+        Assert.Equal(0, h.Tray.Renews);
+        Assert.Empty(h.Jar.Cookies);
+    }
+
+    [Fact]
+    public async Task PageSignsOutDuringTheIdentityCheck_TheFinalReadSeesIt_AndNothingIsWritten()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        h.Tray.IdentifyGate = new TaskCompletionSource();
+        var readBack = h.Sync.SyncAsync();
+
+        h.Jar.PageSignsOut();
+        h.Tray.ReleaseIdentify();
+
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(readBack));
+        Assert.Equal(0, h.Tray.Renews);
+        Assert.Empty(h.Tray.Cookies);
+    }
+
+    [Fact]
+    public async Task FailedRenewalWrite_IsReported_BlocksExit_AndIsRetried()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        h.Tray.RenewError = new IOException("disk full");
+
+        var outcome = await h.Sync.SyncAsync();
+        Assert.Equal(WebShellSyncOutcomeKind.WriteFailed, outcome.Kind);
+        Assert.True(outcome.BlocksExit);
+        Assert.Equal("A", h.Tray.Value());
+
+        h.Tray.RenewError = null;
+        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal("A2", h.Tray.Value());
     }
 
     // ---- queue ----

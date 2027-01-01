@@ -71,7 +71,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
         _webView = CreateWebViewControl();
         _sync = new WebShellSessionSync(
-            new WebViewCookieJar(() => _webView.CoreWebView2),
+            new WebViewCookieJar(() => _webView.CoreWebView2, FreezePageAsync),
             new TraySessionAdapter(() => _context?.HttpClient));
         // Raised from inside the sync queue whoever caused them, so a late or unawaited result is never lost.
         _sync.PageSessionEnded += ResetSurface;
@@ -149,7 +149,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         ConfigureSameHostFilter(origin);
         var begin = await _sync.BeginAsync(origin, requested);
         HandleSyncOutcome(begin.Outcome, "open", warnUser: begin.Started);
-        if (!begin.Started || !_sync.IsCurrent(requested))
+        if (!begin.Started || !_sync.IsActive)
         {
             // Nothing is shown: no cookie of another session, failed read or sign-out may reach the page.
             ResetSurface();
@@ -373,6 +373,12 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
+        if (string.Equals(_webView.CoreWebView2?.Source, "about:blank", StringComparison.OrdinalIgnoreCase)
+            && _blankReached is { } reached)
+        {
+            _blankReached = null;
+            reached.TrySetResult();
+        }
         var tracked = e.NavigationId == _trackedNavigationId;
         var failure = tracked ? WebShellNavigationFailurePolicy.Classify(e.IsSuccess, e.WebErrorStatus.ToString(), e.HttpStatusCode) : null;
         if (!e.IsSuccess)
@@ -716,6 +722,36 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     }
 
     /// <summary>Shows no page of an ended session: the window is emptied and hidden.</summary>
+    private static readonly TimeSpan FreezeTimeout = TimeSpan.FromSeconds(5);
+    private TaskCompletionSource? _blankReached;
+
+    /// <summary>
+    /// Stops the page before its session is retired: navigates to about:blank and waits until that navigation has
+    /// completed, so no script or pending request of the old document can change its cookies any more.
+    /// </summary>
+    private async Task FreezePageAsync()
+    {
+        if (_webView.CoreWebView2 is not { } core)
+        {
+            return;
+        }
+
+        if (!_expectBlankNavigation && string.Equals(core.Source, "about:blank", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var reached = _blankReached ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ResetSurface();
+        var finished = await Task.WhenAny(reached.Task, Task.Delay(FreezeTimeout));
+        if (finished != reached.Task)
+        {
+            throw new TimeoutException("主界面页面未能在 5 秒内停止。");
+        }
+
+        _log.Info("Page stopped (about:blank) before its session was retired.");
+    }
+
     private void ResetSurface()
     {
         // A reset already on its way to about:blank is not started again (a second Navigate would cancel it).

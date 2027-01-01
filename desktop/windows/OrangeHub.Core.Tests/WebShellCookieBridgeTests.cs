@@ -88,7 +88,56 @@ public sealed class WebShellCookieBridgeTests
         Assert.Single(scoped.ToWebViewCookies(new[] { C(Sid, path: "/app/api") }, Now));
     }
 
-    // ---- the page holds the tray session, or it left it (review R3, simplified model) ----
+    // ---- what the page did with the session: held, renewed (candidate), or left (review R4-03) ----
+
+    private static WebShellPageSession Classify(StoredCookie[] injected, params StoredCookie[] web) =>
+        Https.Classify(injected, web.Select(W).ToArray(), Now);
+
+    [Fact]
+    public void NewValue_InTheSameScope_IsARenewalCandidate_InTrayForm()
+    {
+        var a = C(Sid, "A", exp: Now.AddDays(1));
+        var state = Classify(new[] { a }, a with { Domain = ".hub.mikanhub.local", Value = "A2", ExpiresUtc = Now.AddDays(30) });
+        Assert.Equal(WebShellPageSessionKind.Renewed, state.Kind);
+        Assert.False(state.OnlyExpiryChanged);
+        var renewed = Assert.Single(state.Cookies);
+        Assert.Equal(("A2", "hub.mikanhub.local", Now.AddDays(30)), (renewed.Value, renewed.Domain, renewed.ExpiresUtc));
+    }
+
+    [Fact]
+    public void LaterExpiry_SameValue_IsAnExpiryOnlyRenewal_SubSecondDriftIsNot()
+    {
+        var a = C(Sid, "A", exp: Now.AddDays(1));
+        var later = Classify(new[] { a }, a with { ExpiresUtc = Now.AddDays(30) });
+        Assert.Equal(WebShellPageSessionKind.Renewed, later.Kind);
+        Assert.True(later.OnlyExpiryChanged);
+        Assert.Equal(WebShellPageSessionKind.Held, Classify(new[] { a }, a with { ExpiresUtc = Now.AddDays(1).AddMilliseconds(400) }).Kind);
+    }
+
+    [Fact]
+    public void DroppingHttpOnlyOrSecure_IsALeave_NotARenewal()
+    {
+        var a = C(Sid, "A", exp: Now.AddDays(1), secure: true) with { HttpOnly = true };
+        Assert.Equal(WebShellPageSessionKind.Left, Classify(new[] { a }, a with { Value = "A2", HttpOnly = false }).Kind);
+        Assert.Equal(WebShellPageSessionKind.Left, Classify(new[] { a }, a with { Value = "A2", Secure = false }).Kind);
+    }
+
+    [Fact]
+    public void ParentDomainOrMissing_IsALeave()
+    {
+        var a = C(Sid, "A", exp: Now.AddDays(1));
+        Assert.Equal(WebShellPageSessionKind.Left, Classify(new[] { a }, a with { Domain = ".mikanhub.local", Value = "A2" }).Kind);
+        Assert.Equal(WebShellPageSessionKind.Left, Classify(new[] { a }).Kind);
+    }
+
+    [Fact]
+    public void ExtraPageCookies_LeaveTheSessionHeld()
+    {
+        var a = C(Sid, "A", exp: Now.AddDays(1));
+        Assert.Equal(WebShellPageSessionKind.Held, Classify(new[] { a }, a, C("refresh_token", "R", path: "/api/auth/token"), C("family_ui", "2")).Kind);
+    }
+
+    // ---- PageHoldsSession: only the exact injected cookies count as held ----
 
     private static bool Holds(StoredCookie[] injected, params StoredCookie[] web) =>
         Https.PageHoldsSession(injected, web.Select(W).ToArray(), Now);
@@ -112,7 +161,7 @@ public sealed class WebShellCookieBridgeTests
         Assert.False(Holds(new[] { C(Sid, "A", exp: Now.AddDays(1)) }));
 
     [Fact]
-    public void AnotherValue_IsNotHeld_TheTrayValueIsNeverReplaced()
+    public void AnotherValue_IsNotHeld()
     {
         var a = C(Sid, "A", exp: Now.AddDays(1));
         Assert.False(Holds(new[] { a }, a with { Value = "OTHER-ACCOUNT" }));
