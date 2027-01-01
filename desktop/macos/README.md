@@ -4,8 +4,8 @@ Native macOS 13+ menu-bar app for Mikan Hub's cross-device drop. It's built with
 
 | Target | Frameworks | Purpose |
 | --- | --- | --- |
-| `MikanHubCore` | Foundation, Security | Headless logic covered by `swift test`: API contract, PKCE auth, Keychain session, target guard, SSE parsing, atomic download, safe folder ZIP, Finder Quick Action generator |
-| `MikanHubApp` | SwiftUI, AppKit, UserNotifications, ServiceManagement, Carbon (hotkey only) | `LSUIElement` menu-bar shell: popover, drag-to-menu-bar, clipboard, notifications, launch at login |
+| `MikanHubCore` | Foundation, Security | Headless logic covered by `swift test`: API contract, PKCE auth, Keychain session, target guard, SSE parsing, atomic download, safe folder ZIP, Finder Quick Action generator, and the main-window decisions (`WebShell/`: cookie bridge, navigation / download routing, launch plan, activation policy, failure presentation) |
+| `MikanHubApp` | SwiftUI, AppKit, WebKit, UserNotifications, ServiceManagement, Carbon (hotkey only) | `LSUIElement` menu-bar shell: popover, drag-to-menu-bar, clipboard, notifications, launch at login, and the WKWebView main window |
 
 The UI uses the same warm off-white palette as the Web app and desktop sign-in page (`#FAF8F4` light / `#16130F` dark, accent `#EA580C`). It adapts automatically to light and dark appearance. The Web and Android family screens are not touched.
 
@@ -27,8 +27,11 @@ desktop/macos/
 │   ├── Drop/                       # DropClient, parser, TargetSelectionGuard + grouping + SendPlanner,
 │   │                               # NotifiedLedger, IncomingFilter, SSEParser, AtomicDownloader, DropSyncEngine
 │   ├── Packaging/                  # ZipWriter (UTF-8 names, Deflate/Store, CRC-32) + FolderArchiver
-│   └── Integration/                # QuickActionGenerator (.workflow) + LaunchRouter (files / deep links / CLI)
-├── Sources/MikanHubApp/            # AppDelegate, AppModel, SwiftUI views, system services
+│   ├── Integration/                # QuickActionGenerator (.workflow) + LaunchRouter (files / deep links / CLI)
+│   └── WebShell/                   # WebCookieBridge, WebNavigationPolicy, WebShellRouting + WebShellLaunch,
+│                                   # WebShellDownloadPlanner, WebShellAvailability, MainWindowActivationPolicy
+├── Sources/MikanHubApp/            # AppDelegate, AppModel, SwiftUI views, system services,
+│                                   # MainWindow/ (MainWindowController: NSWindow + WKWebView, MainMenuBuilder)
 └── Tests/MikanHubCoreTests/        # XCTest with an in-memory transport (no network, no server)
 ```
 
@@ -49,6 +52,17 @@ desktop/macos/
 The session cookie is attached manually only to the configured origin, so it never follows redirects and never goes to another host. Only the HttpOnly `access_token` from the approved poll is stored, and only if it is unexpired and scoped to the server the authorization started on. It is bound to that server URL, and `config.json` holds no secrets.
 
 **Keychain protection level.** The session is a generic-password item (`kSecClassGenericPassword`) in the classic file-based *login* Keychain. `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` mainly prevents migration or sync to other devices; on the classic Keychain it is not a hard access-control gate. Protection comes from the login Keychain's encryption and the item's ACL. The data-protection Keychain needs a Developer ID signature and entitlements, which an ad-hoc build cannot have. Rebuilding or updating the app changes its code identity, so macOS may ask once whether MikanHub may read the saved session. Errors that mean "no usable Keychain in this environment" (`errSecInteractionNotAllowed`, `errSecMissingEntitlement`, `errSecNotAvailable`, `errSecNoSuchKeychain`, `errSecNoDefaultKeychain`) are reported separately from genuine read/write failures.
+
+## Main window (WKWebView)
+
+The popover has an 「打开 Mikan Hub」 entry while signed in; reopening the app (Finder double-click, Dock icon) also shows the window. It is an `NSWindow` titled "Mikan Hub" with a `WKWebView`, built only from system frameworks (the `MikanHubApp` target links `WebKit`; no package dependencies were added). Light and dark appearance follow the system; nothing forces an appearance.
+
+- **No second sign-in**: the web view uses `WKWebsiteDataStore.nonPersistent()`. Before the first load, `WebShellLaunch.prepare` picks the unexpired session cookies that match the server origin, and each one is `await`ed into `httpCookieStore.setCookie(_:)`. Only then is `serverUrl + "/"` loaded. If the session belongs to another server, no cookie can be injected, or a cookie cannot be built, the window shows an explicit sheet instead of a login page.
+- **Same-origin only**: `WebShellRouting` decides every navigation action and response. The server origin (and its `blob:` URLs) loads in the window. Cross-origin main-frame links are cancelled and opened with `NSWorkspace.shared.open`. Cross-origin subframes and other schemes are cancelled. `target=_blank` / `window.open` requests go through `createWebViewWith` with the same rules and never create a second web view.
+- **One session, both sides**: a `WKHTTPCookieStoreObserver` (debounced 0.8 s) reads `allCookies()` and hands it to `WebCookieBridge.reconcile`, which only looks at the session's own cookie names on the server origin. Third-party cookies are never written back. A renewal is written to the Keychain with `SessionVault.replaceCookies(ifMatching:)`, so it can never overwrite a newer login. A sign-out inside the web view clears the Keychain session, returns the menu bar to the signed-out state and closes the window. Signing out from the menu bar (or a 401, or re-authorizing) clears the web data store and closes the window.
+- **Downloads and uploads**: `shouldPerformDownload`, `Content-Disposition: attachment` and MIME types the view cannot show become `WKDownload`s. `WebShellDownloadPlanner` picks a non-conflicting name inside the configured download folder, and the finished file can be shown in Finder. File inputs open an `NSOpenPanel` (files always; folders and multiple selection as the page asks).
+- **Dock and menu bar**: `MainWindowActivationPolicy` drives the app. Showing the window switches to `.regular` (Dock icon, plus a minimal App / Edit / Window menu so ⌘C, ⌘V, ⌘A and ⌘Z work in the web view). Closing the window hides it (`windowShouldClose` returns `false`) and switches back to `.accessory`. Only Quit ends the process. `Info.plist` keeps `LSUIElement = true`; switching to `.regular` at runtime is compatible with `build-app.sh` and `verify-app.sh`.
+- **No silent fallback**: `didFail`, `didFailProvisionalNavigation` and `webViewWebContentProcessDidTerminate` show a Chinese `WebShellAvailability` sheet. The buttons are 重新加载 / 在默认浏览器中打开 / 关闭, and nothing happens until the user picks one. Cancelled and policy-interrupted loads are not errors.
 
 ## Safety rails (no silent degradation)
 
