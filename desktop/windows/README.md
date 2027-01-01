@@ -28,7 +28,7 @@ dotnet publish desktop/windows/OrangeHub.App/OrangeHub.App.csproj `
 Official release publishes must pass `-r win-x64`. Without a runtime identifier the
 WebView2 package copies `WebView2Loader.dll` for all three architectures (about 0.53 MB
 more). With `-r win-x64` the publish output is `MikanHub.exe` plus one `WebView2Loader.dll`; the main
-window adds about 1.1 MB to it (1,100,728 bytes against the Phase 1 baseline, SDK 9.0.321).
+window adds about 1.1 MB to it (1,111,480 bytes against the Phase 1 baseline, SDK 9.0.321).
 
 ## CLI & System Integration Flags
 
