@@ -10,6 +10,10 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <!-- Do not ship package XML doc files (WebView2 Core/WinForms docs are ~0.7 MB). -->
     <AllowedReferenceRelatedFileExtensions>.pdb</AllowedReferenceRelatedFileExtensions>
+    <!-- The SDK already places WebView2Loader.dll from the package's runtime assets (next to the exe for a
+         -r win-x64 publish, under runtimes/<rid>/native otherwise); skip the package's extra Content copy,
+         which put a second WebView2Loader.dll into runtimes/win-x64/native of the publish output. -->
+    <WebView2NeverCopyLoaderDllToOutputDirectory>true</WebView2NeverCopyLoaderDllToOutputDirectory>
   </PropertyGroup>
 
   <ItemGroup>
