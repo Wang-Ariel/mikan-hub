@@ -218,15 +218,16 @@ final class AppModel: ObservableObject {
 
     private func startSync(token: SessionEpoch.Token, account: String, client: DropClient, allowRegistration: Bool) {
         let ledgerName = "notified-" + String(SHA256Digest.hex(Array(account.utf8)).prefix(16)) + ".json"
+        let recheckGate = makeRecheckGate(token: token)
         let engine = DropSyncEngine(
             client: client,
             configStore: configStore,
             persistence: FileLedgerPersistence(url: supportDirectory.appendingPathComponent(ledgerName)),
             allowRegistration: allowRegistration,
             // 401 的复核与恢复都在引擎自己的循环里完成（同一个引擎实例、同一条订阅），App 只提供「用当前凭据复核」。
-            recheckCredentials: { [weak self] attempt in
-                guard let model = self else { return .endSession }
-                return await model.recheckCurrentCredentials(attempt: attempt, token: token)
+            // 闸门确认失效时已在同一段主线程代码里结束会话，引擎随后的 `.unauthorized` 只是通知。
+            recheckCredentials: { attempt in
+                await recheckGate.recheck(attempt: attempt)
             }
         )
         engine.onUpdate = { [weak self] update in
@@ -366,38 +367,47 @@ final class AppModel: ObservableObject {
         endUnauthorizedSession()
     }
 
-    /// 用当前凭据调 `/api/family/me` 复核（同步引擎与单个请求共用）。代次变化（退出 / 换账号）时一律按失效处理，
-    /// 引擎随之停止；复核期间凭据又续期了则直接用新凭据继续，新凭据若也失效会再触发一次复核。
-    func recheckCurrentCredentials(attempt: Int, token: SessionEpoch.Token) async -> UnauthorizedRecheckVerdict {
-        guard epoch.isCurrent(token), let current = sessionSnapshot else { return .endSession }
-        let checker = DesktopAuthClient(api: api.pinned(to: current))
-        let result: Result<SessionCheckResult, Error>
-        do {
-            result = .success(try await checker.checkSession())
-        } catch {
-            result = .failure(error)
-        }
-        guard epoch.isCurrent(token), let now = sessionSnapshot else { return .endSession }
-        guard StoredSession.sameLogin(now, current) else { return .resumeSync }
-        return UnauthorizedRecheck.verdict(result: result, expectedUserId: current.userId, attempt: attempt)
+    /// 401 复核闸门（同步引擎与单个请求共用）：复核返回后，「当前是否仍是被复核的那场登录」的比较与结束会话
+    /// 在同一段不含 await 的主线程代码里完成，复核期间提交的续期不会被误删（review R5-01）。
+    /// 代次变化（退出 / 换账号）后 `currentSession` 为 nil，一律按已结束处理，引擎随之停止。
+    private func makeRecheckGate(token: SessionEpoch.Token) -> CredentialRecheckGate {
+        CredentialRecheckGate(hooks: CredentialRecheckHooks(
+            currentSession: { [weak self] in
+                guard let model = self, model.epoch.isCurrent(token) else { return nil }
+                return model.sessionSnapshot
+            },
+            check: { [weak self] session in
+                guard let model = self else { return .failure(CancellationError()) }
+                let checker = DesktopAuthClient(api: model.api.pinned(to: session))
+                do {
+                    return .success(try await checker.checkSession())
+                } catch {
+                    return .failure(error)
+                }
+            },
+            endSession: { [weak self] checked in
+                self?.endConfirmedUnauthorizedSession(checked)
+            }
+        ))
     }
 
-    /// 单个请求（发送 / 下载 / 删除 / 改名）用续期前的旧凭据收到 401：复核一次，当前凭据也失效才退出。
+    /// 单个请求（发送 / 下载 / 删除 / 改名）用续期前的旧凭据收到 401：复核一次；当前凭据也失效时闸门已结束会话。
     private func recheckAfterStaleRequest() {
         let token = epoch.current
+        let gate = makeRecheckGate(token: token)
         Task { [weak self] in
-            guard let model = self else { return }
-            let verdict: UnauthorizedRecheckVerdict = await model.recheckCurrentCredentials(attempt: 1, token: token)
-            guard model.epoch.isCurrent(token) else { return }
-            switch verdict {
-            case .resumeSync:
-                break
-            case .endSession:
-                model.endUnauthorizedSession()
-            case let .retry(_, reason):
+            let verdict: UnauthorizedRecheckVerdict = await gate.recheck(attempt: 1)
+            guard let model = self, model.epoch.isCurrent(token) else { return }
+            if case let .retry(_, reason) = verdict {
                 model.show(.warning, "暂时无法确认登录状态（\(reason)），请稍后重试刚才的操作")
             }
         }
+    }
+
+    /// 闸门在同一段同步代码里确认 `checked` 仍是当前登录且已失效：结束它（不会是复核期间续期出的新会话）。
+    private func endConfirmedUnauthorizedSession(_ checked: StoredSession) {
+        guard let current = sessionSnapshot, StoredSession.sameLogin(current, checked) else { return }
+        endUnauthorizedSession()
     }
 
     private func endUnauthorizedSession() {
@@ -451,10 +461,15 @@ final class AppModel: ObservableObject {
         case let .catchUpTruncated(limit):
             show(.warning, "离线期间收到的传书超过 \(limit) 条，更早的条目没有补收到，请在网页版 Mikan Hub 中查看。")
         case .unauthorized:
-            // 引擎已用当前凭据复核并确认失效（或目录刷新的 401 复核确认失效）：结束会话，同时停止引擎。
-            endUnauthorizedSession()
-        case let .credentialRecheckFailed(reason):
-            show(.warning, "暂时无法确认登录状态（\(reason)），收件同步会自动重试")
+            // 只是通知：复核闸门确认失效时已在同一段主线程代码里结束了会话（代次随之失效，这条更新通常已被上面的
+            // 代次检查丢弃）。这里绝不再结束会话——它是异步送达的，当前会话可能已是复核之后续期出的新会话（review R5-01）。
+            break
+        case let .credentialRecheckFailed(reason, syncWillRetry):
+            if syncWillRetry {
+                show(.warning, "暂时无法确认登录状态（\(reason)），收件同步会自动重试")
+            } else {
+                show(.warning, "暂时无法确认登录状态（\(reason)），设备列表这次没有刷新；收件同步不受影响")
+            }
         }
     }
 

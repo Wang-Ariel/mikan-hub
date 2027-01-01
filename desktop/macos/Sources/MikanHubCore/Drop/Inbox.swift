@@ -154,7 +154,8 @@ public struct SSEParser: Sendable {
     }
 }
 
-/// 断线重连退避：1s, 2s, 4s … 封顶 60s；收到 ready 后重置。
+/// 断线重连退避：1s, 2s, 4s … 封顶 60s。只有补收成功、且随后正常结束或断开前已稳定连接
+/// `stableConnectionInterval` 秒的订阅才重置（见 `shouldReset`；稳定时长从补收成功算到断开，不含断开后的复核耗时）。
 public struct ReconnectBackoff: Sendable {
     public private(set) var attempt = 0
     public let base: TimeInterval

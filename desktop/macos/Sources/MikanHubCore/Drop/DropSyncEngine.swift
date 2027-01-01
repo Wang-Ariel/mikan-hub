@@ -29,10 +29,12 @@ public enum DropSyncUpdate: Equatable, Sendable {
     case deleted(String)
     /// 离线补收触达服务端上限：更早的条目可能没补收到，需要明确告诉用户。
     case catchUpTruncated(limit: Int)
-    /// 当前凭据已确认失效（有复核能力时只在复核确认后发出）：App 应结束会话。
+    /// 当前凭据已确认失效。有复核能力时只在复核返回 `.endSession` 之后发出——复核方此时已同步结束了会话，
+    /// 这条更新只是通知；没有复核能力时 App 应结束会话。
     case unauthorized
-    /// 401 后用当前凭据复核时复核请求本身失败（离线等）：引擎会按退避自动重试，App 只需提示用户。
-    case credentialRecheckFailed(String)
+    /// 401 后用当前凭据复核时复核请求本身失败（离线等）。`syncWillRetry`：终止性 401 为 true（引擎按退避自动重试）；
+    /// 目录刷新的 401 为 false（订阅照常运行，只是这次设备列表没有刷新，不会自动重试复核）。
+    case credentialRecheckFailed(reason: String, syncWillRetry: Bool)
     /// 本机已被服务端移除，同步已停止。停用状态写盘失败时 `persistError` 带上原因，与移除事件一次性投递，
     /// App 只需处理这一条事件：清理状态后给出一条完整告警，不会被拆成两条互相覆盖。
     case deviceRemoved(persistError: String?)
@@ -194,6 +196,8 @@ public final class DropSyncEngine: @unchecked Sendable {
             let cfg = configStore.load()
             // 本轮订阅补收成功的时刻；只有补收成功过的订阅才有资格清零退避。
             var caughtUpAt: Date? = nil
+            // 本轮订阅断开的时刻：在任何复核开始之前记下，稳定时长不含复核耗时。
+            var disconnectedAt: Date? = nil
             var endedWithError: Bool = false
             do {
                 if !registered {
@@ -213,6 +217,7 @@ public final class DropSyncEngine: @unchecked Sendable {
                 }
                 await refreshDirectory()
                 let outcome = try await streamEvents(deviceId: cfg.deviceId) { caughtUpAt = self.now() }
+                disconnectedAt = now()
                 switch outcome {
                 case .deviceRemoved:
                     markDeviceRemoved()
@@ -223,6 +228,7 @@ public final class DropSyncEngine: @unchecked Sendable {
             } catch is CancellationError {
                 return
             } catch let e as MikanHubError where e.isUnauthorized {
+                disconnectedAt = now()
                 endedWithError = true
                 if await stopAfterUnauthorized() {
                     return
@@ -232,10 +238,12 @@ public final class DropSyncEngine: @unchecked Sendable {
                 return
             } catch {
                 // 网络错误等：走退避
+                disconnectedAt = now()
                 endedWithError = true
             }
             if Task.isCancelled { return }
-            if let connectedAt = caughtUpAt, ReconnectBackoff.shouldReset(endedWithError: endedWithError, connectedFor: now().timeIntervalSince(connectedAt)) {
+            if let connectedAt = caughtUpAt, let endedAt = disconnectedAt,
+               ReconnectBackoff.shouldReset(endedWithError: endedWithError, connectedFor: endedAt.timeIntervalSince(connectedAt)) {
                 backoff.reset()
             }
             let delay = backoff.nextDelay()
@@ -267,7 +275,7 @@ public final class DropSyncEngine: @unchecked Sendable {
                 emit(.state(.signedOut))
                 return true
             case let .retry(after, reason):
-                emit(.credentialRecheckFailed(reason))
+                emit(.credentialRecheckFailed(reason: reason, syncWillRetry: true))
                 emit(.state(.reconnecting(retryIn: after, reason: "正在确认登录状态…")))
                 do {
                     try await sleeper(after)
@@ -293,7 +301,7 @@ public final class DropSyncEngine: @unchecked Sendable {
         case .endSession:
             emit(.unauthorized)
         case let .retry(_, reason):
-            emit(.credentialRecheckFailed(reason))
+            emit(.credentialRecheckFailed(reason: reason, syncWillRetry: false))
         }
     }
 

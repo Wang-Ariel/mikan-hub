@@ -6,14 +6,18 @@ private final class RecheckScript: @unchecked Sendable {
     private let lock = NSLock()
     private var queue: [UnauthorizedRecheckVerdict]
     private let fallback: UnauthorizedRecheckVerdict
+    private let onCall: (@Sendable () -> Void)?
     private var attempts: [Int] = []
 
-    init(_ queue: [UnauthorizedRecheckVerdict], then fallback: UnauthorizedRecheckVerdict = .resumeSync) {
+    /// `onCall`：每次复核时执行（例如模拟复核本身耗时，推进测试时钟）。
+    init(_ queue: [UnauthorizedRecheckVerdict], then fallback: UnauthorizedRecheckVerdict = .resumeSync, onCall: (@Sendable () -> Void)? = nil) {
         self.queue = queue
         self.fallback = fallback
+        self.onCall = onCall
     }
 
     func next(attempt: Int) -> UnauthorizedRecheckVerdict {
+        onCall?()
         lock.lock(); defer { lock.unlock() }
         attempts.append(attempt)
         if queue.isEmpty {
@@ -260,6 +264,30 @@ final class DropSyncRecoveryTests: XCTestCase {
         XCTAssertEqual(sleeps.recorded, [1, 1, 1])
     }
 
+    /// review R5-03：补收成功后立即因 401 断开，复核本身花了 35 秒。稳定时长从补收成功算到断开（0 秒），
+    /// 不含复核耗时，因此退避照常增长为 1、2、4，不会被误判为「稳定连接」而清零。
+    func testRecheckDurationDoesNotCountAsStableConnection() async throws {
+        let h: Harness = Harness(downloadDirectory: try makeTempDir("r5recheck").path)
+        let clock: Box<Date> = Box(Date(timeIntervalSince1970: 1_800_000_000))
+        h.transport.handler = { r in
+            switch r.path {
+            case "/api/drop/devices": return Fixtures.json(200, Fixtures.devicesResponse())
+            case "/api/drop/items": return Fixtures.json(200, ["items": []])
+            default: return HTTPResponse(status: 404)
+            }
+        }
+        h.transport.downloadHandler = { _ in (nil, self.unauthorized()) }
+        let json: String = fileItemJSON(id: otherItemId)
+        h.transport.linesHandler = { _ in (HTTPResponse(status: 200), ["event: ready", "data: {}", "", "event: drop", "data: " + json, ""]) }
+        let recheck: RecheckScript = RecheckScript([], onCall: { clock.mutate { $0 = $0.addingTimeInterval(35) } })
+        let sleeps: SleepScript = SleepScript(stopAfter: 3)
+        let updates: Box<[DropSyncUpdate]> = Box([])
+        let engine: DropSyncEngine = makeEngine(h, allowRegistration: false, recheck: recheck, sleeps: sleeps, updates: updates, now: { clock.value })
+        await engine.run()
+        XCTAssertEqual(recheck.recordedAttempts.count, 3)
+        XCTAssertEqual(sleeps.recorded, [1, 2, 4])
+    }
+
     func testResetPolicy() {
         XCTAssertTrue(ReconnectBackoff.shouldReset(endedWithError: false, connectedFor: 0))
         XCTAssertFalse(ReconnectBackoff.shouldReset(endedWithError: true, connectedFor: 5))
@@ -366,9 +394,39 @@ final class DropSyncRecoveryTests: XCTestCase {
         await engine.run()
         XCTAssertEqual(recheck.recordedAttempts, [1, 2])
         XCTAssertEqual(sleeps.recorded, [2, 1, 1])
-        XCTAssertEqual(count(updates.value, .credentialRecheckFailed("网络不可用")), 1)
+        XCTAssertEqual(count(updates.value, .credentialRecheckFailed(reason: "网络不可用", syncWillRetry: true)), 1, "终止性 401：提示引擎会自动重试")
         XCTAssertEqual(count(updates.value, .unauthorized), 0)
         XCTAssertTrue(updates.value.contains(.state(.connected)))
+    }
+
+    /// review R5-02：目录刷新的 401 复核失败时订阅照常运行、不会自动重试复核，提示必须如实说明（不能说「会自动重试」）。
+    func testDirectoryRecheckFailureIsReportedAsNotRetried() async {
+        let h: Harness = Harness()
+        let devicesCalls: Box<Int> = Box(0)
+        h.transport.handler = { r in
+            switch r.path {
+            case "/api/drop/devices":
+                devicesCalls.mutate { $0 += 1 }
+                return devicesCalls.value >= 3 ? self.unauthorized() : Fixtures.json(200, Fixtures.devicesResponse())
+            case "/api/drop/items": return Fixtures.json(200, ["items": []])
+            default: return HTTPResponse(status: 404)
+            }
+        }
+        let json: String = textItemJSON(id: otherItemId)
+        h.transport.linesHandler = { _ in
+            (HTTPResponse(status: 200), ["event: ready", "data: {}", "", "event: devices", "data: {}", "", "event: drop", "data: " + json, ""])
+        }
+        let recheck: RecheckScript = RecheckScript([.retry(after: 2, reason: "网络不可用")])
+        let sleeps: SleepScript = SleepScript(stopAfter: 1)
+        let updates: Box<[DropSyncUpdate]> = Box([])
+        let engine: DropSyncEngine = makeEngine(h, allowRegistration: false, recheck: recheck, sleeps: sleeps, updates: updates)
+        await engine.run()
+        XCTAssertEqual(recheck.recordedAttempts, [1], "非终止性路径不自动重试复核")
+        XCTAssertEqual(count(updates.value, .credentialRecheckFailed(reason: "网络不可用", syncWillRetry: false)), 1)
+        XCTAssertEqual(count(updates.value, .credentialRecheckFailed(reason: "网络不可用", syncWillRetry: true)), 0)
+        XCTAssertEqual(h.transport.requests(path: "/api/drop/events").count, 1)
+        XCTAssertEqual(sleeps.recorded, [1], "订阅正常结束后才按重连退避等待，复核失败本身不等待")
+        XCTAssertTrue(updates.value.contains { if case .incoming = $0 { return true } else { return false } }, "收件订阅不受影响")
     }
 
     // MARK: 就地轮换凭据后恢复（R3-02 的单引擎版本）

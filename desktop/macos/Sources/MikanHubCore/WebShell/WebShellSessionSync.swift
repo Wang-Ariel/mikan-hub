@@ -60,6 +60,54 @@ public enum UnauthorizedRecheck {
     }
 }
 
+/// 401 复核闸门需要的会话动作，由 App 层实现。
+public struct CredentialRecheckHooks {
+    /// 当前有效的会话；会话已结束（退出、换账号、代次失效）时返回 nil。
+    public var currentSession: @MainActor () -> StoredSession?
+    /// 用给定会话的凭据调 `GET /api/family/me`。
+    public var check: @MainActor (StoredSession) async -> Result<SessionCheckResult, Error>
+    /// 结束已确认失效的会话（停止同步、清除钥匙串中的这场登录）。必须同步完成，返回后 `currentSession` 不再是它。
+    public var endSession: @MainActor (StoredSession) -> Void
+
+    public init(
+        currentSession: @escaping @MainActor () -> StoredSession?,
+        check: @escaping @MainActor (StoredSession) async -> Result<SessionCheckResult, Error>,
+        endSession: @escaping @MainActor (StoredSession) -> Void
+    ) {
+        self.currentSession = currentSession
+        self.check = check
+        self.endSession = endSession
+    }
+}
+
+/// 401 后用当前凭据复核（同步引擎与单个请求共用）。复核请求返回之后，「当前是否仍是被复核的那场登录」的最终比较
+/// 和「确认失效则结束会话」在同一段不含 await 的主线程代码里完成：
+/// - 复核期间凭据已续期（或被替换）：返回 `.resumeSync`，不结束任何会话，调用方用新凭据继续；
+/// - 仍是同一场登录且确认失效：先同步结束这场登录，再返回 `.endSession`。
+/// 因此 `.endSession` 是「会话已经结束」的最终确认，之后异步送达的失效通知只是通知，不能也不需要再清除会话；
+/// 续期只有在结束之前提交才会生效，而那时最终比较会看到新凭据，不会误删。
+@MainActor
+public final class CredentialRecheckGate {
+    private let hooks: CredentialRecheckHooks
+
+    public init(hooks: CredentialRecheckHooks) {
+        self.hooks = hooks
+    }
+
+    public func recheck(attempt: Int) async -> UnauthorizedRecheckVerdict {
+        guard let checked = hooks.currentSession() else { return .endSession }
+        let result: Result<SessionCheckResult, Error> = await hooks.check(checked)
+        // 以下直到返回都没有 await：最终比较与失效处理之间不会插入续期提交。
+        guard let current = hooks.currentSession() else { return .endSession }
+        guard StoredSession.sameLogin(current, checked) else { return .resumeSync }
+        let verdict: UnauthorizedRecheckVerdict = UnauthorizedRecheck.verdict(result: result, expectedUserId: checked.userId, attempt: attempt)
+        if verdict == .endSession {
+            hooks.endSession(checked)
+        }
+        return verdict
+    }
+}
+
 /// 401 由哪份凭据触发决定是否结束会话：只有失败请求用的仍是当前这场登录（同一 Cookie 值）时才清除；
 /// 续期前发出的旧请求晚到的 401 不能清掉已经续期的新会话。
 public enum SessionCredentialPolicy {
