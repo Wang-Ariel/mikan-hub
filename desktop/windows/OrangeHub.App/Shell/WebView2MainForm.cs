@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
@@ -18,6 +19,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 {
     private readonly DesktopDataLocation _dataLocation;
     private readonly DesktopLog _log;
+    private readonly WebShellTestSwitches _testSwitches;
     private readonly WebView2 _webView;
     private readonly Icon _windowIcon;
     private readonly System.Windows.Forms.Timer _cookieSyncTimer;
@@ -25,6 +27,8 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     private bool _everOpened;
     private MainShellContext? _context;
     private WebShellCookieBridge? _cookieBridge;
+    private WebShellNavigationPolicy? _navigationPolicy;
+    private bool _expectBlankNavigation;
     private Uri? _origin;
     private bool _cookieSyncRunning;
 
@@ -34,10 +38,11 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     /// <summary>A problem the user must see (for example a failed DPAPI write-back).</summary>
     public event Action<string>? UserWarning;
 
-    public WebView2MainForm(DesktopDataLocation dataLocation, DesktopLog log)
+    public WebView2MainForm(DesktopDataLocation dataLocation, DesktopLog log, WebShellTestSwitches testSwitches)
     {
         _dataLocation = dataLocation ?? throw new ArgumentNullException(nameof(dataLocation));
         _log = log ?? throw new ArgumentNullException(nameof(log));
+        _testSwitches = testSwitches ?? throw new ArgumentNullException(nameof(testSwitches));
 
         Text = "Mikan Hub";
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -117,6 +122,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         _origin = origin;
         _context = context;
         _cookieBridge = new WebShellCookieBridge(origin);
+        _navigationPolicy = new WebShellNavigationPolicy(origin);
         InjectSessionCookies(context, _cookieBridge, cookieManager);
 
         _log.Info($"Open main window: {target.GetLeftPart(UriPartial.Path)}");
@@ -293,6 +299,9 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
                 : title.Contains("Mikan Hub", StringComparison.OrdinalIgnoreCase) ? title
                 : $"Mikan Hub · {title}";
         };
+        core.NavigationStarting += OnNavigationStarting;
+        core.FrameNavigationStarting += OnFrameNavigationStarting;
+        core.NewWindowRequested += OnNewWindowRequested;
         core.NavigationCompleted += (_, e) =>
         {
             if (!e.IsSuccess)
@@ -305,6 +314,89 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
         _log.Info($"WebView2 ready: runtime {environment.BrowserVersionString}, user data folder isolated under data directory.");
         return true;
+    }
+
+    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+    {
+        var expectBlank = _expectBlankNavigation;
+        _expectBlankNavigation = false;
+        var action = _navigationPolicy?.Evaluate(e.Uri, isInitialNavigation: expectBlank)
+            ?? (expectBlank ? WebShellNavigationAction.AllowInShell : WebShellNavigationAction.Block);
+        ApplyNavigationDecision(action, e.Uri, "navigation", cancel: () => e.Cancel = true);
+    }
+
+    private void OnFrameNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+    {
+        var action = _navigationPolicy?.EvaluateFrame(e.Uri, e.IsUserInitiated) ?? WebShellNavigationAction.Block;
+        ApplyNavigationDecision(action, e.Uri, "frame", cancel: () => e.Cancel = true);
+    }
+
+    private void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        // The shell never opens extra WebView2 windows: same-origin targets load in the main window.
+        e.Handled = true;
+        var action = _navigationPolicy?.EvaluateNewWindow(e.Uri) ?? WebShellNavigationAction.Block;
+        if (action == WebShellNavigationAction.AllowInShell)
+        {
+            _webView.CoreWebView2.Navigate(e.Uri);
+            return;
+        }
+
+        ApplyNavigationDecision(action, e.Uri, "new-window", cancel: () => { });
+    }
+
+    private void ApplyNavigationDecision(WebShellNavigationAction action, string url, string source, Action cancel)
+    {
+        switch (action)
+        {
+            case WebShellNavigationAction.AllowInShell:
+                return;
+            case WebShellNavigationAction.OpenInSystemBrowser:
+                cancel();
+                OpenInSystemBrowser(url, source);
+                return;
+            default:
+                cancel();
+                _log.Warn($"Blocked {source} to {DescribeForLog(url)}.");
+                return;
+        }
+    }
+
+    /// <summary>Hands a cross-origin http(s) URL to the default browser; failures are shown, never swallowed.</summary>
+    private void OpenInSystemBrowser(string url, string source)
+    {
+        if (_testSwitches.ExternalBrowserLogOnly)
+        {
+            _log.Info($"[test] External browser suppressed ({source}): {url}");
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            _log.Info($"Opened {source} in the system browser: {DescribeForLog(url)}.");
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"Opening {DescribeForLog(url)} in the system browser failed", ex);
+            MessageBox.Show(this, $"无法用系统浏览器打开这个链接：{ex.Message}\n\n{url}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    /// <summary>Scheme and host only: query strings can carry tokens.</summary>
+    private static string DescribeForLog(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return "(empty URL)";
+        }
+
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            return uri.Host.Length > 0 ? $"{uri.Scheme}://{uri.Host}" : $"{uri.Scheme}:";
+        }
+
+        return "(invalid URL)";
     }
 
     private void ShowInForeground()
@@ -358,6 +450,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         if (core is not null)
         {
             core.CookieManager.DeleteAllCookies();
+            _expectBlankNavigation = true;
             core.Navigate("about:blank");
         }
 

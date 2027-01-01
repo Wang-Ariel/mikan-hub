@@ -10,6 +10,7 @@ using OrangeHub.Core.Config;
 using OrangeHub.Core.Drop;
 using OrangeHub.Core.Http;
 using OrangeHub.Core.Security;
+using OrangeHub.Core.Shell;
 
 namespace OrangeHub.App;
 
@@ -93,7 +94,18 @@ internal static class Program
         var shellHost = new MainShellHost(configStore, http);
         var log = new DesktopLog(dataLocation.LogsDirectory);
         log.Info($"Mikan Hub desktop starting (isolated data directory: {dataLocation.IsIsolated}).");
-        using var mainWindow = new WebView2MainForm(dataLocation, log);
+        var testSwitches = WebShellTestSwitches.Parse(Environment.GetEnvironmentVariable, dataLocation.IsIsolated);
+        foreach (var warning in testSwitches.Warnings)
+        {
+            log.Warn(warning);
+        }
+
+        if (testSwitches.AnyEnabled)
+        {
+            log.Warn($"Test switches active: {testSwitches}");
+        }
+
+        using var mainWindow = new WebView2MainForm(dataLocation, log, testSwitches);
         shellHost.RegisterMainSurface(mainWindow);
         using var trayController = new TrayApplicationController(configStore, http, coordinator, shellHost);
 

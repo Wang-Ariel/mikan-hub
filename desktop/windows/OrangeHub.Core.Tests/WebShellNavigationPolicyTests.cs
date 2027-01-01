@@ -46,6 +46,17 @@ public sealed class WebShellNavigationPolicyTests
         Assert.Equal(WebShellNavigationAction.Block, Policy.EvaluateNewWindow("about:blank"));
     }
 
+    [Theory]
+    [InlineData("about:blank", false, WebShellNavigationAction.AllowInShell)]
+    [InlineData("about:srcdoc", false, WebShellNavigationAction.AllowInShell)]
+    [InlineData("https://hub.example.com/a/site/", false, WebShellNavigationAction.AllowInShell)]
+    [InlineData("https://ads.example.org/frame", false, WebShellNavigationAction.Block)]
+    [InlineData("https://example.org/link", true, WebShellNavigationAction.OpenInSystemBrowser)]
+    [InlineData("javascript:alert(1)", true, WebShellNavigationAction.Block)]
+    [InlineData("file:///C:/x", true, WebShellNavigationAction.Block)]
+    public void Frames_StayOrBlock_AndOnlyUserClicksLeave(string url, bool userInitiated, WebShellNavigationAction expected) =>
+        Assert.Equal(expected, Policy.EvaluateFrame(url, userInitiated));
+
     [Fact]
     public void NewWindow_UsesSamePolicy()
     {

@@ -71,6 +71,26 @@ public sealed class WebShellNavigationPolicy
     /// <summary>New-window requests follow the same policy (never initial navigation).</summary>
     public WebShellNavigationAction EvaluateNewWindow(string? url) => Evaluate(url, isInitialNavigation: false);
 
+    /// <summary>
+    /// Sub-frame navigations: about:blank and about:srcdoc frames stay (pages build frames from them); a
+    /// cross-origin frame never loads in the shell and only a user click on it hands the URL to the system
+    /// browser, so a background iframe can never open browser windows on its own.
+    /// </summary>
+    public WebShellNavigationAction EvaluateFrame(string? url, bool isUserInitiated)
+    {
+        var trimmed = url?.Trim();
+        if (string.Equals(trimmed, "about:blank", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "about:srcdoc", StringComparison.OrdinalIgnoreCase))
+        {
+            return WebShellNavigationAction.AllowInShell;
+        }
+
+        var action = Evaluate(trimmed);
+        return action == WebShellNavigationAction.OpenInSystemBrowser && !isUserInitiated
+            ? WebShellNavigationAction.Block
+            : action;
+    }
+
     public bool IsSameOrigin(Uri uri) => OriginEquals(_server, uri);
 
     internal static bool OriginEquals(Uri a, Uri b) =>
