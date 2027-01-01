@@ -148,6 +148,24 @@ public final class SessionVault: @unchecked Sendable {
         return true
     }
 
+    /// 主窗口 WebView 续期写回（比较并替换，原子）：只有钥匙串里仍是 `expected` 这次登录时才换上新 Cookie，
+    /// 返回写入后的会话；已退出或已被新的登录替换时什么都不做并返回 nil。空 Cookie 一律拒绝（登出走 `clear(ifMatching:)`）。
+    public func replaceCookies(ifMatching expected: StoredSession, with cookies: [StoredCookie], now: Date = Date()) throws -> StoredSession? {
+        guard !cookies.isEmpty else { return nil }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        lock.lock(); defer { lock.unlock() }
+        guard let current = cached, StoredSession.sameLogin(current, expected) else { return nil }
+        var updated: StoredSession = current
+        updated.cookies = cookies
+        updated.savedAt = now
+        let data: Data = try encoder.encode(updated)
+        try store.write(data)
+        cached = updated
+        loaded = true
+        return updated
+    }
+
     public func cookieHeader(for url: URL, now: Date = Date()) -> String? {
         guard let s = current else { return nil }
         return CookieJar.cookieHeader(for: url, cookies: s.cookies, now: now)

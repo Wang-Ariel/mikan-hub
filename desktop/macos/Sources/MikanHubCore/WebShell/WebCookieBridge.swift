@@ -92,6 +92,34 @@ public enum WebCookieBridge {
         return props
     }
 
+    /// 由 `httpCookieProperties(for:)` 构造注入 WKHTTPCookieStore 的 HTTPCookie；属性非法时返回 nil，由调用方显式报错。
+    public static func httpCookie(for record: WebCookieRecord) -> HTTPCookie? {
+        let props: [HTTPCookiePropertyKey: Any] = httpCookieProperties(for: record)
+        return HTTPCookie(properties: props)
+    }
+
+    /// WKHTTPCookieStore.allCookies() 的结果映射为值类型；domain 的前导点表示 domain cookie。
+    public static func record(from cookie: HTTPCookie) -> WebCookieRecord {
+        var sameSite: WebCookieSameSite? = nil
+        if let policy: HTTPCookieStringPolicy = cookie.sameSitePolicy {
+            if policy == HTTPCookieStringPolicy.sameSiteStrict {
+                sameSite = .strict
+            } else if policy == HTTPCookieStringPolicy.sameSiteLax {
+                sameSite = .lax
+            }
+        }
+        return WebCookieRecord(
+            name: cookie.name,
+            value: cookie.value,
+            webKitDomain: cookie.domain,
+            path: cookie.path,
+            expiresAt: cookie.expiresDate,
+            secure: cookie.isSecure,
+            httpOnly: cookie.isHTTPOnly,
+            sameSite: sameSite
+        )
+    }
+
     /// 比较 WebKit 当前 Cookie 与会话：只看会话中已有名字、且 matches(serverUrl) 的 Cookie；第三方/跨源 Cookie 绝不写回。
     public static func reconcile(session: StoredSession, webCookies: [WebCookieRecord], serverUrl: URL, now: Date) -> WebCookieSyncDecision {
         guard sessionBelongs(session, to: serverUrl), !session.cookies.isEmpty else { return .unchanged }
