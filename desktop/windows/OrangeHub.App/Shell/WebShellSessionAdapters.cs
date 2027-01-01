@@ -5,23 +5,24 @@ using OrangeHub.Core.Shell;
 
 namespace OrangeHub.App.Shell;
 
-/// <summary>The WebView2 cookie store behind <see cref="IWebShellCookieJar"/>; a no-op before WebView2 exists.</summary>
+/// <summary>The WebView2 cookie store behind <see cref="IWebShellCookieJar"/>; every call needs WebView2 running.</summary>
 internal sealed class WebViewCookieJar : IWebShellCookieJar
 {
     private readonly Func<CoreWebView2?> _core;
 
     public WebViewCookieJar(Func<CoreWebView2?> core) => _core = core;
 
+    public bool IsReady => _core() is not null;
+
     public async Task<IReadOnlyList<WebShellCookieDescriptor>> GetAllAsync()
     {
-        var core = _core() ?? throw new InvalidOperationException("WebView2 is not running.");
-        var cookies = await core.CookieManager.GetCookiesAsync(null);
+        var cookies = await Manager().GetCookiesAsync(null);
         return cookies.Select(ToDescriptor).ToList();
     }
 
     public void Set(WebShellCookieDescriptor c)
     {
-        var manager = (_core() ?? throw new InvalidOperationException("WebView2 is not running.")).CookieManager;
+        var manager = Manager();
         var cookie = manager.CreateCookie(c.Name, c.Value, c.Domain, c.Path);
         cookie.IsHttpOnly = c.HttpOnly;
         cookie.IsSecure = c.Secure;
@@ -40,9 +41,12 @@ internal sealed class WebViewCookieJar : IWebShellCookieJar
     }
 
     public void Delete(WebShellCookieDescriptor cookie) =>
-        _core()?.CookieManager.DeleteCookiesWithDomainAndPath(cookie.Name, cookie.Domain, cookie.Path);
+        Manager().DeleteCookiesWithDomainAndPath(cookie.Name, cookie.Domain, cookie.Path);
 
-    public void DeleteAll() => _core()?.CookieManager.DeleteAllCookies();
+    public void DeleteAll() => Manager().DeleteAllCookies();
+
+    private CoreWebView2CookieManager Manager() =>
+        (_core() ?? throw new InvalidOperationException("WebView2 is not running.")).CookieManager;
 
     private static WebShellCookieDescriptor ToDescriptor(CoreWebView2Cookie c) => new(
         c.Name,
@@ -60,25 +64,27 @@ internal sealed class WebViewCookieJar : IWebShellCookieJar
         });
 }
 
-/// <summary>The tray's DPAPI session behind <see cref="IWebShellTraySession"/>.</summary>
+/// <summary>
+/// The tray's DPAPI session behind <see cref="IWebShellTraySession"/>. Reads are in-memory; the conditional
+/// writes (DPAPI encryption and file I/O) run on the thread pool so a slow disk never blocks the UI thread.
+/// </summary>
 internal sealed class TraySessionAdapter : IWebShellTraySession
 {
     private readonly Func<OrangeHubHttpClient?> _http;
 
     public TraySessionAdapter(Func<OrangeHubHttpClient?> http) => _http = http;
 
-    public IReadOnlyList<StoredCookie> Current() => _http()?.GetCurrentCookiesSnapshot() ?? Array.Empty<StoredCookie>();
+    public SessionStateSnapshot Read() => _http()?.GetSessionState() ?? SessionStateSnapshot.None;
 
-    /// <summary>Replaces renewed cookies by key and keeps every other cookie of the session.</summary>
-    public void Persist(IReadOnlyList<StoredCookie> cookies)
+    public Task<bool> TryPersistAsync(SessionStateSnapshot read, IReadOnlyList<StoredCookie> sessionCookies)
     {
         var http = _http() ?? throw new InvalidOperationException("No tray session.");
-        var merged = http.GetCurrentCookiesSnapshot()
-            .Where(old => !cookies.Any(c => c.Name == old.Name && c.Path == old.Path))
-            .Concat(cookies)
-            .ToList();
-        http.ReplaceAndPersistSessionCookies(merged, http.UserDisplayName);
+        return Task.Run(() => http.TryReplaceSessionCookies(read, WebShellCookieBridge.SessionCookieNames, sessionCookies));
     }
 
-    public void Clear() => (_http() ?? throw new InvalidOperationException("No tray session.")).ClearSession();
+    public Task<bool> TryClearAsync(long epoch)
+    {
+        var http = _http() ?? throw new InvalidOperationException("No tray session.");
+        return Task.Run(() => http.TryClearSession(epoch));
+    }
 }

@@ -133,8 +133,15 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         _context = context;
         _navigationPolicy = policy;
         ConfigureSameHostFilter(origin);
-        await _sync.BeginAsync(origin);
-        _log.Info($"Page session started (generation {_sync.Generation}); opening {target.GetLeftPart(UriPartial.Path)}");
+        var begin = await _sync.BeginAsync(origin);
+        HandleSyncOutcome(begin.Outcome, "open", warnUser: begin.Started);
+        if (!begin.Started)
+        {
+            // Nothing is shown: no cookie of another session, failed read or sign-out may reach the page.
+            throw new InvalidOperationException(begin.FailureMessage);
+        }
+
+        _log.Info($"Page session ready ({begin.Outcome.Kind}, tray session epoch {_sync.PageEpoch}); opening {target.GetLeftPart(UriPartial.Path)}");
 
         _webView.CoreWebView2.Navigate(target.AbsoluteUri);
         _hasPage = true;
@@ -142,10 +149,13 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         ShowInForeground();
     }
 
-    /// <summary>Reads the page cookies back and acts on the outcome; failures are shown, never dropped.</summary>
+    /// <summary>
+    /// Reads the page cookies back (and retries pending clears) and acts on the outcome; failures are shown,
+    /// never dropped.
+    /// </summary>
     private async Task RunSyncAsync(string reason)
     {
-        if (IsDisposed || !_sync.IsActive)
+        if (IsDisposed)
         {
             return;
         }
@@ -161,7 +171,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         }
     }
 
-    private void HandleSyncOutcome(WebShellSyncOutcome outcome, string reason)
+    private void HandleSyncOutcome(WebShellSyncOutcome outcome, string reason, bool warnUser = true)
     {
         if (outcome.Kind is not (WebShellSyncOutcomeKind.NoChange or WebShellSyncOutcomeKind.Skipped))
         {
@@ -171,15 +181,16 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         switch (outcome.Kind)
         {
             case WebShellSyncOutcomeKind.SignedOutInWeb:
+                ResetSurface();
                 SignedOutInWeb?.Invoke();
                 break;
-            case WebShellSyncOutcomeKind.TraySignedOut:
-                // The tray has no session any more (e.g. a server switch whose sign-in was cancelled).
-                OnTraySignedOut();
+            case WebShellSyncOutcomeKind.TraySessionEnded:
+                // The tray's session ended or another one was committed; the page session is already dropped.
+                ResetSurface();
                 break;
         }
 
-        if (outcome.NeedsUserAttention)
+        if (warnUser && outcome.NeedsUserAttention)
         {
             UserWarning?.Invoke(outcome.UserMessage);
         }
@@ -628,7 +639,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     /// <summary>Shows the window as it was left (page and scroll position kept); false when it has no page yet.</summary>
     public bool TryActivateExisting()
     {
-        if (IsDisposed || !_everOpened || !_hasPage || !_sync.IsActive)
+        if (IsDisposed)
         {
             return false;
         }
@@ -638,13 +649,20 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             return (bool)Invoke(new Func<bool>(TryActivateExisting));
         }
 
+        // IsActive turns false the moment the tray commits another session, before any reset has run.
+        if (!_everOpened || !_hasPage || !_sync.IsActive)
+        {
+            return false;
+        }
+
         ShowInForeground();
         return true;
     }
 
     /// <summary>
-    /// The tray's session ended or changed (sign-out, new sign-in, expired, server switch): the page session is
-    /// ended first, so no read-back of the old page can touch the tray's new session, then the page is reset.
+    /// The tray's session ended or changed (sign-out, new sign-in, expired, server switch). The tray's commit
+    /// already ended the page session (its epoch is gone); this hides the window and queues the reset that
+    /// clears the page cookies.
     /// </summary>
     public void OnTraySignedOut()
     {
@@ -659,9 +677,30 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             return;
         }
 
-        _cookieSyncTimer.Stop();
-        _sync.Reset();
-        if (_webView.CoreWebView2 is { } core)
+        ResetSurface();
+        _ = ResetSessionAsync();
+    }
+
+    private async Task ResetSessionAsync()
+    {
+        try
+        {
+            var outcome = await _sync.ResetAsync();
+            _log.Info($"Tray session ended or changed: page session reset ({outcome.Kind}).");
+            HandleSyncOutcome(outcome, "reset");
+        }
+        catch (Exception ex)
+        {
+            _log.Error("Resetting the page session failed", ex);
+            UserWarning?.Invoke($"清除主界面登录状态时出错：{ex.Message}");
+        }
+    }
+
+    /// <summary>Shows no page of an ended session: the window is emptied and hidden.</summary>
+    private void ResetSurface()
+    {
+        if (_webView.CoreWebView2 is { } core
+            && !string.Equals(core.Source, "about:blank", StringComparison.OrdinalIgnoreCase))
         {
             _expectBlankNavigation = true;
             core.Navigate("about:blank");
@@ -669,37 +708,34 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
         _hasPage = false;
         Hide();
-        _log.Info($"Tray session ended or changed: page session reset (generation {_sync.Generation}), window hidden.");
     }
 
     /// <summary>
-    /// Tray exit: while the message loop still runs, waits for a running read-back and does a last one with a
-    /// time limit; if it cannot confirm the session was synced the user chooses to retry or exit anyway.
+    /// Tray exit: while the message loop still runs, does the last read-back (it waits for queued operations
+    /// and retries pending clears) with a time limit. When a page renewal or sign-out may not have reached DPAPI,
+    /// the user chooses: retry, exit anyway, or cancel the exit (also by closing the prompt).
     /// </summary>
-    public async Task ShutdownAsync()
+    public async Task<bool> ShutdownAsync()
     {
         if (IsDisposed)
         {
-            return;
+            return true;
         }
 
         _cookieSyncTimer.Stop();
-        while (_sync.IsActive)
+        while (true)
         {
             var outcome = await _sync.FinalSyncAsync(FinalSyncTimeout);
             _log.Info($"Final cookie sync before exit: {outcome.Kind}.");
-            if (outcome.Kind == WebShellSyncOutcomeKind.SignedOutInWeb)
-            {
-                SignedOutInWeb?.Invoke();
-            }
-
-            if (!outcome.NeedsUserAttention || outcome.Kind == WebShellSyncOutcomeKind.Conflict)
+            HandleSyncOutcome(outcome, "exit", warnUser: !outcome.BlocksExit);
+            if (!outcome.BlocksExit)
             {
                 break;
             }
 
             var retry = new TaskDialogButton("重试");
             var exit = new TaskDialogButton("仍然退出");
+            var cancel = new TaskDialogButton("取消退出");
             var page = new TaskDialogPage
             {
                 Caption = "Mikan Hub",
@@ -707,19 +743,33 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
                 Text = outcome.UserMessage + "\n\n仍然退出时，主界面里最近的续期或退出登录可能不会保存到本机，下次启动会使用本机保存的登录状态。",
                 Icon = TaskDialogIcon.Warning,
                 AllowCancel = true,
-                Buttons = { retry, exit },
+                Buttons = { retry, exit, cancel },
                 DefaultButton = retry,
             };
-            if (TaskDialog.ShowDialog(page, TaskDialogStartupLocation.CenterScreen) != retry)
+            var clicked = TaskDialog.ShowDialog(page, TaskDialogStartupLocation.CenterScreen);
+            if (clicked == exit)
             {
-                _log.Warn("Exit confirmed without a confirmed final cookie sync.");
+                _log.Warn($"Exit confirmed without a confirmed final cookie sync ({outcome.Kind}).");
                 break;
+            }
+
+            if (clicked != retry)
+            {
+                // "取消退出" or closing the prompt: the app keeps running.
+                _log.Info("Exit cancelled in the final cookie sync prompt.");
+                if (_everOpened)
+                {
+                    _cookieSyncTimer.Start();
+                }
+
+                return false;
             }
         }
 
         _exitRequested = true;
         _log.Info("Main window shut down (tray exit).");
         Close();
+        return true;
     }
 
     // ---- E2E hooks (used only by E2eTestHooks, on the UI thread) ----

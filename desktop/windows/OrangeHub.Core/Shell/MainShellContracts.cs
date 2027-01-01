@@ -36,9 +36,10 @@ public interface IWebShellSurfaceLifecycle
 
     /// <summary>
     /// The app is exiting: while the message loop still runs, flush the session state (asking the user when
-    /// that cannot be confirmed), then close the window and release the web engine.
+    /// that cannot be confirmed), then close the window and release the web engine. False when the user
+    /// cancelled the exit (the window keeps running).
     /// </summary>
-    Task ShutdownAsync();
+    Task<bool> ShutdownAsync();
 }
 
 /// <summary>

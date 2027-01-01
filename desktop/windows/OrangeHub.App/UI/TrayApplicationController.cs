@@ -296,7 +296,12 @@ public sealed class TrayApplicationController : ApplicationContext
         _exiting = true;
         try
         {
-            await _shellHost.ShutdownMainSurfaceAsync();
+            if (!await _shellHost.ShutdownMainSurfaceAsync())
+            {
+                // The user cancelled the exit in the main window's sync prompt: keep running.
+                _exiting = false;
+                return;
+            }
         }
         catch (Exception ex)
         {

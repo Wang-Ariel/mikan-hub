@@ -92,8 +92,8 @@ public sealed class MainShellHost : IMainShellHost
     /// <summary>Tells the main surface the tray signed out so the web session is cleared too.</summary>
     public void NotifyTraySignedOut() => CurrentLifecycle()?.OnTraySignedOut();
 
-    /// <summary>Flushes and closes the main surface for good (tray exit only).</summary>
-    public Task ShutdownMainSurfaceAsync() => CurrentLifecycle()?.ShutdownAsync() ?? Task.CompletedTask;
+    /// <summary>Flushes and closes the main surface for good (tray exit only); false when the user cancelled.</summary>
+    public Task<bool> ShutdownMainSurfaceAsync() => CurrentLifecycle()?.ShutdownAsync() ?? Task.FromResult(true);
 
     private IWebShellSurfaceLifecycle? CurrentLifecycle()
     {
