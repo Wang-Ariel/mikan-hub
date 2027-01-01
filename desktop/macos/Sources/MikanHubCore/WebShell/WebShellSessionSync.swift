@@ -21,6 +21,45 @@ public enum WebShellRenewal {
     }
 }
 
+/// 同步引擎或某个请求收到 401、但不能确定用的是当前凭据时（例如主窗刚续期并就地轮换了凭据），
+/// 用当前凭据调 `GET /api/family/me` 复核后的处置。
+public enum UnauthorizedRecheckVerdict: Equatable, Sendable {
+    /// 当前凭据仍有效：如果同步引擎因这次 401 停止了，用同一个客户端（当前凭据）重新订阅。
+    case resumeSync
+    /// 当前凭据也已失效（或已换成别的账号）：结束会话。
+    case endSession
+    /// 复核请求本身失败（离线、服务器错误）：提示用户并在退避后重试，不结束会话也不假装已恢复。
+    case retry(after: TimeInterval, reason: String)
+}
+
+public enum UnauthorizedRecheck {
+    public static let maxBackoff: TimeInterval = 60
+
+    /// 第 1 次失败后 2 秒，之后翻倍，最长 60 秒。
+    public static func backoff(attempt: Int) -> TimeInterval {
+        let exponent: Int = max(0, min(attempt - 1, 5))
+        let delay: TimeInterval = 2 * pow(2, Double(exponent))
+        return min(maxBackoff, delay)
+    }
+
+    public static func verdict(result: Result<SessionCheckResult, Error>, expectedUserId: String?, attempt: Int) -> UnauthorizedRecheckVerdict {
+        switch result {
+        case .success(let check):
+            guard check.authenticated else { return .endSession }
+            if let expected = expectedUserId, let actual = check.userId, expected != actual {
+                return .endSession
+            }
+            return .resumeSync
+        case .failure(let error):
+            if let apiError = error as? MikanHubError, apiError.isUnauthorized {
+                return .endSession
+            }
+            let reason: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return .retry(after: backoff(attempt: attempt), reason: reason)
+        }
+    }
+}
+
 /// 401 由哪份凭据触发决定是否结束会话：只有失败请求用的仍是当前这场登录（同一 Cookie 值）时才清除；
 /// 续期前发出的旧请求晚到的 401 不能清掉已经续期的新会话。
 public enum SessionCredentialPolicy {
