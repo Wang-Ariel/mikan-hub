@@ -20,6 +20,7 @@ struct PopoverView: View {
                     case .signedOut, .authorizing:
                         LoginCard(model: model)
                     case .signedIn:
+                        OpenMainWindowButton(model: model)
                         if let pending = model.pending {
                             PendingSendCard(model: model, pending: pending)
                         } else {
@@ -269,6 +270,21 @@ struct LabeledField: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Theme.background))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.line, lineWidth: 1))
         }
+    }
+}
+
+// MARK: - Main window entry
+
+/// 打开 WKWebView 主窗口（沿用菜单栏的登录，无需再次登录）。
+struct OpenMainWindowButton: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Button { model.openMainWindow() } label: {
+            Label("打开 Mikan Hub", systemImage: "macwindow")
+        }
+        .buttonStyle(SecondaryButtonStyle())
+        .help("在独立窗口中打开 Mikan Hub")
     }
 }
 

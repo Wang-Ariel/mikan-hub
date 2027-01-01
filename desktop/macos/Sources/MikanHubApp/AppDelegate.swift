@@ -3,7 +3,7 @@ import MikanHubCore
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, MainWindowControllerDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var model: AppModel!
@@ -11,6 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var dropReceiver: StatusItemDropReceiver?
     private var queuedActions: [LaunchAction] = []
     private var launched = false
+    /// WKWebView 主窗口（只在已登录时创建；会话结束即销毁）。
+    private var mainWindowController: MainWindowController?
+    /// 主窗口可见 → `.regular`（Dock 图标），全部隐藏 → `.accessory`（菜单栏驻留）。
+    private var activation = MainWindowActivationPolicy()
+    private var mainMenuInstalled = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // 菜单栏常驻：不占 Dock（Info.plist 也声明了 LSUIElement）
@@ -21,6 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let bundleId = Bundle.main.bundleIdentifier ?? "org.mikanhub.mac"
         model = AppModel(bundleId: bundleId)
         model.onRequestShowPanel = { [weak self] in self?.showPopover() }
+        model.onRequestOpenMainWindow = { [weak self] in self?.openMainWindow() }
+        model.onSessionEnded = { [weak self] in self?.closeMainWindowForEndedSession() }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
@@ -81,9 +88,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    /// 再次打开 App（Finder 双击 / 点 Dock 图标）：已登录时显示主窗口，未登录时仍弹出菜单栏面板。
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showPopover()
+        guard model.canOpenMainWindow else {
+            showPopover()
+            return false
+        }
+        let output: MainWindowActivationOutput = activation.handle(.appReopen)
+        if output.isTerminating {
+            return false
+        }
+        if output.shouldShowMainWindow || mainWindowController == nil {
+            openMainWindow()
+        } else {
+            mainWindowController?.show()
+        }
         return false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // 只有「退出」才真正终止进程；之后的窗口事件一律忽略，不再切换激活策略。
+        _ = activation.handle(.quitRequested)
     }
 
     private func handle(_ action: LaunchAction) {
@@ -109,6 +134,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             showPopover()
         }
     }
+
+    // MARK: Main window
+
+    private func openMainWindow() {
+        guard let context = model.mainWindowSession() else {
+            model.show(.warning, "请先登录，再打开 Mikan Hub 主窗口")
+            showPopover()
+            return
+        }
+        if let popover, popover.isShown {
+            popover.performClose(nil)
+        }
+        if let existing = mainWindowController, existing.serves(session: context.session, serverURL: context.serverURL) {
+            existing.show()
+            return
+        }
+        closeMainWindowForEndedSession()
+        guard let policy = WebNavigationPolicy(serverUrl: context.serverURL) else {
+            model.show(.error, "服务器地址不是有效的 http(s) 地址，无法打开 Mikan Hub 主窗口")
+            showPopover()
+            return
+        }
+        let controller = MainWindowController(
+            session: context.session,
+            serverURL: context.serverURL,
+            navigationPolicy: policy,
+            downloadsDirectory: model.webDownloadDirectory,
+            delegate: self
+        )
+        mainWindowController = controller
+        controller.show()
+    }
+
+    /// 会话结束（菜单栏登出、授权失效、重新授权、主窗口内登出）：关闭主窗口并清空其数据存储。
+    private func closeMainWindowForEndedSession() {
+        guard let controller = mainWindowController else { return }
+        mainWindowController = nil
+        controller.tearDown()
+    }
+
+    private func applyActivation(_ output: MainWindowActivationOutput) {
+        guard !output.isTerminating else { return }
+        let target: NSApplication.ActivationPolicy = output.mode == .regular ? .regular : .accessory
+        if NSApp.activationPolicy() != target {
+            NSApp.setActivationPolicy(target)
+        }
+        if output.mode == .regular {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    func mainWindowControllerWillShow(_ controller: MainWindowController) {
+        guard controller === mainWindowController else { return }
+        if !mainMenuInstalled {
+            MainMenuBuilder.install()
+            mainMenuInstalled = true
+        }
+        applyActivation(activation.handle(.windowOpened(MainWindowController.windowID)))
+    }
+
+    func mainWindowControllerDidHide(_ controller: MainWindowController) {
+        applyActivation(activation.handle(.windowHidden(MainWindowController.windowID)))
+    }
+
+    func mainWindowController(_ controller: MainWindowController, didRenewCookies cookies: [StoredCookie], basedOn baseline: StoredSession) -> StoredSession? {
+        guard controller === mainWindowController else { return nil }
+        return model.applyWebRenewal(cookies, basedOn: baseline)
+    }
+
+    func mainWindowController(_ controller: MainWindowController, didDetectWebLogoutOf baseline: StoredSession) {
+        guard controller === mainWindowController else { return }
+        model.handleWebLogout(basedOn: baseline)
+    }
+
+    // MARK: Popover
 
     func showPopover() {
         guard let button = statusItem?.button, let popover else { return }

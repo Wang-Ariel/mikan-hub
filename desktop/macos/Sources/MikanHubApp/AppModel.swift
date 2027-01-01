@@ -93,6 +93,10 @@ final class AppModel: ObservableObject {
     private var currentAccount: String?
     private var directory: DropDirectory?
     var onRequestShowPanel: () -> Void = {}
+    /// 菜单栏「打开 Mikan Hub」：由 AppDelegate 打开 WKWebView 主窗口。
+    var onRequestOpenMainWindow: () -> Void = {}
+    /// 会话结束（退出登录 / 401 / 重新授权 / 主窗口内登出）：主窗口必须关闭并清空其数据存储。
+    var onSessionEnded: () -> Void = {}
     /// 启动时补齐默认配置写盘失败的原因（设备标识未能保存时必须告诉用户）。
     private var startupConfigError: String?
 
@@ -186,6 +190,7 @@ final class AppModel: ObservableObject {
         sessionSnapshot = nil
         sessionClient = nil
         connection = .signedOut
+        onSessionEnded()
     }
 
     /// 取消在途发送：发送循环每项发送前也会核对代际，取消后剩余项一律不发。
@@ -717,6 +722,61 @@ final class AppModel: ObservableObject {
         case .showPanel:
             onRequestShowPanel()
         }
+    }
+
+    // MARK: Main window (WKWebView)
+
+    /// 只有已登录、会话快照与服务器地址都有效时才能打开主窗口（免二次登录）。
+    var canOpenMainWindow: Bool {
+        mainWindowSession() != nil
+    }
+
+    /// 主窗口要沿用的会话与服务器地址；会话必须与当前配置的服务器同源（由 Core 再次核验）。
+    func mainWindowSession() -> (session: StoredSession, serverURL: URL)? {
+        guard case .signedIn = auth, let session = sessionSnapshot, let server = config.serverBaseURL else { return nil }
+        return (session, server)
+    }
+
+    var webDownloadDirectory: URL {
+        URL(fileURLWithPath: config.downloadDirectory, isDirectory: true)
+    }
+
+    func openMainWindow() {
+        guard canOpenMainWindow else {
+            show(.warning, "请先登录，再打开 Mikan Hub 主窗口")
+            onRequestShowPanel()
+            return
+        }
+        onRequestOpenMainWindow()
+    }
+
+    /// 主窗口 WebView 内续期：只在钥匙串里仍是同一场登录时写回，并让之后的 401 / 退出按新会话比较。
+    func applyWebRenewal(_ cookies: [StoredCookie], basedOn baseline: StoredSession) -> StoredSession? {
+        guard case .signedIn = auth, let current = sessionSnapshot, StoredSession.sameLogin(current, baseline) else { return nil }
+        do {
+            guard let renewed = try vault.replaceCookies(ifMatching: baseline, with: cookies) else { return nil }
+            sessionSnapshot = renewed
+            return renewed
+        } catch {
+            show(.error, "主窗口中的登录续期未能写入钥匙串（\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)），下次启动可能需要重新授权登录。")
+            return nil
+        }
+    }
+
+    /// 主窗口 WebView 内登出：菜单栏同步退出（清空钥匙串会话、停止同步），主窗口随会话结束关闭。
+    func handleWebLogout(basedOn baseline: StoredSession) {
+        guard let current = sessionSnapshot, StoredSession.sameLogin(current, baseline) else { return }
+        deactivateSession()
+        auth = .signedOut
+        do {
+            try vault.clear(ifMatching: baseline)
+        } catch {
+            show(.error, "已在主窗口中退出登录，但删除钥匙串会话失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
+            onRequestShowPanel()
+            return
+        }
+        show(.info, "已在 Mikan Hub 主窗口中退出登录，菜单栏也已同步退出")
+        onRequestShowPanel()
     }
 
     // MARK: Settings
