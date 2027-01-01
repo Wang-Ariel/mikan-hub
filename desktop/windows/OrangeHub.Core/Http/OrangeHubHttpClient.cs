@@ -72,7 +72,12 @@ public sealed class OrangeHubHttpClient : IDisposable
     private long _sessionRevision;
     private string _contentFingerprint = string.Empty;
     private SignOutTicket? _signingOut;
-    private Exception? _signOutClearError;
+
+    /// <summary>
+    /// The DPAPI file of a session that has ended still has to be deleted (the delete failed); cleared by a later
+    /// successful delete or by a new session being saved over it (review R5-06).
+    /// </summary>
+    private Exception? _pendingStoreClear;
     private HashSet<string> _credentialNames = new(StringComparer.Ordinal);
     private SessionStateSnapshot _published = SessionStateSnapshot.None;
 
@@ -222,7 +227,7 @@ public sealed class OrangeHubHttpClient : IDisposable
                     _userDisplayName = null;
                     _hasConfirmedSession = false;
                     _credentialNames.Clear();
-                    _sessionStore.Clear();
+                    ClearStoreOrRecordLocked();
                 }
             }
             finally
@@ -319,6 +324,7 @@ public sealed class OrangeHubHttpClient : IDisposable
                 UserDisplayName: _userDisplayName,
                 SavedAtUtc: DateTimeOffset.UtcNow);
             _sessionStore.Save(snapshot);
+            _pendingStoreClear = null;
             RecordCredentialsLocked();
             _hasConfirmedSession = true;
             _lastSessionLoadStatus = SessionLoadStatus.Loaded;
@@ -366,6 +372,7 @@ public sealed class OrangeHubHttpClient : IDisposable
 
             // Persist FIRST — if Save throws, active in-memory session remains intact
             _sessionStore.Save(snapshot);
+            _pendingStoreClear = null;
 
             _cookieContainer = nextContainer;
             _userDisplayName = nextUser;
@@ -401,12 +408,12 @@ public sealed class OrangeHubHttpClient : IDisposable
             try
             {
                 _sessionStore.Clear();
-                _signOutClearError = null;
+                _pendingStoreClear = null;
             }
             catch (Exception ex)
             {
-                // Retried (and reported) by EndSignOut.
-                _signOutClearError = ex;
+                // Owed until deleted: retried by EndSignOut and checked by exit (RetryPendingStoreClear).
+                _pendingStoreClear = ex;
             }
 
             return _signingOut;
@@ -435,8 +442,7 @@ public sealed class OrangeHubHttpClient : IDisposable
             _credentialNames.Clear();
             BumpEpochLocked();
             PublishLocked();
-            _signOutClearError = null;
-            _sessionStore.Clear();
+            ClearStoreOrRecordLocked();
             return true;
         }
     }
@@ -642,7 +648,7 @@ public sealed class OrangeHubHttpClient : IDisposable
             _credentialNames.Clear();
             BumpEpochLocked();
             PublishLocked();
-            _sessionStore.Clear();
+            ClearStoreOrRecordLocked();
         }
     }
 
@@ -678,12 +684,61 @@ public sealed class OrangeHubHttpClient : IDisposable
         PublishLocked();
         try
         {
-            _sessionStore.Clear();
+            ClearStoreOrRecordLocked();
             return null;
         }
         catch (Exception ex)
         {
             return $"{warningPrefix}：{ex.Message}";
+        }
+    }
+
+    /// <summary>Deletes the DPAPI file of the session that just ended; a failure is owed and rethrown.</summary>
+    private void ClearStoreOrRecordLocked()
+    {
+        try
+        {
+            _sessionStore.Clear();
+            _pendingStoreClear = null;
+        }
+        catch (Exception ex)
+        {
+            _pendingStoreClear = ex;
+            throw;
+        }
+    }
+
+    /// <summary>True while the DPAPI file of an ended session could not be deleted yet (review R5-06).</summary>
+    public bool HasPendingStoreClear
+    {
+        get { lock (_sync) return _pendingStoreClear is not null; }
+    }
+
+    /// <summary>
+    /// Deletes the DPAPI file of an ended session whose delete failed before (a sign-out, an expiry). Returns null
+    /// when nothing is owed any more, or the error when it still fails; exit must then let the user decide, because
+    /// the next start would restore that session. A session saved since is never deleted by this.
+    /// </summary>
+    public Exception? RetryPendingStoreClear()
+    {
+        lock (_sync)
+        {
+            if (_pendingStoreClear is null)
+            {
+                return null;
+            }
+
+            try
+            {
+                _sessionStore.Clear();
+                _pendingStoreClear = null;
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _pendingStoreClear = ex;
+                return ex;
+            }
         }
     }
 

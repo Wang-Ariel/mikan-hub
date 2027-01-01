@@ -146,6 +146,86 @@ public sealed class SessionStateVersionTests
         Assert.Null(store.Saved);
     }
 
+    // ---- R5-06: a delete that failed is owed until it succeeds, and exit reads it ----
+
+    [Fact]
+    public void FailedFirstDelete_QuitDuringTheRemoteRevoke_ExitRetriesIt_AndARestartStaysSignedOut()
+    {
+        var (http, store) = SignedIn();
+        store.ClearError = new IOException("sharing violation");
+        http.BeginSignOut();                       // the first delete fails; the remote revoke is now pending
+        Assert.True(http.HasPendingStoreClear);
+        Assert.NotNull(store.Saved);
+
+        store.ClearError = null;                   // exit, while the revoke still waits: the owed delete is retried
+        Assert.Null(http.RetryPendingStoreClear());
+        Assert.False(http.HasPendingStoreClear);
+        Assert.Null(store.Saved);
+
+        using var restarted = new OrangeHubHttpClient(store, Server);
+        Assert.False(restarted.HasSessionCookies);
+    }
+
+    [Fact]
+    public void FailedFirstDelete_ThatStillFailsAtExit_IsReported_AndStaysOwed()
+    {
+        var (http, store) = SignedIn();
+        store.ClearError = new IOException("sharing violation");
+        http.BeginSignOut();
+
+        var error = http.RetryPendingStoreClear();
+        Assert.IsType<IOException>(error);
+        Assert.True(http.HasPendingStoreClear);
+        // This is why exit must ask: a restart now would restore the signed-out session.
+        using var restarted = new OrangeHubHttpClient(store, Server);
+        Assert.True(restarted.HasSessionCookies);
+    }
+
+    [Fact]
+    public void FailedDeleteAtTheEndOfTheSignOut_IsStillOwed_AfterTheSignOutEnded()
+    {
+        var (http, store) = SignedIn();
+        store.ClearError = new IOException("sharing violation");
+        var ticket = http.BeginSignOut();
+        Assert.Throws<IOException>(() => http.EndSignOut(ticket));
+        Assert.False(http.IsSigningOut);
+        Assert.True(http.HasPendingStoreClear);
+
+        store.ClearError = null;
+        Assert.Null(http.RetryPendingStoreClear());
+        Assert.Null(store.Saved);
+    }
+
+    [Fact]
+    public void ASessionSavedAfterAnOwedDelete_IsNeverDeletedByTheRetry()
+    {
+        var (http, store) = SignedIn();
+        store.ClearError = new IOException("sharing violation");
+        var ticket = http.BeginSignOut();
+        Assert.Throws<IOException>(() => http.EndSignOut(ticket));
+        store.ClearError = null;
+
+        http.ReplaceAndPersistSessionCookies(new[] { Cookie("access_token", "B") }, "next");
+        Assert.False(http.HasPendingStoreClear);
+        Assert.Null(http.RetryPendingStoreClear());
+        Assert.Equal("B", Assert.Single(store.Saved!.Cookies).Value);
+    }
+
+    [Fact]
+    public void ExpiredSession_WhoseDeleteFails_IsOwedToo()
+    {
+        var (http, store) = SignedIn();
+        store.ClearError = new IOException("sharing violation");
+        var handling = http.InvalidateSessionOnUnauthorized(http.GetSessionState().Version);
+        Assert.True(handling.Invalidated);
+        Assert.NotNull(handling.CleanupWarning);
+        Assert.True(http.HasPendingStoreClear);
+
+        store.ClearError = null;
+        Assert.Null(http.RetryPendingStoreClear());
+        Assert.Null(store.Saved);
+    }
+
     [Fact]
     public void NoSignInCanBeCommittedDuringASignOut_SoItsTicketNeverEndsANewerSession()
     {

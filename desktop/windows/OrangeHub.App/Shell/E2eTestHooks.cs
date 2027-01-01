@@ -143,6 +143,7 @@ internal sealed class E2eTestHooks
             session = new
             {
                 signedIn = _http.HasSessionCookies,
+                pendingStoreClear = _http.HasPendingStoreClear,
                 dpapiFileExists = File.Exists(Path.Combine(_dataLocation.DataDirectory, "session.dpapi")),
             },
         };

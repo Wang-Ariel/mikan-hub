@@ -312,6 +312,13 @@ public sealed class TrayApplicationController : ApplicationContext
         }
 
         _exiting = true;
+        if (!ConfirmEndedSessionDeleted())
+        {
+            // The user cancelled the exit in the local-credentials prompt: keep running.
+            _exiting = false;
+            return;
+        }
+
         try
         {
             if (!await _shellHost.ShutdownMainSurfaceAsync())
@@ -327,6 +334,44 @@ public sealed class TrayApplicationController : ApplicationContext
         }
 
         ExitThread();
+    }
+
+    /// <summary>
+    /// Exit reads whether the DPAPI file of an ended session (a sign-out, also one still waiting for the server, or an
+    /// expired session) is still owed a delete (review R5-06): it is retried now, without waiting for the server;
+    /// if it still fails, the user chooses to retry, exit anyway (the next start would restore that session) or
+    /// cancel the exit. Closing the prompt cancels the exit. True when the exit may go on.
+    /// </summary>
+    private bool ConfirmEndedSessionDeleted()
+    {
+        while (_http.RetryPendingStoreClear() is { } error)
+        {
+            var retry = new TaskDialogButton("重试");
+            var exit = new TaskDialogButton("仍然退出");
+            var cancel = new TaskDialogButton("取消退出");
+            var page = new TaskDialogPage
+            {
+                Caption = "Mikan Hub",
+                Heading = "已退出的登录凭据未能从本机删除",
+                Text = $"删除本机加密保存的登录凭据失败：{error.Message}\n\n仍然退出时，下次启动 Mikan Hub 会恢复这次已经退出的登录。",
+                Icon = TaskDialogIcon.Warning,
+                AllowCancel = true,
+                Buttons = { retry, exit, cancel },
+                DefaultButton = retry,
+            };
+            var clicked = TaskDialog.ShowDialog(page, TaskDialogStartupLocation.CenterScreen);
+            if (clicked == exit)
+            {
+                return true;
+            }
+
+            if (clicked != retry)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>The main window asked for 小橘传书: open the native send window (never the web /drop page).</summary>
