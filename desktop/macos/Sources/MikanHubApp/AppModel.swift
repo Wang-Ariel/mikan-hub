@@ -96,6 +96,11 @@ final class AppModel: ObservableObject {
     private var sessionAPI: APIClient?
     /// 主窗内登出 / 换账号时删除钥匙串失败的那场登录：与主窗口是否还在无关，退出前会重试，仍失败就询问用户。
     private var pendingKeychainCleanup: StoredSession?
+    /// 401 复核任务（同一时间只有一个）；`recheckResumesSync` 表示同步引擎因这次 401 停了，复核通过后要重新订阅。
+    private var recheckTask: Task<Void, Never>?
+    private var recheckResumesSync = false
+    /// 复核通过后连续重新订阅的次数（订阅真正连上后清零）：服务端反复对订阅回 401 时按退避放慢，不会原地空转。
+    private var consecutiveSyncRestarts = 0
     private(set) var pendingKeychainCleanupError: String?
     var onRequestShowPanel: () -> Void = {}
     /// 菜单栏「打开 Mikan Hub」：由 AppDelegate 打开 WKWebView 主窗口。
@@ -197,6 +202,10 @@ final class AppModel: ObservableObject {
         sessionSnapshot = nil
         sessionClient = nil
         sessionAPI = nil
+        recheckTask?.cancel()
+        recheckTask = nil
+        recheckResumesSync = false
+        consecutiveSyncRestarts = 0
         connection = .signedOut
         onSessionEnded()
     }
@@ -224,9 +233,8 @@ final class AppModel: ObservableObject {
             persistence: FileLedgerPersistence(url: supportDirectory.appendingPathComponent(ledgerName)),
             allowRegistration: allowRegistration
         )
-        let engineSession: StoredSession? = sessionSnapshot
         engine.onUpdate = { [weak self] update in
-            Task { @MainActor in self?.apply(update, token: token, session: engineSession) }
+            Task { @MainActor in self?.apply(update, token: token) }
         }
         self.engine = engine
         connection = .connecting
@@ -356,29 +364,91 @@ final class AppModel: ObservableObject {
     /// `failed` 是发出该请求时固定的会话：主窗续期后，旧凭据请求晚到的 401 不会清掉续期后的新会话。
     private func handleUnauthorized(using failed: StoredSession?) {
         guard SessionCredentialPolicy.unauthorizedEndsSession(failed: failed, current: sessionSnapshot) else {
-            recheckAfterStaleUnauthorized()
+            recheckCurrentSession(resumeSync: false)
             return
         }
         endUnauthorizedSession()
     }
 
-    /// 401 来自续期前的旧凭据：不直接清除，用当前凭据向服务端复核一次，只有当前登录也失效时才退出。
-    private func recheckAfterStaleUnauthorized() {
-        guard let current = sessionSnapshot else { return }
-        let checker = DesktopAuthClient(api: api.pinned(to: current))
-        Task { [weak self] in
-            let check: SessionCheckResult
-            do {
-                check = try await checker.checkSession()
-            } catch {
-                // 复核请求本身失败（离线等）：保持当前登录，之后的请求会再次暴露问题。
-                return
-            }
-            guard let self, let now = self.sessionSnapshot, StoredSession.sameLogin(now, current) else { return }
-            if !check.authenticated {
-                self.endUnauthorizedSession()
+    /// 同步引擎收到 401 后已经停止，但无法确定那次请求用的是哪份凭据（主窗续期会就地轮换固定客户端的凭据）：
+    /// 一律先用当前凭据复核，通过就用同一个客户端重新订阅，失效才退出。
+    private func handleEngineUnauthorized() {
+        recheckCurrentSession(resumeSync: true)
+    }
+
+    /// 用当前凭据调 `/api/family/me` 复核。离线等失败按退避重试并提示用户，不会让收件静默停在「未登录」。
+    /// 复核期间会话被续期则用新会话重来；换账号 / 退出（代次变化）后任务自行结束，不会重启旧的订阅。
+    private func recheckCurrentSession(resumeSync: Bool) {
+        guard sessionSnapshot != nil else { return }
+        if resumeSync {
+            recheckResumesSync = true
+            connection = .connecting
+        }
+        guard recheckTask == nil else { return }
+        let token = epoch.current
+        recheckTask = Task { [weak self] in
+            var attempt: Int = 1
+            while !Task.isCancelled {
+                guard let model = self, model.epoch.isCurrent(token), let current = model.sessionSnapshot else { return }
+                let checker = DesktopAuthClient(api: model.api.pinned(to: current))
+                // 复核期间持有 model（App 生命周期内常驻）；返回后重新核对代次与会话。
+                let result: Result<SessionCheckResult, Error>
+                do {
+                    result = .success(try await checker.checkSession())
+                } catch {
+                    result = .failure(error)
+                }
+                guard model.epoch.isCurrent(token), !Task.isCancelled else { return }
+                guard let now = model.sessionSnapshot, StoredSession.sameLogin(now, current) else {
+                    // 复核期间凭据又续期了：用最新的会话再复核一次。
+                    continue
+                }
+                switch UnauthorizedRecheck.verdict(result: result, expectedUserId: current.userId, attempt: attempt) {
+                case .resumeSync:
+                    model.recheckTask = nil
+                    if model.recheckResumesSync {
+                        model.recheckResumesSync = false
+                        model.consecutiveSyncRestarts += 1
+                        let restarts: Int = model.consecutiveSyncRestarts
+                        let delay: TimeInterval = restarts > 1 ? UnauthorizedRecheck.backoff(attempt: restarts - 1) : 0
+                        model.restartSync(after: delay, token: token)
+                    }
+                    return
+                case .endSession:
+                    model.recheckTask = nil
+                    model.recheckResumesSync = false
+                    model.endUnauthorizedSession()
+                    return
+                case let .retry(delay, reason):
+                    model.show(.warning, "暂时无法确认登录状态（\(reason)），\(Int(delay)) 秒后重试")
+                    if model.recheckResumesSync {
+                        model.connection = .reconnecting(retryIn: delay, reason: "正在确认登录状态…")
+                    }
+                    attempt += 1
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                }
             }
         }
+    }
+
+    /// 同步引擎已因 401 停止：用同一个固定客户端（已是当前凭据）和同一份收件记录重新订阅，保证只有一条订阅。
+    private func restartSync(after delay: TimeInterval, token: SessionEpoch.Token) {
+        guard delay > 0 else {
+            restartSyncNow(token: token)
+            return
+        }
+        connection = .reconnecting(retryIn: delay, reason: "正在重新连接…")
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            self?.restartSyncNow(token: token)
+        }
+    }
+
+    private func restartSyncNow(token: SessionEpoch.Token) {
+        // 换账号 / 退出后（代次变化）绝不重启旧订阅。
+        guard epoch.isCurrent(token), let account = currentAccount, let client = sessionClient else { return }
+        stopSync()
+        startSync(token: token, account: account, client: client, allowRegistration: false)
     }
 
     private func endUnauthorizedSession() {
@@ -396,11 +466,14 @@ final class AppModel: ObservableObject {
 
     // MARK: Sync updates
 
-    private func apply(_ update: DropSyncUpdate, token: SessionEpoch.Token, session: StoredSession?) {
+    private func apply(_ update: DropSyncUpdate, token: SessionEpoch.Token) {
         // 旧会话（换账号 / 退出 / 401 之前）的回调一律丢弃
         guard epoch.isCurrent(token) else { return }
         switch update {
         case let .state(s):
+            // 正在复核登录、准备重新订阅：引擎停止时报的「未登录」不显示，以免误导。
+            if s == .signedOut && recheckResumesSync { break }
+            if s == .connected { consecutiveSyncRestarts = 0 }
             connection = s
         case let .deviceRemoved(persistError):
             // 已通过 epoch 校验：推进代际、停止同步、取消在途发送，彻底清空收件 / 目录 / 选择 / 待发送内容，
@@ -432,7 +505,7 @@ final class AppModel: ObservableObject {
         case let .catchUpTruncated(limit):
             show(.warning, "离线期间收到的传书超过 \(limit) 条，更早的条目没有补收到，请在网页版 Mikan Hub 中查看。")
         case .unauthorized:
-            handleUnauthorized(using: session)
+            handleEngineUnauthorized()
         }
     }
 
