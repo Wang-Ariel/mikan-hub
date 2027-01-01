@@ -5,6 +5,16 @@ using OrangeHub.Core.Security;
 
 namespace OrangeHub.Core.Http;
 
+/// <summary>
+/// The tray session as one atomic read. <see cref="Epoch"/> changes whenever who is signed in may change
+/// (sign-in, sign-out, expiry, server switch, restore); <see cref="Revision"/> changes whenever the session
+/// cookies change (including rotation by the server). Every epoch change is also a revision change.
+/// </summary>
+public sealed record SessionStateSnapshot(long Epoch, long Revision, IReadOnlyList<StoredCookie> Cookies)
+{
+    public static readonly SessionStateSnapshot None = new(-1, -1, Array.Empty<StoredCookie>());
+}
+
 public sealed class OrangeHubHttpClient : IDisposable
 {
     private readonly ISessionStore _sessionStore;
@@ -18,6 +28,8 @@ public sealed class OrangeHubHttpClient : IDisposable
     private SessionLoadStatus _lastSessionLoadStatus = SessionLoadStatus.NotFound;
     private string? _lastSessionLoadError;
     private bool _disposed;
+    private long _sessionEpoch;
+    private long _sessionRevision;
 
     public TimeSpan DefaultRequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public TimeSpan TransferTimeout { get; set; } = TimeSpan.FromMinutes(10);
@@ -96,6 +108,18 @@ public sealed class OrangeHubHttpClient : IDisposable
         }
     }
 
+    /// <summary>The current session with its epoch and revision, read under one lock.</summary>
+    public SessionStateSnapshot GetSessionState()
+    {
+        lock (_sync)
+        {
+            var cookies = !_hasConfirmedSession || _baseUri is null
+                ? Array.Empty<StoredCookie>()
+                : CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
+            return new SessionStateSnapshot(_sessionEpoch, _sessionRevision, cookies);
+        }
+    }
+
     public IReadOnlyList<StoredCookie> GetCurrentCookiesSnapshot()
     {
         lock (_sync)
@@ -118,8 +142,14 @@ public sealed class OrangeHubHttpClient : IDisposable
                               StringComparison.OrdinalIgnoreCase);
 
             _baseUri = nextUri;
+            if (!changed)
+            {
+                return;
+            }
 
-            if (changed && clearCookiesIfChanged)
+            // Another server is another session, whether or not the old cookies are cleared.
+            BumpEpochLocked();
+            if (clearCookiesIfChanged)
             {
                 ResetCookieContainerLocked();
                 _userDisplayName = null;
@@ -177,6 +207,7 @@ public sealed class OrangeHubHttpClient : IDisposable
             CookieSnapshotHelper.ApplyCookies(_cookieContainer, _baseUri, saved.Cookies);
             _userDisplayName = saved.UserDisplayName;
             _hasConfirmedSession = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri).Count > 0;
+            BumpEpochLocked();
             return loadResult;
         }
     }
@@ -210,6 +241,7 @@ public sealed class OrangeHubHttpClient : IDisposable
             _hasConfirmedSession = true;
             _lastSessionLoadStatus = SessionLoadStatus.Loaded;
             _lastSessionLoadError = null;
+            BumpEpochLocked();
         }
     }
 
@@ -260,6 +292,88 @@ public sealed class OrangeHubHttpClient : IDisposable
             _hasConfirmedSession = true;
             _lastSessionLoadStatus = SessionLoadStatus.Loaded;
             _lastSessionLoadError = null;
+
+            // A sign-in is committed together with a new epoch, so nothing read from the previous session can be
+            // written onto this one (see TryReplaceSessionCookies and TryClearSession).
+            BumpEpochLocked();
+        }
+    }
+
+    /// <summary>
+    /// Replaces the cookies named in <paramref name="managedNames"/> with <paramref name="replacements"/>, keeping
+    /// every other cookie and persisting first, but only while the session is still the one read in
+    /// <paramref name="expected"/>: same epoch, and the same revision or (after a rotation that changed nothing)
+    /// the same cookies. Returns false, changing nothing, when the session changed since it was read; throws when
+    /// the DPAPI write fails (the in-memory session is then untouched).
+    /// </summary>
+    public bool TryReplaceSessionCookies(
+        SessionStateSnapshot expected,
+        IReadOnlyCollection<string> managedNames,
+        IReadOnlyList<StoredCookie> replacements)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(managedNames);
+        ArgumentNullException.ThrowIfNull(replacements);
+        lock (_sync)
+        {
+            if (_sessionEpoch != expected.Epoch || !_hasConfirmedSession || _baseUri is null)
+            {
+                return false;
+            }
+
+            var current = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
+            if (_sessionRevision != expected.Revision && !SameCookies(current, expected.Cookies))
+            {
+                return false;
+            }
+
+            var next = current
+                .Where(c => !managedNames.Contains(c.Name))
+                .Concat(replacements)
+                .ToList();
+            var nextContainer = new CookieContainer();
+            CookieSnapshotHelper.ApplyCookies(nextContainer, _baseUri, next);
+            var applied = CookieSnapshotHelper.ExtractCookies(nextContainer, _baseUri);
+            if (applied.Count == 0)
+            {
+                throw new InvalidOperationException("没有可保存的登录 Cookie");
+            }
+
+            _sessionStore.Save(new StoredSession(
+                ServerUrl: _baseUri.ToString().TrimEnd('/'),
+                Cookies: applied,
+                UserDisplayName: _userDisplayName,
+                SavedAtUtc: DateTimeOffset.UtcNow));
+
+            var oldClient = _httpClient;
+            _cookieContainer = nextContainer;
+            _handler = CreateHandler(_cookieContainer);
+            _httpClient = CreateHttpClient(_handler);
+            oldClient.Dispose();
+            _sessionRevision++;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Clears the session (the DPAPI file first, then memory) only while it is still the session of
+    /// <paramref name="expectedEpoch"/>. Returns false, changing nothing, when another session was committed
+    /// since; throws when deleting the DPAPI file fails, leaving the session untouched so a retry clears again.
+    /// </summary>
+    public bool TryClearSession(long expectedEpoch)
+    {
+        lock (_sync)
+        {
+            if (_sessionEpoch != expectedEpoch)
+            {
+                return false;
+            }
+
+            _sessionStore.Clear();
+            ResetCookieContainerLocked();
+            _userDisplayName = null;
+            BumpEpochLocked();
+            return true;
         }
     }
 
@@ -325,6 +439,7 @@ public sealed class OrangeHubHttpClient : IDisposable
             ResetCookieContainerLocked();
             _userDisplayName = null;
             _hasConfirmedSession = false;
+            BumpEpochLocked();
             _sessionStore.Clear();
         }
     }
@@ -340,6 +455,7 @@ public sealed class OrangeHubHttpClient : IDisposable
             ResetCookieContainerLocked();
             _userDisplayName = null;
             _hasConfirmedSession = false;
+            BumpEpochLocked();
             try
             {
                 _sessionStore.Clear();
@@ -418,6 +534,9 @@ public sealed class OrangeHubHttpClient : IDisposable
             {
                 return;
             }
+
+            // The rotated cookies are already in memory: a read-back taken before must not overwrite them.
+            _sessionRevision++;
             var snapshot = new StoredSession(
                 ServerUrl: _baseUri.ToString().TrimEnd('/'),
                 Cookies: cookies,
@@ -438,6 +557,18 @@ public sealed class OrangeHubHttpClient : IDisposable
         {
             NonFatalWarning?.Invoke(warning);
         }
+    }
+
+    private static bool SameCookies(IReadOnlyList<StoredCookie> a, IReadOnlyList<StoredCookie> b) =>
+        a.Count == b.Count && a.All(x => b.Any(y =>
+            x.Name == y.Name && x.Value == y.Value && x.Path == y.Path
+            && string.Equals(x.Domain, y.Domain, StringComparison.OrdinalIgnoreCase)
+            && x.ExpiresUtc == y.ExpiresUtc));
+
+    private void BumpEpochLocked()
+    {
+        _sessionEpoch++;
+        _sessionRevision++;
     }
 
     private void ResetCookieContainerLocked()
