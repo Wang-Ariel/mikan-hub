@@ -362,9 +362,9 @@ public sealed class SessionStateVersionTests
         var (http, _) = SignedIn(server.BaseUrl);
         var host = new Uri(server.BaseUrl).Host;
 
-        Assert.Equal("u-owner", await http.IdentifyUserAsync(new[] { Cookie("access_token", "GOOD", host) }));
+        Assert.Equal("u-owner", await http.IdentifyUserAsync(http.GetSessionState().Epoch, new Uri(server.BaseUrl), new[] { Cookie("access_token", "GOOD", host) }));
         Assert.Equal("access_token=GOOD", cookieSeen);      // not the tray's own cookie
-        Assert.Null(await http.IdentifyUserAsync(new[] { Cookie("access_token", "OTHER", host) }));
+        Assert.Null(await http.IdentifyUserAsync(http.GetSessionState().Epoch, new Uri(server.BaseUrl), new[] { Cookie("access_token", "OTHER", host) }));
     }
 
     [Fact]
@@ -373,7 +373,126 @@ public sealed class SessionStateVersionTests
         await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
             await ctx.WriteJsonAsync(502, "Bad Gateway", "{}"));
         var (http, _) = SignedIn(server.BaseUrl);
-        await Assert.ThrowsAsync<ApiException>(() => http.IdentifyUserAsync(new[] { Cookie("access_token", "X", new Uri(server.BaseUrl).Host) }));
+        await Assert.ThrowsAsync<ApiException>(() => http.IdentifyUserAsync(http.GetSessionState().Epoch, new Uri(server.BaseUrl), new[] { Cookie("access_token", "X", new Uri(server.BaseUrl).Host) }));
+    }
+
+    // ---- R5-01: the identity check goes only to the page session's server, only while that session is current ----
+
+    [Fact]
+    public async Task IdentifyUser_AfterAServerSwitch_SendsNothing_ToEitherServer()
+    {
+        var askedA = 0;
+        var askedB = 0;
+        await using var a = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            Interlocked.Increment(ref askedA);
+            await ctx.WriteJsonAsync(200, "OK", "{\"authenticated\":true,\"user\":{\"id\":\"u-owner\"}}");
+        });
+        await using var b = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            Interlocked.Increment(ref askedB);
+            await ctx.WriteJsonAsync(200, "OK", "{\"authenticated\":true,\"user\":{\"id\":\"u-owner\"}}");
+        });
+        var (http, _) = SignedIn(a.BaseUrl);
+        var page = http.GetSessionState();         // the page session: its sign-in and its server
+        var originA = page.Origin!;
+        var host = new Uri(a.BaseUrl).Host;
+
+        Assert.Equal("u-owner", await http.IdentifyUserAsync(page.Epoch, originA, new[] { Cookie("access_token", "X", host) }));
+        Assert.Equal(1, askedA);
+
+        http.SetServerUrl(b.BaseUrl);              // the user switches servers (LoginForm does this before authorizing)
+        await Assert.ThrowsAsync<SessionChangedException>(() =>
+            http.IdentifyUserAsync(page.Epoch, originA, new[] { Cookie("access_token", "X", host) }));
+        Assert.Equal(1, askedA);
+        Assert.Equal(0, askedB);
+    }
+
+    [Fact]
+    public async Task IdentifyUser_AfterANewSignIn_OrDuringASignOut_SendsNothing()
+    {
+        var asked = 0;
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            Interlocked.Increment(ref asked);
+            await ctx.WriteJsonAsync(200, "OK", "{\"authenticated\":true,\"user\":{\"id\":\"u-owner\"}}");
+        });
+        var (http, _) = SignedIn(server.BaseUrl);
+        var host = new Uri(server.BaseUrl).Host;
+        var page = http.GetSessionState();
+
+        http.ReplaceAndPersistSessionCookies(new[] { Cookie("access_token", "B", host) }, "other");
+        await Assert.ThrowsAsync<SessionChangedException>(() =>
+            http.IdentifyUserAsync(page.Epoch, page.Origin!, new[] { Cookie("access_token", "X", host) }));
+
+        var current = http.GetSessionState();
+        http.BeginSignOut();
+        await Assert.ThrowsAsync<SessionChangedException>(() =>
+            http.IdentifyUserAsync(current.Epoch, current.Origin!, new[] { Cookie("access_token", "X", host) }));
+        Assert.Equal(0, asked);
+    }
+
+    [Fact]
+    public async Task IdentifyUser_AsksThePageSessionsServer_AtItsIdentityPath()
+    {
+        string? seen = null;
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            seen = req.Path;
+            await ctx.WriteJsonAsync(200, "OK", "{\"authenticated\":true,\"user\":{\"id\":\"u-owner\"}}");
+        });
+        // The server setting carries a path; the check is built from the page session's origin only.
+        var (http, _) = SignedIn(server.BaseUrl + "/sub");
+        var page = http.GetSessionState();
+        Assert.Equal("u-owner", await http.IdentifyUserAsync(page.Epoch, page.Origin!, new[] { Cookie("access_token", "X", new Uri(server.BaseUrl).Host) }));
+        Assert.Equal("/api/family/me", seen);
+    }
+
+    // ---- R5-02: only family-hub's contract counts as an answer ----
+
+    [Theory]
+    [InlineData("{\"authenticated\":true,\"user\":{\"id\":\"u-1\",\"name\":\"owner\"}}", "u-1")]
+    [InlineData("{\"authenticated\":false}", null)]
+    [InlineData("{\"authenticated\":false,\"user\":{\"id\":\"u-1\"}}", null)]
+    public void ParseIdentity_AcceptsOnlyTheContract(string json, string? expected)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        Assert.Equal(expected, OrangeHubHttpClient.ParseIdentity(doc.RootElement));
+    }
+
+    [Theory]
+    [InlineData("{\"user\":{\"id\":\"u-1\"}}")]                              // no authenticated
+    [InlineData("{\"authenticated\":\"true\",\"user\":{\"id\":\"u-1\"}}")]   // not a boolean
+    [InlineData("{\"authenticated\":1,\"user\":{\"id\":\"u-1\"}}")]
+    [InlineData("{\"authenticated\":null,\"user\":{\"id\":\"u-1\"}}")]
+    [InlineData("{\"authenticated\":true}")]                                  // no user
+    [InlineData("{\"authenticated\":true,\"user\":null}")]
+    [InlineData("{\"authenticated\":true,\"user\":\"u-1\"}")]
+    [InlineData("{\"authenticated\":true,\"user\":{}}")]                      // no id
+    [InlineData("{\"authenticated\":true,\"user\":{\"id\":null}}")]
+    [InlineData("{\"authenticated\":true,\"user\":{\"id\":{}}}")]
+    [InlineData("{\"authenticated\":true,\"user\":{\"id\":42}}")]
+    [InlineData("{\"authenticated\":true,\"user\":{\"id\":[\"u-1\"]}}")]
+    [InlineData("{\"authenticated\":true,\"user\":{\"id\":\"\"}}")]
+    [InlineData("{\"authenticated\":true,\"user\":{\"id\":\"   \"}}")]
+    [InlineData("[]")]
+    [InlineData("\"u-1\"")]
+    public void ParseIdentity_AnythingElse_CannotTell(string json)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        Assert.Throws<InvalidOperationException>(() => OrangeHubHttpClient.ParseIdentity(doc.RootElement));
+    }
+
+    [Fact]
+    public async Task IdentifyUser_TheSameMalformedAnswerTwice_IsNeverEvidenceOfTheSameUser()
+    {
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+            await ctx.WriteJsonAsync(200, "OK", "{\"user\":{\"id\":null}}"));
+        var (http, _) = SignedIn(server.BaseUrl);
+        var page = http.GetSessionState();
+        var host = new Uri(server.BaseUrl).Host;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => http.IdentifyUserAsync(page.Epoch, page.Origin!, new[] { Cookie("access_token", "OLD", host) }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => http.IdentifyUserAsync(page.Epoch, page.Origin!, new[] { Cookie("access_token", "NEW", host) }));
     }
 
     [Fact]

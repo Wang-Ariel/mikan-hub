@@ -201,9 +201,32 @@ public sealed class WebShellSessionSyncTests
             return _epoch;
         }
 
-        public async Task<string?> IdentifyAsync(IReadOnlyList<StoredCookie> cookies)
+        /// <summary>Servers asked, in order (only questions actually sent).</summary>
+        public List<Uri> IdentifyServers { get; } = new();
+
+        /// <summary>Questions refused because the page session they were bound to was over (nothing sent).</summary>
+        public int IdentifyRefused { get; private set; }
+
+        /// <summary>
+        /// Runs once when the next question reaches the client, before it checks its binding: a commit made on
+        /// another thread between the synchronizer's own check and the send.
+        /// </summary>
+        public Action? BeforeNextIdentify { get; set; }
+
+        /// <summary>Like OrangeHubHttpClient.IdentifyUserAsync: bound to the page session's sign-in and server.</summary>
+        public async Task<string?> IdentifyAsync(long epoch, Uri origin, IReadOnlyList<StoredCookie> cookies)
         {
+            var before = BeforeNextIdentify;
+            BeforeNextIdentify = null;
+            before?.Invoke();
+            if (epoch != _epoch || _signingOut || !WebShellNavigationPolicy.OriginEquals(BaseUri, origin))
+            {
+                IdentifyRefused++;
+                throw new SessionChangedException("page session over");
+            }
+
             Identifies++;
+            IdentifyServers.Add(origin);
             if (IdentifyGate is { } gate) await gate.Task;
             if (IdentifyError is { } e) throw e;
             var value = cookies.FirstOrDefault(c => c.Name == "access_token")?.Value;
@@ -497,22 +520,24 @@ public sealed class WebShellSessionSyncTests
         Assert.Empty(h.Tray.Cookies);
     }
 
-    // ---- R3-04: the exit retry always reads after it was asked ----
+    // ---- R3-04 / R5-05: the exit read-back stops the page before it reads, so no later change can be missed ----
 
     [Fact]
-    public async Task ExitRetry_AfterATimeout_ReadsThePageAgain_AndSeesTheSignOut()
+    public async Task ExitRetry_AfterATimeout_CannotMissASignOut_BecauseThePageWasStoppedBeforeTheRead()
     {
         var h = await Started();
         h.Jar.Gate = new TaskCompletionSource();
         Assert.Equal(WebShellSyncOutcomeKind.TimedOut, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromMilliseconds(30))));
-        h.Jar.PageSignsOut();                      // after the timed-out read had taken its snapshot
+        Assert.Equal(new[] { "freeze", "read" }, h.Jar.Log.TakeLast(2));
+        Assert.False(h.Jar.PageSignsOut());        // the stopped page can no longer change its login state
         var retry = h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5));
         h.Jar.Release();
 
-        var outcome = await retry;
-        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, outcome.Kind);
-        Assert.Equal(2, h.Jar.Reads);
-        Assert.Empty(h.Tray.Cookies);
+        // The paused read was the final one: it settled the page (it held the session); the retry finds nothing.
+        Assert.Equal(WebShellSyncOutcomeKind.Skipped, (await retry).Kind);
+        Assert.Equal(1, h.Jar.Reads);
+        Assert.Equal("A", h.Tray.Value());
+        Assert.False(h.Sync.HasPendingVerification);
     }
 
     [Fact]
@@ -524,8 +549,9 @@ public sealed class WebShellSessionSyncTests
         Assert.Equal(WebShellSyncOutcomeKind.TimedOut, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromMilliseconds(30))));
         Assert.Equal(WebShellSyncOutcomeKind.TimedOut, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromMilliseconds(30))));
         Assert.Equal(1, h.Jar.Reads);
+        h.Jar.ReadError = new InvalidOperationException("read failed");   // every read fails: the page stays pending
         h.Jar.Release();
-        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5))));
+        Assert.Equal(WebShellSyncOutcomeKind.ReadFailed, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5))));
         // The running read, the single queued retry, and at most one more for this call (it may join the retry
         // if that has not started yet, which still reads after the call).
         Assert.InRange(h.Jar.Reads, 2, 3);
@@ -799,7 +825,7 @@ public sealed class WebShellSessionSyncTests
         Assert.Equal("A", h.Jar.Value());
 
         h.Jar.ReadError = null;
-        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(h.Sync.SyncAsync()));   // held it; now retired
         Assert.False(h.Sync.HasPendingVerification);
         var reopen = await h.Open();
         Assert.True(reopen.Started);
@@ -859,8 +885,9 @@ public sealed class WebShellSessionSyncTests
         Assert.Equal(WebShellSyncOutcomeKind.RenewalUnconfirmed, outcome.Kind);
         Assert.True(outcome.NeedsUserAttention);
         Assert.Equal("A", h.Tray.Value());
-        Assert.Equal("A2", h.Jar.Value());
+        Assert.Equal("A2", h.Jar.Value());          // kept (stopped) to be asked about again
         Assert.Equal(0, h.Tray.Clears);
+        Assert.False(h.Sync.IsActive);
 
         h.Tray.IdentifyError = null;
         Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(h.Sync.SyncAsync()));
@@ -963,5 +990,243 @@ public sealed class WebShellSessionSyncTests
         h.Tray.ReleaseClear();
         Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(first));
         Assert.Equal(WebShellSyncOutcomeKind.Skipped, await Kind(next));
+    }
+
+    // ---- R5-01: the identity check is bound to the page session's sign-in and server ----
+
+    private static readonly Uri OtherServer = new("https://other.mikanhub.local/");
+
+    [Fact]
+    public async Task ServerSwitchDuringTheCheckOfALiveRenewal_AbandonsIt_AndAsksNoFurtherQuestion()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        h.Tray.IdentifyGate = new TaskCompletionSource();
+        var readBack = h.Sync.SyncAsync();
+        Assert.Equal(1, h.Tray.Identifies);        // the first question (the agreed cookie) is on its way
+
+        h.Tray.SwitchServer(OtherServer);
+        h.Tray.ReleaseIdentify();
+
+        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(readBack));
+        Assert.Equal(1, h.Tray.Identifies);        // the renewed cookie was never sent anywhere
+        Assert.Equal(0, h.Tray.IdentifyRefused);   // nor even handed to the client
+        Assert.All(h.Tray.IdentifyServers, s => Assert.Equal(Origin, s));
+        Assert.Equal(0, h.Tray.Renews);
+        Assert.False(h.Sync.IsActive);
+    }
+
+    [Fact]
+    public async Task ServerSwitchDuringTheCheckOfARetiringPage_AbandonsIt_AndAsksNoFurtherQuestion()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        h.Tray.IdentifyGate = new TaskCompletionSource();
+        var final = h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5));   // stops the page, reads it, asks
+        Assert.Equal(1, h.Tray.Identifies);
+
+        h.Tray.SwitchServer(OtherServer);
+        h.Tray.ReleaseIdentify();
+
+        var outcome = await final;
+        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, outcome.Kind);
+        Assert.False(outcome.BlocksExit);          // the page's sign-in is gone; nothing of it can reach the tray
+        Assert.Equal(1, h.Tray.Identifies);
+        Assert.All(h.Tray.IdentifyServers, s => Assert.Equal(Origin, s));
+        Assert.Equal(0, h.Tray.Renews);
+        Assert.False(h.Sync.HasPendingVerification);
+    }
+
+    [Fact]
+    public async Task ServerSwitchOnAnotherThread_RightBeforeTheQuestionIsSent_SendsNothing()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        // Between the synchronizer's check and the client's send: the question carries the page session's sign-in
+        // and server, so the client refuses it instead of sending the page's cookie to the new server.
+        h.Tray.BeforeNextIdentify = () => h.Tray.SwitchServer(OtherServer);
+
+        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal(1, h.Tray.IdentifyRefused);
+        Assert.Equal(0, h.Tray.Identifies);
+        Assert.Equal(0, h.Tray.Renews);
+    }
+
+    [Fact]
+    public async Task SignInCommittedDuringTheCheck_OnTheSameServer_AbandonsIt_AndAsksNoFurtherQuestion()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        h.Tray.IdentifyGate = new TaskCompletionSource();
+        var readBack = h.Sync.SyncAsync();
+
+        h.Tray.CommitSignIn(Token("B"));
+        h.Tray.ReleaseIdentify();
+
+        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(readBack));
+        Assert.Equal(1, h.Tray.Identifies);
+        Assert.Equal("B", h.Tray.Value());
+        Assert.Equal(0, h.Tray.Renews);
+    }
+
+    // ---- R5-04: a renewal that cannot be confirmed puts the page on hold ----
+
+    [Fact]
+    public async Task UnconfirmedRenewal_StopsThePage_IsNeverActive_AndBlocksExit_UntilItIsConfirmed()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        h.Tray.IdentifyError = new HttpRequestException("offline");
+
+        var outcome = await h.Sync.SyncAsync();
+        Assert.Equal(WebShellSyncOutcomeKind.RenewalUnconfirmed, outcome.Kind);
+        Assert.True(outcome.BlocksExit);
+        Assert.True(h.Jar.Frozen);                 // stopped: blank, and it can no longer act
+        Assert.False(h.Sync.IsActive);             // never shown or reused as it is
+        Assert.True(h.Sync.HasPendingVerification);
+        Assert.Equal("A", h.Tray.Value());
+        Assert.Equal(0, h.Tray.Clears);
+
+        var exit = await h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WebShellSyncOutcomeKind.RenewalUnconfirmed, exit.Kind);
+        Assert.True(exit.BlocksExit);              // exit asks the user instead of going ahead
+        Assert.Equal("A", h.Tray.Value());
+
+        h.Tray.IdentifyError = null;               // "重试"
+        var retry = await h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, retry.Kind);
+        Assert.False(retry.BlocksExit);
+        Assert.Equal("A2", h.Tray.Value());
+        Assert.False(h.Sync.HasPendingVerification);
+    }
+
+    [Fact]
+    public async Task UnconfirmedRenewal_ExitCancelled_ReopeningConfirmsIt_AndShowsTheRenewedSession()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        h.Tray.IdentifyError = new HttpRequestException("offline");
+        Assert.True((await h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5))).BlocksExit);   // "取消退出"
+
+        var still = await h.Open();                // still offline: nothing is shown
+        Assert.False(still.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.RenewalUnconfirmed, still.Outcome.Kind);
+        Assert.False(h.Sync.IsActive);
+
+        h.Tray.IdentifyError = null;
+        var reopen = await h.Open();
+        Assert.True(reopen.Started, reopen.Outcome.ToString());
+        Assert.True(h.Sync.IsActive);
+        Assert.Equal("A2", h.Tray.Value());
+        Assert.Equal("A2", Assert.Single(h.Jar.Cookies).Value);
+    }
+
+    [Fact]
+    public async Task UnconfirmedPage_ThatTurnsOutToBeAnotherUser_IsASignOut_WhenAskedAgain()
+    {
+        var h = await Started();
+        h.Tray.Users["B"] = "u-other";
+        h.Jar.PageSets("B");
+        h.Tray.IdentifyError = new HttpRequestException("offline");
+        Assert.Equal(WebShellSyncOutcomeKind.RenewalUnconfirmed, await Kind(h.Sync.SyncAsync()));
+        Assert.False(h.Sync.IsActive);
+        Assert.Equal("A", h.Tray.Value());
+
+        h.Tray.IdentifyError = null;
+        var reopen = await h.Open();
+        Assert.False(reopen.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, reopen.Outcome.Kind);
+        Assert.Empty(h.Tray.Cookies);
+        Assert.Equal(0, h.Tray.Renews);
+    }
+
+    [Fact]
+    public async Task UnconfirmedRenewal_WhoseStopFails_IsStillNeverActive_AndStoppedByTheNextOperation()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        h.Tray.IdentifyError = new HttpRequestException("offline");
+        h.Jar.FreezeError = new TimeoutException("page did not stop");
+
+        var outcome = await h.Sync.SyncAsync();
+        Assert.Equal(WebShellSyncOutcomeKind.RenewalUnconfirmed, outcome.Kind);
+        Assert.Contains("未能停止", outcome.Detail);
+        Assert.False(h.Jar.Frozen);
+        Assert.False(h.Sync.IsActive);
+
+        h.Jar.FreezeError = null;
+        h.Tray.IdentifyError = null;
+        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5))));
+        Assert.Equal(new[] { "freeze", "read" }, h.Jar.Log.Where(e => e == "freeze" || e == "read").TakeLast(2));
+        Assert.Equal("A2", h.Tray.Value());
+    }
+
+    // ---- R5-05: the exit read-back stops the page first, then reads and settles it ----
+
+    [Fact]
+    public async Task ExitReadBack_StopsThePageBeforeReading_SoASignOutAfterTheReadCannotBeMissed()
+    {
+        var h = await Started();
+        h.Jar.Gate = new TaskCompletionSource();
+        var final = h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new[] { "freeze", "read" }, h.Jar.Log.TakeLast(2));   // the read has its snapshot (paused)
+        Assert.False(h.Jar.PageSignsOut());        // the stopped page cannot sign out any more
+        h.Jar.Release();
+
+        var outcome = await final;
+        Assert.Equal(WebShellSyncOutcomeKind.NoChange, outcome.Kind);
+        Assert.False(outcome.BlocksExit);
+        Assert.Equal("A", h.Tray.Value());         // correct: the page held the session when it stopped
+    }
+
+    [Fact]
+    public async Task ExitReadBack_OfAPageThatSignedOutBeforeTheStop_ClearsTheTray()
+    {
+        var h = await Started();
+        h.Jar.PageSignsOut();
+        var outcome = await h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, outcome.Kind);
+        Assert.False(outcome.BlocksExit);
+        Assert.Empty(h.Tray.Cookies);
+        Assert.Single(h.SignedOutEvents);
+    }
+
+    [Fact]
+    public async Task ExitReadBack_WritesAVerifiedRenewal_AndAnExpiryExtension()
+    {
+        var h = await Started();
+        h.Tray.Users["A2"] = "u-owner";
+        h.Jar.PageSets("A2");
+        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5))));
+        Assert.Equal("A2", h.Tray.Value());
+
+        var h2 = await Started();
+        h2.Jar.PageSets("A", expires: Now.AddDays(60));
+        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(h2.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5))));
+        Assert.Equal(0, h2.Tray.Identifies);
+        Assert.Equal(Now.AddDays(60), h2.Tray.Cookies.Single().ExpiresUtc);
+    }
+
+    [Fact]
+    public async Task ExitReadBack_WhoseStopFails_BlocksExit_AndTheRetryStillSeesTheSignOut()
+    {
+        var h = await Started();
+        h.Jar.FreezeError = new TimeoutException("page did not stop");
+        var first = await h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WebShellSyncOutcomeKind.ReadFailed, first.Kind);
+        Assert.True(first.BlocksExit);
+        Assert.Equal(0, h.Jar.Reads);              // no read of a page that did not stop is taken as final
+
+        Assert.True(h.Jar.PageSignsOut());         // it was still running
+        h.Jar.FreezeError = null;
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5))));
+        Assert.Empty(h.Tray.Cookies);
     }
 }

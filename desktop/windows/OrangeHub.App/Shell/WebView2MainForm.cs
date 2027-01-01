@@ -797,7 +797,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             {
                 Caption = "Mikan Hub",
                 Heading = "退出前未能同步登录状态",
-                Text = outcome.UserMessage + "\n\n仍然退出时，主界面里的退出登录可能没有同步到本机，下次启动仍会使用本机保存的登录状态。",
+                Text = outcome.UserMessage + "\n\n仍然退出时，主界面里的退出登录或凭据更新可能没有同步到本机：下次启动仍会使用本机保存的登录状态，主界面里更新过的凭据不会保存。",
                 Icon = TaskDialogIcon.Warning,
                 AllowCancel = true,
                 Buttons = { retry, exit, cancel },

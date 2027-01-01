@@ -507,14 +507,35 @@ public sealed class OrangeHubHttpClient : IDisposable
     }
 
     /// <summary>
-    /// Asks the server who <paramref name="cookies"/> sign in (GET /api/family/me, isolated from the tray's
-    /// cookies). Returns the user id, or null when the server says they sign in nobody. Throws on network errors
-    /// and unexpected responses, so "cannot tell" is never mistaken for an answer.
+    /// Asks the server that issued the page's sign-in who <paramref name="cookies"/> sign in (GET /api/family/me,
+    /// isolated from the tray's cookies). The check is bound to the page session it belongs to (review R5-01): it
+    /// is sent only while the tray is still signed in as <paramref name="expectedEpoch"/> on
+    /// <paramref name="origin"/>, and its address is built from <paramref name="origin"/> (captured when the page
+    /// session started), never from the current server setting, so the cookies can only go to the server that
+    /// issued them. Throws <see cref="SessionChangedException"/>, sending nothing, when that session is over.
+    /// <para>
+    /// The answer follows family-hub's contract (server.js, /api/family/me; review R5-02): <c>authenticated:false</c>
+    /// (or a 401) is "nobody" (null); <c>authenticated:true</c> with a non-empty string <c>user.id</c> is that user.
+    /// Anything else — a missing or non-boolean <c>authenticated</c>, a missing <c>user</c>, an <c>id</c> that is
+    /// null, a number, an object or empty — cannot tell and throws, like network errors, so it is never taken as
+    /// evidence of the same user.
+    /// </para>
     /// </summary>
-    public async Task<string?> IdentifyUserAsync(IReadOnlyList<StoredCookie> cookies, CancellationToken ct = default)
+    public async Task<string?> IdentifyUserAsync(long expectedEpoch, Uri origin, IReadOnlyList<StoredCookie> cookies, CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(origin);
         ArgumentNullException.ThrowIfNull(cookies);
-        using var req = CreateRequest(HttpMethod.Get, "/api/family/me");
+        var authority = origin.GetLeftPart(UriPartial.Authority);
+        lock (_sync)
+        {
+            if (_sessionEpoch != expectedEpoch || _signingOut is not null || _baseUri is null
+                || !string.Equals(_baseUri.GetLeftPart(UriPartial.Authority), authority, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new SessionChangedException("主界面的登录会话已结束或服务器已切换，已放弃核验。");
+            }
+        }
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(new Uri(authority + "/"), "api/family/me"));
         req.Headers.TryAddWithoutValidation("Cookie", string.Join("; ", cookies.Select(c => $"{c.Name}={c.Value}")));
         using var resp = await SendIsolatedAsync(req, ct: ct).ConfigureAwait(false);
         if (resp.StatusCode == HttpStatusCode.Unauthorized)
@@ -528,23 +549,29 @@ public sealed class OrangeHubHttpClient : IDisposable
         }
 
         using var doc = System.Text.Json.JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-        var root = doc.RootElement;
-        if (root.TryGetProperty("authenticated", out var auth) && auth.ValueKind == System.Text.Json.JsonValueKind.False)
-        {
-            return null;
-        }
+        return ParseIdentity(doc.RootElement);
+    }
 
-        if (root.TryGetProperty("user", out var user) && user.ValueKind == System.Text.Json.JsonValueKind.Object
-            && user.TryGetProperty("id", out var id))
+    /// <summary>The user id of a /api/family/me answer, null for nobody; throws when the answer cannot tell.</summary>
+    internal static string? ParseIdentity(System.Text.Json.JsonElement root)
+    {
+        if (root.ValueKind == System.Text.Json.JsonValueKind.Object && root.TryGetProperty("authenticated", out var auth))
         {
-            var value = id.ValueKind == System.Text.Json.JsonValueKind.String ? id.GetString() : id.GetRawText();
-            if (!string.IsNullOrEmpty(value))
+            if (auth.ValueKind == System.Text.Json.JsonValueKind.False)
+            {
+                return null;
+            }
+
+            if (auth.ValueKind == System.Text.Json.JsonValueKind.True
+                && root.TryGetProperty("user", out var user) && user.ValueKind == System.Text.Json.JsonValueKind.Object
+                && user.TryGetProperty("id", out var id) && id.ValueKind == System.Text.Json.JsonValueKind.String
+                && id.GetString() is { } value && !string.IsNullOrWhiteSpace(value))
             {
                 return value;
             }
         }
 
-        throw new InvalidOperationException("服务器返回的登录信息中没有用户编号。");
+        throw new InvalidOperationException("服务器返回的登录信息不完整，无法确认是哪个账号。");
     }
 
     /// <summary>

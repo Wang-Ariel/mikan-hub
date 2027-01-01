@@ -90,10 +90,10 @@ internal sealed class TraySessionAdapter : IWebShellTraySession
         return Task.Run(() => http.TryClearSession(epoch));
     }
 
-    public Task<string?> IdentifyAsync(IReadOnlyList<StoredCookie> cookies)
+    public Task<string?> IdentifyAsync(long epoch, Uri origin, IReadOnlyList<StoredCookie> cookies)
     {
         var http = _http() ?? throw new InvalidOperationException("No tray session.");
-        return http.IdentifyUserAsync(cookies);
+        return http.IdentifyUserAsync(epoch, origin, cookies);
     }
 
     public Task<SessionStateSnapshot?> TryRenewAsync(SessionStateSnapshot expected, IReadOnlyList<StoredCookie> renewed)
