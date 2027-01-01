@@ -24,8 +24,8 @@ public sealed class WebShellResourcePolicyTests
 
     [Theory]
     [InlineData("http://[::1]:8080/", "*://[::1]*", "http://[::1]:9000/x")]
-    [InlineData("http://[0:0:0:0:0:0:0:1]:8080/", "*://[::1]*", "http://[::1]:8080/drop")]
-    [InlineData("https://[FD00::0001]/", "*://[fd00::1]*", "https://[fd00::1]/api")]
+    [InlineData("http://[2001:db8:0:0:0:0:0:1]:8080/", "*://[2001:db8::1]*", "http://[2001:db8::1]:8080/drop")]
+    [InlineData("https://[2001:DB8::0001]/", "*://[2001:db8::1]*", "https://[2001:db8::1]/api")]
     public void HostFilter_WritesIPv6HostsTheWayUrlsCarryThem(string origin, string expected, string requestUrl)
     {
         var filter = WebShellResourcePolicy.HostFilter(new Uri(origin));
