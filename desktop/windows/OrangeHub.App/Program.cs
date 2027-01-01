@@ -28,7 +28,9 @@ internal static class Program
         }
         catch (ArgumentException ex)
         {
-            MessageBox.Show($"数据目录设置无效：{ex.Message}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            // ArgumentException.Message ends with "(Parameter '...')", which means nothing to the user.
+            var reason = ex.ParamName is null ? ex.Message : ex.Message.Replace($" (Parameter '{ex.ParamName}')", string.Empty);
+            MessageBox.Show($"数据目录设置无效：{reason}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
