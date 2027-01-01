@@ -284,9 +284,41 @@ public sealed class TrayApplicationController : ApplicationContext
         }
     }
 
+    /// <summary>The main window's page signed out; its DPAPI session is already cleared.</summary>
+    public void HandleWebSignedOut()
+    {
+        RunOnUi(async () =>
+        {
+            if (_activePicker is not null && !_activePicker.IsDisposed)
+            {
+                _activePicker.Close();
+                _activePicker = null;
+            }
+
+            try
+            {
+                await _coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3));
+                await StopBackgroundWorkersSafelyAsync();
+                ApplyConnectionState(DropConnectionState.Unauthenticated);
+                _shellHost.NotifyTraySignedOut();
+                ShowBalloon("Mikan Hub", "已在主界面退出登录，本机登录凭据已同步清除。", ToolTipIcon.Info);
+            }
+            catch (Exception ex)
+            {
+                ApplyConnectionState(DropConnectionState.Unauthenticated);
+                ShowBalloon("Mikan Hub", $"主界面已退出登录，但停止托盘服务时出错：{ex.Message}", ToolTipIcon.Error);
+            }
+        });
+    }
+
+    /// <summary>Shows a problem reported by the main window.</summary>
+    public void ShowMainWindowWarning(string message) =>
+        RunOnUi(() => ShowBalloon("Mikan Hub", message, ToolTipIcon.Warning));
+
     private void HandleAuthenticationExpired(string? cleanupWarning)
     {
         _ = StopBackgroundWorkersSafelyAsync();
+        _shellHost.NotifyTraySignedOut();
         ApplyConnectionState(DropConnectionState.Unauthenticated);
         if (_activePicker is not null && !_activePicker.IsDisposed)
         {
@@ -446,6 +478,19 @@ public sealed class TrayApplicationController : ApplicationContext
 
         await _coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3));
         await StopBackgroundWorkersSafelyAsync();
+
+        // The main window must not stay signed in after a tray sign-out, whatever the server says.
+        RunOnUiSync(() =>
+        {
+            try
+            {
+                _shellHost.NotifyTraySignedOut();
+            }
+            catch (Exception ex)
+            {
+                ShowBalloon("Mikan Hub", $"清除主界面登录状态失败：{ex.Message}", ToolTipIcon.Error);
+            }
+        });
 
         try
         {

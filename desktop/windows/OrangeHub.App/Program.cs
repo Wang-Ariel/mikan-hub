@@ -97,6 +97,9 @@ internal static class Program
         shellHost.RegisterMainSurface(mainWindow);
         using var trayController = new TrayApplicationController(configStore, http, coordinator, shellHost);
 
+        mainWindow.SignedOutInWeb += trayController.HandleWebSignedOut;
+        mainWindow.UserWarning += trayController.ShowMainWindowWarning;
+        log.WriteFailed += trayController.ShowMainWindowWarning;
         bridge.CommandReceived += cmd => trayController.HandleIpcCommand(cmd);
         bridge.StartListening();
 

@@ -20,8 +20,19 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     private readonly DesktopLog _log;
     private readonly WebView2 _webView;
     private readonly Icon _windowIcon;
+    private readonly System.Windows.Forms.Timer _cookieSyncTimer;
     private Task<bool>? _initTask;
     private bool _everOpened;
+    private MainShellContext? _context;
+    private WebShellCookieBridge? _cookieBridge;
+    private Uri? _origin;
+    private bool _cookieSyncRunning;
+
+    /// <summary>The page signed out (session cookie gone): DPAPI is already cleared, the tray must go signed-out.</summary>
+    public event Action? SignedOutInWeb;
+
+    /// <summary>A problem the user must see (for example a failed DPAPI write-back).</summary>
+    public event Action<string>? UserWarning;
 
     public WebView2MainForm(DesktopDataLocation dataLocation, DesktopLog log)
     {
@@ -43,9 +54,15 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         };
         Controls.Add(_webView);
 
+        // Low-frequency read-back of renewals or a sign-out made by the page.
+        _cookieSyncTimer = new System.Windows.Forms.Timer { Interval = (int)CookieSyncInterval.TotalMilliseconds };
+        _cookieSyncTimer.Tick += (_, _) => _ = SyncCookiesAsync("timer");
+
         // Create the window handle now (still hidden) so calls from other threads can be marshalled with Invoke.
         _ = Handle;
     }
+
+    private static readonly TimeSpan CookieSyncInterval = TimeSpan.FromSeconds(60);
 
     public string ModuleId => "mikanhub.main-window";
 
@@ -88,10 +105,157 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         }
 
         ct.ThrowIfCancellationRequested();
+        var cookieManager = _webView.CoreWebView2.CookieManager;
+        var origin = new Uri(serverUri.GetLeftPart(UriPartial.Authority) + "/");
+        if (_origin is not null && !new WebShellNavigationPolicy(_origin).IsSameOrigin(origin))
+        {
+            // Server switched: nothing from the previous server may remain in the profile.
+            cookieManager.DeleteAllCookies();
+            _log.Info("Server changed: cleared all WebView2 cookies.");
+        }
+
+        _origin = origin;
+        _context = context;
+        _cookieBridge = new WebShellCookieBridge(origin);
+        InjectSessionCookies(context, _cookieBridge, cookieManager);
+
         _log.Info($"Open main window: {target.GetLeftPart(UriPartial.Path)}");
         _webView.CoreWebView2.Navigate(target.AbsoluteUri);
+        _cookieSyncTimer.Start();
         ShowInForeground();
     }
+
+    /// <summary>Mirrors the tray's same-origin session cookies into WebView2 so the page opens signed in.</summary>
+    private void InjectSessionCookies(MainShellContext context, WebShellCookieBridge bridge, CoreWebView2CookieManager cookieManager)
+    {
+        var cookies = bridge.ToWebViewCookies(context.HttpClient.GetCurrentCookiesSnapshot(), DateTimeOffset.UtcNow);
+        if (cookies.Count == 0)
+        {
+            throw new InvalidOperationException("本机登录凭据中没有可用于主界面的会话，请重新登录 Mikan Hub。");
+        }
+
+        foreach (var c in cookies)
+        {
+            var cookie = cookieManager.CreateCookie(c.Name, c.Value, c.Domain, c.Path);
+            cookie.IsHttpOnly = c.HttpOnly;
+            cookie.IsSecure = c.Secure;
+            cookie.SameSite = c.SameSite switch
+            {
+                WebShellCookieSameSite.Strict => CoreWebView2CookieSameSiteKind.Strict,
+                WebShellCookieSameSite.None => CoreWebView2CookieSameSiteKind.None,
+                _ => CoreWebView2CookieSameSiteKind.Lax,
+            };
+            if (c.Expires is { } expires)
+            {
+                cookie.Expires = expires.UtcDateTime;
+            }
+
+            cookieManager.AddOrUpdateCookie(cookie);
+        }
+
+        _log.Info($"Injected {cookies.Count} same-origin session cookie(s) into WebView2.");
+    }
+
+    /// <summary>
+    /// Reads WebView2 cookies back: deletes cookies outside the server origin, writes a renewed session back
+    /// through DPAPI, and treats a missing session cookie as a sign-out made in the page.
+    /// </summary>
+    private async Task SyncCookiesAsync(string reason)
+    {
+        var context = _context;
+        var bridge = _cookieBridge;
+        var core = _webView.CoreWebView2;
+        if (_cookieSyncRunning || context is null || bridge is null || core is null || IsDisposed)
+        {
+            return;
+        }
+
+        _cookieSyncRunning = true;
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var webCookies = await core.CookieManager.GetCookiesAsync(null);
+            var descriptors = webCookies.Select(ToDescriptor).ToList();
+
+            var foreign = bridge.SelectCookiesOutsideOrigin(descriptors, now);
+            foreach (var f in foreign)
+            {
+                var match = webCookies.FirstOrDefault(w => w.Name == f.Name && w.Domain == f.Domain && w.Path == f.Path);
+                if (match is not null)
+                {
+                    core.CookieManager.DeleteCookie(match);
+                }
+            }
+
+            if (foreign.Count > 0)
+            {
+                _log.Info($"Cookie sync ({reason}): deleted {foreign.Count} cookie(s) outside the server origin.");
+            }
+
+            var session = context.HttpClient.GetCurrentCookiesSnapshot();
+            if (session.Count == 0)
+            {
+                // Tray is signed out; OnTraySignedOut already cleared the page session.
+                return;
+            }
+
+            var decision = bridge.CompareWithSession(session, descriptors, now);
+            switch (decision.Kind)
+            {
+                case WebShellCookieSyncKind.Renewed:
+                    try
+                    {
+                        context.HttpClient.ReplaceAndPersistSessionCookies(decision.CookiesToPersist, context.HttpClient.UserDisplayName);
+                        _log.Info($"Cookie sync ({reason}): session renewed in the page, written back through DPAPI.");
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Error($"Cookie sync ({reason}): failed to write the renewed session back", ex);
+                        UserWarning?.Invoke($"主界面的登录续期未能保存到本机：{ex.Message}");
+                    }
+
+                    break;
+
+                case WebShellCookieSyncKind.SignedOutInWeb:
+                    _log.Info($"Cookie sync ({reason}): session cookie gone from the page, signing the tray out.");
+                    try
+                    {
+                        context.HttpClient.ClearSession();
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Error("Clearing the DPAPI session after a page sign-out failed", ex);
+                        UserWarning?.Invoke($"已在主界面退出登录，但清除本机凭据文件失败：{ex.Message}");
+                    }
+
+                    SignedOutInWeb?.Invoke();
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"Cookie sync ({reason}) failed", ex);
+        }
+        finally
+        {
+            _cookieSyncRunning = false;
+        }
+    }
+
+    private static WebShellCookieDescriptor ToDescriptor(CoreWebView2Cookie c) => new(
+        c.Name,
+        c.Value,
+        c.Domain,
+        c.Path,
+        c.IsSession ? null : new DateTimeOffset(c.Expires.ToUniversalTime(), TimeSpan.Zero),
+        c.IsSecure,
+        c.IsHttpOnly,
+        c.SameSite switch
+        {
+            CoreWebView2CookieSameSiteKind.Strict => WebShellCookieSameSite.Strict,
+            CoreWebView2CookieSameSiteKind.None => WebShellCookieSameSite.None,
+            _ => WebShellCookieSameSite.Lax,
+        });
 
     private Task<bool> EnsureWebViewAsync()
     {
@@ -123,7 +287,21 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         settings.IsGeneralAutofillEnabled = false;
         settings.IsStatusBarEnabled = false;
         core.DocumentTitleChanged += (_, _) =>
-            Text = string.IsNullOrWhiteSpace(core.DocumentTitle) ? "Mikan Hub" : $"Mikan Hub · {core.DocumentTitle}";
+        {
+            var title = core.DocumentTitle?.Trim() ?? string.Empty;
+            Text = title.Length == 0 ? "Mikan Hub"
+                : title.Contains("Mikan Hub", StringComparison.OrdinalIgnoreCase) ? title
+                : $"Mikan Hub · {title}";
+        };
+        core.NavigationCompleted += (_, e) =>
+        {
+            if (!e.IsSuccess)
+            {
+                _log.Warn($"Navigation failed: {e.WebErrorStatus} (HTTP {e.HttpStatusCode}).");
+            }
+
+            _ = SyncCookiesAsync("navigation");
+        };
 
         _log.Info($"WebView2 ready: runtime {environment.BrowserVersionString}, user data folder isolated under data directory.");
         return true;
@@ -164,6 +342,27 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
     public void OnTraySignedOut()
     {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        if (InvokeRequired)
+        {
+            Invoke(new Action(OnTraySignedOut));
+            return;
+        }
+
+        var core = _webView.CoreWebView2;
+        _cookieSyncTimer.Stop();
+        if (core is not null)
+        {
+            core.CookieManager.DeleteAllCookies();
+            core.Navigate("about:blank");
+        }
+
+        Hide();
+        _log.Info("Tray signed out: cleared WebView2 cookies and reset the main window.");
     }
 
     public void Shutdown()
@@ -183,10 +382,17 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         Close();
     }
 
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        _ = SyncCookiesAsync("close");
+        base.OnFormClosing(e);
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            _cookieSyncTimer.Dispose();
             _webView.Dispose();
             _windowIcon.Dispose();
         }
