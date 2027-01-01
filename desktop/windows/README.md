@@ -27,7 +27,8 @@ dotnet publish desktop/windows/OrangeHub.App/OrangeHub.App.csproj `
 
 Official release publishes must pass `-r win-x64`. Without a runtime identifier the
 WebView2 package copies `WebView2Loader.dll` for all three architectures (about 0.53 MB
-more). With `-r win-x64` the WebView2 reference adds about 0.95 MB to the publish output.
+more). With `-r win-x64` the publish output is `MikanHub.exe` plus one `WebView2Loader.dll`; the main
+window adds about 1.0 MB to it (1,059,256 bytes against the Phase 1 baseline, SDK 9.0.321).
 
 ## CLI & System Integration Flags
 
@@ -47,18 +48,18 @@ more). With `-r win-x64` the WebView2 reference adds about 0.95 MB to the publis
 ## Main Window (WebView2)
 
 - **Open it** from the tray menu **打开 Mikan Hub**, by double-clicking the tray icon, by starting `MikanHub.exe` again, or with `--open <route>`. Signed-out users get the login window instead. Reopening shows the window as it was left.
-- **Already signed in**: the tray's DPAPI session cookies for the server origin are injected into the WebView2 cookie store before navigation, so the Hub never shows its login page. Renewals made in the page are written back to DPAPI; signing out in the page signs the tray out (and vice versa). Cookies of any other site are deleted from the WebView2 profile.
-- **Private and hardened**: own user data folder (`<data dir>\WebView2`, isolated from Edge), no DevTools in Release, no default context menu, password saving / autofill and the status bar off. Logs go to `<data dir>\logs`.
-- **Links**: pages of the Mikan Hub server stay in the window (including `target=_blank`); other http(s) links open in the default browser; `javascript:`, `file:`, `data:` and other schemes are blocked and logged.
+- **Already signed in**: the tray's session cookies (`access_token` / `refresh_token`, host-only for the server host) are injected into WebView2 before navigation, so the Hub never shows its login page. A renewal in the page is written back to DPAPI and a renewal by the tray is pushed into the page; if both changed, the tray's value wins and you are told. Signing out in the page signs the tray out, and signing out, signing in again or switching servers in the tray resets the window. Before quitting, the app checks the page once more; if that cannot be confirmed it asks whether to retry or quit anyway. Failed checks are shown, not only logged.
+- **Private and hardened**: the browsing session is InPrivate (cookies, cache and storage stay in memory and are gone when the app exits) in its own user data folder (`<data dir>\WebView2`, isolated from Edge); no DevTools in Release, no default context menu, password saving / autofill and the status bar off. Logs go to `<data dir>\logs`.
+- **Links**: pages of the Mikan Hub server stay in the window (including `target=_blank`); other http(s) links open in the default browser; `javascript:`, `file:`, `data:` and other schemes are blocked and logged; requests to the server's host on another port or scheme are refused. A page that fails to load (network, certificate or server error) shows **重试 / 用系统浏览器打开 / 取消**.
 - **Files**: downloads are saved to the receive folder (same as 「小橘传书」, `Downloads\MikanHub` by default) with a prompt to open the folder, including several downloads in a row started by the Hub; upload buttons, including folder upload, use the normal Windows file and folder pickers.
 - **Permissions**: requests from other sites are denied; camera, microphone, notifications and similar keep the normal WebView2 prompt.
 - **Close = hide**: the close button hides the window and the app stays in the tray; only **退出 Mikan Hub** in the tray really quits.
 - **Theme**: the title bar and page follow the Windows light/dark app theme and update when it changes.
-- **Inside the window, 小橘传书 is this PC**: the Hub `/drop` page uses the tray client's device id, so the PC is registered once and never listed as its own send target.
+- **小橘传书 opens natively**: links, new windows and `--open /drop` to the Hub's `/drop` page open the tray's native send window instead (its list never contains this PC); the web page never runs in the main window, so it cannot register the PC a second time.
 
 ## Test Switches (E2E only)
 
-All are off by default and are honoured only together with `MIKANHUB_DESKTOP_DATA_DIR` (an isolated data directory that also isolates config, session, WebView2 data, logs and the single-instance names). Without it they are ignored and a warning is logged.
+All are off by default and are honoured only together with `MIKANHUB_DESKTOP_DATA_DIR` (an isolated data directory that also isolates config, session, WebView2 data, logs and the single-instance names; it may not be, or lie inside, the normal data directory). Without it they are ignored and a warning is logged. An isolated run never migrates, registers or toggles the Send To shortcut, the HKCU context menu or the global hotkey.
 
 | Variable | Effect |
 | --- | --- |
@@ -66,6 +67,6 @@ All are off by default and are honoured only together with `MIKANHUB_DESKTOP_DAT
 | `MIKANHUB_TEST_EXTERNAL_BROWSER=log` | Write cross-origin URLs to the log instead of opening the default browser |
 | `MIKANHUB_TEST_THEME=dark` / `light` | Force the main window theme |
 | `MIKANHUB_TEST_WEBVIEW2_UNAVAILABLE=1` | Start WebView2 from a missing runtime folder to show the unavailable-runtime dialog |
-| `MIKANHUB_TEST_E2E_HOOKS=1` | Accept `MikanHub.exe --e2e <action> ...` from a second instance: `tray-click <menu text>` and `tray-doubleclick` run the real tray handlers, `tray-menu-show`/`tray-menu-hide` show the tray menu for screenshots, `state <name>` and `eval <name> <script>` write JSON and `capture-web <name>.png` writes the page pixels to `<data dir>\e2e\<name>` |
+| `MIKANHUB_TEST_E2E_HOOKS=1` | Accept `MikanHub.exe --e2e <action> ...` from a second instance: `tray-click <menu text>` (打开 Mikan Hub, 发送剪贴板, 退出登录 and 退出 only) and `tray-doubleclick` run the real tray handlers, `click <x> <y>` is a trusted page click, `tray-menu-show`/`tray-menu-hide` show the tray menu for screenshots, `state <name>` and `eval <name> <script>` write JSON and `capture-web <name>.png` writes the page pixels to `<data dir>\e2e\<name>` |
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for layering, the session bridge and the navigation and failure policies.
