@@ -582,7 +582,19 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             return;
         }
 
-        if (MessageBox.Show(this, notice.Message, "Mikan Hub · 下载完成", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+        // Task dialog so the buttons are Chinese like the rest of the app (MessageBox uses the OS language).
+        var open = new TaskDialogButton("打开所在文件夹");
+        var close = new TaskDialogButton("关闭");
+        var page = new TaskDialogPage
+        {
+            Caption = "Mikan Hub · 下载完成",
+            Text = notice.Message,
+            Icon = TaskDialogIcon.Information,
+            AllowCancel = true,
+            Buttons = { open, close },
+            DefaultButton = close,
+        };
+        if (TaskDialog.ShowDialog(this, page) != open)
         {
             return;
         }
