@@ -113,17 +113,82 @@ final class WebShellSessionSyncTests: XCTestCase {
         XCTAssertTrue(back.hostOnly)
     }
 
-    func testInjectedThenReadBackCookieReconcilesAsUnchanged() throws {
+    /// 真实往返：注入用的 HTTPCookie 必须保留 HttpOnly；主窗启动时也按同样的读回结果核验注入是否成功。
+    func testInjectedCookieKeepsHttpOnlyAndReconcilesAsUnchanged() throws {
         let s: StoredSession = session("a")
         let injected: [WebCookieRecord] = WebCookieBridge.recordsToInject(session: s, serverUrl: server, now: now)
+        XCTAssertEqual(injected.count, 1)
         var readBack: [WebCookieRecord] = []
         for record in injected {
             let cookie: HTTPCookie = try XCTUnwrap(WebCookieBridge.httpCookie(for: record))
-            var mapped: WebCookieRecord = WebCookieBridge.record(from: cookie)
-            // WKHTTPCookieStore 会保留 HttpOnly；此处不依赖 HTTPCookie(properties:) 对 HttpOnly 键的解析细节。
-            mapped.httpOnly = record.httpOnly
-            readBack.append(mapped)
+            XCTAssertTrue(cookie.isHTTPOnly, "注入的会话 Cookie 必须是 HttpOnly")
+            XCTAssertTrue(cookie.isSecure)
+            readBack.append(WebCookieBridge.record(from: cookie))
         }
         XCTAssertEqual(WebCookieBridge.reconcile(session: s, webCookies: readBack, serverUrl: server, now: now), .unchanged)
+    }
+
+    /// 同一份 HTTPCookie 的 properties 里，HttpOnly 正是以 "HttpOnly" 键出现（注入时使用的键名）。
+    func testHttpOnlyPropertyKeyMatchesFoundationRepresentation() throws {
+        let cookies: [HTTPCookie] = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": "access_token=abc; Path=/; Secure; HttpOnly"], for: server)
+        let parsed: HTTPCookie = try XCTUnwrap(cookies.first)
+        let props: [HTTPCookiePropertyKey: Any] = try XCTUnwrap(parsed.properties)
+        XCTAssertNotNil(props[HTTPCookiePropertyKey("HttpOnly")])
+        let rebuilt: HTTPCookie = try XCTUnwrap(HTTPCookie(properties: props))
+        XCTAssertTrue(rebuilt.isHTTPOnly)
+    }
+
+    // MARK: Renewal identity (GET /api/family/me)
+
+    func testRenewalCommitsOnlyForTheSameUser() {
+        let baseline: StoredSession = session("a", user: "u1")
+        XCTAssertEqual(WebShellRenewal.verdict(baseline: baseline, check: SessionCheckResult(authenticated: true, userId: "u1", displayName: "我")), .commit)
+        XCTAssertEqual(WebShellRenewal.verdict(baseline: baseline, check: SessionCheckResult(authenticated: true, userId: "u2", displayName: "别人")), .accountChanged)
+        XCTAssertEqual(WebShellRenewal.verdict(baseline: baseline, check: SessionCheckResult(authenticated: false, userId: nil, displayName: nil)), .signedOut)
+        XCTAssertEqual(WebShellRenewal.verdict(baseline: baseline, check: SessionCheckResult(authenticated: true, userId: nil, displayName: nil)), .unverifiable)
+        let anonymous: StoredSession = StoredSession(serverUrl: "https://mikanhub.local", cookies: [access("a")], userId: nil)
+        XCTAssertEqual(WebShellRenewal.verdict(baseline: anonymous, check: SessionCheckResult(authenticated: true, userId: "u1", displayName: nil)), .unverifiable)
+    }
+
+    // MARK: Stale credentials after renewal
+
+    func testOld401DoesNotEndRenewedSession() {
+        let old: StoredSession = session("a")
+        let renewed: StoredSession = session("b")
+        XCTAssertFalse(SessionCredentialPolicy.unauthorizedEndsSession(failed: old, current: renewed), "续期前的旧请求晚到的 401 不能清掉新会话")
+        XCTAssertTrue(SessionCredentialPolicy.unauthorizedEndsSession(failed: renewed, current: renewed))
+        XCTAssertFalse(SessionCredentialPolicy.unauthorizedEndsSession(failed: renewed, current: nil))
+        XCTAssertTrue(SessionCredentialPolicy.unauthorizedEndsSession(failed: nil, current: renewed))
+    }
+
+    func testPinnedClientAfterRenewalSendsNewCookie() throws {
+        let api: APIClient = APIClient(transport: MockTransport(), vault: SessionVault(store: InMemorySecureDataStore())) { nil }
+        let renewed: StoredSession = StoredSession(serverUrl: "https://mikanhub.local", cookies: [StoredCookie(name: "access_token", value: "b", domain: "mikanhub.local", secure: true)], userId: "u1")
+        let request: URLRequest = try api.pinned(to: renewed).makeRequest("GET", "/api/drop/devices")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "access_token=b")
+    }
+
+    // MARK: Sync ordering and quit
+
+    func testSequencerDropsOutOfOrderResults() {
+        var sequencer: WebCookieSyncSequencer = WebCookieSyncSequencer()
+        let first: UInt64 = sequencer.next()
+        let second: UInt64 = sequencer.next()
+        XCTAssertFalse(sequencer.isCurrent(first), "挂起期间被取消的旧读取结果必须丢弃")
+        XCTAssertTrue(sequencer.isCurrent(second))
+        let flush: UInt64 = sequencer.next()
+        XCTAssertFalse(sequencer.isCurrent(second))
+        XCTAssertTrue(sequencer.isCurrent(flush))
+    }
+
+    func testQuitOnlyProceedsSilentlyAfterConfirmedSync() {
+        XCTAssertEqual(WebShellQuitPolicy.decision(after: .synced), .quit)
+        guard case .askUser(let text) = WebShellQuitPolicy.decision(after: .failed("钥匙串写入失败")) else {
+            return XCTFail("同步失败时必须询问用户，不能静默退出")
+        }
+        XCTAssertTrue(text.contains("钥匙串写入失败"))
+        guard case .askUser = WebShellQuitPolicy.decision(after: .superseded) else {
+            return XCTFail("状态仍在变化时必须询问用户")
+        }
     }
 }
