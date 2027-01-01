@@ -174,4 +174,13 @@ public struct ReconnectBackoff: Sendable {
     public mutating func reset() {
         attempt = 0
     }
+
+    /// 连接稳定这么久之后，即使随后出错断开也把退避清零。
+    public static let stableConnectionInterval: TimeInterval = 30
+
+    /// 只对「补收已成功」的订阅调用：正常结束，或出错前已稳定连接足够久，才清零退避。
+    /// 补收失败、连上后很快 401 / 出错的循环一律不清零，退避持续增长，不会原地空转。
+    public static func shouldReset(endedWithError: Bool, connectedFor: TimeInterval, stableAfter: TimeInterval = stableConnectionInterval) -> Bool {
+        !endedWithError || connectedFor >= stableAfter
+    }
 }

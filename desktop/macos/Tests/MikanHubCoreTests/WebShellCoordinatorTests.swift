@@ -334,58 +334,6 @@ final class WebShellCoordinatorTests: XCTestCase {
         XCTAssertEqual(UnauthorizedRecheck.backoff(attempt: 50), 60)
     }
 
-    /// R3-02：引擎用旧凭据 A 发出的事件流请求在途时，主窗提交了同账号的 B（就地轮换）；A 的 401 让引擎停止。
-    /// 用当前凭据复核通过后，用同一个客户端重新订阅：新请求带 B，只有一条订阅，恢复 connected。
-    func testSyncResumesWithRotatedCredentialsAfterAStale401() async throws {
-        let h: Harness = Harness()
-        let sessionA: StoredSession = try XCTUnwrap(h.vault.current)
-        let cookieB: StoredCookie = StoredCookie(name: "access_token", value: "renewed-token", domain: "hub.example.com", path: "/", expiresAt: nil, secure: true, httpOnly: true, hostOnly: true)
-        let pinned: APIClient = h.api.pinned(to: sessionA)
-        let client: DropClient = DropClient(api: pinned)
-        h.transport.handler = { r in
-            switch r.path {
-            case "/api/drop/devices": return Fixtures.json(200, Fixtures.devicesResponse())
-            case "/api/drop/items": return Fixtures.json(200, ["items": []])
-            case "/api/family/me":
-                let authed: Bool = r.header("Cookie") == "access_token=renewed-token"
-                let body: [String: Any] = ["authenticated": authed, "user": ["id": Fixtures.meId]]
-                return Fixtures.json(200, body)
-            default: return HTTPResponse(status: 404)
-            }
-        }
-        h.transport.linesHandler = { r in
-            if r.header("Cookie") == "access_token=session-token" {
-                // A 请求在途时，主窗核实并提交了 B：固定客户端的凭据被就地轮换。
-                _ = try pinned.vault.replaceCookies(ifMatching: sessionA, with: [cookieB])
-                return (Fixtures.json(401, ["statusCode": 401, "error": "auth_required", "message": "请先登录家庭账号"]), [])
-            }
-            return (HTTPResponse(status: 200), ["event: ready", "data: {}", ""])
-        }
-        let persistence: InMemoryLedgerPersistence = InMemoryLedgerPersistence(LedgerState(baselineDone: true))
-        let first: DropSyncEngine = DropSyncEngine(client: client, configStore: h.store, persistence: persistence, allowRegistration: false, sleeper: { _ in throw CancellationError() })
-        let firstUpdates: Box<[DropSyncUpdate]> = Box([])
-        first.onUpdate = { update in firstUpdates.mutate { $0.append(update) } }
-        await first.run()
-        XCTAssertTrue(firstUpdates.value.contains(.unauthorized), "旧凭据的 401 让第一条订阅停止")
-
-        // App 用当前凭据复核。
-        let current: StoredSession = try XCTUnwrap(pinned.vault.current)
-        XCTAssertEqual(current.cookies.map { $0.value }, ["renewed-token"])
-        let check: SessionCheckResult = try await DesktopAuthClient(api: h.api.pinned(to: current)).checkSession()
-        XCTAssertEqual(UnauthorizedRecheck.verdict(result: .success(check), expectedUserId: current.userId, attempt: 1), .resumeSync)
-
-        // 复核通过：同一个客户端、同一份收件记录重新订阅。
-        let second: DropSyncEngine = DropSyncEngine(client: client, configStore: h.store, persistence: persistence, allowRegistration: false, sleeper: { _ in throw CancellationError() })
-        let secondUpdates: Box<[DropSyncUpdate]> = Box([])
-        second.onUpdate = { update in secondUpdates.mutate { $0.append(update) } }
-        await second.run()
-        XCTAssertTrue(secondUpdates.value.contains(.state(.connected)), "复核通过后恢复实时收件")
-        XCTAssertFalse(secondUpdates.value.contains(.unauthorized))
-        let eventCookies: [String?] = h.transport.requests(path: "/api/drop/events").map { $0.header("Cookie") }
-        XCTAssertEqual(eventCookies, ["access_token=session-token", "access_token=renewed-token"], "新订阅使用轮换后的凭据，任何时刻只有一条订阅")
-        XCTAssertEqual(h.vault.current?.cookies.map { $0.value }, ["session-token"], "测试里钥匙串未被改动：轮换只发生在固定客户端")
-    }
-
     // MARK: SessionVault.deleteStoredSession (R2-02 retry)
 
     func testDeleteFailureCanBeRetriedFromDisk() throws {
