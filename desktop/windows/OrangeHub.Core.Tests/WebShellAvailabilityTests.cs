@@ -52,7 +52,11 @@ public sealed class WebShellAvailabilityTests
         Assert.Equal(kind, result.Failure!.Kind);
         Assert.Contains("系统浏览器", result.Failure.UserMessage);
         Assert.False(string.IsNullOrWhiteSpace(result.Failure.TechnicalDetail));
-        Assert.Equal(new[] { WebShellFallbackAction.OpenInSystemBrowser }, result.Failure.FallbackActions);
+        Assert.Equal(
+            kind == WebShellFailureKind.NavigationFailed
+                ? new[] { WebShellFallbackAction.Retry, WebShellFallbackAction.OpenInSystemBrowser }
+                : new[] { WebShellFallbackAction.OpenInSystemBrowser },
+            result.Failure.FallbackActions);
     }
 
     [Fact]

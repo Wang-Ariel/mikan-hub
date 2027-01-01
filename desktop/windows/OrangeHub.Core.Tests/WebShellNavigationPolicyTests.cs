@@ -9,10 +9,11 @@ public sealed class WebShellNavigationPolicyTests
 
     [Theory]
     [InlineData("https://hub.example.com/")]
-    [InlineData("https://hub.example.com/drop?x=1#y")]
+    [InlineData("https://hub.example.com/family?x=1#y")]
     [InlineData("https://HUB.Example.COM/home")]
     [InlineData("https://hub.example.com:443/home")]
-    [InlineData("https://hub.example.com./home")]
+    [InlineData("https://hub.example.com/dropbox")]
+    [InlineData("https://hub.example.com/drop/manifest.webmanifest")]
     public void SameOrigin_StaysInShell(string url) =>
         Assert.Equal(WebShellNavigationAction.AllowInShell, Policy.Evaluate(url));
 
@@ -23,6 +24,7 @@ public sealed class WebShellNavigationPolicyTests
     [InlineData("https://sub.hub.example.com/")]
     [InlineData("https://hub.example.com.evil.example/")]
     [InlineData("https://user:pw@hub.example.com/")]
+    [InlineData("https://hub.example.com./home")]
     public void CrossOrigin_GoesToSystemBrowser(string url) =>
         Assert.Equal(WebShellNavigationAction.OpenInSystemBrowser, Policy.Evaluate(url));
 
@@ -56,6 +58,31 @@ public sealed class WebShellNavigationPolicyTests
     [InlineData("file:///C:/x", true, WebShellNavigationAction.Block)]
     public void Frames_StayOrBlock_AndOnlyUserClicksLeave(string url, bool userInitiated, WebShellNavigationAction expected) =>
         Assert.Equal(expected, Policy.EvaluateFrame(url, userInitiated));
+
+    [Theory]
+    [InlineData("https://hub.example.com/drop")]
+    [InlineData("https://hub.example.com/drop/")]
+    [InlineData("https://hub.example.com/DROP?x=1")]
+    [InlineData("https://hub.example.com/drop#send")]
+    public void DropPage_OpensTheNativeSendWindow(string url)
+    {
+        Assert.Equal(WebShellNavigationAction.OpenNativeDrop, Policy.Evaluate(url));
+        Assert.Equal(WebShellNavigationAction.OpenNativeDrop, Policy.EvaluateNewWindow(url));
+        Assert.Equal(WebShellNavigationAction.Block, Policy.EvaluateFrame(url, isUserInitiated: true));
+    }
+
+    [Fact]
+    public void OtherServersDropPage_IsJustCrossOrigin() =>
+        Assert.Equal(WebShellNavigationAction.OpenInSystemBrowser, Policy.Evaluate("https://other.example.com/drop"));
+
+    [Theory]
+    [InlineData("https://hub.example.com:8443/api/x", true)]
+    [InlineData("http://hub.example.com/api/x", true)]
+    [InlineData("https://hub.example.com/api/x", false)]
+    [InlineData("https://other.example.com:8443/", false)]
+    [InlineData("https://hub.example.com.:443/", false)]
+    public void SameHostOtherOrigin_IsDetected(string url, bool expected) =>
+        Assert.Equal(expected, Policy.IsSameHostOtherOrigin(url));
 
     [Fact]
     public void NewWindow_UsesSamePolicy()

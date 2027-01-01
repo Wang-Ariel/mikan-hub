@@ -21,6 +21,9 @@ public enum WebShellFallbackAction
 {
     /// <summary>Open the server URL in the system default browser.</summary>
     OpenInSystemBrowser,
+
+    /// <summary>Try the same page again in the shell.</summary>
+    Retry,
 }
 
 /// <summary>An explicit, user-facing failure of the web shell.</summary>
@@ -94,6 +97,8 @@ public sealed record WebShellAvailability
             kind,
             message,
             string.IsNullOrWhiteSpace(technicalDetail) ? kind.ToString() : technicalDetail,
-            new[] { WebShellFallbackAction.OpenInSystemBrowser });
+            kind == WebShellFailureKind.NavigationFailed
+                ? new[] { WebShellFallbackAction.Retry, WebShellFallbackAction.OpenInSystemBrowser }
+                : new[] { WebShellFallbackAction.OpenInSystemBrowser });
     }
 }

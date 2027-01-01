@@ -17,6 +17,7 @@ public sealed record WebShellFailurePrompt(
     int DefaultOptionIndex)
 {
     public const string OpenInBrowserLabel = "用系统浏览器打开";
+    public const string RetryLabel = "重试";
     public const string CancelLabel = "取消";
 
     public static WebShellFailurePrompt Create(WebShellFailure failure)
@@ -28,14 +29,18 @@ public sealed record WebShellFailurePrompt(
             options.Add(fallback switch
             {
                 WebShellFallbackAction.OpenInSystemBrowser => new WebShellPromptOption(OpenInBrowserLabel, fallback),
+                WebShellFallbackAction.Retry => new WebShellPromptOption(RetryLabel, fallback),
                 _ => throw new ArgumentOutOfRangeException(nameof(failure), fallback, null),
             });
         }
 
         options.Add(new WebShellPromptOption(CancelLabel, null));
-        var heading = failure.Kind == WebShellFailureKind.RuntimeUnavailable
-            ? "缺少 WebView2 运行时"
-            : "无法在客户端内打开 Mikan Hub";
+        var heading = failure.Kind switch
+        {
+            WebShellFailureKind.RuntimeUnavailable => "缺少 WebView2 运行时",
+            WebShellFailureKind.NavigationFailed => "Mikan Hub 页面加载失败",
+            _ => "无法在客户端内打开 Mikan Hub",
+        };
         return new WebShellFailurePrompt(
             "Mikan Hub",
             heading,
@@ -48,6 +53,37 @@ public sealed record WebShellFailurePrompt(
     /// <summary>Maps the clicked option (index into <see cref="Options"/>; -1 or out of range = dialog closed) to a fallback.</summary>
     public WebShellFallbackAction? ChoiceFor(int optionIndex) =>
         optionIndex >= 0 && optionIndex < Options.Count ? Options[optionIndex].Fallback : null;
+}
+
+/// <summary>
+/// Decides whether a finished top-level navigation in the shell failed in a way the user must see.
+/// Statuses are CoreWebView2WebErrorStatus names. Cancelled navigations (the shell's own cancels, a newer
+/// navigation) and aborted ones (a navigation that turned into a download) are not failures; an HTTP 4xx page
+/// is shown by the server itself. Network, TLS and HTTP 5xx errors are failures.
+/// </summary>
+public static class WebShellNavigationFailurePolicy
+{
+    public static WebShellFailure? Classify(bool isSuccess, string? webErrorStatus, int httpStatusCode)
+    {
+        if (isSuccess && httpStatusCode < 500)
+        {
+            return null;
+        }
+
+        var status = webErrorStatus ?? string.Empty;
+        if (status is "OperationCanceled" or "ConnectionAborted")
+        {
+            return null;
+        }
+
+        if (httpStatusCode is >= 400 and < 500 && status is "" or "Unknown")
+        {
+            return null;
+        }
+
+        var detail = httpStatusCode > 0 ? $"{status} (HTTP {httpStatusCode})" : status;
+        return WebShellAvailability.Failed(WebShellFailureKind.NavigationFailed, string.IsNullOrWhiteSpace(detail) ? null : detail).Failure;
+    }
 }
 
 /// <summary>Maps an exception from starting WebView2 to a failure kind.</summary>

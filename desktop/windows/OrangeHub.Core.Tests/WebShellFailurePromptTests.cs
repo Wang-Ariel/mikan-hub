@@ -6,11 +6,43 @@ namespace OrangeHub.Core.Tests;
 
 public sealed class WebShellFailurePromptTests
 {
+    [Fact]
+    public void LoadFailure_OffersRetryBrowserAndCancel_WithCancelAsDefault()
+    {
+        var prompt = WebShellFailurePrompt.Create(WebShellAvailability.Failed(WebShellFailureKind.NavigationFailed, "x").Failure!);
+        Assert.Equal(new[] { "重试", "用系统浏览器打开", "取消" }, prompt.Options.Select(o => o.Label).ToArray());
+        Assert.Equal(2, prompt.DefaultOptionIndex);
+        Assert.Null(prompt.ChoiceFor(-1));
+        Assert.Equal(WebShellFallbackAction.Retry, prompt.ChoiceFor(0));
+        Assert.Equal("Mikan Hub 页面加载失败", prompt.Heading);
+    }
+
+    [Theory]
+    [InlineData(true, "Unknown", 200, false)]
+    [InlineData(false, "OperationCanceled", 0, false)]
+    [InlineData(false, "ConnectionAborted", 0, false)]
+    [InlineData(false, "Unknown", 404, false)]
+    [InlineData(false, "CannotConnect", 0, true)]
+    [InlineData(false, "HostNameNotResolved", 0, true)]
+    [InlineData(false, "Timeout", 0, true)]
+    [InlineData(false, "CertificateIsInvalid", 0, true)]
+    [InlineData(false, "Unknown", 502, true)]
+    [InlineData(true, "Unknown", 503, true)]
+    public void LoadFailures_AreClassified(bool isSuccess, string status, int http, bool isFailure)
+    {
+        var failure = WebShellNavigationFailurePolicy.Classify(isSuccess, status, http);
+        Assert.Equal(isFailure, failure is not null);
+        if (failure is not null)
+        {
+            Assert.Equal(WebShellFailureKind.NavigationFailed, failure.Kind);
+            Assert.True(failure.RequiresUserChoice);
+        }
+    }
+
     [Theory]
     [InlineData(WebShellFailureKind.RuntimeUnavailable)]
     [InlineData(WebShellFailureKind.CoreWebView2InitFailed)]
     [InlineData(WebShellFailureKind.UserDataFolderNotWritable)]
-    [InlineData(WebShellFailureKind.NavigationFailed)]
     public void Prompt_OffersBrowserAndCancel_WithCancelAsDefault(WebShellFailureKind kind)
     {
         var failure = WebShellAvailability.Failed(kind, "detail-x").Failure!;

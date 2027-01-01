@@ -18,7 +18,7 @@ public sealed class WebShellPermissionPolicyTests
     [InlineData("Microphone")]
     [InlineData("Geolocation")]
     public void OtherSameOriginPermissions_KeepTheWebView2Prompt(string kind) =>
-        Assert.Equal(WebShellPermissionDecision.Default, WebShellPermissionPolicy.Decide(Nav, kind, "https://hub.example.com/drop"));
+        Assert.Equal(WebShellPermissionDecision.Default, WebShellPermissionPolicy.Decide(Nav, kind, "https://hub.example.com/family"));
 
     [Theory]
     [InlineData("https://evil.example/")]
