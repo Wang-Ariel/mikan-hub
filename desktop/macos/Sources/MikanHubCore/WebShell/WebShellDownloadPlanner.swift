@@ -10,6 +10,19 @@ public enum WebShellDownloadError: Error, Equatable, Sendable {
     case outsideDownloadsDirectory
 }
 
+extension WebShellDownloadError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .pathTraversal(let name):
+            return "文件名「\(name)」包含路径分隔符，已拒绝保存"
+        case .tooManyConflicts(let name):
+            return "下载目录里已有太多名为「\(name)」的同名文件，请先清理后重试"
+        case .outsideDownloadsDirectory:
+            return "保存位置不在下载目录内，已拒绝保存"
+        }
+    }
+}
+
 /// 下载文件名清洗与目标路径决策（只依赖 Foundation，可单测）。
 public struct WebShellDownloadPlanner: Sendable {
     public static let maxFileNameBytes: Int = 255
