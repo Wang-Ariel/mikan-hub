@@ -22,7 +22,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     private readonly DesktopDataLocation _dataLocation;
     private readonly DesktopLog _log;
     private readonly WebShellTestSwitches _testSwitches;
-    private readonly WebView2 _webView;
+    private WebView2 _webView;
     private readonly Icon _windowIcon;
     private readonly System.Windows.Forms.Timer _cookieSyncTimer;
     private Task<bool>? _initTask;
@@ -59,12 +59,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         _windowIcon = TrayIconFactory.CreateStatusIcon(DropConnectionState.Connected);
         Icon = _windowIcon;
 
-        _webView = new WebView2
-        {
-            Dock = DockStyle.Fill,
-            DefaultBackgroundColor = Color.White,
-        };
-        Controls.Add(_webView);
+        _webView = CreateWebViewControl();
 
         // Low-frequency read-back of renewals or a sign-out made by the page.
         _cookieSyncTimer = new System.Windows.Forms.Timer { Interval = (int)CookieSyncInterval.TotalMilliseconds };
@@ -113,7 +108,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             ?? throw new InvalidOperationException("尚未配置 Mikan Hub 服务器地址，请先登录。");
         var target = WebShellRoute.Resolve(serverUri, relativeRoute);
 
-        if (!await EnsureWebViewAsync())
+        if (!await EnsureWebViewAsync(target))
         {
             return;
         }
@@ -306,23 +301,80 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             _ => WebShellCookieSameSite.Lax,
         });
 
-    private Task<bool> EnsureWebViewAsync()
+    private WebView2 CreateWebViewControl()
+    {
+        var webView = new WebView2
+        {
+            Dock = DockStyle.Fill,
+            DefaultBackgroundColor = BackColor == Color.Empty ? Color.White : BackColor,
+        };
+        Controls.Add(webView);
+        return webView;
+    }
+
+    private Task<bool> EnsureWebViewAsync(Uri target)
     {
         // A failed start is not cached: the next open retries.
         if (_initTask is null || (_initTask.IsCompleted && !_initTask.Result))
         {
-            _initTask = InitializeWebViewAsync();
+            _initTask = InitializeWebViewAsync(target);
         }
 
         return _initTask;
     }
 
-    private async Task<bool> InitializeWebViewAsync()
+    /// <summary>
+    /// Starts WebView2. Every failure (runtime missing, data folder not writable, CoreWebView2 init error)
+    /// is logged and shown in an explicit dialog; the system browser is used only if the user picks it.
+    /// </summary>
+    private async Task<bool> InitializeWebViewAsync(Uri target)
     {
+        // Test switch: a runtime folder that does not exist behaves like a machine without WebView2.
+        var browserFolder = _testSwitches.SimulateRuntimeUnavailable
+            ? Path.Combine(_dataLocation.DataDirectory, "test-missing-webview2-runtime")
+            : null;
+
+        string? runtimeVersion = null;
+        Exception? probeError = null;
+        try
+        {
+            runtimeVersion = CoreWebView2Environment.GetAvailableBrowserVersionString(browserFolder);
+        }
+        catch (Exception ex)
+        {
+            probeError = ex;
+        }
+
+        var availability = WebShellAvailability.FromRuntimeProbe(runtimeVersion, probeError);
+        if (availability.Failure is { } runtimeFailure)
+        {
+            return FailStartup(runtimeFailure, target);
+        }
+
         var userDataFolder = _dataLocation.WebViewUserDataFolder;
-        Directory.CreateDirectory(userDataFolder);
-        var environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
-        await _webView.EnsureCoreWebView2Async(environment);
+        try
+        {
+            Directory.CreateDirectory(userDataFolder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return FailStartup(WebShellAvailability.FromException(WebShellFailureKind.UserDataFolderNotWritable, ex).Failure!, target);
+        }
+
+        CoreWebView2Environment environment;
+        try
+        {
+            environment = await CoreWebView2Environment.CreateAsync(browserFolder, userDataFolder);
+            await _webView.EnsureCoreWebView2Async(environment);
+        }
+        catch (Exception ex)
+        {
+            // The control cannot be initialized again after a failed start: replace it for the next attempt.
+            Controls.Remove(_webView);
+            _webView.Dispose();
+            _webView = CreateWebViewControl();
+            return FailStartup(WebShellAvailability.FromException(WebShellFailureClassifier.Classify(ex), ex).Failure!, target);
+        }
 
         var core = _webView.CoreWebView2;
         var settings = core.Settings;
@@ -361,6 +413,38 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
         _log.Info($"WebView2 ready: runtime {environment.BrowserVersionString}, user data folder isolated under data directory.");
         return true;
+    }
+
+    private bool FailStartup(WebShellFailure failure, Uri target)
+    {
+        _log.Error($"Main window unavailable ({failure.Kind}): {failure.TechnicalDetail}");
+        var prompt = WebShellFailurePrompt.Create(failure);
+        var buttons = prompt.Options.Select(o => new TaskDialogButton(o.Label)).ToList();
+        var page = new TaskDialogPage
+        {
+            Caption = prompt.Caption,
+            Heading = prompt.Heading,
+            Text = prompt.Message,
+            Icon = TaskDialogIcon.Error,
+            Footnote = new TaskDialogFootnote(prompt.TechnicalDetail),
+            AllowCancel = true,
+            SizeToContent = true,
+        };
+        foreach (var button in buttons)
+        {
+            page.Buttons.Add(button);
+        }
+
+        page.DefaultButton = buttons[prompt.DefaultOptionIndex];
+        var clicked = TaskDialog.ShowDialog(page, TaskDialogStartupLocation.CenterScreen);
+        var choice = prompt.ChoiceFor(buttons.IndexOf(clicked));
+        _log.Info($"Main window failure dialog closed: {(choice is null ? "cancel" : choice.ToString())}.");
+        if (choice == WebShellFallbackAction.OpenInSystemBrowser)
+        {
+            OpenInSystemBrowser(target.AbsoluteUri, "fallback");
+        }
+
+        return false;
     }
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)

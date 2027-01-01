@@ -13,15 +13,20 @@ public sealed record WebShellTestSwitches
     /// <summary>"dark" or "light": force the main window theme instead of following Windows.</summary>
     public const string ThemeVariable = "MIKANHUB_TEST_THEME";
 
+    /// <summary>"1": start WebView2 from a missing runtime folder to exercise the unavailable-runtime dialog.</summary>
+    public const string SimulateRuntimeUnavailableVariable = "MIKANHUB_TEST_WEBVIEW2_UNAVAILABLE";
+
     public static WebShellTestSwitches None { get; } = new();
 
     public bool ExternalBrowserLogOnly { get; init; }
 
     public WebShellThemePreference Theme { get; init; } = WebShellThemePreference.System;
 
+    public bool SimulateRuntimeUnavailable { get; init; }
+
     public IReadOnlyList<string> Warnings { get; init; } = Array.Empty<string>();
 
-    public bool AnyEnabled => ExternalBrowserLogOnly || Theme != WebShellThemePreference.System;
+    public bool AnyEnabled => ExternalBrowserLogOnly || Theme != WebShellThemePreference.System || SimulateRuntimeUnavailable;
 
     public static WebShellTestSwitches Parse(Func<string, string?> getEnvironmentVariable, bool isIsolatedDataDirectory)
     {
@@ -29,7 +34,8 @@ public sealed record WebShellTestSwitches
         var warnings = new List<string>();
         var externalBrowser = Read(getEnvironmentVariable, ExternalBrowserVariable);
         var theme = Read(getEnvironmentVariable, ThemeVariable);
-        var requested = externalBrowser is not null || theme is not null;
+        var unavailable = Read(getEnvironmentVariable, SimulateRuntimeUnavailableVariable);
+        var requested = externalBrowser is not null || theme is not null || unavailable is not null;
 
         if (requested && !isIsolatedDataDirectory)
         {
@@ -67,11 +73,30 @@ public sealed record WebShellTestSwitches
             }
         }
 
-        return new WebShellTestSwitches { ExternalBrowserLogOnly = logOnly, Theme = themePreference, Warnings = warnings };
+        var simulateUnavailable = false;
+        if (unavailable is not null)
+        {
+            if (unavailable == "1")
+            {
+                simulateUnavailable = true;
+            }
+            else
+            {
+                warnings.Add($"{SimulateRuntimeUnavailableVariable}: unsupported value ignored (use \"1\").");
+            }
+        }
+
+        return new WebShellTestSwitches
+        {
+            ExternalBrowserLogOnly = logOnly,
+            Theme = themePreference,
+            SimulateRuntimeUnavailable = simulateUnavailable,
+            Warnings = warnings,
+        };
     }
 
     public override string ToString() =>
-        $"externalBrowser={(ExternalBrowserLogOnly ? "log" : "open")}, theme={Theme}";
+        $"externalBrowser={(ExternalBrowserLogOnly ? "log" : "open")}, theme={Theme}, simulateRuntimeUnavailable={SimulateRuntimeUnavailable}";
 
     private static string? Read(Func<string, string?> getEnvironmentVariable, string name)
     {

@@ -51,6 +51,20 @@ public sealed class WebShellTestSwitchesTests
     }
 
     [Fact]
+    public void RuntimeUnavailableSimulation_NeedsValueOneAndIsolation()
+    {
+        var on = WebShellTestSwitches.Parse(Env((WebShellTestSwitches.SimulateRuntimeUnavailableVariable, "1")), isIsolatedDataDirectory: true);
+        Assert.True(on.SimulateRuntimeUnavailable);
+
+        var wrong = WebShellTestSwitches.Parse(Env((WebShellTestSwitches.SimulateRuntimeUnavailableVariable, "yes")), isIsolatedDataDirectory: true);
+        Assert.False(wrong.SimulateRuntimeUnavailable);
+        Assert.Single(wrong.Warnings);
+
+        var notIsolated = WebShellTestSwitches.Parse(Env((WebShellTestSwitches.SimulateRuntimeUnavailableVariable, "1")), isIsolatedDataDirectory: false);
+        Assert.False(notIsolated.SimulateRuntimeUnavailable);
+    }
+
+    [Fact]
     public void UnknownValue_IsIgnored_WithWarning()
     {
         var s = WebShellTestSwitches.Parse(Env((WebShellTestSwitches.ExternalBrowserVariable, "on")), isIsolatedDataDirectory: true);
