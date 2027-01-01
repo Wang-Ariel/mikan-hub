@@ -1,7 +1,7 @@
 // swift-tools-version:5.9
 // Mikan Hub native macOS menu-bar client (「小橘传书」).
 // Zero third-party dependencies: Foundation / Security in MikanHubCore,
-// SwiftUI / AppKit / UserNotifications / ServiceManagement / Carbon (hotkey) in MikanHubApp.
+// SwiftUI / AppKit / WebKit (main window) / UserNotifications / ServiceManagement / Carbon (hotkey) in MikanHubApp.
 import PackageDescription
 
 let package = Package(
@@ -21,7 +21,8 @@ let package = Package(
         .executableTarget(
             name: "MikanHubApp",
             dependencies: ["MikanHubCore"],
-            path: "Sources/MikanHubApp"
+            path: "Sources/MikanHubApp",
+            linkerSettings: [.linkedFramework("WebKit")]
         ),
         .testTarget(
             name: "MikanHubCoreTests",
