@@ -302,6 +302,9 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         core.NavigationStarting += OnNavigationStarting;
         core.FrameNavigationStarting += OnFrameNavigationStarting;
         core.NewWindowRequested += OnNewWindowRequested;
+        core.DownloadStarting += OnDownloadStarting;
+        // <input type="file"> (including webkitdirectory folder pickers) is left to WebView2's native
+        // file/folder dialogs: no handler intercepts it.
         core.NavigationCompleted += (_, e) =>
         {
             if (!e.IsSuccess)
@@ -380,6 +383,71 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         {
             _log.Error($"Opening {DescribeForLog(url)} in the system browser failed", ex);
             MessageBox.Show(this, $"无法用系统浏览器打开这个链接：{ex.Message}\n\n{url}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    /// <summary>Saves downloads into the receive folder under a sanitized, non-colliding name.</summary>
+    private void OnDownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
+    {
+        string target;
+        try
+        {
+            var folder = WebShellDownloadReport.ChooseFolder(_context?.ConfigStore.Load().DownloadDirectory);
+            Directory.CreateDirectory(folder);
+            target = WebShellDownloadPathPolicy.ResolveTargetPath(Path.GetFileName(e.ResultFilePath), folder);
+        }
+        catch (Exception ex)
+        {
+            e.Cancel = true;
+            _log.Error("Download rejected: no valid target path", ex);
+            BeginInvoke(() => MessageBox.Show(this, $"无法保存下载的文件：{ex.Message}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error));
+            return;
+        }
+
+        e.ResultFilePath = target;
+        e.Handled = true; // our own completion prompt replaces the WebView2 download flyout
+        var operation = e.DownloadOperation;
+        _log.Info($"Download started: {Path.GetFileName(target)}");
+        operation.StateChanged += (_, _) =>
+        {
+            if (operation.State == CoreWebView2DownloadState.InProgress)
+            {
+                return;
+            }
+
+            var path = operation.ResultFilePath;
+            var notice = operation.State == CoreWebView2DownloadState.Completed
+                ? WebShellDownloadReport.Completed(path)
+                : WebShellDownloadReport.Interrupted(Path.GetFileName(path), operation.InterruptReason.ToString());
+            _log.Info($"Download {operation.State}: {Path.GetFileName(path)} ({operation.InterruptReason}).");
+            if (notice.NotifyUser)
+            {
+                BeginInvoke(() => ShowDownloadNotice(notice, path));
+            }
+        };
+    }
+
+    private void ShowDownloadNotice(WebShellDownloadNotice notice, string path)
+    {
+        if (!notice.OfferOpenFolder)
+        {
+            MessageBox.Show(this, notice.Message, "Mikan Hub · 下载", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        if (MessageBox.Show(this, notice.Message, "Mikan Hub · 下载完成", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { $"/select,{path}" }, UseShellExecute = false });
+        }
+        catch (Exception ex)
+        {
+            _log.Error("Opening the download folder failed", ex);
+            MessageBox.Show(this, $"无法打开所在文件夹：{ex.Message}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
