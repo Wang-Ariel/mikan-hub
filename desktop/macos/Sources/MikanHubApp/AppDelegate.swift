@@ -16,6 +16,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mai
     /// 主窗口可见 → `.regular`（Dock 图标），全部隐藏 → `.accessory`（菜单栏驻留）。
     private var activation = MainWindowActivationPolicy()
     private var mainMenuInstalled = false
+    /// 退出前正在等待主窗口把登录状态同步到钥匙串（applicationShouldTerminate 返回了 terminateLater）。
+    private var quitFlushInProgress = false
+    /// 每次退出尝试的编号：上一次尝试遗留的超时任务不会影响新的尝试。
+    private var quitAttempt: UInt64 = 0
+    /// 退出前同步的最长等待时间，超时即询问用户，绝不无限期卡住退出。
+    private static let quitFlushTimeoutNanoseconds: UInt64 = 5_000_000_000
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // 菜单栏常驻：不占 Dock（Info.plist 也声明了 LSUIElement）
@@ -106,6 +112,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mai
         return false
     }
 
+    /// 退出前先把主窗口里的登录变化（网页内登出 / 续期）同步到钥匙串：等待中的去抖同步立即执行并等它完成；
+    /// 超时或失败时询问用户是否仍要退出，绝不静默丢掉网页内的登出。
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let controller = mainWindowController else { return .terminateNow }
+        // 上一次退出请求还在等待同步：这次请求不重复处理（上一次会给出结果）。
+        guard !quitFlushInProgress else { return .terminateCancel }
+        quitFlushInProgress = true
+        quitAttempt &+= 1
+        let attempt: UInt64 = quitAttempt
+        Task { [weak self] in
+            var outcome: WebShellFlushOutcome = .superseded
+            var round: Int = 0
+            while round < WebShellQuitPolicy.maxFlushRounds {
+                round += 1
+                outcome = await controller.flushCookieSync()
+                if outcome != .superseded {
+                    break
+                }
+            }
+            self?.finishQuit(after: outcome, attempt: attempt)
+        }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: AppDelegate.quitFlushTimeoutNanoseconds)
+            self?.finishQuit(after: .failed("等待超时"), attempt: attempt)
+        }
+        return .terminateLater
+    }
+
+    private func finishQuit(after outcome: WebShellFlushOutcome, attempt: UInt64) {
+        guard quitFlushInProgress, attempt == quitAttempt else { return }
+        quitFlushInProgress = false
+        switch WebShellQuitPolicy.decision(after: outcome) {
+        case .quit:
+            NSApp.reply(toApplicationShouldTerminate: true)
+        case .askUser(let message):
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "确定要退出 Mikan Hub 吗？"
+            alert.informativeText = message + "\n如果刚在主窗口里退出了登录，下次启动时菜单栏可能仍是登录状态。"
+            alert.addButton(withTitle: "取消退出")
+            alert.addButton(withTitle: "仍然退出")
+            NSApp.activate(ignoringOtherApps: true)
+            let response = alert.runModal()
+            NSApp.reply(toApplicationShouldTerminate: response == .alertSecondButtonReturn)
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         // 只有「退出」才真正终止进程；之后的窗口事件一律忽略，不再切换激活策略。
         _ = activation.handle(.quitRequested)
@@ -160,7 +213,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mai
             session: context.session,
             serverURL: context.serverURL,
             navigationPolicy: policy,
-            downloadsDirectory: model.webDownloadDirectory,
+            downloadsDirectory: { [weak self] in
+                // 每次开始下载时读取当前设置；菜单栏改了下载目录后新的下载立即生效。
+                self?.model.webDownloadDirectory ?? URL(fileURLWithPath: AppConfig.defaultDownloadDirectory(), isDirectory: true)
+            },
             delegate: self
         )
         mainWindowController = controller
@@ -198,14 +254,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mai
         applyActivation(activation.handle(.windowHidden(MainWindowController.windowID)))
     }
 
-    func mainWindowController(_ controller: MainWindowController, didRenewCookies cookies: [StoredCookie], basedOn baseline: StoredSession) -> StoredSession? {
-        guard controller === mainWindowController else { return nil }
-        return model.applyWebRenewal(cookies, basedOn: baseline)
+    func mainWindowController(_ controller: MainWindowController, didRenewCookies cookies: [StoredCookie], basedOn baseline: StoredSession) async -> WebRenewalResult {
+        guard controller === mainWindowController else { return .stale }
+        return await model.applyWebRenewal(cookies, basedOn: baseline)
     }
 
-    func mainWindowController(_ controller: MainWindowController, didDetectWebLogoutOf baseline: StoredSession) {
+    func mainWindowController(_ controller: MainWindowController, didDetectWebLogoutOf baseline: StoredSession) -> String? {
+        guard controller === mainWindowController else { return nil }
+        return model.handleWebLogout(basedOn: baseline)
+    }
+
+    /// 网页版 /drop 会在主窗口的临时存储里另行登记一台设备、还会把本机列为可选目标，所以改用原生面板。
+    func mainWindowControllerDidRequestNativeDrop(_ controller: MainWindowController) {
         guard controller === mainWindowController else { return }
-        model.handleWebLogout(basedOn: baseline)
+        showPopover()
+    }
+
+    func mainWindowController(_ controller: MainWindowController, hasPendingNoticeWhileHidden title: String) {
+        guard controller === mainWindowController else { return }
+        model.show(.info, "Mikan Hub 主窗口有新的提示：\(title)。点「打开 Mikan Hub」查看。")
     }
 
     // MARK: Popover

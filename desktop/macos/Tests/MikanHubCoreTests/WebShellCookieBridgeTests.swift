@@ -62,4 +62,44 @@ final class WebShellCookieBridgeTests: XCTestCase {
         let kept: WebCookieRecord = WebCookieBridge.record(from: access("a"))
         XCTAssertEqual(WebCookieBridge.reconcile(session: s, webCookies: [kept, extra], serverUrl: server, now: now), .unchanged)
     }
+
+    // MARK: Strict scope / protection (review M02)
+
+    func testParentDomainCopyOfSessionCookieIsRejected() {
+        let s: StoredSession = session([access("a")])
+        let widened: WebCookieRecord = WebCookieRecord(name: "access_token", value: "evil", domain: "local", secure: true, httpOnly: true, hostOnly: false)
+        guard case .rejected = WebCookieBridge.reconcile(session: s, webCookies: [widened], serverUrl: server, now: now) else {
+            return XCTFail("作用域扩大到父域的同名 Cookie 不得写回")
+        }
+    }
+
+    func testAmbiguousSameNameCookiesAreRejected() {
+        let s: StoredSession = session([access("a")])
+        let exact: WebCookieRecord = WebCookieBridge.record(from: access("b"))
+        let widened: WebCookieRecord = WebCookieRecord(name: "access_token", value: "c", domain: "local", secure: true, httpOnly: true, hostOnly: false)
+        guard case .rejected = WebCookieBridge.reconcile(session: s, webCookies: [exact, widened], serverUrl: server, now: now) else {
+            return XCTFail("同名多份时无法确定哪份是会话，必须拒绝")
+        }
+    }
+
+    func testProtectionDowngradeScopeChangeAndEmptyValueAreRejected() {
+        let s: StoredSession = session([access("a")])
+        var noHttpOnly: WebCookieRecord = WebCookieBridge.record(from: access("b"))
+        noHttpOnly.httpOnly = false
+        var noSecure: WebCookieRecord = WebCookieBridge.record(from: access("b"))
+        noSecure.secure = false
+        let empty: WebCookieRecord = WebCookieBridge.record(from: access(""))
+        let candidates: [WebCookieRecord] = [noHttpOnly, noSecure, empty]
+        for record in candidates {
+            guard case .rejected = WebCookieBridge.reconcile(session: s, webCookies: [record], serverUrl: server, now: now) else {
+                return XCTFail("属性降级或空值都不得写回：\(record)")
+            }
+        }
+    }
+
+    func testExactScopeRenewalStillAccepted() {
+        let s: StoredSession = session([access("a")])
+        let renewed: WebCookieRecord = WebCookieBridge.record(from: access("b"))
+        XCTAssertEqual(WebCookieBridge.reconcile(session: s, webCookies: [renewed], serverUrl: server, now: now), .renewed([access("b")]))
+    }
 }

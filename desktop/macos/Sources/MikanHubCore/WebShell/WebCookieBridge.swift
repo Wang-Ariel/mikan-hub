@@ -48,6 +48,9 @@ public enum WebCookieSyncDecision: Equatable, Sendable {
     /// WebView 内登出或会话 Cookie 全部失效：清空 SessionVault。
     case loggedOut
     case unchanged
+    /// 同名 Cookie 的作用域或保护属性与登录会话不符（扩大到父域、换路径、去掉 HttpOnly / Secure、空值或出现多份）：
+    /// 一律不写回钥匙串，也不当作登出，由 UI 明确提示。
+    case rejected(String)
 }
 
 /// SessionVault ⇄ WKHTTPCookieStore 的纯逻辑映射与双向同步决策。
@@ -120,17 +123,48 @@ public enum WebCookieBridge {
         )
     }
 
-    /// 比较 WebKit 当前 Cookie 与会话：只看会话中已有名字、且 matches(serverUrl) 的 Cookie；第三方/跨源 Cookie 绝不写回。
+    /// 比较 WebKit 当前 Cookie 与会话。只看会话中已有的名字，并且只接受与原会话 Cookie 作用域完全一致
+    /// （domain、hostOnly、path 相同）、保护属性不降级（原为 HttpOnly / Secure 的必须仍是）、值非空的那一份：
+    /// - 该名字在 serverUrl 上完全没有可见的 Cookie → 视为这一项已删除；全部删除即 `.loggedOut`；
+    /// - 有可见的同名 Cookie 但作用域不同、出现多份、属性降级或空值 → `.rejected`，绝不写回；
+    /// - 第三方 / 跨源 Cookie（对 serverUrl 不可见）一律忽略。
     public static func reconcile(session: StoredSession, webCookies: [WebCookieRecord], serverUrl: URL, now: Date) -> WebCookieSyncDecision {
         guard sessionBelongs(session, to: serverUrl), !session.cookies.isEmpty else { return .unchanged }
         var updated: [StoredCookie] = []
         for existing in session.cookies {
-            let candidate: StoredCookie? = firstSameOrigin(named: existing.name, in: webCookies, serverUrl: serverUrl, now: now)
-            if let found = candidate { updated.append(found) }
+            let visible: [StoredCookie] = visibleCookies(named: existing.name, in: webCookies, serverUrl: serverUrl, now: now)
+            if visible.isEmpty {
+                continue
+            }
+            guard visible.count == 1, let candidate = visible.first else {
+                return .rejected("主窗口中出现了多份名为「\(existing.name)」的 Cookie")
+            }
+            if let problem = scopeOrProtectionProblem(candidate: candidate, existing: existing) {
+                return .rejected(problem)
+            }
+            updated.append(candidate)
         }
         if updated.isEmpty { return .loggedOut }
         if equivalent(updated, session.cookies) { return .unchanged }
         return .renewed(updated)
+    }
+
+    /// 返回 nil 表示可以作为原会话 Cookie 的续期。
+    static func scopeOrProtectionProblem(candidate: StoredCookie, existing: StoredCookie) -> String? {
+        let sameDomain: Bool = candidate.domain.lowercased() == existing.domain.lowercased()
+        if !sameDomain || candidate.hostOnly != existing.hostOnly || candidate.path != existing.path {
+            return "Cookie「\(existing.name)」的作用域与登录会话不一致"
+        }
+        if existing.httpOnly && !candidate.httpOnly {
+            return "Cookie「\(existing.name)」失去了 HttpOnly 保护"
+        }
+        if existing.secure && !candidate.secure {
+            return "Cookie「\(existing.name)」失去了 Secure 保护"
+        }
+        if candidate.value.isEmpty {
+            return "Cookie「\(existing.name)」的值为空"
+        }
+        return nil
     }
 
     static func sessionBelongs(_ session: StoredSession, to serverUrl: URL) -> Bool {
@@ -139,12 +173,16 @@ public enum WebCookieBridge {
         return a == b
     }
 
-    private static func firstSameOrigin(named name: String, in records: [WebCookieRecord], serverUrl: URL, now: Date) -> StoredCookie? {
+    /// WebView 会随 serverUrl 请求发出的同名 Cookie（作用域覆盖该地址且未过期）。
+    private static func visibleCookies(named name: String, in records: [WebCookieRecord], serverUrl: URL, now: Date) -> [StoredCookie] {
+        var result: [StoredCookie] = []
         for record in records where record.name == name {
             let cookie: StoredCookie = storedCookie(from: record)
-            if cookie.matches(serverUrl, now: now) { return cookie }
+            if cookie.matches(serverUrl, now: now) {
+                result.append(cookie)
+            }
         }
-        return nil
+        return result
     }
 
     /// WebKit 可能把过期时间截断到秒：1 秒内视为相同，避免反复写 Keychain。

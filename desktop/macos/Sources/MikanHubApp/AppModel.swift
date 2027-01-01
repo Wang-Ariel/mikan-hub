@@ -216,8 +216,9 @@ final class AppModel: ObservableObject {
             persistence: FileLedgerPersistence(url: supportDirectory.appendingPathComponent(ledgerName)),
             allowRegistration: allowRegistration
         )
+        let engineSession: StoredSession? = sessionSnapshot
         engine.onUpdate = { [weak self] update in
-            Task { @MainActor in self?.apply(update, token: token) }
+            Task { @MainActor in self?.apply(update, token: token, session: engineSession) }
         }
         self.engine = engine
         connection = .connecting
@@ -344,7 +345,9 @@ final class AppModel: ObservableObject {
     }
 
     /// 401：只清除「出问题的那次登录」——如果钥匙串里已经是新的登录，什么都不删。
-    private func handleUnauthorized() {
+    /// `failed` 是发出该请求时固定的会话：主窗续期后，旧凭据请求晚到的 401 不会清掉续期后的新会话。
+    private func handleUnauthorized(using failed: StoredSession?) {
+        guard SessionCredentialPolicy.unauthorizedEndsSession(failed: failed, current: sessionSnapshot) else { return }
         let snapshot = sessionSnapshot
         deactivateSession()
         auth = .signedOut
@@ -359,7 +362,7 @@ final class AppModel: ObservableObject {
 
     // MARK: Sync updates
 
-    private func apply(_ update: DropSyncUpdate, token: SessionEpoch.Token) {
+    private func apply(_ update: DropSyncUpdate, token: SessionEpoch.Token, session: StoredSession?) {
         // 旧会话（换账号 / 退出 / 401 之前）的回调一律丢弃
         guard epoch.isCurrent(token) else { return }
         switch update {
@@ -395,7 +398,7 @@ final class AppModel: ObservableObject {
         case let .catchUpTruncated(limit):
             show(.warning, "离线期间收到的传书超过 \(limit) 条，更早的条目没有补收到，请在网页版 Mikan Hub 中查看。")
         case .unauthorized:
-            handleUnauthorized()
+            handleUnauthorized(using: session)
         }
     }
 
@@ -553,6 +556,7 @@ final class AppModel: ObservableObject {
         let token = epoch.current
         let engine = self.engine
         let deviceId = config.deviceId
+        let usedSession: StoredSession? = sessionSnapshot
         sendTask = Task { [weak self] in
             let result = await AppModel.performSend(job, to: target, client: client, engine: engine, deviceId: deviceId) { @Sendable in
                 // 每一项发送前都确认会话仍是发起时那一个、任务没被取消
@@ -577,7 +581,7 @@ final class AppModel: ObservableObject {
                 if let clipErr = result.clipboardError { lines.insert("剪贴板：\(clipErr)", at: 0) }
                 let more = result.files.failed.count > 3 ? "\n…另有 \(result.files.failed.count - 3) 项失败" : ""
                 self.show(.error, "已发送 \(result.sentCount) 项，失败 \(result.files.failed.count + (result.clipboardError == nil ? 0 : 1)) 项（面板里只保留失败项，可直接重试）：\n\(lines.joined(separator: "\n"))\(more)")
-                if result.unauthorized { self.handleUnauthorized() }
+                if result.unauthorized { self.handleUnauthorized(using: usedSession) }
             }
         }
     }
@@ -674,6 +678,7 @@ final class AppModel: ObservableObject {
     private func download(_ entry: InboxEntry, then action: @escaping @MainActor (URL) -> Void) {
         guard let client = sessionClient else { return }
         let token = epoch.current
+        let usedSession: StoredSession? = sessionSnapshot
         let dir = URL(fileURLWithPath: config.downloadDirectory, isDirectory: true)
         show(.info, "正在下载「\(entry.item.filename ?? "文件")」…")
         Task { [weak self] in
@@ -689,7 +694,7 @@ final class AppModel: ObservableObject {
             } catch {
                 guard let self, self.epoch.isCurrent(token) else { return }
                 self.show(.error, (error as? LocalizedError)?.errorDescription ?? "下载失败")
-                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized() }
+                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized(using: usedSession) }
             }
         }
     }
@@ -697,6 +702,7 @@ final class AppModel: ObservableObject {
     func delete(_ entry: InboxEntry) {
         guard let client = sessionClient else { return }
         let token = epoch.current
+        let usedSession: StoredSession? = sessionSnapshot
         Task { [weak self] in
             do {
                 try await client.deleteItem(id: entry.id)
@@ -705,7 +711,7 @@ final class AppModel: ObservableObject {
             } catch {
                 guard let self, self.epoch.isCurrent(token) else { return }
                 self.show(.error, (error as? LocalizedError)?.errorDescription ?? "删除失败")
-                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized() }
+                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized(using: usedSession) }
             }
         }
     }
@@ -750,33 +756,80 @@ final class AppModel: ObservableObject {
         onRequestOpenMainWindow()
     }
 
-    /// 主窗口 WebView 内续期：只在钥匙串里仍是同一场登录时写回，并让之后的 401 / 退出按新会话比较。
-    func applyWebRenewal(_ cookies: [StoredCookie], basedOn baseline: StoredSession) -> StoredSession? {
-        guard case .signedIn = auth, let current = sessionSnapshot, StoredSession.sameLogin(current, baseline) else { return nil }
+    private func isCurrentLogin(_ baseline: StoredSession) -> Bool {
+        guard case .signedIn = auth, let current = sessionSnapshot else { return false }
+        return StoredSession.sameLogin(current, baseline)
+    }
+
+    /// 主窗口 WebView 内续期：先用新 Cookie 调 `/api/family/me` 核实仍是同一账号，再原子写回钥匙串；
+    /// 写回后重新绑定原生收发与 SSE，让之后的请求都用新凭据（账号、收件、待发送内容保持不变）。
+    func applyWebRenewal(_ cookies: [StoredCookie], basedOn baseline: StoredSession) async -> WebRenewalResult {
+        guard isCurrentLogin(baseline) else { return .stale }
+        var candidate: StoredSession = baseline
+        candidate.cookies = cookies
+        let checker: DesktopAuthClient = DesktopAuthClient(api: api.pinned(to: candidate))
+        let check: SessionCheckResult
         do {
-            guard let renewed = try vault.replaceCookies(ifMatching: baseline, with: cookies) else { return nil }
-            sessionSnapshot = renewed
-            return renewed
+            check = try await checker.checkSession()
         } catch {
-            show(.error, "主窗口中的登录续期未能写入钥匙串（\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)），下次启动可能需要重新授权登录。")
-            return nil
+            let reason: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return .failed("无法向服务器核实主窗口中的新登录（\(reason)），本次续期没有写入钥匙串，菜单栏继续使用原来的登录。")
+        }
+        // 核验期间可能已经退出或换了账号。
+        guard isCurrentLogin(baseline) else { return .stale }
+        switch WebShellRenewal.verdict(baseline: baseline, check: check) {
+        case .commit:
+            do {
+                guard let renewed = try vault.replaceCookies(ifMatching: baseline, with: cookies) else { return .stale }
+                rebindSession(renewed)
+                return .committed(renewed)
+            } catch {
+                let reason: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                show(.error, "主窗口中的登录续期未能写入钥匙串（\(reason)），下次启动可能需要重新授权登录。")
+                return .failed("登录续期未能写入钥匙串（\(reason)），下次启动可能需要重新授权登录。")
+            }
+        case .accountChanged:
+            _ = endSessionFromWeb(baseline: baseline, message: "主窗口中登录了另一个账号。为避免把它当成当前账号保存，菜单栏已退出登录，请重新授权登录。", tone: .warning)
+            return .ended
+        case .signedOut:
+            _ = endSessionFromWeb(baseline: baseline, message: "主窗口中的登录已失效，菜单栏也已同步退出", tone: .info)
+            return .ended
+        case .unverifiable:
+            return .failed("当前登录缺少用户标识，无法核实主窗口中的新登录是否属于同一账号，本次续期没有写入钥匙串。")
         }
     }
 
+    /// 续期后重新绑定固定会话的客户端与同步引擎：在途的旧请求仍用旧凭据完成，之后的请求一律用新凭据。
+    private func rebindSession(_ renewed: StoredSession) {
+        guard let account = currentAccount else { return }
+        sessionSnapshot = renewed
+        let client = DropClient(api: api.pinned(to: renewed))
+        sessionClient = client
+        stopSync()
+        startSync(token: epoch.current, account: account, client: client, allowRegistration: false)
+    }
+
     /// 主窗口 WebView 内登出：菜单栏同步退出（清空钥匙串会话、停止同步），主窗口随会话结束关闭。
-    func handleWebLogout(basedOn baseline: StoredSession) {
-        guard let current = sessionSnapshot, StoredSession.sameLogin(current, baseline) else { return }
+    /// 返回 nil 表示已完成；否则为钥匙串删除失败的原因（退出 App 前需要让用户知道）。
+    func handleWebLogout(basedOn baseline: StoredSession) -> String? {
+        endSessionFromWeb(baseline: baseline, message: "已在 Mikan Hub 主窗口中退出登录，菜单栏也已同步退出", tone: .info)
+    }
+
+    private func endSessionFromWeb(baseline: StoredSession, message: String, tone: Banner.Tone) -> String? {
+        guard let current = sessionSnapshot, StoredSession.sameLogin(current, baseline) else { return nil }
         deactivateSession()
         auth = .signedOut
         do {
             try vault.clear(ifMatching: baseline)
         } catch {
-            show(.error, "已在主窗口中退出登录，但删除钥匙串会话失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
+            let reason: String = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            show(.error, "菜单栏已退出登录，但删除钥匙串会话失败：\(reason)")
             onRequestShowPanel()
-            return
+            return "删除钥匙串会话失败：\(reason)"
         }
-        show(.info, "已在 Mikan Hub 主窗口中退出登录，菜单栏也已同步退出")
+        show(tone, message)
         onRequestShowPanel()
+        return nil
     }
 
     // MARK: Settings
@@ -814,6 +867,7 @@ final class AppModel: ObservableObject {
         guard let client = sessionClient else { return }
         let token = epoch.current
         let deviceId = config.deviceId
+        let usedSession: StoredSession? = sessionSnapshot
         Task { [weak self] in
             do {
                 let device = try await client.renameDevice(deviceId: deviceId, name: name)
@@ -825,7 +879,7 @@ final class AppModel: ObservableObject {
             } catch {
                 guard let self, self.epoch.isCurrent(token) else { return }
                 self.show(.error, (error as? LocalizedError)?.errorDescription ?? "改名失败")
-                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized() }
+                if (error as? MikanHubError)?.isUnauthorized == true { self.handleUnauthorized(using: usedSession) }
             }
         }
         onRequestShowPanel()
