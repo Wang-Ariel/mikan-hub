@@ -91,6 +91,15 @@ internal sealed class E2eTestHooks
                 var resultJson = await _mainWindow.E2eEvalAsync(command.Argument!);
                 Write(command.OutputName!, new { result = JsonDocument.Parse(resultJson).RootElement });
                 break;
+            case WebShellE2eAction.CaptureWeb:
+                var png = Path.Combine(OutputDirectory(), command.OutputName!);
+                await using (var stream = File.Create(png + ".tmp"))
+                {
+                    await _mainWindow.E2eCapturePreviewAsync(stream);
+                }
+
+                File.Move(png + ".tmp", png, overwrite: true);
+                break;
         }
     }
 
@@ -102,7 +111,14 @@ internal sealed class E2eTestHooks
         {
             pid = Environment.ProcessId,
             time = DateTimeOffset.Now,
-            mainWindow = new { handle = main.Handle.ToInt64(), visible = main.Visible, title = main.Title, url = main.Url },
+            mainWindow = new
+            {
+                handle = main.Handle.ToInt64(),
+                webViewHandle = main.WebViewHandle.ToInt64(),
+                visible = main.Visible,
+                title = main.Title,
+                url = main.Url,
+            },
             tray = new { iconVisible = tray.IconVisible, status = tray.Status, tooltip = tray.Tooltip },
             session = new
             {
@@ -112,11 +128,16 @@ internal sealed class E2eTestHooks
         };
     }
 
-    private void Write(string name, object value)
+    private string OutputDirectory()
     {
         var dir = Path.Combine(_dataLocation.DataDirectory, "e2e");
         Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, name);
+        return dir;
+    }
+
+    private void Write(string name, object value)
+    {
+        var path = Path.Combine(OutputDirectory(), name);
         File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(value, JsonOptions));
         File.Move(path + ".tmp", path, overwrite: true);
     }

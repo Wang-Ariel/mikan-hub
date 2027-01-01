@@ -21,6 +21,8 @@ public sealed class WebShellE2eCommandTests
         Assert.True(WebShellE2eCommand.TryParse(new[] { "tray-doubleclick" }, out _));
         Assert.True(WebShellE2eCommand.TryParse(new[] { "tray-menu-show" }, out _));
         Assert.True(WebShellE2eCommand.TryParse(new[] { "tray-menu-hide" }, out _));
+        Assert.True(WebShellE2eCommand.TryParse(new[] { "capture-web", "page.png" }, out var capture));
+        Assert.Equal(WebShellE2eAction.CaptureWeb, capture!.Action);
     }
 
     [Theory]
@@ -31,6 +33,8 @@ public sealed class WebShellE2eCommandTests
     [InlineData("state", "")]
     [InlineData("eval", "x.json")]
     [InlineData("tray-click", "")]
+    [InlineData("capture-web", "page.json")]
+    [InlineData("capture-web", "..\\page.png")]
     [InlineData("unknown", "x")]
     public void InvalidCommands_AreRejected(string action, string arg)
     {

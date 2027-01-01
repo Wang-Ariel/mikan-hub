@@ -697,8 +697,14 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
     // ---- E2E hooks (used only by E2eTestHooks, on the UI thread) ----
 
-    internal (IntPtr Handle, bool Visible, string Title, string? Url) E2eSnapshot() =>
-        (Handle, Visible, Text, _webView.CoreWebView2?.Source);
+    internal (IntPtr Handle, IntPtr WebViewHandle, bool Visible, string Title, string? Url) E2eSnapshot() =>
+        (Handle, _webView.Handle, Visible, Text, _webView.CoreWebView2?.Source);
+
+    internal async Task E2eCapturePreviewAsync(Stream stream)
+    {
+        var core = _webView.CoreWebView2 ?? throw new InvalidOperationException("The main window has no page yet.");
+        await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, stream);
+    }
 
     internal async Task<string> E2eEvalAsync(string script)
     {

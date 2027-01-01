@@ -22,6 +22,9 @@ public enum WebShellE2eAction
 
     /// <summary>Run a script in the main window page and write its JSON result.</summary>
     Eval,
+
+    /// <summary>Write the page pixels (CoreWebView2.CapturePreviewAsync) as PNG.</summary>
+    CaptureWeb,
 }
 
 /// <summary>
@@ -61,6 +64,9 @@ public sealed partial record WebShellE2eCommand(WebShellE2eAction Action, string
                 return true;
             case "eval" when args.Count == 3 && IsSafeOutputName(args[1]) && !string.IsNullOrWhiteSpace(args[2]):
                 command = new(WebShellE2eAction.Eval, args[1], args[2]);
+                return true;
+            case "capture-web" when args.Count == 2 && IsSafeOutputName(args[1]) && args[1].EndsWith(".png", StringComparison.OrdinalIgnoreCase):
+                command = new(WebShellE2eAction.CaptureWeb, args[1], null);
                 return true;
             default:
                 return false;
