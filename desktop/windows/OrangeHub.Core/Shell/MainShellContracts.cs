@@ -31,11 +31,14 @@ public interface IWebShellSurfaceLifecycle
     /// <summary>Shows an already created window in the foreground; false when none has been opened yet.</summary>
     bool TryActivateExisting();
 
-    /// <summary>The tray signed out: clear the web session and hide or reset the window.</summary>
+    /// <summary>The tray's session ended or changed: end the web session and hide or reset the window.</summary>
     void OnTraySignedOut();
 
-    /// <summary>The app is exiting: flush session state, close the window and release the web engine.</summary>
-    void Shutdown();
+    /// <summary>
+    /// The app is exiting: while the message loop still runs, flush the session state (asking the user when
+    /// that cannot be confirmed), then close the window and release the web engine.
+    /// </summary>
+    Task ShutdownAsync();
 }
 
 /// <summary>

@@ -123,6 +123,7 @@ internal static class Program
 
         var e2eHooks = testSwitches.E2eHooks ? new E2eTestHooks(trayController, mainWindow, http, dataLocation, log) : null;
         mainWindow.SignedOutInWeb += trayController.HandleWebSignedOut;
+        mainWindow.NativeDropRequested += trayController.HandleNativeDropRequested;
         mainWindow.UserWarning += trayController.ShowMainWindowWarning;
         log.WriteFailed += trayController.ShowMainWindowWarning;
         bridge.CommandReceived += cmd =>
@@ -160,7 +161,6 @@ internal static class Program
         }, TaskContinuationOptions.OnlyOnFaulted);
 
         Application.Run(trayController);
-        shellHost.ShutdownMainSurface();
         log.Info("Mikan Hub desktop exited.");
 
         // P1-07 & P2-07: Cancel in-flight coordinator operations & stop all background workers on exit

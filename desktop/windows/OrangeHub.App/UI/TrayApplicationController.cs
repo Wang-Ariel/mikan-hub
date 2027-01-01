@@ -84,7 +84,7 @@ public sealed class TrayApplicationController : ApplicationContext
         _menu.Items.Add(accountMenu);
 
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("退出 Mikan Hub", null, (_, _) => ExitApplication());
+        _menu.Items.Add("退出 Mikan Hub", null, async (_, _) => await ExitApplicationAsync());
 
         _menu.Opening += (_, _) => RefreshMenuState();
 
@@ -262,11 +262,20 @@ public sealed class TrayApplicationController : ApplicationContext
         }
     }
 
-    private void ExitApplication()
+    private bool _exiting;
+
+    /// <summary>Tray exit: the main window flushes its session state while the message loop still runs.</summary>
+    private async Task ExitApplicationAsync()
     {
+        if (_exiting)
+        {
+            return;
+        }
+
+        _exiting = true;
         try
         {
-            _shellHost.ShutdownMainSurface();
+            await _shellHost.ShutdownMainSurfaceAsync();
         }
         catch (Exception ex)
         {
@@ -275,6 +284,18 @@ public sealed class TrayApplicationController : ApplicationContext
 
         ExitThread();
     }
+
+    /// <summary>The main window asked for 小橘传书: open the native send window (never the web /drop page).</summary>
+    public void HandleNativeDropRequested() => RunOnUi(() =>
+    {
+        if (!_http.HasSessionCookies)
+        {
+            OpenLoginWindow();
+            return;
+        }
+
+        ShowSendPicker(new DropPayload(DropPayloadKind.Empty));
+    });
 
     private async Task StartAuthenticatedServicesAsync()
     {
@@ -450,6 +471,12 @@ public sealed class TrayApplicationController : ApplicationContext
         form.FormClosed += async (_, _) =>
         {
             if (ReferenceEquals(_activeLogin, form)) _activeLogin = null;
+            if (!form.LoginSucceeded && !_http.HasSessionCookies)
+            {
+                // E.g. the server was switched (which clears the tray session) and the sign-in was cancelled.
+                _shellHost.NotifyTraySignedOut();
+            }
+
             if (form.LoginSucceeded)
             {
                 // A new sign-in replaces the previous session: the main window must not keep the old one.

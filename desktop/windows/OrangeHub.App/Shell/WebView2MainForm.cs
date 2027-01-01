@@ -14,36 +14,43 @@ using OrangeHub.Core.Shell;
 namespace OrangeHub.App.Shell;
 
 /// <summary>
-/// Main Mikan Hub window: hosts the Hub web app in the system Edge WebView2 Runtime with a private
-/// user data folder (isolated from Edge). Created once on the UI thread and hidden until opened from the tray.
+/// Main Mikan Hub window: hosts the Hub web app in the system Edge WebView2 Runtime. The browsing session
+/// is InPrivate (cookies, cache and storage stay in memory and are gone when the app exits) and lives under
+/// a private user data folder isolated from Edge. Created once on the UI thread and hidden until opened.
 /// </summary>
 public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceLifecycle
 {
+    private static readonly TimeSpan CookieSyncInterval = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan FinalSyncTimeout = TimeSpan.FromSeconds(5);
+
     private readonly DesktopDataLocation _dataLocation;
     private readonly DesktopLog _log;
     private readonly WebShellTestSwitches _testSwitches;
-    private WebView2 _webView;
     private readonly Icon _windowIcon;
     private readonly System.Windows.Forms.Timer _cookieSyncTimer;
+    private readonly WebShellSessionSync _sync;
+    private WebView2 _webView;
+    private CoreWebView2Environment? _environment;
     private Task<bool>? _initTask;
     private bool _everOpened;
     private bool _hasPage;
     private bool _exitRequested;
     private WebShellTheme _theme = WebShellTheme.Light;
     private MainShellContext? _context;
-    private WebShellCookieBridge? _cookieBridge;
     private WebShellNavigationPolicy? _navigationPolicy;
+    private string? _resourceFilter;
     private bool _expectBlankNavigation;
-    private string? _deviceScriptId;
-    private string? _deviceScriptKey;
-    private Uri? _origin;
-    private bool _cookieSyncRunning;
+    private ulong _trackedNavigationId;
+    private string? _trackedNavigationUrl;
 
     /// <summary>The page signed out (session cookie gone): DPAPI is already cleared, the tray must go signed-out.</summary>
     public event Action? SignedOutInWeb;
 
-    /// <summary>A problem the user must see (for example a failed DPAPI write-back).</summary>
+    /// <summary>A problem the user must see (failed read-back or DPAPI write, conflicting renewals).</summary>
     public event Action<string>? UserWarning;
+
+    /// <summary>The page asked for 小橘传书 (/drop): the tray opens its native send window instead.</summary>
+    public event Action? NativeDropRequested;
 
     public WebView2MainForm(DesktopDataLocation dataLocation, DesktopLog log, WebShellTestSwitches testSwitches)
     {
@@ -60,18 +67,19 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         Icon = _windowIcon;
 
         _webView = CreateWebViewControl();
+        _sync = new WebShellSessionSync(
+            new WebViewCookieJar(() => _webView.CoreWebView2),
+            new TraySessionAdapter(() => _context?.HttpClient));
 
         // Low-frequency read-back of renewals or a sign-out made by the page.
         _cookieSyncTimer = new System.Windows.Forms.Timer { Interval = (int)CookieSyncInterval.TotalMilliseconds };
-        _cookieSyncTimer.Tick += (_, _) => _ = SyncCookiesAsync("timer");
+        _cookieSyncTimer.Tick += (_, _) => _ = RunSyncAsync("timer");
 
         // Create the window handle now (still hidden) so calls from other threads can be marshalled with Invoke.
         _ = Handle;
         ApplyTheme();
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
     }
-
-    private static readonly TimeSpan CookieSyncInterval = TimeSpan.FromSeconds(60);
 
     public string ModuleId => "mikanhub.main-window";
 
@@ -107,6 +115,14 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         var serverUri = context.HttpClient.BaseUri
             ?? throw new InvalidOperationException("尚未配置 Mikan Hub 服务器地址，请先登录。");
         var target = WebShellRoute.Resolve(serverUri, relativeRoute);
+        var origin = new Uri(serverUri.GetLeftPart(UriPartial.Authority) + "/");
+        var policy = new WebShellNavigationPolicy(origin);
+        if (policy.Evaluate(target.AbsoluteUri) == WebShellNavigationAction.OpenNativeDrop)
+        {
+            _log.Info("Route /drop opens the native 小橘传书 window.");
+            NativeDropRequested?.Invoke();
+            return;
+        }
 
         if (!await EnsureWebViewAsync(target))
         {
@@ -114,192 +130,91 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         }
 
         ct.ThrowIfCancellationRequested();
-        var cookieManager = _webView.CoreWebView2.CookieManager;
-        var origin = new Uri(serverUri.GetLeftPart(UriPartial.Authority) + "/");
-        if (_origin is not null && !new WebShellNavigationPolicy(_origin).IsSameOrigin(origin))
-        {
-            // Server switched: nothing from the previous server may remain in the profile.
-            cookieManager.DeleteAllCookies();
-            _log.Info("Server changed: cleared all WebView2 cookies.");
-        }
-
-        _origin = origin;
         _context = context;
-        _cookieBridge = new WebShellCookieBridge(origin);
-        _navigationPolicy = new WebShellNavigationPolicy(origin);
-        InjectSessionCookies(context, _cookieBridge, cookieManager);
-        await EnsureDeviceIdentityScriptAsync(origin, context.ConfigStore.Load().DeviceId);
+        _navigationPolicy = policy;
+        ConfigureSameHostFilter(origin);
+        await _sync.BeginAsync(origin);
+        _log.Info($"Page session started (generation {_sync.Generation}); opening {target.GetLeftPart(UriPartial.Path)}");
 
-        _log.Info($"Open main window: {target.GetLeftPart(UriPartial.Path)}");
         _webView.CoreWebView2.Navigate(target.AbsoluteUri);
         _hasPage = true;
         _cookieSyncTimer.Start();
         ShowInForeground();
     }
 
-    /// <summary>
-    /// Makes the Hub's 小橘传书 page use this desktop client's device id, so the PC is registered once and
-    /// never offered to itself as a send target.
-    /// </summary>
-    private async Task EnsureDeviceIdentityScriptAsync(Uri origin, string? deviceId)
+    /// <summary>Reads the page cookies back and acts on the outcome; failures are shown, never dropped.</summary>
+    private async Task RunSyncAsync(string reason)
     {
-        var key = $"{origin}|{deviceId}";
-        if (key == _deviceScriptKey)
+        if (IsDisposed || !_sync.IsActive)
         {
             return;
         }
 
-        var core = _webView.CoreWebView2;
-        if (_deviceScriptId is not null)
-        {
-            core.RemoveScriptToExecuteOnDocumentCreated(_deviceScriptId);
-            _deviceScriptId = null;
-        }
-
-        var script = WebShellDeviceIdentity.BuildDocumentScript(origin, deviceId);
-        if (script is null)
-        {
-            _log.Warn("No valid device id in the config: the 小橘传书 page will register its own device id.");
-        }
-        else
-        {
-            _deviceScriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync(script);
-        }
-
-        _deviceScriptKey = key;
-    }
-
-    /// <summary>Mirrors the tray's same-origin session cookies into WebView2 so the page opens signed in.</summary>
-    private void InjectSessionCookies(MainShellContext context, WebShellCookieBridge bridge, CoreWebView2CookieManager cookieManager)
-    {
-        var cookies = bridge.ToWebViewCookies(context.HttpClient.GetCurrentCookiesSnapshot(), DateTimeOffset.UtcNow);
-        if (cookies.Count == 0)
-        {
-            throw new InvalidOperationException("本机登录凭据中没有可用于主界面的会话，请重新登录 Mikan Hub。");
-        }
-
-        foreach (var c in cookies)
-        {
-            var cookie = cookieManager.CreateCookie(c.Name, c.Value, c.Domain, c.Path);
-            cookie.IsHttpOnly = c.HttpOnly;
-            cookie.IsSecure = c.Secure;
-            cookie.SameSite = c.SameSite switch
-            {
-                WebShellCookieSameSite.Strict => CoreWebView2CookieSameSiteKind.Strict,
-                WebShellCookieSameSite.None => CoreWebView2CookieSameSiteKind.None,
-                _ => CoreWebView2CookieSameSiteKind.Lax,
-            };
-            if (c.Expires is { } expires)
-            {
-                cookie.Expires = expires.UtcDateTime;
-            }
-
-            cookieManager.AddOrUpdateCookie(cookie);
-        }
-
-        _log.Info($"Injected {cookies.Count} same-origin session cookie(s) into WebView2.");
-    }
-
-    /// <summary>
-    /// Reads WebView2 cookies back: deletes cookies outside the server origin, writes a renewed session back
-    /// through DPAPI, and treats a missing session cookie as a sign-out made in the page.
-    /// </summary>
-    private async Task SyncCookiesAsync(string reason)
-    {
-        var context = _context;
-        var bridge = _cookieBridge;
-        var core = _webView.CoreWebView2;
-        if (_cookieSyncRunning || context is null || bridge is null || core is null || IsDisposed)
-        {
-            return;
-        }
-
-        _cookieSyncRunning = true;
         try
         {
-            var now = DateTimeOffset.UtcNow;
-            var webCookies = await core.CookieManager.GetCookiesAsync(null);
-            var descriptors = webCookies.Select(ToDescriptor).ToList();
-
-            var foreign = bridge.SelectCookiesOutsideOrigin(descriptors, now);
-            foreach (var f in foreign)
-            {
-                var match = webCookies.FirstOrDefault(w => w.Name == f.Name && w.Domain == f.Domain && w.Path == f.Path);
-                if (match is not null)
-                {
-                    core.CookieManager.DeleteCookie(match);
-                }
-            }
-
-            if (foreign.Count > 0)
-            {
-                _log.Info($"Cookie sync ({reason}): deleted {foreign.Count} cookie(s) outside the server origin.");
-            }
-
-            var session = context.HttpClient.GetCurrentCookiesSnapshot();
-            if (session.Count == 0)
-            {
-                // Tray is signed out; OnTraySignedOut already cleared the page session.
-                return;
-            }
-
-            var decision = bridge.CompareWithSession(session, descriptors, now);
-            switch (decision.Kind)
-            {
-                case WebShellCookieSyncKind.Renewed:
-                    try
-                    {
-                        context.HttpClient.ReplaceAndPersistSessionCookies(decision.CookiesToPersist, context.HttpClient.UserDisplayName);
-                        _log.Info($"Cookie sync ({reason}): session renewed in the page, written back through DPAPI.");
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.Error($"Cookie sync ({reason}): failed to write the renewed session back", ex);
-                        UserWarning?.Invoke($"主界面的登录续期未能保存到本机：{ex.Message}");
-                    }
-
-                    break;
-
-                case WebShellCookieSyncKind.SignedOutInWeb:
-                    _log.Info($"Cookie sync ({reason}): session cookie gone from the page, signing the tray out.");
-                    try
-                    {
-                        context.HttpClient.ClearSession();
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.Error("Clearing the DPAPI session after a page sign-out failed", ex);
-                        UserWarning?.Invoke($"已在主界面退出登录，但清除本机凭据文件失败：{ex.Message}");
-                    }
-
-                    SignedOutInWeb?.Invoke();
-                    break;
-            }
+            HandleSyncOutcome(await _sync.SyncAsync(), reason);
         }
         catch (Exception ex)
         {
             _log.Error($"Cookie sync ({reason}) failed", ex);
-        }
-        finally
-        {
-            _cookieSyncRunning = false;
+            UserWarning?.Invoke($"同步主界面登录状态时出错：{ex.Message}");
         }
     }
 
-    private static WebShellCookieDescriptor ToDescriptor(CoreWebView2Cookie c) => new(
-        c.Name,
-        c.Value,
-        c.Domain,
-        c.Path,
-        c.IsSession ? null : new DateTimeOffset(c.Expires.ToUniversalTime(), TimeSpan.Zero),
-        c.IsSecure,
-        c.IsHttpOnly,
-        c.SameSite switch
+    private void HandleSyncOutcome(WebShellSyncOutcome outcome, string reason)
+    {
+        if (outcome.Kind is not (WebShellSyncOutcomeKind.NoChange or WebShellSyncOutcomeKind.Skipped))
         {
-            CoreWebView2CookieSameSiteKind.Strict => WebShellCookieSameSite.Strict,
-            CoreWebView2CookieSameSiteKind.None => WebShellCookieSameSite.None,
-            _ => WebShellCookieSameSite.Lax,
-        });
+            _log.Info($"Cookie sync ({reason}): {outcome.Kind}{(outcome.Detail is null ? string.Empty : " - " + outcome.Detail)}.");
+        }
+
+        switch (outcome.Kind)
+        {
+            case WebShellSyncOutcomeKind.SignedOutInWeb:
+                SignedOutInWeb?.Invoke();
+                break;
+            case WebShellSyncOutcomeKind.TraySignedOut:
+                // The tray has no session any more (e.g. a server switch whose sign-in was cancelled).
+                OnTraySignedOut();
+                break;
+        }
+
+        if (outcome.NeedsUserAttention)
+        {
+            UserWarning?.Invoke(outcome.UserMessage);
+        }
+    }
+
+    /// <summary>
+    /// Cookies are not isolated by port: a subresource request to the server host on another port or scheme
+    /// would carry the session cookie, so such requests get a 403 from the shell.
+    /// </summary>
+    private void ConfigureSameHostFilter(Uri origin)
+    {
+        var core = _webView.CoreWebView2;
+        var filter = $"*://{origin.IdnHost}*";
+        if (_resourceFilter == filter)
+        {
+            return;
+        }
+
+        if (_resourceFilter is not null)
+        {
+            core.RemoveWebResourceRequestedFilter(_resourceFilter, CoreWebView2WebResourceContext.All);
+        }
+
+        core.AddWebResourceRequestedFilter(filter, CoreWebView2WebResourceContext.All);
+        _resourceFilter = filter;
+    }
+
+    private void OnWebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
+    {
+        if (_navigationPolicy?.IsSameHostOtherOrigin(e.Request.Uri) == true && _environment is not null)
+        {
+            e.Response = _environment.CreateWebResourceResponse(null, 403, "Forbidden", "Content-Type: text/plain");
+            _log.Warn($"Refused a request to the server host on another origin: {DescribeForLog(e.Request.Uri)}");
+        }
+    }
 
     private WebView2 CreateWebViewControl()
     {
@@ -324,8 +239,8 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     }
 
     /// <summary>
-    /// Starts WebView2. Every failure (runtime missing, data folder not writable, CoreWebView2 init error)
-    /// is logged and shown in an explicit dialog; the system browser is used only if the user picks it.
+    /// Starts WebView2. Every failure (runtime missing, data folder not writable, CoreWebView2 init or settings
+    /// error) is logged and shown in an explicit dialog; the system browser is used only if the user picks it.
     /// </summary>
     private async Task<bool> InitializeWebViewAsync(Uri target)
     {
@@ -348,7 +263,8 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         var availability = WebShellAvailability.FromRuntimeProbe(runtimeVersion, probeError);
         if (availability.Failure is { } runtimeFailure)
         {
-            return FailStartup(runtimeFailure, target);
+            ShowFailure(runtimeFailure, target);
+            return false;
         }
 
         var userDataFolder = _dataLocation.WebViewUserDataFolder;
@@ -358,14 +274,18 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return FailStartup(WebShellAvailability.FromException(WebShellFailureKind.UserDataFolderNotWritable, ex).Failure!, target);
+            ShowFailure(WebShellAvailability.FromException(WebShellFailureKind.UserDataFolderNotWritable, ex).Failure!, target);
+            return false;
         }
 
-        CoreWebView2Environment environment;
         try
         {
-            environment = await CoreWebView2Environment.CreateAsync(browserFolder, userDataFolder);
-            await _webView.EnsureCoreWebView2Async(environment);
+            _environment = await CoreWebView2Environment.CreateAsync(browserFolder, userDataFolder);
+            var options = _environment.CreateCoreWebView2ControllerOptions();
+            options.IsInPrivateModeEnabled = true; // nothing of the browsing session is written to disk
+            options.ProfileName = "MikanHub";
+            await _webView.EnsureCoreWebView2Async(_environment, options);
+            ConfigureCore(_webView.CoreWebView2);
         }
         catch (Exception ex)
         {
@@ -373,10 +293,17 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             Controls.Remove(_webView);
             _webView.Dispose();
             _webView = CreateWebViewControl();
-            return FailStartup(WebShellAvailability.FromException(WebShellFailureClassifier.Classify(ex), ex).Failure!, target);
+            _environment = null;
+            ShowFailure(WebShellAvailability.FromException(WebShellFailureClassifier.Classify(ex), ex).Failure!, target);
+            return false;
         }
 
-        var core = _webView.CoreWebView2;
+        _log.Info($"WebView2 ready: runtime {_environment.BrowserVersionString}, InPrivate profile under the data directory.");
+        return true;
+    }
+
+    private void ConfigureCore(CoreWebView2 core)
+    {
         var settings = core.Settings;
 #if DEBUG
         settings.AreDevToolsEnabled = true;
@@ -400,25 +327,52 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         core.NewWindowRequested += OnNewWindowRequested;
         core.DownloadStarting += OnDownloadStarting;
         core.PermissionRequested += OnPermissionRequested;
+        core.WebResourceRequested += OnWebResourceRequested;
         // <input type="file"> (including webkitdirectory folder pickers) is left to WebView2's native
         // file/folder dialogs: no handler intercepts it.
-        core.NavigationCompleted += (_, e) =>
-        {
-            if (!e.IsSuccess)
-            {
-                _log.Warn($"Navigation failed: {e.WebErrorStatus} (HTTP {e.HttpStatusCode}).");
-            }
-
-            _ = SyncCookiesAsync("navigation");
-        };
-
-        _log.Info($"WebView2 ready: runtime {environment.BrowserVersionString}, user data folder isolated under data directory.");
-        return true;
+        core.NavigationCompleted += OnNavigationCompleted;
     }
 
-    private bool FailStartup(WebShellFailure failure, Uri target)
+    private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
-        _log.Error($"Main window unavailable ({failure.Kind}): {failure.TechnicalDetail}");
+        var tracked = e.NavigationId == _trackedNavigationId;
+        var failure = tracked ? WebShellNavigationFailurePolicy.Classify(e.IsSuccess, e.WebErrorStatus.ToString(), e.HttpStatusCode) : null;
+        if (!e.IsSuccess)
+        {
+            _log.Warn($"Navigation finished without success: {e.WebErrorStatus} (HTTP {e.HttpStatusCode}).");
+        }
+
+        if (failure is not null && _trackedNavigationUrl is { } url)
+        {
+            // A failed page is not kept as "the page to show again": the next open navigates anew.
+            _hasPage = false;
+            BeginInvoke(() => OfferLoadFailureChoices(failure, url));
+            return;
+        }
+
+        var source = _webView.CoreWebView2?.Source;
+        if (!string.Equals(source, "about:blank", StringComparison.OrdinalIgnoreCase))
+        {
+            _ = RunSyncAsync("navigation");
+        }
+    }
+
+    private void OfferLoadFailureChoices(WebShellFailure failure, string url)
+    {
+        switch (ShowFailure(failure, new Uri(url)))
+        {
+            case WebShellFallbackAction.Retry when _webView.CoreWebView2 is { } core:
+                _log.Info("Retrying the failed page.");
+                core.Navigate(url);
+                _hasPage = true;
+                break;
+        }
+    }
+
+    /// <summary>Shows a failure with its fallbacks; only an explicit click acts, closing the dialog cancels.</summary>
+    private WebShellFallbackAction? ShowFailure(WebShellFailure failure, Uri target)
+    {
+        _log.Error($"Main window problem ({failure.Kind}): {failure.TechnicalDetail}");
         var prompt = WebShellFailurePrompt.Create(failure);
         var buttons = prompt.Options.Select(o => new TaskDialogButton(o.Label)).ToList();
         var page = new TaskDialogPage
@@ -437,7 +391,9 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         }
 
         page.DefaultButton = buttons[prompt.DefaultOptionIndex];
-        var clicked = TaskDialog.ShowDialog(page, TaskDialogStartupLocation.CenterScreen);
+        var clicked = Visible
+            ? TaskDialog.ShowDialog(this, page, TaskDialogStartupLocation.CenterOwner)
+            : TaskDialog.ShowDialog(page, TaskDialogStartupLocation.CenterScreen);
         var choice = prompt.ChoiceFor(buttons.IndexOf(clicked));
         _log.Info($"Main window failure dialog closed: {(choice is null ? "cancel" : choice.ToString())}.");
         if (choice == WebShellFallbackAction.OpenInSystemBrowser)
@@ -445,7 +401,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             OpenInSystemBrowser(target.AbsoluteUri, "fallback");
         }
 
-        return false;
+        return choice;
     }
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
@@ -454,6 +410,12 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         _expectBlankNavigation = false;
         var action = _navigationPolicy?.Evaluate(e.Uri, isInitialNavigation: expectBlank)
             ?? (expectBlank ? WebShellNavigationAction.AllowInShell : WebShellNavigationAction.Block);
+        if (action == WebShellNavigationAction.AllowInShell && !expectBlank)
+        {
+            _trackedNavigationId = e.NavigationId;
+            _trackedNavigationUrl = e.Uri;
+        }
+
         ApplyNavigationDecision(action, e.Uri, "navigation", cancel: () => e.Cancel = true);
     }
 
@@ -486,6 +448,11 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             case WebShellNavigationAction.OpenInSystemBrowser:
                 cancel();
                 OpenInSystemBrowser(url, source);
+                return;
+            case WebShellNavigationAction.OpenNativeDrop:
+                cancel();
+                _log.Info($"{source} to /drop: opening the native 小橘传书 window instead.");
+                BeginInvoke(() => NativeDropRequested?.Invoke());
                 return;
             default:
                 cancel();
@@ -622,7 +589,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         {
             // mailto: and similar carry addresses in the "host": log only the scheme for them.
             var isHttp = uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps;
-            return isHttp && uri.Host.Length > 0 ? $"{uri.Scheme}://{uri.Host}" : $"{uri.Scheme}:";
+            return isHttp && uri.Host.Length > 0 ? $"{uri.Scheme}://{uri.Authority}" : $"{uri.Scheme}:";
         }
 
         return "(invalid URL)";
@@ -648,7 +615,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     /// <summary>Shows the window as it was left (page and scroll position kept); false when it has no page yet.</summary>
     public bool TryActivateExisting()
     {
-        if (IsDisposed || !_everOpened || !_hasPage)
+        if (IsDisposed || !_everOpened || !_hasPage || !_sync.IsActive)
         {
             return false;
         }
@@ -662,6 +629,10 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         return true;
     }
 
+    /// <summary>
+    /// The tray's session ended or changed (sign-out, new sign-in, expired, server switch): the page session is
+    /// ended first, so no read-back of the old page can touch the tray's new session, then the page is reset.
+    /// </summary>
     public void OnTraySignedOut()
     {
         if (IsDisposed)
@@ -675,31 +646,62 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             return;
         }
 
-        var core = _webView.CoreWebView2;
         _cookieSyncTimer.Stop();
-        if (core is not null)
+        _sync.Reset();
+        if (_webView.CoreWebView2 is { } core)
         {
-            core.CookieManager.DeleteAllCookies();
             _expectBlankNavigation = true;
             core.Navigate("about:blank");
         }
 
         _hasPage = false;
         Hide();
-        _log.Info("Tray signed out: cleared WebView2 cookies and reset the main window.");
+        _log.Info($"Tray session ended or changed: page session reset (generation {_sync.Generation}), window hidden.");
     }
 
-    public void Shutdown()
+    /// <summary>
+    /// Tray exit: while the message loop still runs, waits for a running read-back and does a last one with a
+    /// time limit; if it cannot confirm the session was synced the user chooses to retry or exit anyway.
+    /// </summary>
+    public async Task ShutdownAsync()
     {
         if (IsDisposed)
         {
             return;
         }
 
-        if (InvokeRequired)
+        _cookieSyncTimer.Stop();
+        while (_sync.IsActive)
         {
-            Invoke(new Action(Shutdown));
-            return;
+            var outcome = await _sync.FinalSyncAsync(FinalSyncTimeout);
+            _log.Info($"Final cookie sync before exit: {outcome.Kind}.");
+            if (outcome.Kind == WebShellSyncOutcomeKind.SignedOutInWeb)
+            {
+                SignedOutInWeb?.Invoke();
+            }
+
+            if (!outcome.NeedsUserAttention || outcome.Kind == WebShellSyncOutcomeKind.Conflict)
+            {
+                break;
+            }
+
+            var retry = new TaskDialogButton("重试");
+            var exit = new TaskDialogButton("仍然退出");
+            var page = new TaskDialogPage
+            {
+                Caption = "Mikan Hub",
+                Heading = "退出前未能同步登录状态",
+                Text = outcome.UserMessage + "\n\n仍然退出时，主界面里最近的续期或退出登录可能不会保存到本机，下次启动会使用本机保存的登录状态。",
+                Icon = TaskDialogIcon.Warning,
+                AllowCancel = true,
+                Buttons = { retry, exit },
+                DefaultButton = retry,
+            };
+            if (TaskDialog.ShowDialog(page, TaskDialogStartupLocation.CenterScreen) != retry)
+            {
+                _log.Warn("Exit confirmed without a confirmed final cookie sync.");
+                break;
+            }
         }
 
         _exitRequested = true;
@@ -724,9 +726,19 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         return await core.ExecuteScriptAsync(script);
     }
 
+    /// <summary>A real (trusted) mouse click at page coordinates through the DevTools protocol.</summary>
+    internal async Task E2eClickAsync(double x, double y)
+    {
+        var core = _webView.CoreWebView2 ?? throw new InvalidOperationException("The main window has no page yet.");
+        foreach (var type in new[] { "mousePressed", "mouseReleased" })
+        {
+            var json = FormattableString.Invariant($"{{\"type\":\"{type}\",\"x\":{x},\"y\":{y},\"button\":\"left\",\"clickCount\":1}}");
+            await core.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", json);
+        }
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        _ = SyncCookiesAsync("close");
         var trigger = e.CloseReason switch
         {
             CloseReason.UserClosing => MainWindowCloseTrigger.UserClosing,
@@ -738,6 +750,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         if (MainWindowClosePolicy.Decide(trigger, _exitRequested) == MainWindowCloseAction.HideToTray)
         {
             e.Cancel = true;
+            _ = RunSyncAsync("hide");
             Hide();
             _log.Info("Main window hidden to the tray (process keeps running).");
             return;
