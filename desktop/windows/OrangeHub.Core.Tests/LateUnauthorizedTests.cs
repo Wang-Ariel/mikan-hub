@@ -56,6 +56,7 @@ public sealed class LateUnauthorizedTests : IDisposable
         public TaskCompletionSource Arrived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<string?> SseCookies { get; } = new();
+        public List<string?> RegisterCookies { get; } = new();
         public MockOrangeHubServer Mock { get; private set; } = null!;
         private int _paused;
 
@@ -85,6 +86,7 @@ public sealed class LateUnauthorizedTests : IDisposable
             switch (req.Path)
             {
                 case "/api/drop/devices/register":
+                    lock (RegisterCookies) RegisterCookies.Add(req.GetHeader("Cookie"));
                     await ctx.WriteJsonAsync(200, "OK", "{\"device\":{\"id\":\"dev-late-00001111\",\"name\":\"PC\",\"platform\":\"windows\",\"online\":true,\"isThis\":true}}");
                     return;
                 case "/api/drop/items" when req.Method == "POST":
@@ -251,6 +253,34 @@ public sealed class LateUnauthorizedTests : IDisposable
 
         Assert.Equal(0, ended);
         AssertStillSignedInWith(http, store, "A2", epoch, 0);
+    }
+
+    [Fact]
+    public async Task LateRegister401_AfterARenewalOfTheSameSignIn_RegistersAgain_AndConnects()
+    {
+        // Review R6-01: the registration loop goes on with the renewed cookies instead of ending.
+        await using var server = await Server.StartAsync(new Server { PausePath = "/api/drop/devices/register", PauseMethod = "POST" });
+        var (http, store, config) = SignedInAsA(server);
+        using var _ = http;
+        using var coordinator = new DropCoordinator(config, http) { InitialRegisterRetryDelay = TimeSpan.FromMilliseconds(50) };
+        var expired = 0;
+        coordinator.AuthenticationExpired += _ => expired++;
+
+        await coordinator.StartAsync();
+        await server.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));   // the first registration, sent with A
+        var epoch = RenewTo(http, server, "A2");
+        server.Release.SetResult();                                       // its 401 arrives after the renewal
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline && server.SseCookies.Count == 0)
+        {
+            await Task.Delay(20);
+        }
+
+        await coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Contains("access_token=A2", Assert.Single(server.RegisterCookies));   // registered again, with A2
+        Assert.Contains("access_token=A2", Assert.Single(server.SseCookies));        // and connected
+        AssertStillSignedInWith(http, store, "A2", epoch, expired);
     }
 
     [Fact]
