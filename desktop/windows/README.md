@@ -37,8 +37,8 @@ window adds about 1.0 MB to it (1,059,256 bytes against the Phase 1 baseline, SD
 | *(no args)* | Start resident tray client (prompts first-run PKCE login if unauthenticated) |
 | `--open <route>` | Open the main window at a site-relative route (`/`, `/drop`, `/?tab=photos`); forwarded to the running instance. Absolute or protocol-relative URLs are rejected |
 | `--send <path1> [path2 ...]` | Forward files and/or folders to running tray instance (or launch) and open 「小橘传书」 picker; folders are packed into `<folder>.zip` (junk files skipped, links never followed, ≤ 50 MB after packing) when sent |
-| `--register-sendto` | Register user-level `shell:sendto` shortcut (`小橘传书.lnk`, no admin required; works for files and folders) |
-| `--unregister-sendto` | Remove `shell:sendto` shortcut |
+| `--register-sendto` | Register user-level `shell:sendto` shortcut (`小橘传书.lnk`, no admin required; works for files and folders). Must be the only argument; refused with `MIKANHUB_DESKTOP_DATA_DIR` |
+| `--unregister-sendto` | Remove `shell:sendto` shortcut. Must be the only argument; refused with `MIKANHUB_DESKTOP_DATA_DIR` |
 | `--demo-login` | Preview native first-run login window without connecting to a server |
 | `--demo-picker` | Preview native 「小橘传书」 device picker with sample devices |
 | `--demo-picker --demo-target-lost` | Preview disappeared-target safety guard banner |
@@ -48,7 +48,7 @@ window adds about 1.0 MB to it (1,059,256 bytes against the Phase 1 baseline, SD
 ## Main Window (WebView2)
 
 - **Open it** from the tray menu **打开 Mikan Hub**, by double-clicking the tray icon, by starting `MikanHub.exe` again, or with `--open <route>`. Signed-out users get the login window instead. Reopening shows the window as it was left.
-- **Already signed in**: the tray's session cookies (`access_token` / `refresh_token`, host-only for the server host) are injected into WebView2 before navigation, so the Hub never shows its login page. A renewal in the page is written back to DPAPI and a renewal by the tray is pushed into the page; if both changed, the tray's value wins and you are told. Signing out in the page signs the tray out, and signing out, signing in again or switching servers in the tray resets the window. Before quitting, the app checks the page once more; if that cannot be confirmed it asks whether to retry or quit anyway. Failed checks are shown, not only logged.
+- **Already signed in**: the tray's session cookies (`access_token` / `refresh_token`, host-only for the server host) are injected into WebView2 before navigation, so the Hub never shows its login page. A renewal in the page is written back to DPAPI and a renewal by the tray is pushed into the page, cookie by cookie; if both changed the same cookie, the tray's value wins and you are told. Signing out in the page signs the tray out (if clearing the saved sign-in fails, it is retried and you are told), and signing out, signing in again or switching servers in the tray ends the window's session at once. Before quitting, the app checks the page once more; if a renewal or sign-out may not have been saved it asks whether to retry, quit anyway or cancel quitting. Failed checks are shown, not only logged.
 - **Private and hardened**: the browsing session is InPrivate (cookies, cache and storage stay in memory and are gone when the app exits) in its own user data folder (`<data dir>\WebView2`, isolated from Edge); no DevTools in Release, no default context menu, password saving / autofill and the status bar off. Logs go to `<data dir>\logs`.
 - **Links**: pages of the Mikan Hub server stay in the window (including `target=_blank`); other http(s) links open in the default browser; `javascript:`, `file:`, `data:` and other schemes are blocked and logged; requests to the server's host on another port or scheme are refused. A page that fails to load (network, certificate or server error) shows **重试 / 用系统浏览器打开 / 取消**.
 - **Files**: downloads are saved to the receive folder (same as 「小橘传书」, `Downloads\MikanHub` by default) with a prompt to open the folder, including several downloads in a row started by the Hub; upload buttons, including folder upload, use the normal Windows file and folder pickers.
@@ -59,7 +59,7 @@ window adds about 1.0 MB to it (1,059,256 bytes against the Phase 1 baseline, SD
 
 ## Test Switches (E2E only)
 
-All are off by default and are honoured only together with `MIKANHUB_DESKTOP_DATA_DIR` (an isolated data directory that also isolates config, session, WebView2 data, logs and the single-instance names; it may not be, or lie inside, the normal data directory). Without it they are ignored and a warning is logged. An isolated run never migrates, registers or toggles the Send To shortcut, the HKCU context menu or the global hotkey.
+All are off by default and are honoured only together with `MIKANHUB_DESKTOP_DATA_DIR` (an isolated data directory that also isolates config, session, WebView2 data, logs and the single-instance names; it may not be, or lie inside, the normal data directory, and a folder whose real location cannot be confirmed is refused). Without it they are ignored and a warning is logged. An isolated run never migrates, registers or toggles the Send To shortcut, the HKCU context menu or the global hotkey, also not through `--register-sendto` / `--unregister-sendto`.
 
 | Variable | Effect |
 | --- | --- |
