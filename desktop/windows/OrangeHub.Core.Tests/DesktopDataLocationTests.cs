@@ -96,6 +96,113 @@ public class DesktopDataLocationTests
         }
     }
 
+    // ---- identity that cannot be confirmed (review R2-07) ----
+
+    private static DesktopDataLocation.PathProbe Dir => new(DesktopDataLocation.PathKind.Directory);
+
+    private static DesktopDataLocation.PathProbe Missing => new(DesktopDataLocation.PathKind.Missing);
+
+    private static Func<string, string> Canonical(Func<string, DesktopDataLocation.PathProbe> probe, Func<string, string>? final = null) =>
+        p => DesktopDataLocation.CanonicalPath(p, probe, final ?? (d => d));
+
+    [Fact]
+    public void ExistingFolderThatCannotBeResolved_RefusesIsolation()
+    {
+        var resolve = Canonical(_ => Dir, _ => throw new DirectoryIdentityException("cannot open"));
+        var ex = Assert.Throws<ArgumentException>(() => DesktopDataLocation.Resolve(Isolated, Default, resolve));
+        Assert.Contains("拒绝以隔离模式启动", ex.Message);
+        Assert.IsType<DirectoryIdentityException>(ex.InnerException);
+    }
+
+    [Fact]
+    public void FolderThatCannotBeInspected_IsNotTakenAsMissing()
+    {
+        // Access denied on a folder of the path: it might be a link to the default directory.
+        var resolve = Canonical(p => p.EndsWith("mh-isolated", StringComparison.OrdinalIgnoreCase)
+            ? new DesktopDataLocation.PathProbe(DesktopDataLocation.PathKind.Inaccessible, 5)
+            : Dir);
+        Assert.Throws<ArgumentException>(() => DesktopDataLocation.Resolve(Isolated, Default, resolve));
+    }
+
+    [Fact]
+    public void FileOnThePath_RefusesIsolation()
+    {
+        var resolve = Canonical(p => p.EndsWith("mh-isolated", StringComparison.OrdinalIgnoreCase)
+            ? new DesktopDataLocation.PathProbe(DesktopDataLocation.PathKind.NotADirectory)
+            : Dir);
+        Assert.Throws<ArgumentException>(() => DesktopDataLocation.Resolve(Isolated, Default, resolve));
+    }
+
+    [Fact]
+    public void PathWithoutAnyExistingFolder_RefusesIsolation()
+    {
+        Assert.Throws<ArgumentException>(() => DesktopDataLocation.Resolve(Isolated, Default, Canonical(_ => Missing)));
+    }
+
+    [Fact]
+    public void MissingTail_UnderAResolvedFolder_IsFine()
+    {
+        var temp = Path.TrimEndingDirectorySeparator(Path.GetTempPath());
+        var resolve = Canonical(
+            p => string.Equals(p, temp, StringComparison.OrdinalIgnoreCase) ? Dir : Missing,
+            d => @"X:\resolved");
+        var location = DesktopDataLocation.Resolve(Path.Combine(Isolated, "sub"), Default, resolve);
+        Assert.True(location.IsIsolated);
+        Assert.Equal(@"X:\resolved\mh-isolated\sub", location.IdentityPath);
+    }
+
+    [Fact]
+    public void InstanceNames_FollowTheResolvedIdentity_NotTheSpelling()
+    {
+        string Map(string p) => p.Replace("alias", "mh-isolated", StringComparison.OrdinalIgnoreCase);
+        var viaAlias = DesktopDataLocation.Resolve(Path.Combine(Path.GetTempPath(), "alias"), Default, Map);
+        var direct = DesktopDataLocation.Resolve(Isolated, Default, Map);
+        Assert.Equal(direct.InstanceNameSuffix, viaAlias.InstanceNameSuffix);
+    }
+
+    [Fact]
+    public void UnavailableDrive_RefusesIsolation()
+    {
+        var used = DriveInfo.GetDrives().Select(d => char.ToUpperInvariant(d.Name[0])).ToHashSet();
+        var free = Enumerable.Range('D', 'Z' - 'D' + 1).Select(c => (char)c).First(c => !used.Contains(c));
+        var ex = Assert.Throws<ArgumentException>(() => DesktopDataLocation.Resolve($@"{free}:\mikanhub-e2e", Default));
+        Assert.IsType<DirectoryIdentityException>(ex.InnerException);
+    }
+
+    [Fact]
+    public void JunctionWhoseTargetIsGone_RefusesIsolation()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mh-dangling-" + Guid.NewGuid().ToString("N"));
+        var target = Path.Combine(root, "target");
+        var junction = Path.Combine(root, "alias");
+        Directory.CreateDirectory(target);
+        try
+        {
+            var mklink = Process.Start(new ProcessStartInfo("cmd.exe")
+            {
+                ArgumentList = { "/c", "mklink", "/J", junction, target },
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+            })!;
+            mklink.WaitForExit();
+            Assert.Equal(0, mklink.ExitCode);
+            Directory.Delete(target);
+
+            var ex = Assert.Throws<ArgumentException>(() => DesktopDataLocation.Resolve(Path.Combine(junction, "data"), Default));
+            Assert.IsType<DirectoryIdentityException>(ex.InnerException);
+        }
+        finally
+        {
+            if (Directory.Exists(junction))
+            {
+                Directory.Delete(junction); // removes the link only
+            }
+
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public void Canonicalizer_IsUsedForBothPaths()
     {
