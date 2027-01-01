@@ -177,9 +177,56 @@ public sealed class DropSendAndTargetTests : IDisposable
         var fileItem = await client.SendFileAsync("dev-win-1234567890abcdef", momDeviceTarget, sampleFile);
         Assert.Equal("item-file-1", fileItem.Id);
         Assert.NotNull(capturedMultipartBody);
-        Assert.Contains("name=toDeviceId", capturedMultipartBody!.Replace("\"", ""));
+        Assert.Contains("name=\"toDeviceId\"", capturedMultipartBody!);
         Assert.Contains("dev-mom-aabbccddeeff0011", capturedMultipartBody);
         Assert.Contains("Orange Drop Hello!", capturedMultipartBody);
+    }
+
+    /// <summary>
+    /// Parses the upload the way family-hub does (drop-relay.js parsePartHeaders): a part's name only counts as
+    /// <c>name="…"</c>, and the file name comes from <c>filename*=UTF-8''…</c> before <c>filename="…"</c>. An unquoted
+    /// name (what MultipartFormDataContent.Add(content, name) writes) left every field empty there: 400 in the E2E.
+    /// </summary>
+    [Fact]
+    public async Task UploadForm_IsReadByTheServersPartHeaderRules_WithAUnicodeFileName()
+    {
+        var target = new DropTarget(DropTargetKind.Device, "e2e-livingroom-pc-0002", "user-1", "客厅 PC");
+        using var content = new MemoryStream(Encoding.UTF8.GetBytes("zip bytes"));
+        using var form = DropClient.BuildUploadForm("dev-self-12345678", target, content, "E2E 传书文件夹 \"1\".zip", "application/zip");
+        var body = Encoding.UTF8.GetString(await form.ReadAsByteArrayAsync());
+        var boundary = form.Headers.ContentType!.Parameters.Single(p => p.Name == "boundary").Value!.Trim('"');
+
+        var fields = new Dictionary<string, string>();
+        string? fileName = null;
+        string? fileBody = null;
+        foreach (var raw in body.Split("--" + boundary).Skip(1).Where(p => !p.StartsWith("--", StringComparison.Ordinal)))
+        {
+            var split = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            var headers = raw[..split];
+            var value = raw[(split + 4)..].TrimEnd('\r', '\n');
+            var disposition = headers.Split("\r\n").Single(l => l.StartsWith("Content-Disposition:", StringComparison.OrdinalIgnoreCase));
+            var name = System.Text.RegularExpressions.Regex.Match(disposition, "(?:^|;)\\s*name=\"([^\"]*)\"", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            Assert.True(name.Success, $"server would not see a name in: {disposition}");
+            if (name.Groups[1].Value == "file")
+            {
+                var star = System.Text.RegularExpressions.Regex.Match(disposition, "filename\\*\\s*=\\s*(?:UTF-8|utf-8)''([^;]+)");
+                Assert.True(star.Success, disposition);
+                fileName = Uri.UnescapeDataString(star.Groups[1].Value.Trim());
+                Assert.Matches("(?:^|;)\\s*filename=\"[ -~]+\"", disposition);   // ASCII fallback for older parsers
+                fileBody = value;
+            }
+            else
+            {
+                fields[name.Groups[1].Value] = value;
+            }
+        }
+
+        Assert.Equal("dev-self-12345678", fields["fromDeviceId"]);
+        Assert.Equal("e2e-livingroom-pc-0002", fields["toDeviceId"]);
+        Assert.Equal("user-1", fields["toUserId"]);
+        Assert.Equal("E2E 传书文件夹 \"1\".zip", fields["filename"]);
+        Assert.Equal("E2E 传书文件夹 \"1\".zip", fileName);
+        Assert.Equal("zip bytes", fileBody);
     }
 
     [Fact]
