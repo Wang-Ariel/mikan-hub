@@ -88,8 +88,11 @@ public sealed class WebShellCookieBridge
 
     /// <summary>
     /// Compares cookies read back from WebView2 with the current tray session.
-    /// A missing or expired session cookie means the web page signed out; changed same-origin values or expiry
-    /// mean a renewal to persist. Cross-origin cookies are never written back.
+    /// A missing or expired session cookie means the web page signed out; a changed value or expiry of a
+    /// session cookie means a renewal to persist. Only cookies the tray session already holds are written back:
+    /// other same-origin cookies the page sets (UI state, flow nonces) and cross-origin cookies never are.
+    /// WebView2 may report an injected host-only cookie as a ".host" domain cookie and keep sub-second expiry,
+    /// so the domain's leading dot is ignored and expiry compares within one second.
     /// </summary>
     public WebShellCookieSyncDecision CompareWithSession(
         IReadOnlyList<StoredCookie> sessionCookies,
@@ -107,19 +110,42 @@ public sealed class WebShellCookieBridge
             .Where(c => AppliesToOrigin(c, nowUtc))
             .ToList();
 
+        var persist = new List<StoredCookie>(session.Count);
+        var changed = false;
         foreach (var s in session)
         {
-            if (!web.Any(w => SameKey(w, s)))
+            var w = web.FirstOrDefault(x => SameKey(x, s));
+            if (w is null)
             {
                 return WebShellCookieSyncDecision.Of(WebShellCookieSyncKind.SignedOutInWeb);
             }
+
+            if (w.Value != s.Value || !ExpiryEquals(w.ExpiresUtc, s.ExpiresUtc))
+            {
+                changed = true;
+            }
+
+            // Keep the tray's domain spelling so the DPAPI session stays in the form it was issued in.
+            persist.Add(w with { Domain = s.Domain, Path = NormalizePath(s.Path) });
         }
 
-        var changed = web.Count != session.Count
-            || web.Any(w => !session.Any(s => SameKey(s, w) && s.Value == w.Value && s.ExpiresUtc == w.ExpiresUtc));
         return changed
-            ? new WebShellCookieSyncDecision(WebShellCookieSyncKind.Renewed, web)
+            ? new WebShellCookieSyncDecision(WebShellCookieSyncKind.Renewed, persist)
             : WebShellCookieSyncDecision.Of(WebShellCookieSyncKind.NoChange);
+    }
+
+    /// <summary>
+    /// Cookies WebView2 holds that do not belong to the server origin (third-party, other hosts, expired).
+    /// The shell deletes them so the WebView2 profile never keeps third-party cookies.
+    /// </summary>
+    public IReadOnlyList<WebShellCookieDescriptor> SelectCookiesOutsideOrigin(
+        IReadOnlyList<WebShellCookieDescriptor> webViewCookies,
+        DateTimeOffset nowUtc)
+    {
+        ArgumentNullException.ThrowIfNull(webViewCookies);
+        return webViewCookies
+            .Where(w => !AppliesToOrigin(new StoredCookie(w.Name, w.Value, w.Domain, w.Path, w.Expires, w.Secure, w.HttpOnly), nowUtc))
+            .ToList();
     }
 
     /// <summary>The tray signed out: the WebView2 session must be cleared too.</summary>
@@ -154,6 +180,13 @@ public sealed class WebShellCookieBridge
 
     private static bool SameKey(StoredCookie a, StoredCookie b) =>
         a.Name == b.Name
-        && string.Equals(a.Domain.TrimEnd('.'), b.Domain.TrimEnd('.'), StringComparison.OrdinalIgnoreCase)
+        && string.Equals(DomainKey(a.Domain), DomainKey(b.Domain), StringComparison.OrdinalIgnoreCase)
         && NormalizePath(a.Path) == NormalizePath(b.Path);
+
+    private static string DomainKey(string domain) => domain.Trim().Trim('.');
+
+    private static bool ExpiryEquals(DateTimeOffset? a, DateTimeOffset? b) =>
+        a is null || b is null
+            ? a is null && b is null
+            : (a.Value - b.Value).Duration() < TimeSpan.FromSeconds(1);
 }

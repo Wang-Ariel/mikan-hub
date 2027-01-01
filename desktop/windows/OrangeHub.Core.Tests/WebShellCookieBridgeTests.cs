@@ -134,6 +134,58 @@ public sealed class WebShellCookieBridgeTests
     }
 
     [Fact]
+    public void InjectedHostOnlyCookie_ReadBackAsDotDomain_IsNoChange()
+    {
+        var s = C("sid", exp: Now.AddDays(1));
+        var d = Https.CompareWithSession(new[] { s }, new[] { W(s with { Domain = ".hub.mikanhub.local" }) }, Now);
+        Assert.Equal(WebShellCookieSyncKind.NoChange, d.Kind);
+    }
+
+    [Fact]
+    public void SubSecondExpiryDrift_IsNoChange()
+    {
+        var s = C("sid", exp: Now.AddDays(1));
+        var d = Https.CompareWithSession(new[] { s }, new[] { W(s with { ExpiresUtc = Now.AddDays(1).AddMilliseconds(400) }) }, Now);
+        Assert.Equal(WebShellCookieSyncKind.NoChange, d.Kind);
+    }
+
+    [Fact]
+    public void RenewedExpiry_IsWrittenBack_InTrayDomainForm()
+    {
+        var s = C("sid", exp: Now.AddDays(1));
+        var d = Https.CompareWithSession(new[] { s }, new[] { W(s with { Domain = ".hub.mikanhub.local", ExpiresUtc = Now.AddDays(30) }) }, Now);
+        Assert.Equal(WebShellCookieSyncKind.Renewed, d.Kind);
+        var persisted = Assert.Single(d.CookiesToPersist);
+        Assert.Equal("hub.mikanhub.local", persisted.Domain);
+        Assert.Equal(Now.AddDays(30), persisted.ExpiresUtc);
+    }
+
+    [Fact]
+    public void ExtraSameOriginWebCookie_IsNeverPersisted_NorCountsAsSession()
+    {
+        var s = C("sid", exp: Now.AddDays(1));
+        var extra = C("family_ui", "1");
+        var withExtra = Https.CompareWithSession(new[] { s }, new[] { W(s), W(extra) }, Now);
+        Assert.Equal(WebShellCookieSyncKind.NoChange, withExtra.Kind);
+
+        var renewed = Https.CompareWithSession(new[] { s }, new[] { W(s with { Value = "new" }), W(extra) }, Now);
+        Assert.Equal(WebShellCookieSyncKind.Renewed, renewed.Kind);
+        Assert.Equal("sid", Assert.Single(renewed.CookiesToPersist).Name);
+    }
+
+    [Fact]
+    public void CookiesOutsideOrigin_AreSelectedForDeletion()
+    {
+        var own = W(C("sid", exp: Now.AddDays(1)));
+        var parent = W(C("pref", domain: ".mikanhub.local"));
+        var tracker = W(C("ad", domain: ".tracker.example.com"));
+        var other = W(C("x", domain: "other.mikanhub.local"));
+        var expired = W(C("old", exp: Now.AddMinutes(-1)));
+        var selected = Https.SelectCookiesOutsideOrigin(new[] { own, parent, tracker, other, expired }, Now);
+        Assert.Equal(new[] { "ad", "x", "old" }, selected.Select(c => c.Name).ToArray());
+    }
+
+    [Fact]
     public void NonHttpBase_IsRejected()
     {
         Assert.Throws<ArgumentException>(() => new WebShellCookieBridge(new Uri("file:///c:/x")));
