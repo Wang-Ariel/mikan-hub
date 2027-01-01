@@ -43,8 +43,11 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     private ulong _trackedNavigationId;
     private string? _trackedNavigationUrl;
 
-    /// <summary>The page signed out (session cookie gone): DPAPI is already cleared, the tray must go signed-out.</summary>
-    public event Action? SignedOutInWeb;
+    /// <summary>
+    /// The page signed out and DPAPI was cleared; the argument is the tray session epoch right after the clear, so
+    /// the tray can tell whether it has been signed in again since.
+    /// </summary>
+    public event Action<long>? SignedOutInWeb;
 
     /// <summary>A problem the user must see (failed read-back or DPAPI write, conflicting renewals).</summary>
     public event Action<string>? UserWarning;
@@ -70,6 +73,14 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         _sync = new WebShellSessionSync(
             new WebViewCookieJar(() => _webView.CoreWebView2),
             new TraySessionAdapter(() => _context?.HttpClient));
+        // Raised from inside the sync queue whoever caused them, so a late or unawaited result is never lost.
+        _sync.PageSessionEnded += ResetSurface;
+        _sync.SignedOutInWeb += signedOut =>
+        {
+            _log.Info($"Page signed out: tray session cleared (epoch {signedOut.ClearedEpoch} -> {signedOut.EpochAfterClear}).");
+            ResetSurface();
+            SignedOutInWeb?.Invoke(signedOut.EpochAfterClear);
+        };
 
         // Low-frequency read-back of renewals or a sign-out made by the page.
         _cookieSyncTimer = new System.Windows.Forms.Timer { Interval = (int)CookieSyncInterval.TotalMilliseconds };
@@ -112,7 +123,10 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
     private async Task OpenRouteOnUiAsync(string relativeRoute, MainShellContext context, CancellationToken ct)
     {
-        var serverUri = context.HttpClient.BaseUri
+        // The session and server this open is for, read before anything else: if the tray moves on before the
+        // page is shown, the open is abandoned instead of showing another session.
+        var requested = context.HttpClient.GetSessionState();
+        var serverUri = requested.BaseUri
             ?? throw new InvalidOperationException("尚未配置 Mikan Hub 服务器地址，请先登录。");
         var target = WebShellRoute.Resolve(serverUri, relativeRoute);
         var origin = new Uri(serverUri.GetLeftPart(UriPartial.Authority) + "/");
@@ -133,12 +147,13 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         _context = context;
         _navigationPolicy = policy;
         ConfigureSameHostFilter(origin);
-        var begin = await _sync.BeginAsync(origin);
+        var begin = await _sync.BeginAsync(origin, requested);
         HandleSyncOutcome(begin.Outcome, "open", warnUser: begin.Started);
-        if (!begin.Started)
+        if (!begin.Started || !_sync.IsCurrent(requested))
         {
             // Nothing is shown: no cookie of another session, failed read or sign-out may reach the page.
-            throw new InvalidOperationException(begin.FailureMessage);
+            ResetSurface();
+            throw new InvalidOperationException(begin.Started ? "登录状态刚刚发生变化，请重新打开主界面。" : begin.FailureMessage);
         }
 
         _log.Info($"Page session ready ({begin.Outcome.Kind}, tray session epoch {_sync.PageEpoch}); opening {target.GetLeftPart(UriPartial.Path)}");
@@ -180,16 +195,11 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             _log.Info($"Cookie sync ({reason}): {outcome.Kind}{(outcome.Detail is null ? string.Empty : " - " + outcome.Detail)}.");
         }
 
-        switch (outcome.Kind)
+        // Sign-outs and dropped page sessions are handled through the sync's events; an abandoned open only
+        // needs the window emptied.
+        if (outcome.Kind is WebShellSyncOutcomeKind.Stale or WebShellSyncOutcomeKind.TraySessionEnded)
         {
-            case WebShellSyncOutcomeKind.SignedOutInWeb:
-                ResetSurface();
-                SignedOutInWeb?.Invoke();
-                break;
-            case WebShellSyncOutcomeKind.TraySessionEnded:
-                // The tray's session ended or another one was committed; the page session is already dropped.
-                ResetSurface();
-                break;
+            ResetSurface();
         }
 
         if (warnUser && outcome.NeedsUserAttention)
@@ -738,7 +748,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         {
             var outcome = await _sync.FinalSyncAsync(FinalSyncTimeout);
             _log.Info($"Final cookie sync before exit: {outcome.Kind}.");
-            HandleSyncOutcome(outcome, "exit", warnUser: !outcome.BlocksExit);
+            HandleSyncOutcome(outcome, "exit", warnUser: !outcome.BlocksExit && outcome.Kind != WebShellSyncOutcomeKind.TimedOut);
             if (!outcome.BlocksExit)
             {
                 break;
@@ -751,7 +761,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             {
                 Caption = "Mikan Hub",
                 Heading = "退出前未能同步登录状态",
-                Text = outcome.UserMessage + "\n\n仍然退出时，主界面里最近的续期或退出登录可能不会保存到本机，下次启动会使用本机保存的登录状态。",
+                Text = outcome.UserMessage + "\n\n仍然退出时，主界面里的退出登录可能没有同步到本机，下次启动仍会使用本机保存的登录状态。",
                 Icon = TaskDialogIcon.Warning,
                 AllowCancel = true,
                 Buttons = { retry, exit, cancel },

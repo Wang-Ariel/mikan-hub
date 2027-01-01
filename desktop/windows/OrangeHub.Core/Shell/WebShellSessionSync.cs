@@ -21,20 +21,15 @@ public interface IWebShellCookieJar
 /// <summary>The tray's DPAPI-backed session, as seen by <see cref="WebShellSessionSync"/>.</summary>
 public interface IWebShellTraySession
 {
-    /// <summary>Cookies, epoch and revision in one atomic read.</summary>
+    /// <summary>The published session: epoch, revision, server and cookies as one immutable value.</summary>
     SessionStateSnapshot Read();
 
     /// <summary>
-    /// Replaces the session cookies with <paramref name="sessionCookies"/> only while the session is still the one
-    /// in <paramref name="read"/>; false when it changed (nothing written). Throws when the DPAPI write fails.
+    /// Clears the session only while the tray is still signed in as in <paramref name="epoch"/>; returns the new
+    /// epoch, or null when another session was committed (nothing cleared). Throws when deleting the DPAPI file
+    /// fails (nothing cleared).
     /// </summary>
-    Task<bool> TryPersistAsync(SessionStateSnapshot read, IReadOnlyList<StoredCookie> sessionCookies);
-
-    /// <summary>
-    /// Clears the session only while it is still the session of <paramref name="epoch"/>; false when another
-    /// one was committed (nothing cleared). Throws when deleting the DPAPI file fails (nothing cleared).
-    /// </summary>
-    Task<bool> TryClearAsync(long epoch);
+    Task<long?> TryClearAsync(long epoch);
 }
 
 public enum WebShellSyncOutcomeKind
@@ -42,27 +37,19 @@ public enum WebShellSyncOutcomeKind
     /// <summary>No page session and nothing pending.</summary>
     Skipped,
 
-    /// <summary>A page session was started (the tray cookies were injected into an empty store).</summary>
+    /// <summary>A page session was started: the tray cookies were injected into an empty store.</summary>
     PageStarted,
 
+    /// <summary>The page still holds the tray session.</summary>
     NoChange,
 
-    /// <summary>The page renewed session cookies; they were written to DPAPI.</summary>
-    RenewedInWeb,
-
-    /// <summary>The tray renewed session cookies; the page got them.</summary>
-    PushedTrayRenewal,
-
-    /// <summary>Both sides changed the same cookie; the tray value was kept and pushed into the page.</summary>
-    Conflict,
-
-    /// <summary>The page signed out; the DPAPI session was cleared.</summary>
+    /// <summary>The page left the tray session (signed out); the tray session was cleared.</summary>
     SignedOutInWeb,
 
-    /// <summary>The tray's session ended or another one was committed: the page session was dropped.</summary>
+    /// <summary>The tray's session ended or changed: the page session was dropped and its cookies cleared.</summary>
     TraySessionEnded,
 
-    /// <summary>The tray session changed between reading it and the conditional write: nothing was written.</summary>
+    /// <summary>An open was requested for a tray session that is no longer current: nothing was opened.</summary>
     Stale,
 
     /// <summary>The tray has no session the page can use.</summary>
@@ -70,13 +57,10 @@ public enum WebShellSyncOutcomeKind
 
     ReadFailed,
 
-    /// <summary>Writing the page's renewal to DPAPI failed; it is retried by the next read-back.</summary>
-    WriteFailed,
-
     /// <summary>The page signed out but clearing DPAPI failed; the clear stays pending and is retried.</summary>
     TrayClearFailed,
 
-    /// <summary>Changing the page cookies failed (retried by the next read-back or open).</summary>
+    /// <summary>Changing the page cookies failed (retried by the next operation).</summary>
     PageUpdateFailed,
 
     /// <summary>The final read-back before exit did not finish in time.</summary>
@@ -88,32 +72,25 @@ public sealed record WebShellSyncOutcome(WebShellSyncOutcomeKind Kind, string? D
     public static WebShellSyncOutcome Of(WebShellSyncOutcomeKind kind, Exception error) =>
         new(kind, $"{error.GetType().Name}: {error.Message}");
 
-    /// <summary>Failures and conflicts are shown to the user; nothing is dropped silently.</summary>
+    /// <summary>Failures are shown to the user; nothing is dropped silently.</summary>
     public bool NeedsUserAttention => Kind is WebShellSyncOutcomeKind.ReadFailed
-        or WebShellSyncOutcomeKind.WriteFailed
         or WebShellSyncOutcomeKind.TrayClearFailed
         or WebShellSyncOutcomeKind.PageUpdateFailed
-        or WebShellSyncOutcomeKind.Conflict
         or WebShellSyncOutcomeKind.NoTraySession
         or WebShellSyncOutcomeKind.TimedOut;
 
-    /// <summary>Exit must not go ahead silently: a page renewal or sign-out may not have reached DPAPI.</summary>
+    /// <summary>Exit must not go ahead silently: a sign-out in the page may not have reached the tray.</summary>
     public bool BlocksExit => Kind is WebShellSyncOutcomeKind.ReadFailed
-        or WebShellSyncOutcomeKind.WriteFailed
         or WebShellSyncOutcomeKind.TrayClearFailed
-        or WebShellSyncOutcomeKind.Stale
         or WebShellSyncOutcomeKind.TimedOut;
 
     public string UserMessage => Kind switch
     {
-        WebShellSyncOutcomeKind.ReadFailed => $"无法读取主界面的登录状态，本机凭据可能未同步：{Detail}",
-        WebShellSyncOutcomeKind.WriteFailed => $"主界面续期的登录凭据未能保存到本机，稍后会自动重试：{Detail}",
+        WebShellSyncOutcomeKind.ReadFailed => $"无法读取主界面的登录状态，主界面里的退出登录可能未同步到本机：{Detail}",
         WebShellSyncOutcomeKind.TrayClearFailed => $"主界面已退出登录，但清除本机登录凭据失败，稍后会自动重试：{Detail}",
         WebShellSyncOutcomeKind.PageUpdateFailed => $"未能更新主界面的登录状态：{Detail}",
-        WebShellSyncOutcomeKind.Conflict => "主界面与托盘同时更新了登录凭据，已保留托盘保存的凭据。如主界面提示未登录，请刷新页面。",
         WebShellSyncOutcomeKind.NoTraySession => "本机登录凭据中没有可用于主界面的会话，请重新登录 Mikan Hub。",
-        WebShellSyncOutcomeKind.Stale => "登录状态在同步过程中发生了变化，本次结果未写入。",
-        WebShellSyncOutcomeKind.TimedOut => "退出前未能在限定时间内确认主界面的登录状态已同步到本机。",
+        WebShellSyncOutcomeKind.TimedOut => "退出前未能在限定时间内确认主界面的登录状态。",
         _ => string.Empty,
     };
 }
@@ -130,26 +107,33 @@ public sealed record WebShellBeginResult(bool Started, WebShellSyncOutcome Outco
     };
 }
 
+/// <summary>The page signed out and the tray session of <see cref="ClearedEpoch"/> was cleared.</summary>
+public sealed record WebShellSignedOutInWeb(long ClearedEpoch, long EpochAfterClear);
+
 /// <summary>
-/// Keeps the WebView2 page session and the tray's DPAPI session consistent. The model:
+/// Keeps the WebView2 page session consistent with the tray's DPAPI session. The tray is the only source of
+/// truth: the page gets the tray's cookies when it opens and can afterwards only leave that session. family-hub
+/// issues the session cookie only at sign-in (30 days, no refresh token for desktop sessions) and never renews it
+/// on other responses, so the page has no way to renew the tray's session (ARCHITECTURE 4.2). The model:
 /// <list type="number">
-/// <item><b>One queue.</b> Open, read-back, reset and the final read-back before exit are operations on one serial
-/// queue; an operation runs only after the previous one has finished, so no read–decide–write ever interleaves
-/// with another. All public members are called on one thread (the UI thread).</item>
-/// <item><b>Versioned tray session.</b> The tray commits every sign-in, sign-out, expiry and server switch together
-/// with a new epoch, atomically (<see cref="OrangeHubHttpClient"/>). The page session is labelled with the epoch it
-/// was started from; the moment another epoch is committed, the page session is no longer valid
-/// (<see cref="IsActive"/> is false) and the next operation drops it and clears the page cookies. That commit is
-/// the reset: there is no window in which the new session is committed but the old page session still counts.</item>
-/// <item><b>Conditional writes.</b> The tray is written only through <see cref="IWebShellTraySession.TryPersistAsync"/>
-/// and <see cref="IWebShellTraySession.TryClearAsync"/>, which apply only if the tray session is still the one
-/// that was read; a read-back result is never written onto a session committed after it.</item>
-/// <item><b>Pending clears.</b> A failed clear of the page cookies or of DPAPI (after the page signed out) stays
-/// pending and is executed again by the next operation, until it succeeds or the tray commits another session.</item>
-/// <item><b>Per-cookie snapshot.</b> For every session cookie the snapshot keeps the last value of each side, so
-/// each cookie is reconciled on its own (<see cref="WebShellCookieBridge.Plan"/>).</item>
+/// <item><b>One queue.</b> Open, read-back, reset and the final read-back run one at a time on a serial queue.</item>
+/// <item><b>Versioned tray session.</b> Every change of the tray session — sign-in, start and end of a sign-out,
+/// 401 expiry, server switch, a cookie rotation by the server — is committed with a new revision (and, when who is
+/// signed in may change, a new epoch) in <see cref="OrangeHubHttpClient"/>'s critical section. The page session
+/// remembers the epoch and revision it was opened with and is valid only while both are current; an open
+/// carries the version it was requested for and is abandoned (page reset to blank) if the tray has moved on.</item>
+/// <item><b>Fresh reads, final checks.</b> Every operation reads the page anew after it started, reads the tray
+/// after that, and checks the version again right before each side effect. Nothing read before the operation
+/// started (or before a timeout) is reused.</item>
+/// <item><b>The page can only sign out.</b> If the page no longer holds exactly the injected cookies, it left the
+/// session: the tray session of that sign-in is cleared (conditional on the epoch, so a newer sign-in is never
+/// cleared) and the page session ends. Tray values are never pushed into an existing page and page values are
+/// never written to the tray, so a signed-out page cannot be revived and no account can mix into another.</item>
+/// <item><b>Pending clears and events.</b> A failed clear stays pending and is executed again by the next
+/// operation. A successful clear raises <see cref="SignedOutInWeb"/> once, whoever caused it; a dropped page
+/// session raises <see cref="PageSessionEnded"/>.</item>
 /// </list>
-/// The first page session of the process starts from an empty cookie store.
+/// All members are called on one thread (the UI thread); events are raised on it.
 /// </summary>
 public sealed class WebShellSessionSync
 {
@@ -160,8 +144,8 @@ public sealed class WebShellSessionSync
     private PageSession? _page;
     private bool _jarClearPending = true;
     private long? _trayClearPending;
-    private QueuedSync? _queuedSync;
-    private Task<WebShellSyncOutcome>? _finalSync;
+    private QueuedOperation? _queuedSync;
+    private QueuedOperation? _queuedFinal;
 
     public WebShellSessionSync(IWebShellCookieJar jar, IWebShellTraySession tray, Func<DateTimeOffset>? clock = null)
     {
@@ -170,32 +154,39 @@ public sealed class WebShellSessionSync
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
-    /// <summary>True while a page session exists and the tray is still at the epoch it was started from.</summary>
-    public bool IsActive => _page is { } page && page.Epoch == _tray.Read().Epoch;
+    /// <summary>The page left the tray session and the tray session was cleared (raised once per clear).</summary>
+    public event Action<WebShellSignedOutInWeb>? SignedOutInWeb;
 
-    /// <summary>The tray epoch the current page session belongs to, if any.</summary>
+    /// <summary>The page session was dropped; the window must not show its page any more.</summary>
+    public event Action? PageSessionEnded;
+
+    /// <summary>True while a page session exists and the tray is still at its epoch and revision.</summary>
+    public bool IsActive => _page is { } page && _tray.Read() is var tray && tray.Epoch == page.Epoch && tray.Revision == page.Revision;
+
+    /// <summary>True while <paramref name="requested"/> is still the tray's current session version.</summary>
+    public bool IsCurrent(SessionStateSnapshot requested) => _tray.Read().IsSameVersion(requested);
+
     public long? PageEpoch => _page?.Epoch;
 
-    /// <summary>A DPAPI clear after a sign-out in the page has failed and is still to be done.</summary>
     public bool HasPendingTrayClear => _trayClearPending is not null;
 
-    /// <summary>A clear of the page cookies is still to be done.</summary>
     public bool HasPendingPageClear => _jarClearPending;
 
     /// <summary>
-    /// Opens the page session for <paramref name="origin"/>. If the current page session belongs to the same origin
-    /// and the current tray epoch, the page is read back (fresh) and kept only if that succeeds; otherwise the page
-    /// cookies are cleared and the tray cookies injected. Any failure, sign-out or tray change stops the open.
+    /// Opens the page session for <paramref name="origin"/> as the tray session <paramref name="requested"/>, which
+    /// the caller read before anything else. It is abandoned (Stale, page reset) unless that is still the
+    /// current session and server when it runs, before injecting and after injecting.
     /// </summary>
-    public Task<WebShellBeginResult> BeginAsync(Uri origin)
+    public Task<WebShellBeginResult> BeginAsync(Uri origin, SessionStateSnapshot requested)
     {
         ArgumentNullException.ThrowIfNull(origin);
-        return Enqueue(() => BeginCoreAsync(origin));
+        ArgumentNullException.ThrowIfNull(requested);
+        return Enqueue(() => BeginCoreAsync(origin, requested));
     }
 
     /// <summary>
-    /// A fresh read-back of the page. A caller joins a read-back that is queued but not started yet (it will
-    /// read after this call), never one that already read.
+    /// A fresh read-back of the page. A caller joins a read-back that is queued but not started yet (it reads
+    /// after this call), never one that already started.
     /// </summary>
     public Task<WebShellSyncOutcome> SyncAsync()
     {
@@ -204,7 +195,7 @@ public sealed class WebShellSessionSync
             return queued.Task!;
         }
 
-        var next = new QueuedSync();
+        var next = new QueuedOperation();
         _queuedSync = next;
         next.Task = Enqueue(() =>
         {
@@ -217,25 +208,39 @@ public sealed class WebShellSessionSync
     /// <summary>The tray's session ended or changed: drops the page session and clears the page cookies.</summary>
     public Task<WebShellSyncOutcome> ResetAsync() => Enqueue(async () =>
     {
-        var hadPage = _page is not null;
-        DropPage();
+        if (_page is { } page)
+        {
+            var retired = await RetireAsync(page);
+            if (retired.Kind != WebShellSyncOutcomeKind.TraySessionEnded)
+            {
+                return retired;
+            }
+        }
+
         var settled = await SettlePendingAsync();
-        return settled ?? new WebShellSyncOutcome(hadPage ? WebShellSyncOutcomeKind.TraySessionEnded : WebShellSyncOutcomeKind.Skipped);
+        return settled ?? new WebShellSyncOutcome(WebShellSyncOutcomeKind.TraySessionEnded);
     });
 
     /// <summary>
-    /// The last read-back before exit, queued after everything else (pending clears included), within
-    /// <paramref name="timeout"/>. After a timeout, calling again waits for the same operation instead of queuing
-    /// another one; after it finished, calling again runs a new one.
+    /// The last read-back before exit, within <paramref name="timeout"/>. Every call is answered by a read-back that
+    /// starts after the call (it joins one that is queued but not started, otherwise queues a new one), so a retry
+    /// after a timeout never reports a state read before it.
     /// </summary>
     public async Task<WebShellSyncOutcome> FinalSyncAsync(TimeSpan timeout)
     {
-        if (_finalSync is null || _finalSync.IsCompleted)
+        if (_queuedFinal is not { Started: false } final)
         {
-            _finalSync = Enqueue(FinalCoreAsync);
+            final = new QueuedOperation();
+            var op = final;
+            _queuedFinal = op;
+            op.Task = Enqueue(() =>
+            {
+                op.Started = true;
+                return SyncCoreAsync();
+            });
         }
 
-        var work = _finalSync;
+        var work = final.Task!;
         var finished = await Task.WhenAny(work, Task.Delay(timeout));
         return finished == work ? await work : new WebShellSyncOutcome(WebShellSyncOutcomeKind.TimedOut);
     }
@@ -258,38 +263,47 @@ public sealed class WebShellSessionSync
         return await operation();
     }
 
-    private async Task<WebShellSyncOutcome> FinalCoreAsync()
-    {
-        var outcome = await SyncCoreAsync();
-        // A concurrent tray commit can make one attempt stale; decide again with fresh values.
-        for (var i = 0; i < 2 && outcome.Kind == WebShellSyncOutcomeKind.Stale; i++)
-        {
-            outcome = await SyncCoreAsync();
-        }
-
-        return outcome;
-    }
-
-    private async Task<WebShellBeginResult> BeginCoreAsync(Uri origin)
+    private async Task<WebShellBeginResult> BeginCoreAsync(Uri origin, SessionStateSnapshot requested)
     {
         var settled = await SettlePendingAsync();
-        if (settled is { NeedsUserAttention: true })
+        if (settled is { NeedsUserAttention: true } or { Kind: WebShellSyncOutcomeKind.SignedOutInWeb })
         {
             return new WebShellBeginResult(false, settled);
         }
 
-        if (_page is { } page && WebShellNavigationPolicy.OriginEquals(page.Origin, origin))
+        if (!IsStillRequested(origin, requested))
         {
-            // Same session, same origin: keep the page only if a fresh read-back confirms it.
-            var readBack = await ReadBackAsync(page);
-            var keep = ReferenceEquals(_page, page) && readBack.Kind is WebShellSyncOutcomeKind.NoChange
-                or WebShellSyncOutcomeKind.RenewedInWeb
-                or WebShellSyncOutcomeKind.PushedTrayRenewal
-                or WebShellSyncOutcomeKind.Conflict;
-            return new WebShellBeginResult(keep, readBack);
+            return await AbandonAsync();
         }
 
-        DropPage();
+        if (_page is { } page)
+        {
+            if (page.Epoch == requested.Epoch && page.Revision == requested.Revision
+                && WebShellNavigationPolicy.OriginEquals(page.Origin, origin))
+            {
+                // Reopening the same session: keep the page only if a fresh read shows it still holds the session.
+                var readBack = await ReadBackAsync(page);
+                if (readBack.Kind != WebShellSyncOutcomeKind.NoChange || !ReferenceEquals(_page, page))
+                {
+                    return new WebShellBeginResult(false, readBack);
+                }
+
+                return IsStillRequested(origin, requested) ? new WebShellBeginResult(true, readBack) : await AbandonAsync();
+            }
+
+            var retired = await RetireAsync(page);
+            if (retired.Kind != WebShellSyncOutcomeKind.TraySessionEnded)
+            {
+                // The old page signed out, or could not be checked: no new page on top of that.
+                return new WebShellBeginResult(false, retired);
+            }
+
+            if (!IsStillRequested(origin, requested))
+            {
+                return await AbandonAsync();
+            }
+        }
+
         if (!_jar.IsReady)
         {
             return new WebShellBeginResult(false, new WebShellSyncOutcome(WebShellSyncOutcomeKind.PageUpdateFailed, "WebView2 尚未启动"));
@@ -301,12 +315,17 @@ public sealed class WebShellSessionSync
             return new WebShellBeginResult(false, failure);
         }
 
-        var tray = _tray.Read();
         var bridge = new WebShellCookieBridge(origin);
-        var session = bridge.SessionCookies(tray.Cookies, _clock());
+        var session = bridge.SessionCookies(requested.Cookies, _clock());
         if (session.Count == 0)
         {
             return new WebShellBeginResult(false, new WebShellSyncOutcome(WebShellSyncOutcomeKind.NoTraySession));
+        }
+
+        // Final checks around the only side effect that gives the page a session.
+        if (!IsStillRequested(origin, requested))
+        {
+            return await AbandonAsync();
         }
 
         try
@@ -318,19 +337,46 @@ public sealed class WebShellSessionSync
         }
         catch (Exception ex)
         {
-            _jarClearPending = true;
+            ClearPageCookies();
             return new WebShellBeginResult(false, WebShellSyncOutcome.Of(WebShellSyncOutcomeKind.PageUpdateFailed, ex));
         }
 
-        if (_tray.Read().Epoch != tray.Epoch)
+        if (!IsStillRequested(origin, requested))
         {
-            // Another session was committed while injecting: these cookies must not become a page session.
-            _jarClearPending = true;
-            return new WebShellBeginResult(false, new WebShellSyncOutcome(WebShellSyncOutcomeKind.TraySessionEnded));
+            ClearPageCookies();
+            return await AbandonAsync();
         }
 
-        _page = new PageSession(origin, bridge, tray.Epoch, bridge.InitialSnapshot(session));
-        return new WebShellBeginResult(true, new WebShellSyncOutcome(WebShellSyncOutcomeKind.PageStarted, $"epoch {tray.Epoch}"));
+        _page = new PageSession(origin, bridge, requested.Epoch, requested.Revision, session);
+        return new WebShellBeginResult(true, new WebShellSyncOutcome(WebShellSyncOutcomeKind.PageStarted, $"epoch {requested.Epoch}"));
+    }
+
+    private bool IsStillRequested(Uri origin, SessionStateSnapshot requested)
+    {
+        var current = _tray.Read();
+        return current.IsSameVersion(requested)
+            && current.Origin is { } currentOrigin
+            && WebShellNavigationPolicy.OriginEquals(currentOrigin, origin);
+    }
+
+    /// <summary>
+    /// The open belongs to a tray session that is no longer current: nothing opens, the page is reset. A page
+    /// session still open is retired first, so a sign-out in it is not lost.
+    /// </summary>
+    private async Task<WebShellBeginResult> AbandonAsync()
+    {
+        if (_page is { } page)
+        {
+            var retired = await RetireAsync(page);
+            if (retired.Kind != WebShellSyncOutcomeKind.TraySessionEnded)
+            {
+                return new WebShellBeginResult(false, retired);
+            }
+        }
+
+        _jarClearPending = true;
+        var failure = _jar.IsReady ? ClearPageCookies() : null;
+        return new WebShellBeginResult(false, failure ?? new WebShellSyncOutcome(WebShellSyncOutcomeKind.Stale));
     }
 
     private async Task<WebShellSyncOutcome> SyncCoreAsync()
@@ -347,9 +393,9 @@ public sealed class WebShellSessionSync
     }
 
     /// <summary>
-    /// Runs what earlier operations left to do: drops a page session whose tray epoch is gone, retries a pending
-    /// DPAPI clear (while the tray is still at the signed-out epoch) and a pending page-cookie clear.
-    /// Returns a failure (the work stays pending), a note of what happened, or null.
+    /// What earlier operations left to do: drops a page session whose sign-in is gone (no clear can apply to it),
+    /// retries a pending DPAPI clear (only while the tray is still signed in as then) and a pending page-cookie
+    /// clear. Returns a failure (the work stays pending), a note of what happened, or null.
     /// </summary>
     private async Task<WebShellSyncOutcome?> SettlePendingAsync()
     {
@@ -365,24 +411,18 @@ public sealed class WebShellSessionSync
         {
             if (tray.Epoch != epoch)
             {
-                // Another session was committed: nothing of the signed-out one is left to clear.
+                // Another sign-in or sign-out was committed: nothing of the signed-out session is left to clear.
                 _trayClearPending = null;
             }
             else
             {
-                try
+                var cleared = await ClearPendingTrayAsync();
+                if (cleared.NeedsUserAttention)
                 {
-                    var cleared = await _tray.TryClearAsync(epoch);
-                    _trayClearPending = null;
-                    if (cleared)
-                    {
-                        note = new WebShellSyncOutcome(WebShellSyncOutcomeKind.SignedOutInWeb);
-                    }
+                    return cleared;
                 }
-                catch (Exception ex)
-                {
-                    return WebShellSyncOutcome.Of(WebShellSyncOutcomeKind.TrayClearFailed, ex);
-                }
+
+                note = cleared;
             }
         }
 
@@ -398,6 +438,7 @@ public sealed class WebShellSessionSync
         return note;
     }
 
+    /// <summary>A fresh read of the page (started by this operation), then the tray, then the decision.</summary>
     private async Task<WebShellSyncOutcome> ReadBackAsync(PageSession page)
     {
         IReadOnlyList<WebShellCookieDescriptor> web;
@@ -410,15 +451,25 @@ public sealed class WebShellSessionSync
             return WebShellSyncOutcome.Of(WebShellSyncOutcomeKind.ReadFailed, ex);
         }
 
-        // Decide with the tray as it is now, after the read; the write below is conditional on exactly this state.
-        var tray = _tray.Read();
-        if (tray.Epoch != page.Epoch)
+        if (!ReferenceEquals(_page, page))
         {
-            DropPage();
             return new WebShellSyncOutcome(WebShellSyncOutcomeKind.TraySessionEnded);
         }
 
+        var tray = _tray.Read();
         var now = _clock();
+        if (!page.Bridge.PageHoldsSession(page.Injected, web, now))
+        {
+            // Checked first: a page that lost the session signed out, whatever the tray did meanwhile.
+            return await PageLeftSessionAsync(page, tray);
+        }
+
+        if (tray.Epoch != page.Epoch || tray.Revision != page.Revision)
+        {
+            // The tray moved on. Retiring reads the page again, so a sign-out after the read above still counts.
+            return await RetireAsync(page);
+        }
+
         try
         {
             foreach (var foreign in page.Bridge.SelectCookiesOutsideOrigin(web, now))
@@ -431,108 +482,91 @@ public sealed class WebShellSessionSync
             return WebShellSyncOutcome.Of(WebShellSyncOutcomeKind.PageUpdateFailed, ex);
         }
 
-        if (page.Bridge.SessionCookies(tray.Cookies, now).Count == 0)
+        return new WebShellSyncOutcome(WebShellSyncOutcomeKind.NoChange);
+    }
+
+    /// <summary>
+    /// Ends a page session. While the tray is still signed in as the page's sign-in (e.g. after a cookie rotation,
+    /// or an open for a newer version), the page is read afresh first so a sign-out in it is not lost: a page
+    /// session of the current sign-in is never dropped without that read.
+    /// </summary>
+    private async Task<WebShellSyncOutcome> RetireAsync(PageSession page)
+    {
+        if (_tray.Read().Epoch == page.Epoch && _jar.IsReady)
         {
-            // The tray session expired under the same epoch.
-            DropPage();
+            IReadOnlyList<WebShellCookieDescriptor> web;
+            try
+            {
+                web = await _jar.GetAllAsync();
+            }
+            catch (Exception ex)
+            {
+                DropPage();
+                return WebShellSyncOutcome.Of(WebShellSyncOutcomeKind.ReadFailed, ex);
+            }
+
+            if (ReferenceEquals(_page, page) && !page.Bridge.PageHoldsSession(page.Injected, web, _clock()))
+            {
+                return await PageLeftSessionAsync(page, _tray.Read());
+            }
+        }
+
+        DropPage();
+        return new WebShellSyncOutcome(WebShellSyncOutcomeKind.TraySessionEnded);
+    }
+
+    private async Task<WebShellSyncOutcome> PageLeftSessionAsync(PageSession page, SessionStateSnapshot tray)
+    {
+        DropPage();
+        if (tray.Epoch != page.Epoch)
+        {
+            // The tray is signed in differently by now: that newer session is not the one the page left.
             return new WebShellSyncOutcome(WebShellSyncOutcomeKind.TraySessionEnded);
         }
 
-        var plan = page.Bridge.Plan(tray.Cookies, web, page.Snapshot, now);
-        if (plan.WebSignedOut || plan.TrayCookies.Count == 0)
+        _trayClearPending = page.Epoch;
+        return await ClearPendingTrayAsync();
+    }
+
+    private async Task<WebShellSyncOutcome> ClearPendingTrayAsync()
+    {
+        var epoch = _trayClearPending!.Value;
+        long? after;
+        try
         {
-            DropPage();
-            _trayClearPending = tray.Epoch;
-            try
-            {
-                var cleared = await _tray.TryClearAsync(tray.Epoch);
-                _trayClearPending = null;
-                return new WebShellSyncOutcome(cleared ? WebShellSyncOutcomeKind.SignedOutInWeb : WebShellSyncOutcomeKind.TraySessionEnded);
-            }
-            catch (Exception ex)
-            {
-                return WebShellSyncOutcome.Of(WebShellSyncOutcomeKind.TrayClearFailed, ex);
-            }
+            after = await _tray.TryClearAsync(epoch);
+        }
+        catch (Exception ex)
+        {
+            return WebShellSyncOutcome.Of(WebShellSyncOutcomeKind.TrayClearFailed, ex);
         }
 
-        if (plan.PersistToTray)
+        _trayClearPending = null;
+        if (after is not { } epochAfter)
         {
-            bool written;
-            try
-            {
-                written = await _tray.TryPersistAsync(tray, plan.TrayCookies);
-            }
-            catch (Exception ex)
-            {
-                // Nothing changed on either side: the page keeps its renewal and the next read-back tries again.
-                return WebShellSyncOutcome.Of(WebShellSyncOutcomeKind.WriteFailed, ex);
-            }
-
-            if (!written)
-            {
-                return new WebShellSyncOutcome(WebShellSyncOutcomeKind.Stale);
-            }
-        }
-
-        // The tray now holds every resolved value; the page holds them except where an update is still to come,
-        // which records what the page holds now so a failed push is retried in the tray's favour.
-        foreach (var (key, value) in plan.Resolved)
-        {
-            var update = plan.WebUpdates.FirstOrDefault(u => u.Key == key);
-            page.Snapshot[key] = new WebShellCookieSides(value, update is null ? value : update.Current);
-        }
-
-        if (plan.WebUpdates.Count > 0 && _tray.Read().Epoch != page.Epoch)
-        {
-            DropPage();
             return new WebShellSyncOutcome(WebShellSyncOutcomeKind.TraySessionEnded);
         }
 
-        foreach (var update in plan.WebUpdates)
-        {
-            try
-            {
-                if (update.Value is { } value)
-                {
-                    _jar.Set(page.Bridge.ToDescriptor(value));
-                }
-                else if (update.Existing is { } existing)
-                {
-                    _jar.Delete(existing);
-                }
-            }
-            catch (Exception ex)
-            {
-                // Cookies pushed so far are recorded; this one and the rest are pushed again next time.
-                return WebShellSyncOutcome.Of(WebShellSyncOutcomeKind.PageUpdateFailed, ex);
-            }
-
-            page.Snapshot[update.Key] = new WebShellCookieSides(update.Value, update.Value);
-        }
-
-        foreach (var key in plan.Resolved.Where(r => r.Value is null).Select(r => r.Key))
-        {
-            page.Snapshot.Remove(key);
-        }
-
-        if (plan.Conflicts.Count > 0)
-        {
-            return new WebShellSyncOutcome(WebShellSyncOutcomeKind.Conflict, string.Join(", ", plan.Conflicts.Select(k => k.Name)));
-        }
-
-        return new WebShellSyncOutcome(
-            plan.PersistToTray ? WebShellSyncOutcomeKind.RenewedInWeb
-            : plan.WebUpdates.Count > 0 ? WebShellSyncOutcomeKind.PushedTrayRenewal
-            : WebShellSyncOutcomeKind.NoChange);
+        SignedOutInWeb?.Invoke(new WebShellSignedOutInWeb(epoch, epochAfter));
+        return new WebShellSyncOutcome(WebShellSyncOutcomeKind.SignedOutInWeb);
     }
 
     private void DropPage()
     {
-        if (_page is not null)
+        if (_page is null)
         {
-            _page = null;
-            _jarClearPending = true;
+            return;
         }
+
+        _page = null;
+        _jarClearPending = true;
+        if (_jar.IsReady)
+        {
+            // A failure stays pending and is reported by the next operation.
+            ClearPageCookies();
+        }
+
+        PageSessionEnded?.Invoke();
     }
 
     private WebShellSyncOutcome? ClearPageCookies()
@@ -550,7 +584,7 @@ public sealed class WebShellSessionSync
         }
     }
 
-    private sealed class QueuedSync
+    private sealed class QueuedOperation
     {
         public bool Started { get; set; }
 
@@ -561,5 +595,6 @@ public sealed class WebShellSessionSync
         Uri Origin,
         WebShellCookieBridge Bridge,
         long Epoch,
-        Dictionary<WebShellCookieKey, WebShellCookieSides> Snapshot);
+        long Revision,
+        IReadOnlyList<StoredCookie> Injected);
 }

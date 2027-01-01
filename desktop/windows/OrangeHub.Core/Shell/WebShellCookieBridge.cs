@@ -21,36 +21,6 @@ public sealed record WebShellCookieDescriptor(
     bool HttpOnly,
     WebShellCookieSameSite SameSite);
 
-/// <summary>A session cookie of the server host, identified by name and path.</summary>
-public readonly record struct WebShellCookieKey(string Name, string Path);
-
-/// <summary>What each side held for one cookie when the two were last known to agree (null: absent).</summary>
-public sealed record WebShellCookieSides(StoredCookie? Tray, StoredCookie? Web);
-
-/// <summary>
-/// A change to one page cookie: set it to <see cref="Value"/>, or delete <see cref="Existing"/>.
-/// <see cref="Current"/> is the page value it replaces.
-/// </summary>
-public sealed record WebShellCookieWebUpdate(
-    WebShellCookieKey Key,
-    StoredCookie? Value,
-    StoredCookie? Current,
-    WebShellCookieDescriptor? Existing);
-
-/// <summary>
-/// The result of comparing both sides with the per-cookie snapshot. <see cref="Resolved"/> is the value every
-/// cookie should have on both sides afterwards (null: absent).
-/// </summary>
-public sealed record WebShellSyncPlan(
-    IReadOnlyDictionary<WebShellCookieKey, StoredCookie?> Resolved,
-    bool PersistToTray,
-    IReadOnlyList<WebShellCookieWebUpdate> WebUpdates,
-    IReadOnlyList<WebShellCookieKey> Conflicts,
-    bool WebSignedOut)
-{
-    /// <summary>The session cookies the tray must hold afterwards.</summary>
-    public IReadOnlyList<StoredCookie> TrayCookies => Resolved.Values.OfType<StoredCookie>().ToList();
-}
 /// <summary>
 /// Pure cookie bridge between the DPAPI-backed tray session and the WebView2 main shell.
 /// Only the server's authentication cookies (<see cref="SessionCookieNames"/>) cross the bridge, and only as
@@ -103,98 +73,40 @@ public sealed class WebShellCookieBridge
     public WebShellCookieDescriptor ToDescriptor(StoredCookie c) =>
         new(c.Name, c.Value, c.Domain.Trim(), NormalizePath(c.Path), c.ExpiresUtc, c.Secure, c.HttpOnly, WebShellCookieSameSite.Lax);
 
-    /// <summary>The snapshot right after the tray cookies were injected into an empty page: both sides agree.</summary>
-    public Dictionary<WebShellCookieKey, WebShellCookieSides> InitialSnapshot(IReadOnlyList<StoredCookie> injected)
-    {
-        ArgumentNullException.ThrowIfNull(injected);
-        return injected.ToDictionary(KeyOf, c => new WebShellCookieSides(c, c));
-    }
-
     /// <summary>
-    /// Compares, per session cookie, the tray value T and the page value W with the values each side held when
-    /// they last agreed (LT, LW in <paramref name="snapshot"/>). A side changed when its value differs from its
-    /// own last value:
-    /// <list type="bullet">
-    /// <item>T == W: nothing to do for this cookie (even if both changed the same way).</item>
-    /// <item>only the page changed: the page value wins and is persisted (a deletion included);</item>
-    /// <item>the tray changed, or neither did but they differ: the tray value wins and is pushed to the page;</item>
-    /// <item>both changed to different values: a conflict for this cookie only; the tray value wins.</item>
-    /// </list>
-    /// When the page holds no session cookie any more but held one at the last agreement, the page signed out.
-    /// Only host-only cookies of the server host with a session name take part; WebView2 may report an injected
-    /// host-only cookie with a ".host" domain and sub-second expiry, so the leading dot is ignored and expiry
-    /// compares within one second. Cookies persisted from the page keep the tray's domain spelling.
+    /// True while the page still holds every cookie injected from the tray session: same name and path, the
+    /// server host (WebView2 may report an injected host-only cookie as ".host"), the same value, unexpired.
+    /// The page cannot renew the tray's session (family-hub issues it only at sign-in, with no refresh token;
+    /// see ARCHITECTURE 4.2), so any other state means the page left that session: it signed out, or signed in
+    /// on its own. Cookies the page holds besides the injected ones do not matter.
     /// </summary>
-    public WebShellSyncPlan Plan(
-        IReadOnlyList<StoredCookie> trayCookies,
+    public bool PageHoldsSession(
+        IReadOnlyList<StoredCookie> injected,
         IReadOnlyList<WebShellCookieDescriptor> webViewCookies,
-        IReadOnlyDictionary<WebShellCookieKey, WebShellCookieSides> snapshot,
         DateTimeOffset nowUtc)
     {
-        ArgumentNullException.ThrowIfNull(trayCookies);
+        ArgumentNullException.ThrowIfNull(injected);
         ArgumentNullException.ThrowIfNull(webViewCookies);
-        ArgumentNullException.ThrowIfNull(snapshot);
-
-        var tray = SessionCookies(trayCookies, nowUtc).GroupBy(KeyOf).ToDictionary(g => g.Key, g => g.First());
-        var web = new Dictionary<WebShellCookieKey, (StoredCookie Cookie, WebShellCookieDescriptor Source)>();
-        foreach (var w in webViewCookies)
+        if (injected.Count == 0)
         {
-            var c = new StoredCookie(w.Name, w.Value, w.Domain, w.Path, w.Expires, w.Secure, w.HttpOnly);
-            if (!IsSessionCookieName(c.Name) || !IsServerHostDomain(c.Domain) || !AppliesToOrigin(c, nowUtc))
-            {
-                continue;
-            }
+            return false;
+        }
 
-            var key = KeyOf(c);
-            // Prefer the host-only spelling if WebView2 reports the cookie twice.
-            if (!web.ContainsKey(key) || !w.Domain.Trim().StartsWith('.'))
+        foreach (var t in injected)
+        {
+            var held = webViewCookies.Any(w =>
+                w.Name == t.Name
+                && NormalizePath(w.Path) == NormalizePath(t.Path)
+                && IsServerHostDomain(w.Domain)
+                && w.Value == t.Value
+                && AppliesToOrigin(new StoredCookie(w.Name, w.Value, w.Domain, w.Path, w.Expires, w.Secure, w.HttpOnly), nowUtc));
+            if (!held)
             {
-                web[key] = (c, w);
+                return false;
             }
         }
 
-        var webSignedOut = web.Count == 0 && snapshot.Values.Any(s => s.Web is not null);
-        var resolved = new Dictionary<WebShellCookieKey, StoredCookie?>();
-        var updates = new List<WebShellCookieWebUpdate>();
-        var conflicts = new List<WebShellCookieKey>();
-        var persist = false;
-        foreach (var key in tray.Keys.Concat(web.Keys).Concat(snapshot.Keys).Distinct())
-        {
-            var t = tray.GetValueOrDefault(key);
-            var hasWeb = web.TryGetValue(key, out var webEntry);
-            var w = hasWeb ? webEntry.Cookie : null;
-            var last = snapshot.GetValueOrDefault(key);
-            var trayChanged = !ValueEquals(t, last?.Tray);
-            var webChanged = !ValueEquals(w, last?.Web);
-
-            StoredCookie? r;
-            if (ValueEquals(t, w))
-            {
-                r = t;
-            }
-            else if (webChanged && !trayChanged)
-            {
-                r = w is null ? null : w with { Domain = t?.Domain ?? last?.Tray?.Domain ?? _host, Path = key.Path };
-            }
-            else
-            {
-                if (webChanged)
-                {
-                    conflicts.Add(key);
-                }
-
-                r = t;
-            }
-
-            resolved[key] = r;
-            persist |= !ValueEquals(r, t);
-            if (!ValueEquals(r, w))
-            {
-                updates.Add(new WebShellCookieWebUpdate(key, r, w, hasWeb ? webEntry.Source : null));
-            }
-        }
-
-        return new WebShellSyncPlan(resolved, persist, updates, conflicts, webSignedOut);
+        return true;
     }
 
     /// <summary>
@@ -246,21 +158,9 @@ public sealed class WebShellCookieBridge
     private static string NormalizePath(string? path) =>
         string.IsNullOrEmpty(path) || path[0] != '/' ? "/" : path;
 
-    private static WebShellCookieKey KeyOf(StoredCookie c) => new(c.Name, NormalizePath(c.Path));
-
     /// <summary>The server host, host-only or as reported back by WebView2 with a leading dot.</summary>
     private bool IsServerHostDomain(string domain) =>
         string.Equals(DomainKey(domain), _host, StringComparison.OrdinalIgnoreCase);
 
-    private static bool ValueEquals(StoredCookie? a, StoredCookie? b) =>
-        a is null || b is null
-            ? a is null && b is null
-            : a.Value == b.Value && ExpiryEquals(a.ExpiresUtc, b.ExpiresUtc);
-
     private static string DomainKey(string domain) => domain.Trim().TrimStart('.');
-
-    private static bool ExpiryEquals(DateTimeOffset? a, DateTimeOffset? b) =>
-        a is null || b is null
-            ? a is null && b is null
-            : (a.Value - b.Value).Duration() < TimeSpan.FromSeconds(1);
 }

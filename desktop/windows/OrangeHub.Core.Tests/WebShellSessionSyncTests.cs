@@ -7,18 +7,18 @@ namespace OrangeHub.Core.Tests;
 
 /// <summary>
 /// The session synchronizer with in-memory sides. Timing tests pause the page read (<see cref="FakeJar.Gate"/>,
-/// after the page cookies were taken) or a tray write (<see cref="FakeTray.WriteGate"/>) and commit tray changes
-/// in between, in the orders described by review R2-01 to R2-04.
+/// after the page cookies were taken) or the tray clear (<see cref="FakeTray.ClearGate"/>) and commit tray or page
+/// changes in between, in the orders of reviews R2 and R3.
 /// </summary>
 public sealed class WebShellSessionSyncTests
 {
-    private static readonly DateTimeOffset Now = new(2027, 1, 1, 0, 0, 0, TimeSpan.Zero);
-    private static readonly Uri Origin = new("https://hub.mikanhub.local/");
+    internal static readonly DateTimeOffset Now = new(2027, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    internal static readonly Uri Origin = new("https://hub.mikanhub.local/");
 
-    private static StoredCookie Token(string value, string name = "access_token") =>
-        new(name, value, "hub.mikanhub.local", "/", Now.AddDays(30), false, true);
+    internal static StoredCookie Token(string value, string name = "access_token", string path = "/") =>
+        new(name, value, "hub.mikanhub.local", path, Now.AddDays(30), false, true);
 
-    private sealed class FakeJar : IWebShellCookieJar
+    internal sealed class FakeJar : IWebShellCookieJar
     {
         public List<WebShellCookieDescriptor> Cookies { get; } = new();
         public bool IsReady { get; set; } = true;
@@ -46,9 +46,13 @@ public sealed class WebShellSessionSyncTests
             return snapshot;
         }
 
+        /// <summary>Observes every cookie the synchronizer writes into the page.</summary>
+        public Action<WebShellCookieDescriptor>? OnSet { get; set; }
+
         public void Set(WebShellCookieDescriptor cookie)
         {
             if (SetError is { } e) throw e;
+            OnSet?.Invoke(cookie);
             Cookies.RemoveAll(c => c.Name == cookie.Name && c.Path == cookie.Path);
             Cookies.Add(cookie);
         }
@@ -65,42 +69,71 @@ public sealed class WebShellSessionSyncTests
 
         public string? Value(string name = "access_token") => Cookies.FirstOrDefault(c => c.Name == name)?.Value;
 
-        /// <summary>The page itself changes a session cookie (as WebView2 reports it back).</summary>
-        public void PageSets(string value, string name = "access_token")
+        /// <summary>The page itself sets a cookie (as WebView2 reports it back).</summary>
+        public void PageSets(string value, string name = "access_token", string path = "/")
         {
-            Cookies.RemoveAll(c => c.Name == name);
-            Cookies.Add(new WebShellCookieDescriptor(name, value, ".hub.mikanhub.local", "/", Now.AddDays(30), false, true, WebShellCookieSameSite.Lax));
+            Cookies.RemoveAll(c => c.Name == name && c.Path == path);
+            Cookies.Add(new WebShellCookieDescriptor(name, value, ".hub.mikanhub.local", path, Now.AddDays(30), false, true, WebShellCookieSameSite.Lax));
         }
 
         /// <summary>The page signs out (the server cleared the session cookies).</summary>
         public void PageSignsOut() => Cookies.RemoveAll(c => c.Name is "access_token" or "refresh_token");
+
+        public void Release()
+        {
+            var gate = Gate;
+            Gate = null;
+            gate?.TrySetResult();
+        }
     }
 
-    /// <summary>Models OrangeHubHttpClient: epoch per committed session, revision per cookie change, conditional writes.</summary>
-    private sealed class FakeTray : IWebShellTraySession
+    /// <summary>Models OrangeHubHttpClient's published session: epoch per sign-in, revision per cookie change.</summary>
+    internal sealed class FakeTray : IWebShellTraySession
     {
         private long _epoch = 1;
         private long _revision = 1;
+        private bool _signingOut;
 
         public List<StoredCookie> Cookies { get; } = new();
-        public TaskCompletionSource? WriteGate { get; set; }
-        public Exception? PersistError { get; set; }
+        public Uri BaseUri { get; set; } = Origin;
+        public TaskCompletionSource? ClearGate { get; set; }
         public Exception? ClearError { get; set; }
-        public int Persists { get; private set; }
         public int Clears { get; private set; }
+        public List<long> ClearedEpochs { get; } = new();
 
-        public SessionStateSnapshot Read() => new(_epoch, _revision, Cookies.ToList());
+        public long Epoch => _epoch;
+
+        public SessionStateSnapshot Read() =>
+            new(_epoch, _revision, BaseUri, _signingOut ? Array.Empty<StoredCookie>() : Cookies.ToList());
 
         public void CommitSignIn(params StoredCookie[] cookies)
         {
             Cookies.Clear();
             Cookies.AddRange(cookies);
+            _signingOut = false;
             _epoch++;
             _revision++;
         }
 
         public void CommitSignOut() => CommitSignIn();
 
+        /// <summary>The start of a tray sign-out: the session is unusable locally, the cookies are still held.</summary>
+        public void BeginSignOut()
+        {
+            _signingOut = true;
+            _epoch++;
+            _revision++;
+        }
+
+        public void SwitchServer(Uri server)
+        {
+            BaseUri = server;
+            Cookies.Clear();
+            _epoch++;
+            _revision++;
+        }
+
+        /// <summary>A rotation of the session cookie by the server: same sign-in, new revision.</summary>
         public void Rotate(StoredCookie cookie)
         {
             Cookies.RemoveAll(c => c.Name == cookie.Name);
@@ -108,43 +141,57 @@ public sealed class WebShellSessionSyncTests
             _revision++;
         }
 
-        public async Task<bool> TryPersistAsync(SessionStateSnapshot read, IReadOnlyList<StoredCookie> sessionCookies)
+        public async Task<long?> TryClearAsync(long epoch)
         {
-            if (WriteGate is { } gate) await gate.Task;
-            if (read.Epoch != _epoch || read.Revision != _revision) return false;
-            if (PersistError is { } e) throw e;
-            Cookies.RemoveAll(c => c.Name is "access_token" or "refresh_token");
-            Cookies.AddRange(sessionCookies);
-            _revision++;
-            Persists++;
-            return true;
-        }
-
-        public async Task<bool> TryClearAsync(long epoch)
-        {
-            if (WriteGate is { } gate) await gate.Task;
-            if (epoch != _epoch) return false;
+            if (ClearGate is { } gate) await gate.Task;
+            if (epoch != _epoch) return null;
             if (ClearError is { } e) throw e;
             Cookies.Clear();
+            _signingOut = false;
             _epoch++;
             _revision++;
             Clears++;
-            return true;
+            ClearedEpochs.Add(epoch);
+            return _epoch;
         }
 
         public string? Value(string name = "access_token") => Cookies.FirstOrDefault(c => c.Name == name)?.Value;
+
+        public void ReleaseClear()
+        {
+            var gate = ClearGate;
+            ClearGate = null;
+            gate?.TrySetResult();
+        }
     }
 
-    private static async Task<(WebShellSessionSync Sync, FakeJar Jar, FakeTray Tray)> StartedAsync(params StoredCookie[] cookies)
+    private sealed class Harness
     {
-        var jar = new FakeJar();
-        var tray = new FakeTray();
-        tray.Cookies.AddRange(cookies.Length == 0 ? new[] { Token("A") } : cookies);
-        var sync = new WebShellSessionSync(jar, tray, () => Now);
-        var begin = await sync.BeginAsync(Origin);
-        Assert.True(begin.Started, begin.Outcome.ToString());
-        return (sync, jar, tray);
+        public Harness(params StoredCookie[] cookies)
+        {
+            Tray.Cookies.AddRange(cookies.Length == 0 ? new[] { Token("A") } : cookies);
+            Sync = new WebShellSessionSync(Jar, Tray, () => Now);
+            Sync.SignedOutInWeb += e => SignedOutEvents.Add(e);
+            Sync.PageSessionEnded += () => PageEndedEvents++;
+        }
+
+        public FakeJar Jar { get; } = new();
+        public FakeTray Tray { get; } = new();
+        public WebShellSessionSync Sync { get; }
+        public List<WebShellSignedOutInWeb> SignedOutEvents { get; } = new();
+        public int PageEndedEvents { get; set; }
+
+        public Task<WebShellBeginResult> Open() => Sync.BeginAsync(Origin, Tray.Read());
+
+        public async Task<Harness> StartedAsync()
+        {
+            var begin = await Open();
+            Assert.True(begin.Started, begin.Outcome.ToString());
+            return this;
+        }
     }
+
+    private static async Task<Harness> Started(params StoredCookie[] cookies) => await new Harness(cookies).StartedAsync();
 
     private static async Task<WebShellSyncOutcomeKind> Kind(Task<WebShellSyncOutcome> task) => (await task).Kind;
 
@@ -153,436 +200,450 @@ public sealed class WebShellSessionSyncTests
     [Fact]
     public async Task Begin_StartsFromAnEmptyStore_AndInjectsTheTraySession()
     {
-        var jar = new FakeJar();
-        jar.Cookies.Add(new WebShellCookieDescriptor("leftover", "x", ".tracker.example", "/", null, false, false, WebShellCookieSameSite.Lax));
-        var tray = new FakeTray();
-        tray.Cookies.Add(Token("A"));
-        var sync = new WebShellSessionSync(jar, tray, () => Now);
-
-        var begin = await sync.BeginAsync(Origin);
-
+        var h = new Harness();
+        h.Jar.Cookies.Add(new WebShellCookieDescriptor("leftover", "x", ".tracker.example", "/", null, false, false, WebShellCookieSameSite.Lax));
+        var begin = await h.Open();
         Assert.True(begin.Started);
         Assert.Equal(WebShellSyncOutcomeKind.PageStarted, begin.Outcome.Kind);
-        Assert.True(sync.IsActive);
-        Assert.True(jar.DeleteAllCalls >= 1);
-        Assert.Equal("A", Assert.Single(jar.Cookies).Value);
-        Assert.False(sync.HasPendingPageClear);
+        Assert.True(h.Sync.IsActive);
+        Assert.Equal("A", Assert.Single(h.Jar.Cookies).Value);
+        Assert.False(h.Sync.HasPendingPageClear);
     }
 
     [Fact]
     public async Task Begin_WithoutUsableTraySession_DoesNotStart()
     {
         var sync = new WebShellSessionSync(new FakeJar(), new FakeTray(), () => Now);
-        var begin = await sync.BeginAsync(Origin);
+        var begin = await sync.BeginAsync(Origin, new FakeTray().Read());
         Assert.False(begin.Started);
         Assert.Equal(WebShellSyncOutcomeKind.NoTraySession, begin.Outcome.Kind);
-        Assert.True(begin.Outcome.NeedsUserAttention);
         Assert.False(sync.IsActive);
     }
 
     [Fact]
     public async Task Begin_BeforeWebViewRuns_DoesNotStart()
     {
-        var tray = new FakeTray();
-        tray.Cookies.Add(Token("A"));
-        var sync = new WebShellSessionSync(new FakeJar { IsReady = false }, tray, () => Now);
-        var begin = await sync.BeginAsync(Origin);
+        var h = new Harness();
+        h.Jar.IsReady = false;
+        var begin = await h.Open();
         Assert.False(begin.Started);
         Assert.Equal(WebShellSyncOutcomeKind.PageUpdateFailed, begin.Outcome.Kind);
     }
 
     [Fact]
-    public async Task Begin_ForAnotherOrigin_StartsFromAnEmptyStore()
+    public async Task Reopen_OfTheSameSession_KeepsThePageAfterAFreshRead_WithoutInjectingAgain()
     {
-        var (sync, jar, _) = await StartedAsync();
-        jar.PageSets("page-only", "family_ui");
-        var begin = await sync.BeginAsync(new Uri("https://other.mikanhub.local/"));
-        Assert.False(begin.Started); // the tray cookies belong to the first host
-        Assert.Empty(jar.Cookies);
+        var h = await Started();
+        var sets = h.Jar.Cookies.Count;
+        h.Jar.PageSets("page-pref", "family_ui");
+        var begin = await h.Open();
+        Assert.True(begin.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.NoChange, begin.Outcome.Kind);
+        Assert.Equal(1, h.Jar.Reads);
+        Assert.Equal(sets + 1, h.Jar.Cookies.Count);
     }
 
-    // ---- per-cookie reconcile ----
+    // ---- the page can only sign out ----
 
     [Fact]
     public async Task Unchanged_IsNoChange()
     {
-        var (sync, _, tray) = await StartedAsync();
-        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(sync.SyncAsync()));
-        Assert.Equal(0, tray.Persists);
+        var h = await Started();
+        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal(0, h.Tray.Clears);
     }
 
     [Fact]
-    public async Task PageRenewal_IsPersisted()
+    public async Task PageSignOut_ClearsTheTray_RaisesOneEvent_AndEndsThePageSession()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSets("C");
-        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(sync.SyncAsync()));
-        Assert.Equal("C", tray.Value());
-        Assert.Equal("hub.mikanhub.local", tray.Cookies.Single().Domain);
-        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(sync.SyncAsync()));
+        var h = await Started();
+        h.Jar.PageSignsOut();
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(h.Sync.SyncAsync()));
+        Assert.Empty(h.Tray.Cookies);
+        Assert.Equal(1, h.Tray.Clears);
+        var e = Assert.Single(h.SignedOutEvents);
+        Assert.Equal(h.Tray.Epoch, e.EpochAfterClear);
+        Assert.False(h.Sync.IsActive);
+        Assert.Equal(1, h.PageEndedEvents);
+        Assert.Equal(WebShellSyncOutcomeKind.Skipped, await Kind(h.Sync.SyncAsync()));
+        Assert.Single(h.SignedOutEvents);
     }
 
     [Fact]
-    public async Task TrayRotation_IsPushedToThePage_NotRolledBack()
+    public async Task PageSigningInOnItsOwn_IsASignOutOfTheTraySession_NeverAdopted()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        tray.Rotate(Token("B"));
-        Assert.Equal(WebShellSyncOutcomeKind.PushedTrayRenewal, await Kind(sync.SyncAsync()));
-        Assert.Equal("B", jar.Value());
-        Assert.Equal("B", tray.Value());
-        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(sync.SyncAsync()));
+        // E.g. a Pingvin sign-in inside the page: another account's cookie must never reach the tray.
+        var h = await Started();
+        h.Jar.PageSets("OTHER-ACCOUNT");
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(h.Sync.SyncAsync()));
+        Assert.Empty(h.Tray.Cookies);
+        Assert.Empty(h.Jar.Cookies);
     }
 
     [Fact]
-    public async Task SameCookieChangedOnBothSides_IsAConflict_TrayWins()
+    public async Task ExtraPageCookies_IncludingAPathScopedRefreshToken_DoNotMatter()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        tray.Rotate(Token("B"));
-        jar.PageSets("C");
-        var outcome = await sync.SyncAsync();
-        Assert.Equal(WebShellSyncOutcomeKind.Conflict, outcome.Kind);
-        Assert.True(outcome.NeedsUserAttention);
-        Assert.Equal("B", jar.Value());
-        Assert.Equal("B", tray.Value());
-        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(sync.SyncAsync()));
+        // R3-07: nothing the page holds is ever written to the tray; only the injected cookies are compared.
+        var h = await Started();
+        h.Jar.PageSets("R", "refresh_token", "/api/auth/token");
+        h.Jar.PageSets("1", "family_ui");
+        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal("A", Assert.Single(h.Tray.Cookies).Value);
     }
 
     [Fact]
-    public async Task MixedConflictAndPageRenewal_ResolvePerCookie_AndBothSidesEndEqual()
+    public async Task TrayRotation_DropsThePageSession_AndNothingIsPushedIntoThePage()
     {
-        // R2-04: tray access A->B; page access A->C and refresh R->S.
-        var (sync, jar, tray) = await StartedAsync(Token("A"), Token("R", "refresh_token"));
-        tray.Rotate(Token("B"));
-        jar.PageSets("C");
-        jar.PageSets("S", "refresh_token");
+        var h = await Started();
+        h.Tray.Rotate(Token("B"));
+        Assert.False(h.Sync.IsActive);
+        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(h.Sync.SyncAsync()));
+        Assert.Empty(h.Jar.Cookies);
+        Assert.Equal("B", h.Tray.Value());
 
-        var first = await sync.SyncAsync();
-        Assert.Equal(WebShellSyncOutcomeKind.Conflict, first.Kind);
-        Assert.Equal("access_token", first.Detail);
-        Assert.Equal(("B", "S"), (tray.Value(), tray.Value("refresh_token")));
-        Assert.Equal(("B", "S"), (jar.Value(), jar.Value("refresh_token")));
+        var reopen = await h.Open();
+        Assert.True(reopen.Started);
+        Assert.Equal("B", Assert.Single(h.Jar.Cookies).Value);
+    }
 
-        // The recorded snapshot matches both sides: nothing is rolled back afterwards.
-        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(sync.SyncAsync()));
-        Assert.Equal(("B", "S"), (tray.Value(), tray.Value("refresh_token")));
-        Assert.Equal(("B", "S"), (jar.Value(), jar.Value("refresh_token")));
+    // ---- R3-01: an open waiting in the queue never takes a newer session ----
+
+    [Fact]
+    public async Task QueuedOpen_BehindAPausedRead_IsAbandoned_WhenANewSignInIsCommitted()
+    {
+        var h = await Started();
+        h.Jar.Gate = new TaskCompletionSource();
+        var timer = h.Sync.SyncAsync();            // reading page A, paused
+        var reopen = h.Open();                     // queued, for session A
+        h.Tray.CommitSignIn(Token("B"));           // new sign-in committed
+        h.Jar.Release();
+
+        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(timer));
+        var begin = await reopen;
+        Assert.False(begin.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.Stale, begin.Outcome.Kind);
+        Assert.Empty(h.Jar.Cookies);               // neither A nor B
+        Assert.False(h.Sync.IsActive);
+
+        Assert.True((await h.Open()).Started);     // a new, explicit open for B
+        Assert.Equal("B", Assert.Single(h.Jar.Cookies).Value);
     }
 
     [Fact]
-    public async Task PageSignOut_ClearsTheTray_AndEndsThePageSession()
+    public async Task QueuedOpen_IsAbandoned_WhenTheServerSwitchesToAnotherPortOfTheSameHost()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSignsOut();
-        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(sync.SyncAsync()));
-        Assert.Empty(tray.Cookies);
-        Assert.Equal(1, tray.Clears);
-        Assert.False(sync.IsActive);
+        var h = await Started();
+        h.Jar.Gate = new TaskCompletionSource();
+        var timer = h.Sync.SyncAsync();
+        var reopen = h.Open();
+        h.Tray.SwitchServer(new Uri("https://hub.mikanhub.local:8443/"));
+        h.Tray.CommitSignIn(new StoredCookie("access_token", "B", "hub.mikanhub.local", "/", Now.AddDays(30), false, true));
+        h.Jar.Release();
+        await timer;
+
+        var begin = await reopen;
+        Assert.False(begin.Started);
+        Assert.Empty(h.Jar.Cookies);
     }
 
     [Fact]
-    public async Task FailedPushIntoThePage_IsRetriedInTheTraysFavour()
+    public async Task Open_ForAnotherOriginThanTheTraysServer_IsAbandoned()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        tray.Rotate(Token("B"));
-        jar.PageSets("C");
-        jar.SetError = new InvalidOperationException("page gone");
-        Assert.Equal(WebShellSyncOutcomeKind.PageUpdateFailed, await Kind(sync.SyncAsync()));
-
-        jar.SetError = null;
-        Assert.Equal(WebShellSyncOutcomeKind.PushedTrayRenewal, await Kind(sync.SyncAsync()));
-        Assert.Equal("B", jar.Value());
-        Assert.Equal("B", tray.Value());
+        var h = new Harness();
+        var begin = await h.Sync.BeginAsync(new Uri("https://hub.mikanhub.local:8443/"), h.Tray.Read());
+        Assert.False(begin.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.Stale, begin.Outcome.Kind);
+        Assert.Empty(h.Jar.Cookies);
     }
 
-    // ---- P0 timings (R2-01): a read-back never writes onto a session committed after it ----
+    // ---- R3-02: nothing reopens during a tray sign-out ----
+
+    [Fact]
+    public async Task DuringTraySignOut_AnOpen_GetsNoSession_AndAnEarlierOpenIsAbandoned()
+    {
+        var h = await Started();
+        var requestedBefore = h.Tray.Read();
+        h.Tray.BeginSignOut();                     // before the remote revoke
+        Assert.False(h.Sync.IsActive);
+        var reset = h.Sync.ResetAsync();
+        var early = h.Sync.BeginAsync(Origin, requestedBefore);
+        var during = h.Sync.BeginAsync(Origin, h.Tray.Read());
+        await reset;
+
+        var earlyResult = await early;
+        Assert.False(earlyResult.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.Stale, earlyResult.Outcome.Kind);
+        var duringResult = await during;
+        Assert.False(duringResult.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.NoTraySession, duringResult.Outcome.Kind);
+        Assert.Empty(h.Jar.Cookies);
+        Assert.False(h.Sync.IsActive);
+    }
+
+    // ---- R3-03: a delayed read never revives a page that signed out ----
+
+    [Fact]
+    public async Task DelayedRead_PageSignsOut_TrayRotates_IsASignOut_AndThePageStaysEmpty()
+    {
+        var h = await Started();
+        h.Jar.Gate = new TaskCompletionSource();
+        var first = h.Sync.SyncAsync();            // has read A, paused
+        h.Jar.PageSignsOut();
+        h.Tray.Rotate(Token("B"));                 // same sign-in, new value
+        var reopen = h.Open();                     // queued reopen for B
+        h.Jar.Release();
+
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(first));
+        Assert.Empty(h.Jar.Cookies);               // B was never pushed into the empty page
+        Assert.Empty(h.Tray.Cookies);              // the rotated session of the same sign-in is cleared too
+        Assert.Equal(1, h.Tray.Clears);
+        var begin = await reopen;
+        Assert.False(begin.Started);
+        Assert.Empty(h.Jar.Cookies);
+        Assert.Single(h.SignedOutEvents);
+    }
+
+    [Fact]
+    public async Task AbandonedOpen_StillNoticesASignOutThatHappenedAfterTheLastRead()
+    {
+        var h = await Started();
+        var requested = h.Tray.Read();
+        h.Tray.Rotate(Token("B"));
+        h.Jar.PageSignsOut();
+        var begin = await h.Sync.BeginAsync(Origin, requested);
+        Assert.False(begin.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, begin.Outcome.Kind);
+        Assert.Empty(h.Tray.Cookies);
+    }
+
+    // ---- R3-04: the exit retry always reads after it was asked ----
+
+    [Fact]
+    public async Task ExitRetry_AfterATimeout_ReadsThePageAgain_AndSeesTheSignOut()
+    {
+        var h = await Started();
+        h.Jar.Gate = new TaskCompletionSource();
+        Assert.Equal(WebShellSyncOutcomeKind.TimedOut, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromMilliseconds(30))));
+        h.Jar.PageSignsOut();                      // after the timed-out read had taken its snapshot
+        var retry = h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5));
+        h.Jar.Release();
+
+        var outcome = await retry;
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, outcome.Kind);
+        Assert.Equal(2, h.Jar.Reads);
+        Assert.Empty(h.Tray.Cookies);
+    }
+
+    [Fact]
+    public async Task ExitRetries_WhileOneIsQueued_JoinIt_SoAtMostOneRunsAndOneWaits()
+    {
+        var h = await Started();
+        h.Jar.Gate = new TaskCompletionSource();
+        Assert.Equal(WebShellSyncOutcomeKind.TimedOut, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromMilliseconds(30))));
+        Assert.Equal(WebShellSyncOutcomeKind.TimedOut, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromMilliseconds(30))));
+        Assert.Equal(WebShellSyncOutcomeKind.TimedOut, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromMilliseconds(30))));
+        Assert.Equal(1, h.Jar.Reads);
+        h.Jar.Release();
+        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5))));
+        // The running read, the single queued retry, and at most one more for this call (it may join the retry
+        // if that has not started yet, which still reads after the call).
+        Assert.InRange(h.Jar.Reads, 2, 3);
+    }
+
+    // ---- R3-05: the sign-out reaches the tray whoever triggers the clear ----
+
+    [Fact]
+    public async Task PendingClear_CompletedByAnOpen_RaisesTheSignOut_AndTheOpenReportsIt()
+    {
+        var h = await Started();
+        h.Jar.PageSignsOut();
+        h.Tray.ClearError = new UnauthorizedAccessException("locked");
+        Assert.Equal(WebShellSyncOutcomeKind.TrayClearFailed, await Kind(h.Sync.SyncAsync()));
+        Assert.True(h.Sync.HasPendingTrayClear);
+        Assert.Empty(h.SignedOutEvents);
+
+        h.Tray.ClearError = null;
+        var begin = await h.Open();
+        Assert.False(begin.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, begin.Outcome.Kind);
+        Assert.Single(h.SignedOutEvents);
+        Assert.Empty(h.Tray.Cookies);
+        Assert.Equal(WebShellSyncOutcomeKind.Skipped, await Kind(h.Sync.SyncAsync()));
+        Assert.Single(h.SignedOutEvents);
+    }
+
+    [Fact]
+    public async Task LateClear_AfterTheExitWaitGaveUp_StillRaisesTheSignOut()
+    {
+        var h = await Started();
+        h.Jar.PageSignsOut();
+        h.Tray.ClearGate = new TaskCompletionSource();
+        Assert.Equal(WebShellSyncOutcomeKind.TimedOut, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromMilliseconds(30))));
+        // The user cancels the exit; nobody awaits the operation any more.
+        h.Tray.ReleaseClear();
+        await h.Sync.SyncAsync();
+        Assert.Single(h.SignedOutEvents);
+        Assert.Empty(h.Tray.Cookies);
+    }
+
+    // ---- R2-01 / R2-02 timings, under the new model ----
 
     [Fact]
     public async Task ReadDelay_SignInCommittedBeforeTheUiResets_PageSignOutDoesNotClearTheNewSession()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSignsOut();
-        jar.Gate = new TaskCompletionSource();
-        var readBack = sync.SyncAsync();          // has read the empty page, paused
-
-        tray.CommitSignIn(Token("B"));            // the new sign-in is committed; the UI has not reset anything yet
-        Assert.False(sync.IsActive);              // the commit itself ended the page session
-        jar.Gate.SetResult();
-
-        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(readBack));
-        Assert.Equal("B", tray.Value());
-        Assert.Equal(0, tray.Clears);
-        Assert.False(sync.HasPendingTrayClear);
-    }
-
-    [Fact]
-    public async Task ReadDelay_SignInCommittedBeforeTheUiResets_PageRenewalIsNotPersistedOntoTheNewSession()
-    {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSets("C");
-        jar.Gate = new TaskCompletionSource();
-        var readBack = sync.SyncAsync();
-
-        tray.CommitSignIn(Token("B"));
-        jar.Gate.SetResult();
+        var h = await Started();
+        h.Jar.PageSignsOut();
+        h.Jar.Gate = new TaskCompletionSource();
+        var readBack = h.Sync.SyncAsync();
+        h.Tray.CommitSignIn(Token("B"));
+        Assert.False(h.Sync.IsActive);
+        h.Jar.Release();
 
         Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(readBack));
-        Assert.Equal("B", tray.Value());
-        Assert.Equal(0, tray.Persists);
-    }
-
-    [Fact]
-    public async Task SignInCommit_BetweenDecisionAndWrite_TheConditionalWriteIsRejected()
-    {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSets("C");
-        tray.WriteGate = new TaskCompletionSource();
-        var readBack = sync.SyncAsync();          // decided to persist C, the write is paused
-
-        tray.CommitSignIn(Token("B"));
-        tray.WriteGate.SetResult();
-
-        Assert.Equal(WebShellSyncOutcomeKind.Stale, await Kind(readBack));
-        Assert.Equal("B", tray.Value());
-        Assert.Equal(0, tray.Persists);
-
-        // The next operation sees the new epoch and drops the old page session.
-        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(sync.SyncAsync()));
-        Assert.Empty(jar.Cookies);
+        Assert.Equal("B", h.Tray.Value());
+        Assert.Equal(0, h.Tray.Clears);
+        Assert.Empty(h.SignedOutEvents);
     }
 
     [Fact]
     public async Task SignInCommit_BetweenDecisionAndClear_TheConditionalClearIsRejected()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSignsOut();
-        tray.WriteGate = new TaskCompletionSource();
-        var readBack = sync.SyncAsync();          // decided to clear the tray, the clear is paused
-
-        tray.CommitSignIn(Token("B"));
-        tray.WriteGate.SetResult();
+        var h = await Started();
+        h.Jar.PageSignsOut();
+        h.Tray.ClearGate = new TaskCompletionSource();
+        var readBack = h.Sync.SyncAsync();
+        h.Tray.CommitSignIn(Token("B"));
+        h.Tray.ReleaseClear();
 
         Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(readBack));
-        Assert.Equal("B", tray.Value());
-        Assert.Equal(0, tray.Clears);
+        Assert.Equal("B", h.Tray.Value());
+        Assert.Equal(0, h.Tray.Clears);
+        Assert.Empty(h.SignedOutEvents);
     }
-
-    // ---- P0 timings (R2-02): reopening the window ----
 
     [Fact]
     public async Task Reopen_JoiningAReadThatSawTheOldCookie_DoesNotRestoreItAfterAPageSignOut()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.Gate = new TaskCompletionSource();
-        var timer = sync.SyncAsync();             // has read A, paused
-        jar.PageSignsOut();                       // the page signs out meanwhile
-        var reopen = sync.BeginAsync(Origin);     // --open while that read is still running
-        jar.Gate.SetResult();
+        var h = await Started();
+        h.Jar.Gate = new TaskCompletionSource();
+        var timer = h.Sync.SyncAsync();
+        h.Jar.PageSignsOut();
+        var reopen = h.Open();
+        h.Jar.Release();
 
         Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(timer));
         var begin = await reopen;
         Assert.False(begin.Started);
         Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, begin.Outcome.Kind);
-        Assert.Equal(2, jar.Reads);               // the open read the page again itself
-        Assert.Null(jar.Value());                 // A was not written back
-        Assert.Empty(tray.Cookies);
+        Assert.Null(h.Jar.Value());
+        Assert.Empty(h.Tray.Cookies);
     }
 
     [Fact]
     public async Task Reopen_WhileTheTrayResetsAndSignsInAgain_TheOldOpenDoesNotActivate()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.Gate = new TaskCompletionSource();
-        var reopen = sync.BeginAsync(Origin);     // reading the page, paused
-        tray.CommitSignIn(Token("B"));            // sign-in committed
-        var reset = sync.ResetAsync();            // the UI's reset is queued behind the open
-        jar.Gate.SetResult();
+        var h = await Started();
+        h.Jar.Gate = new TaskCompletionSource();
+        var reopen = h.Open();
+        h.Tray.CommitSignIn(Token("B"));
+        var reset = h.Sync.ResetAsync();
+        h.Jar.Release();
 
         var begin = await reopen;
         Assert.False(begin.Started);
-        Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, begin.Outcome.Kind);
         await reset;
-        Assert.False(sync.IsActive);
-        Assert.Empty(jar.Cookies);
-
-        jar.Gate = null;
-        var next = await sync.BeginAsync(Origin);
-        Assert.True(next.Started);
-        Assert.Equal("B", Assert.Single(jar.Cookies).Value);
+        Assert.False(h.Sync.IsActive);
+        Assert.Empty(h.Jar.Cookies);
+        Assert.True((await h.Open()).Started);
+        Assert.Equal("B", Assert.Single(h.Jar.Cookies).Value);
     }
 
     [Fact]
-    public async Task Reopen_WhenTheReadFails_StopsAndKeepsThePageUntouched()
+    public async Task Reopen_WhenTheReadFails_StopsAndLeavesThePageAsItIs()
     {
-        var (sync, jar, _) = await StartedAsync();
-        jar.PageSets("C");
-        jar.ReadError = new InvalidOperationException("read failed");
-        var begin = await sync.BeginAsync(Origin);
+        var h = await Started();
+        var clearsBefore = h.Jar.DeleteAllCalls;
+        h.Jar.ReadError = new InvalidOperationException("read failed");
+        var begin = await h.Open();
         Assert.False(begin.Started);
         Assert.Equal(WebShellSyncOutcomeKind.ReadFailed, begin.Outcome.Kind);
-        Assert.Equal("C", jar.Value());           // the page renewal was not overwritten with A
+        Assert.Equal("A", h.Jar.Value());
+        Assert.Equal(clearsBefore, h.Jar.DeleteAllCalls);
     }
-
-    [Fact]
-    public async Task Reopen_WhenPersistingThePageRenewalFails_StopsAndKeepsTheRenewalForTheRetry()
-    {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSets("C");
-        tray.PersistError = new IOException("disk full");
-        var begin = await sync.BeginAsync(Origin);
-        Assert.False(begin.Started);
-        Assert.Equal(WebShellSyncOutcomeKind.WriteFailed, begin.Outcome.Kind);
-        Assert.Equal("C", jar.Value());
-        Assert.Equal("A", tray.Value());
-
-        tray.PersistError = null;
-        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(sync.SyncAsync()));
-        Assert.Equal("C", tray.Value());
-    }
-
-    [Fact]
-    public async Task Reopen_OfTheSameSession_KeepsThePageAfterAFreshRead()
-    {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSets("C");
-        var begin = await sync.BeginAsync(Origin);
-        Assert.True(begin.Started);
-        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, begin.Outcome.Kind);
-        Assert.Equal("C", tray.Value());
-        Assert.Equal("C", jar.Value());
-    }
-
-    // ---- P0 timing: tray sign-out clears the page; a read of the old page is discarded ----
 
     [Fact]
     public async Task SignOutClear_DuringARead_DiscardsTheResult_AndTheResetClearsThePage()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSets("C");
-        jar.Gate = new TaskCompletionSource();
-        var readBack = sync.SyncAsync();
-
-        tray.CommitSignOut();                     // tray sign-out committed
-        var reset = sync.ResetAsync();
-        jar.Gate.SetResult();
+        var h = await Started();
+        h.Jar.Gate = new TaskCompletionSource();
+        var readBack = h.Sync.SyncAsync();
+        h.Tray.CommitSignOut();
+        var reset = h.Sync.ResetAsync();
+        h.Jar.Release();
 
         Assert.Equal(WebShellSyncOutcomeKind.TraySessionEnded, await Kind(readBack));
         await reset;
-        Assert.Empty(tray.Cookies);
-        Assert.Equal(0, tray.Persists);
-        Assert.Empty(jar.Cookies);
-        Assert.False(sync.IsActive);
+        Assert.Empty(h.Jar.Cookies);
+        Assert.False(h.Sync.IsActive);
+        Assert.Equal(0, h.Tray.Clears);
     }
 
-    [Fact]
-    public async Task SignOutCommit_EndsThePageSessionAtOnce()
-    {
-        var (sync, _, tray) = await StartedAsync();
-        tray.CommitSignOut();
-        Assert.False(sync.IsActive);
-    }
-
-    // ---- pending clears (R2-03) ----
+    // ---- pending clears ----
 
     [Fact]
     public async Task FailedTrayClear_StaysPending_AndARetryReallyClears()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSignsOut();
-        tray.ClearError = new UnauthorizedAccessException("locked");
-
-        var first = await sync.SyncAsync();
+        var h = await Started();
+        h.Jar.PageSignsOut();
+        h.Tray.ClearError = new UnauthorizedAccessException("locked");
+        var first = await h.Sync.SyncAsync();
         Assert.Equal(WebShellSyncOutcomeKind.TrayClearFailed, first.Kind);
         Assert.True(first.BlocksExit);
-        Assert.True(sync.HasPendingTrayClear);
-        Assert.Equal("A", tray.Value());
+        Assert.Equal("A", h.Tray.Value());
+        Assert.Equal(WebShellSyncOutcomeKind.TrayClearFailed, await Kind(h.Sync.FinalSyncAsync(TimeSpan.FromSeconds(5))));
 
-        Assert.Equal(WebShellSyncOutcomeKind.TrayClearFailed, await Kind(sync.SyncAsync()));
-
-        tray.ClearError = null;
-        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(sync.SyncAsync()));
-        Assert.Equal(1, tray.Clears);
-        Assert.Empty(tray.Cookies);
-        Assert.False(sync.HasPendingTrayClear);
-    }
-
-    [Fact]
-    public async Task FinalSync_RetriesAPendingClear_AndReportsItsFailure()
-    {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSignsOut();
-        tray.ClearError = new UnauthorizedAccessException("locked");
-        Assert.Equal(WebShellSyncOutcomeKind.TrayClearFailed, await Kind(sync.SyncAsync()));
-
-        var final = await sync.FinalSyncAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(WebShellSyncOutcomeKind.TrayClearFailed, final.Kind);
-        Assert.True(final.BlocksExit);
-
-        tray.ClearError = null;
-        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(sync.FinalSyncAsync(TimeSpan.FromSeconds(5))));
-        Assert.Empty(tray.Cookies);
-    }
-
-    [Fact]
-    public async Task FinalSync_AfterAnInFlightFailedClear_DoesNotReportSuccess()
-    {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSignsOut();
-        tray.ClearError = new UnauthorizedAccessException("locked");
-        jar.Gate = new TaskCompletionSource();
-        var inFlight = sync.SyncAsync();
-        var final = sync.FinalSyncAsync(TimeSpan.FromSeconds(5));
-        jar.Gate.SetResult();
-
-        Assert.Equal(WebShellSyncOutcomeKind.TrayClearFailed, await Kind(inFlight));
-        var outcome = await final;
-        Assert.Equal(WebShellSyncOutcomeKind.TrayClearFailed, outcome.Kind);
-        Assert.True(outcome.NeedsUserAttention);
+        h.Tray.ClearError = null;
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal(1, h.Tray.Clears);
+        Assert.False(h.Sync.HasPendingTrayClear);
     }
 
     [Fact]
     public async Task PendingTrayClear_IsDropped_WhenAnotherSessionWasCommitted()
     {
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSignsOut();
-        tray.ClearError = new UnauthorizedAccessException("locked");
-        Assert.Equal(WebShellSyncOutcomeKind.TrayClearFailed, await Kind(sync.SyncAsync()));
-
-        tray.ClearError = null;
-        tray.CommitSignIn(Token("B"));
-        Assert.Equal(WebShellSyncOutcomeKind.Skipped, await Kind(sync.SyncAsync()));
-        Assert.Equal("B", tray.Value());
-        Assert.False(sync.HasPendingTrayClear);
+        var h = await Started();
+        h.Jar.PageSignsOut();
+        h.Tray.ClearError = new UnauthorizedAccessException("locked");
+        Assert.Equal(WebShellSyncOutcomeKind.TrayClearFailed, await Kind(h.Sync.SyncAsync()));
+        h.Tray.ClearError = null;
+        h.Tray.CommitSignIn(Token("B"));
+        Assert.Equal(WebShellSyncOutcomeKind.Skipped, await Kind(h.Sync.SyncAsync()));
+        Assert.Equal("B", h.Tray.Value());
+        Assert.False(h.Sync.HasPendingTrayClear);
     }
 
     [Fact]
     public async Task FailedPageClear_StaysPending_AndIsRetried()
     {
-        var (sync, jar, _) = await StartedAsync();
-        jar.DeleteAllError = new InvalidOperationException("busy");
-        Assert.Equal(WebShellSyncOutcomeKind.PageUpdateFailed, await Kind(sync.ResetAsync()));
-        Assert.True(sync.HasPendingPageClear);
-        Assert.Equal("A", jar.Value());
-
-        jar.DeleteAllError = null;
-        Assert.Equal(WebShellSyncOutcomeKind.Skipped, await Kind(sync.SyncAsync()));
-        Assert.False(sync.HasPendingPageClear);
-        Assert.Empty(jar.Cookies);
+        var h = await Started();
+        h.Tray.CommitSignOut();
+        h.Jar.DeleteAllError = new InvalidOperationException("busy");
+        Assert.Equal(WebShellSyncOutcomeKind.PageUpdateFailed, await Kind(h.Sync.ResetAsync()));
+        Assert.True(h.Sync.HasPendingPageClear);
+        h.Jar.DeleteAllError = null;
+        Assert.Equal(WebShellSyncOutcomeKind.Skipped, await Kind(h.Sync.SyncAsync()));
+        Assert.Empty(h.Jar.Cookies);
     }
 
     [Fact]
-    public async Task PageClear_BeforeWebViewRuns_StaysPending_AndTheNextOpenClears()
+    public async Task FailedInjection_LeavesNoPartialSession()
     {
-        var jar = new FakeJar { IsReady = false };
-        var tray = new FakeTray();
-        tray.Cookies.Add(Token("A"));
-        var sync = new WebShellSessionSync(jar, tray, () => Now);
-        Assert.Equal(WebShellSyncOutcomeKind.Skipped, await Kind(sync.ResetAsync()));
-        Assert.True(sync.HasPendingPageClear);
-
-        jar.IsReady = true;
-        jar.Cookies.Add(new WebShellCookieDescriptor("leftover", "x", "hub.mikanhub.local", "/", null, false, false, WebShellCookieSameSite.Lax));
-        Assert.True((await sync.BeginAsync(Origin)).Started);
-        Assert.Equal("A", Assert.Single(jar.Cookies).Value);
+        var h = new Harness(Token("A"), Token("R", "refresh_token"));
+        h.Jar.SetError = new InvalidOperationException("page gone");
+        var begin = await h.Open();
+        Assert.False(begin.Started);
+        Assert.Equal(WebShellSyncOutcomeKind.PageUpdateFailed, begin.Outcome.Kind);
+        Assert.False(h.Sync.IsActive);
     }
 
     // ---- queue ----
@@ -590,48 +651,31 @@ public sealed class WebShellSessionSyncTests
     [Fact]
     public async Task Callers_JoinAQueuedReadBack_ButNeverOneThatAlreadyRead()
     {
-        var (sync, jar, _) = await StartedAsync();
-        jar.Gate = new TaskCompletionSource();
-        var running = sync.SyncAsync();
-        var queued1 = sync.SyncAsync();
-        var queued2 = sync.SyncAsync();
+        var h = await Started();
+        h.Jar.Gate = new TaskCompletionSource();
+        var running = h.Sync.SyncAsync();
+        var queued1 = h.Sync.SyncAsync();
+        var queued2 = h.Sync.SyncAsync();
         Assert.NotSame(running, queued1);
         Assert.Same(queued1, queued2);
-        jar.Gate.SetResult();
+        h.Jar.Release();
         await Task.WhenAll(running, queued1);
-        Assert.Equal(2, jar.Reads);
+        Assert.Equal(2, h.Jar.Reads);
     }
 
     [Fact]
-    public async Task SlowTrayWrite_DoesNotBlockTheCaller_AndLaterOperationsWaitInTheQueue()
+    public async Task SlowTrayClear_DoesNotBlockTheCaller_AndLaterOperationsWaitInTheQueue()
     {
-        // R2-08: the DPAPI write is awaited (the App runs it on the thread pool); nothing waits synchronously.
-        var (sync, jar, tray) = await StartedAsync();
-        jar.PageSets("C");
-        tray.WriteGate = new TaskCompletionSource();
-        var readBack = sync.SyncAsync();
-        var next = sync.SyncAsync();
-        Assert.False(readBack.IsCompleted);
+        var h = await Started();
+        h.Jar.PageSignsOut();
+        h.Tray.ClearGate = new TaskCompletionSource();
+        var first = h.Sync.SyncAsync();
+        var next = h.Sync.SyncAsync();
+        Assert.False(first.IsCompleted);
         Assert.False(next.IsCompleted);
-        Assert.True(sync.IsActive);               // the caller's thread is free and can still query state
-        Assert.Equal(1, jar.Reads);               // the queued read-back has not started yet
-
-        tray.WriteGate.SetResult();
-        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(readBack));
-        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(next));
-        Assert.Equal("C", tray.Value());
-    }
-
-    [Fact]
-    public async Task FinalSync_TimesOut_AndARetryWaitsForTheSameOperation()
-    {
-        var (sync, jar, _) = await StartedAsync();
-        jar.Gate = new TaskCompletionSource();
-        Assert.Equal(WebShellSyncOutcomeKind.TimedOut, await Kind(sync.FinalSyncAsync(TimeSpan.FromMilliseconds(50))));
-        Assert.Equal(WebShellSyncOutcomeKind.TimedOut, await Kind(sync.FinalSyncAsync(TimeSpan.FromMilliseconds(50))));
-        Assert.Equal(1, jar.Reads);
-
-        jar.Gate.SetResult();
-        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(sync.FinalSyncAsync(TimeSpan.FromSeconds(5))));
+        Assert.Equal(1, h.Jar.Reads);
+        h.Tray.ReleaseClear();
+        Assert.Equal(WebShellSyncOutcomeKind.SignedOutInWeb, await Kind(first));
+        Assert.Equal(WebShellSyncOutcomeKind.Skipped, await Kind(next));
     }
 }

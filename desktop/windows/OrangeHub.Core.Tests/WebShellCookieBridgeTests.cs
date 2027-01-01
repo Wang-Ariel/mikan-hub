@@ -88,172 +88,64 @@ public sealed class WebShellCookieBridgeTests
         Assert.Single(scoped.ToWebViewCookies(new[] { C(Sid, path: "/app/api") }, Now));
     }
 
-    // ---- per-cookie plan (review W07, R2-04) ----
+    // ---- the page holds the tray session, or it left it (review R3, simplified model) ----
 
-    private static Dictionary<WebShellCookieKey, WebShellCookieSides> Agreed(params StoredCookie[] cookies) =>
-        Https.InitialSnapshot(cookies);
-
-    private static WebShellSyncPlan Plan(StoredCookie[] tray, StoredCookie[] web, Dictionary<WebShellCookieKey, WebShellCookieSides> snapshot) =>
-        Https.Plan(tray, web.Select(W).ToArray(), snapshot, Now);
-
-    private static string? Resolved(WebShellSyncPlan plan, string name = Sid) =>
-        plan.Resolved.Single(r => r.Key.Name == name).Value?.Value;
+    private static bool Holds(StoredCookie[] injected, params StoredCookie[] web) =>
+        Https.PageHoldsSession(injected, web.Select(W).ToArray(), Now);
 
     [Fact]
-    public void Unchanged_PlansNothing()
+    public void InjectedCookieUnchanged_IsHeld()
     {
         var a = C(Sid, "A", exp: Now.AddDays(1));
-        var plan = Plan(new[] { a }, new[] { a }, Agreed(a));
-        Assert.False(plan.PersistToTray);
-        Assert.Empty(plan.WebUpdates);
-        Assert.Empty(plan.Conflicts);
-        Assert.False(plan.WebSignedOut);
+        Assert.True(Holds(new[] { a }, a));
     }
 
     [Fact]
-    public void PageRenewal_IsPersisted_InTrayDomainForm_WithoutThirdPartyCookies()
+    public void InjectedHostOnlyCookie_ReadBackAsDotDomain_OrWithSubSecondDrift_IsHeld()
     {
         var a = C(Sid, "A", exp: Now.AddDays(1));
-        var renewed = a with { Domain = ".hub.mikanhub.local", Value = "C", ExpiresUtc = Now.AddDays(30) };
-        var plan = Plan(new[] { a }, new[] { renewed, C("ad", domain: "tracker.example.com") }, Agreed(a));
-        Assert.True(plan.PersistToTray);
-        var persisted = Assert.Single(plan.TrayCookies);
-        Assert.Equal("C", persisted.Value);
-        Assert.Equal("hub.mikanhub.local", persisted.Domain);
-        Assert.Equal(Now.AddDays(30), persisted.ExpiresUtc);
-        Assert.Empty(plan.WebUpdates);
+        Assert.True(Holds(new[] { a }, a with { Domain = ".hub.mikanhub.local", ExpiresUtc = Now.AddDays(1).AddMilliseconds(400) }));
     }
 
     [Fact]
-    public void TrayRotation_IsPushedToThePage_NotRolledBack()
+    public void CookieGone_IsNotHeld() =>
+        Assert.False(Holds(new[] { C(Sid, "A", exp: Now.AddDays(1)) }));
+
+    [Fact]
+    public void AnotherValue_IsNotHeld_TheTrayValueIsNeverReplaced()
     {
         var a = C(Sid, "A", exp: Now.AddDays(1));
-        var plan = Plan(new[] { a with { Value = "B" } }, new[] { a }, Agreed(a));
-        Assert.False(plan.PersistToTray);
-        Assert.Equal("B", Assert.Single(plan.WebUpdates).Value!.Value);
-        Assert.Equal("B", Resolved(plan));
+        Assert.False(Holds(new[] { a }, a with { Value = "OTHER-ACCOUNT" }));
     }
 
     [Fact]
-    public void ExpiryOnlyRotationByTray_IsPushed()
+    public void ExpiredOrOtherHostOrParentDomainCopies_AreNotHeld()
     {
         var a = C(Sid, "A", exp: Now.AddDays(1));
-        var plan = Plan(new[] { a with { ExpiresUtc = Now.AddDays(30) } }, new[] { a }, Agreed(a));
-        Assert.Single(plan.WebUpdates);
-        Assert.False(plan.PersistToTray);
+        Assert.False(Holds(new[] { a }, a with { ExpiresUtc = Now.AddSeconds(-5) }));
+        Assert.False(Holds(new[] { a }, a with { Domain = "evil.example.com" }));
+        Assert.False(Holds(new[] { a }, a with { Domain = ".mikanhub.local" }));
     }
 
     [Fact]
-    public void BothSidesChangedTheSameCookie_IsAConflictForThatCookie_TrayWins()
-    {
-        var a = C(Sid, "A", exp: Now.AddDays(1));
-        var plan = Plan(new[] { a with { Value = "B" } }, new[] { a with { Value = "C" } }, Agreed(a));
-        Assert.Equal(Sid, Assert.Single(plan.Conflicts).Name);
-        Assert.False(plan.PersistToTray);
-        var update = Assert.Single(plan.WebUpdates);
-        Assert.Equal("B", update.Value!.Value);
-        Assert.Equal("C", update.Current!.Value);
-    }
-
-    [Fact]
-    public void BothSidesChangedToTheSameValue_IsNotAConflict()
-    {
-        var a = C(Sid, "A", exp: Now.AddDays(1));
-        var b = a with { Value = "B" };
-        var plan = Plan(new[] { b }, new[] { b }, Agreed(a));
-        Assert.Empty(plan.Conflicts);
-        Assert.Empty(plan.WebUpdates);
-        Assert.False(plan.PersistToTray);
-    }
-
-    [Fact]
-    public void MixedConflictAndPageRenewal_AreResolvedPerCookie()
-    {
-        // R2-04: tray access A->B; page access A->C and refresh R->S.
-        var a = C(Sid, "A", exp: Now.AddDays(1));
-        var r = C("refresh_token", "R", exp: Now.AddDays(1));
-        var plan = Plan(
-            new[] { a with { Value = "B" }, r },
-            new[] { a with { Value = "C" }, r with { Value = "S" } },
-            Agreed(a, r));
-
-        Assert.Equal(Sid, Assert.Single(plan.Conflicts).Name);
-        Assert.Equal("B", Resolved(plan));
-        Assert.Equal("S", Resolved(plan, "refresh_token"));
-        Assert.True(plan.PersistToTray);
-        Assert.Equal(new[] { "B", "S" }, plan.TrayCookies.Select(c => c.Value).OrderBy(v => v));
-        Assert.Equal("B", Assert.Single(plan.WebUpdates).Value!.Value);
-    }
-
-    [Fact]
-    public void NeitherSideChangedButTheyDiffer_TheTrayIsPushedAgain()
-    {
-        // A push that failed earlier: the snapshot records what each side actually holds.
-        var b = C(Sid, "B", exp: Now.AddDays(1));
-        var c = b with { Value = "C" };
-        var snapshot = new Dictionary<WebShellCookieKey, WebShellCookieSides> { [new(Sid, "/")] = new(b, c) };
-        var plan = Plan(new[] { b }, new[] { c }, snapshot);
-        Assert.Empty(plan.Conflicts);
-        Assert.False(plan.PersistToTray);
-        Assert.Equal("B", Assert.Single(plan.WebUpdates).Value!.Value);
-    }
-
-    [Fact]
-    public void AllSessionCookiesGoneFromThePage_IsASignOut()
-    {
-        var a = C(Sid, "A", exp: Now.AddDays(1));
-        Assert.True(Plan(new[] { a }, Array.Empty<StoredCookie>(), Agreed(a)).WebSignedOut);
-    }
-
-    [Fact]
-    public void ExpiredOrOtherHostSessionCookieInThePage_CountsAsGone()
-    {
-        var a = C(Sid, "A", exp: Now.AddDays(1));
-        Assert.True(Plan(new[] { a }, new[] { C(Sid, exp: Now.AddSeconds(-5)) }, Agreed(a)).WebSignedOut);
-        Assert.True(Plan(new[] { a }, new[] { C(Sid, domain: "evil.example.com") }, Agreed(a)).WebSignedOut);
-        Assert.True(Plan(new[] { a }, new[] { C(Sid, domain: ".mikanhub.local") }, Agreed(a)).WebSignedOut);
-    }
-
-    [Fact]
-    public void OnePageCookieDeleted_IsPersistedAsARemoval()
+    public void EveryInjectedCookieMustBeHeld()
     {
         var a = C(Sid, "A", exp: Now.AddDays(1));
         var r = C("refresh_token", "R", exp: Now.AddDays(1));
-        var plan = Plan(new[] { a, r }, new[] { a }, Agreed(a, r));
-        Assert.False(plan.WebSignedOut);
-        Assert.True(plan.PersistToTray);
-        Assert.Equal(Sid, Assert.Single(plan.TrayCookies).Name);
+        Assert.True(Holds(new[] { a, r }, a, r));
+        Assert.False(Holds(new[] { a, r }, a));
     }
 
     [Fact]
-    public void CookieNewInTray_IsPushed_NotTakenAsSignOut()
+    public void ExtraPageCookies_IncludingAPathScopedRefreshToken_DoNotMatter()
     {
         var a = C(Sid, "A", exp: Now.AddDays(1));
-        var r = C("refresh_token", "R", exp: Now.AddDays(1));
-        var plan = Plan(new[] { a, r }, new[] { a }, Agreed(a));
-        Assert.False(plan.WebSignedOut);
-        Assert.False(plan.PersistToTray);
-        Assert.Equal("refresh_token", Assert.Single(plan.WebUpdates).Key.Name);
+        Assert.True(Holds(new[] { a }, a, C("refresh_token", "R", path: "/api/auth/token"), C("family_ui", "2"), C("ad", domain: "tracker.example.com")));
     }
 
     [Fact]
-    public void InjectedHostOnlyCookie_ReadBackAsDotDomain_OrWithSubSecondDrift_IsUnchanged()
-    {
-        var a = C(Sid, "A", exp: Now.AddDays(1));
-        var plan = Plan(new[] { a }, new[] { a with { Domain = ".hub.mikanhub.local", ExpiresUtc = Now.AddDays(1).AddMilliseconds(400) } }, Agreed(a));
-        Assert.False(plan.PersistToTray);
-        Assert.Empty(plan.WebUpdates);
-    }
-
-    [Fact]
-    public void AuxiliaryAndThirdPartyWebCookies_NeverTakePart()
-    {
-        var a = C(Sid, "A", exp: Now.AddDays(1));
-        var plan = Plan(new[] { a }, new[] { a, C("family_ui", "2"), C("ad", domain: "tracker.example.com") }, Agreed(a));
-        Assert.False(plan.PersistToTray);
-        Assert.Empty(plan.WebUpdates);
-        Assert.Single(plan.Resolved);
-    }
+    public void NothingInjected_IsNeverHeld() =>
+        Assert.False(Holds(Array.Empty<StoredCookie>(), C(Sid, "A")));
 
     [Fact]
     public void CookiesOutsideOrigin_AreSelectedForDeletion()

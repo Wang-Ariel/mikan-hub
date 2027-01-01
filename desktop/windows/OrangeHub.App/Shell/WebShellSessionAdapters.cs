@@ -65,8 +65,8 @@ internal sealed class WebViewCookieJar : IWebShellCookieJar
 }
 
 /// <summary>
-/// The tray's DPAPI session behind <see cref="IWebShellTraySession"/>. Reads are in-memory; the conditional
-/// writes (DPAPI encryption and file I/O) run on the thread pool so a slow disk never blocks the UI thread.
+/// The tray's DPAPI session behind <see cref="IWebShellTraySession"/>. Reads take the published snapshot (no lock,
+/// so a slow DPAPI write never blocks the UI thread); the conditional clear runs on the thread pool.
 /// </summary>
 internal sealed class TraySessionAdapter : IWebShellTraySession
 {
@@ -76,13 +76,7 @@ internal sealed class TraySessionAdapter : IWebShellTraySession
 
     public SessionStateSnapshot Read() => _http()?.GetSessionState() ?? SessionStateSnapshot.None;
 
-    public Task<bool> TryPersistAsync(SessionStateSnapshot read, IReadOnlyList<StoredCookie> sessionCookies)
-    {
-        var http = _http() ?? throw new InvalidOperationException("No tray session.");
-        return Task.Run(() => http.TryReplaceSessionCookies(read, WebShellCookieBridge.SessionCookieNames, sessionCookies));
-    }
-
-    public Task<bool> TryClearAsync(long epoch)
+    public Task<long?> TryClearAsync(long epoch)
     {
         var http = _http() ?? throw new InvalidOperationException("No tray session.");
         return Task.Run(() => http.TryClearSession(epoch));
