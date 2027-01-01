@@ -21,7 +21,7 @@ desktop/windows/
 │   └── Shell/                    # Main-window contracts and pure policies: IMainShellHost, IWebShellSurface,
 │                                 # WebShellCookieBridge, WebShellNavigationPolicy, WebShellRoute,
 │                                 # WebShellAvailability/FailurePrompt, WebShellDownloadPathPolicy/Report,
-│                                 # MainWindowPolicies (close, theme), WebShellDeviceIdentity, WebShellTestSwitches
+│                                 # MainWindowPolicies (close, theme), WebShellSessionSync, WebShellTestSwitches
 │
 ├── OrangeHub.App/                # Native Windows tray + desktop shell host (WinForms + GDI+ modern controls)
 │   ├── Native/                   # GlobalHotkeyManager (Ctrl+Alt+V), ClipboardInspector, SendToIntegrator,
