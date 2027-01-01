@@ -34,6 +34,8 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     private WebShellCookieBridge? _cookieBridge;
     private WebShellNavigationPolicy? _navigationPolicy;
     private bool _expectBlankNavigation;
+    private string? _deviceScriptId;
+    private string? _deviceScriptKey;
     private Uri? _origin;
     private bool _cookieSyncRunning;
 
@@ -131,12 +133,45 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         _cookieBridge = new WebShellCookieBridge(origin);
         _navigationPolicy = new WebShellNavigationPolicy(origin);
         InjectSessionCookies(context, _cookieBridge, cookieManager);
+        await EnsureDeviceIdentityScriptAsync(origin, context.ConfigStore.Load().DeviceId);
 
         _log.Info($"Open main window: {target.GetLeftPart(UriPartial.Path)}");
         _webView.CoreWebView2.Navigate(target.AbsoluteUri);
         _hasPage = true;
         _cookieSyncTimer.Start();
         ShowInForeground();
+    }
+
+    /// <summary>
+    /// Makes the Hub's 小橘传书 page use this desktop client's device id, so the PC is registered once and
+    /// never offered to itself as a send target.
+    /// </summary>
+    private async Task EnsureDeviceIdentityScriptAsync(Uri origin, string? deviceId)
+    {
+        var key = $"{origin}|{deviceId}";
+        if (key == _deviceScriptKey)
+        {
+            return;
+        }
+
+        var core = _webView.CoreWebView2;
+        if (_deviceScriptId is not null)
+        {
+            core.RemoveScriptToExecuteOnDocumentCreated(_deviceScriptId);
+            _deviceScriptId = null;
+        }
+
+        var script = WebShellDeviceIdentity.BuildDocumentScript(origin, deviceId);
+        if (script is null)
+        {
+            _log.Warn("No valid device id in the config: the 小橘传书 page will register its own device id.");
+        }
+        else
+        {
+            _deviceScriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync(script);
+        }
+
+        _deviceScriptKey = key;
     }
 
     /// <summary>Mirrors the tray's same-origin session cookies into WebView2 so the page opens signed in.</summary>
