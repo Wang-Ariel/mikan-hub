@@ -603,6 +603,26 @@ public sealed class WebShellSessionSyncTests
     }
 
     [Fact]
+    public async Task SlowTrayWrite_DoesNotBlockTheCaller_AndLaterOperationsWaitInTheQueue()
+    {
+        // R2-08: the DPAPI write is awaited (the App runs it on the thread pool); nothing waits synchronously.
+        var (sync, jar, tray) = await StartedAsync();
+        jar.PageSets("C");
+        tray.WriteGate = new TaskCompletionSource();
+        var readBack = sync.SyncAsync();
+        var next = sync.SyncAsync();
+        Assert.False(readBack.IsCompleted);
+        Assert.False(next.IsCompleted);
+        Assert.True(sync.IsActive);               // the caller's thread is free and can still query state
+        Assert.Equal(1, jar.Reads);               // the queued read-back has not started yet
+
+        tray.WriteGate.SetResult();
+        Assert.Equal(WebShellSyncOutcomeKind.RenewedInWeb, await Kind(readBack));
+        Assert.Equal(WebShellSyncOutcomeKind.NoChange, await Kind(next));
+        Assert.Equal("C", tray.Value());
+    }
+
+    [Fact]
     public async Task FinalSync_TimesOut_AndARetryWaitsForTheSameOperation()
     {
         var (sync, jar, _) = await StartedAsync();
