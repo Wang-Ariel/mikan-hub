@@ -64,12 +64,15 @@ internal static class Program
         }
 
         var sendPaths = ParseSendFileArgs(args);
+        var openRoute = GetArgValue(args, "--open");
         using var bridge = new SingleInstanceBridge(dataLocation.InstanceNameSuffix);
         if (!bridge.IsPrimaryInstance)
         {
             var cmd = sendPaths.Length > 0
                 ? new IpcCommand("send", sendPaths)
-                : new IpcCommand("activate", Array.Empty<string>());
+                : openRoute is not null
+                    ? new IpcCommand("open", new[] { openRoute })
+                    : new IpcCommand("activate", Array.Empty<string>());
             // P2-05: Never silently drop failed IPC forwarding
             if (!bridge.TryForwardToPrimary(cmd))
             {
@@ -88,13 +91,17 @@ internal static class Program
         using var http = new OrangeHubHttpClient(sessionStore, string.IsNullOrWhiteSpace(cfg.ServerUrl) ? null : cfg.ServerUrl);
         using var coordinator = new DropCoordinator(configStore, http);
         var shellHost = new MainShellHost(configStore, http);
+        var log = new DesktopLog(dataLocation.LogsDirectory);
+        log.Info($"Mikan Hub desktop starting (isolated data directory: {dataLocation.IsIsolated}).");
+        using var mainWindow = new WebView2MainForm(dataLocation, log);
+        shellHost.RegisterMainSurface(mainWindow);
         using var trayController = new TrayApplicationController(configStore, http, coordinator, shellHost);
 
         bridge.CommandReceived += cmd => trayController.HandleIpcCommand(cmd);
         bridge.StartListening();
 
         // P1-05: Observe startup task cleanly via UI-thread synchronization
-        var initTask = trayController.InitializeAsync(sendPaths);
+        var initTask = trayController.InitializeAsync(sendPaths, openRoute);
         _ = initTask.ContinueWith(t =>
         {
             if (t.Exception is not null)
@@ -108,6 +115,8 @@ internal static class Program
         }, TaskContinuationOptions.OnlyOnFaulted);
 
         Application.Run(trayController);
+        shellHost.ShutdownMainSurface();
+        log.Info("Mikan Hub desktop exited.");
 
         // P1-07 & P2-07: Cancel in-flight coordinator operations & stop all background workers on exit
         coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();

@@ -58,20 +58,7 @@ public sealed class TrayApplicationController : ApplicationContext
         _menu.Items.Add(_hotkeyNoticeItem);
 
         // Phase 2+ full desktop shell slot — hidden in Phase 1 when no surface module is registered
-        _mainShellItem = new ToolStripMenuItem(_shellHost.MainSurfaceTitle, null, async (_, _) =>
-        {
-            if (_shellHost.HasMainSurface)
-            {
-                try
-                {
-                    await _shellHost.OpenMainShellAsync("/");
-                }
-                catch (Exception ex)
-                {
-                    ShowBalloon("Mikan Hub", $"打开主界面失败：{ex.Message}", ToolTipIcon.Error);
-                }
-            }
-        })
+        _mainShellItem = new ToolStripMenuItem(_shellHost.MainSurfaceTitle, null, (_, _) => RunOnUi(() => _ = OpenMainShellAsync("/")))
         {
             Visible = _shellHost.HasMainSurface
         };
@@ -97,7 +84,7 @@ public sealed class TrayApplicationController : ApplicationContext
         _menu.Items.Add(accountMenu);
 
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("退出 Mikan Hub", null, (_, _) => ExitThread());
+        _menu.Items.Add("退出 Mikan Hub", null, (_, _) => ExitApplication());
 
         _menu.Opening += (_, _) => RefreshMenuState();
 
@@ -106,11 +93,7 @@ public sealed class TrayApplicationController : ApplicationContext
             ContextMenuStrip = _menu,
             Visible = true
         };
-        _notifyIcon.DoubleClick += (_, _) => RunOnUi(() =>
-        {
-            if (_http.HasSessionCookies) OpenSendPickerWithClipboard();
-            else OpenLoginWindow();
-        });
+        _notifyIcon.DoubleClick += (_, _) => RunOnUi(OnTrayDoubleClick);
 
         _hotkeyManager = new GlobalHotkeyManager();
         _hotkeyManager.HotkeyPressed += () => RunOnUi(OpenSendPickerWithClipboard);
@@ -132,7 +115,7 @@ public sealed class TrayApplicationController : ApplicationContext
         ApplyConnectionState(_http.HasSessionCookies ? DropConnectionState.Connecting : DropConnectionState.Unauthenticated);
     }
 
-    public async Task InitializeAsync(string[]? initialSendFiles = null)
+    public async Task InitializeAsync(string[]? initialSendFiles = null, string? initialRoute = null)
     {
         try
         {
@@ -169,6 +152,10 @@ public sealed class TrayApplicationController : ApplicationContext
                 if (queued.Length > 0)
                 {
                     RunOnUi(() => OpenSendPickerForFiles(queued));
+                }
+                else if (initialRoute is not null)
+                {
+                    RunOnUi(() => _ = OpenMainShellAsync(initialRoute));
                 }
             }
             else
@@ -210,9 +197,75 @@ public sealed class TrayApplicationController : ApplicationContext
                 }
             }
 
+            if (string.Equals(command.Action, "open", StringComparison.OrdinalIgnoreCase))
+            {
+                _ = OpenMainShellAsync(command.Paths.FirstOrDefault() ?? "/");
+                return;
+            }
+
+            // A second launch without arguments brings the main window to the front.
+            if (_shellHost.HasMainSurface)
+            {
+                if (!_shellHost.TryActivateMainSurface())
+                {
+                    _ = OpenMainShellAsync("/");
+                }
+                return;
+            }
+
             if (_http.HasSessionCookies) OpenSendPickerWithClipboard();
             else OpenLoginWindow();
         });
+    }
+
+    private void OnTrayDoubleClick()
+    {
+        if (_shellHost.HasMainSurface)
+        {
+            _ = OpenMainShellAsync("/");
+            return;
+        }
+
+        if (_http.HasSessionCookies) OpenSendPickerWithClipboard();
+        else OpenLoginWindow();
+    }
+
+    /// <summary>Opens the main window at <paramref name="route"/>; signed-out users get the login window instead.</summary>
+    private async Task OpenMainShellAsync(string route)
+    {
+        if (!_shellHost.HasMainSurface)
+        {
+            return;
+        }
+
+        if (!_http.HasSessionCookies)
+        {
+            OpenLoginWindow();
+            return;
+        }
+
+        try
+        {
+            await _shellHost.OpenMainShellAsync(route);
+        }
+        catch (Exception ex)
+        {
+            ShowBalloon("Mikan Hub", $"打开主界面失败：{ex.Message}", ToolTipIcon.Error);
+        }
+    }
+
+    private void ExitApplication()
+    {
+        try
+        {
+            _shellHost.ShutdownMainSurface();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"关闭主界面时出错：{ex.Message}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        ExitThread();
     }
 
     private async Task StartAuthenticatedServicesAsync()
