@@ -78,6 +78,7 @@ The Hub web app runs in the system Microsoft Edge WebView2 Runtime (`Microsoft.W
 
 ### 4.4 Downloads, uploads and 小橘传书
 - `DownloadStarting` saves to the configured receive folder (`WebShellDownloadReport.ChooseFolder`) under a sanitized, non-colliding name (`WebShellDownloadPathPolicy`), hides the WebView2 flyout and asks whether to open the folder when done. Every interruption except a user cancel is shown with its reason; no safe target path cancels the download with an error dialog.
+- `PermissionRequested` goes through `WebShellPermissionPolicy`: anything from another origin is denied; `MultipleAutomaticDownloads` is allowed for the server origin (the Hub starts Blob downloads from script, and the second one would otherwise wait behind a prompt); every other kind keeps WebView2's prompt. Decisions are logged.
 - `<input type=file>` (including `webkitdirectory`) is not intercepted and uses WebView2's native file and folder pickers.
 - The Hub `/drop` page keeps a random device id in `localStorage`. A document-created script (`WebShellDeviceIdentity`, server origin only) seeds it with the tray client's device id, so the PC is registered once, shown as 本机 and never offered as its own target.
 
@@ -85,7 +86,7 @@ The Hub web app runs in the system Microsoft Edge WebView2 Runtime (`Microsoft.W
 - Startup probes `GetAvailableBrowserVersionString` (`WebShellAvailability.FromRuntimeProbe`), creates the user data folder, then initializes CoreWebView2; an exception is mapped by `WebShellFailureClassifier`. Each failure is logged and shown in a Chinese task dialog (`WebShellFailurePrompt`) with the reason, technical detail and the buttons **用系统浏览器打开** and **取消**; cancel is the default and closing the dialog also cancels. The system browser is used only after an explicit click. A failed control is replaced so the next open retries.
 
 ### 4.6 Test switches (`WebShellTestSwitches`)
-Off by default and honoured only with an isolated data directory; otherwise ignored with a logged warning. `MIKANHUB_TEST_EXTERNAL_BROWSER=log` logs cross-origin URLs instead of opening the browser, `MIKANHUB_TEST_THEME=dark|light` forces the theme, `MIKANHUB_TEST_WEBVIEW2_UNAVAILABLE=1` points WebView2 at a missing runtime folder, and `MIKANHUB_TEST_E2E_HOOKS=1` lets a second instance forward `--e2e <action>` (`WebShellE2eCommand`, handled by `E2eTestHooks`): tray actions call the same menu and double-click handlers a user triggers; state and page-script results are written only under `<data dir>/e2e/` with a validated file name.
+Off by default and honoured only with an isolated data directory; otherwise ignored with a logged warning. `MIKANHUB_TEST_EXTERNAL_BROWSER=log` logs cross-origin URLs instead of opening the browser, `MIKANHUB_TEST_THEME=dark|light` forces the theme, `MIKANHUB_TEST_WEBVIEW2_UNAVAILABLE=1` points WebView2 at a missing runtime folder, and `MIKANHUB_TEST_E2E_HOOKS=1` lets a second instance forward `--e2e <action>` (`WebShellE2eCommand`, handled by `E2eTestHooks`): tray actions call the same menu and double-click handlers a user triggers; state, page-script results and `capture-web` page PNGs (`CapturePreviewAsync`; `PrintWindow` returns a stale first frame of WebView2 in a disconnected RDP session) are written only under `<data dir>/e2e/` with a validated file name.
 
 ## 5. Extension Slots (`MainShellHost`)
 
