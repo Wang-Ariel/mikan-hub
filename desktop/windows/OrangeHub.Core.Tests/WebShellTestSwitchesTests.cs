@@ -32,6 +32,24 @@ public sealed class WebShellTestSwitchesTests
         Assert.Single(s.Warnings);
     }
 
+    [Theory]
+    [InlineData("dark", WebShellThemePreference.Dark)]
+    [InlineData("Light", WebShellThemePreference.Light)]
+    public void Theme_CanBeForced(string value, WebShellThemePreference expected)
+    {
+        var s = WebShellTestSwitches.Parse(Env((WebShellTestSwitches.ThemeVariable, value)), isIsolatedDataDirectory: true);
+        Assert.Equal(expected, s.Theme);
+        Assert.True(s.AnyEnabled);
+    }
+
+    [Fact]
+    public void Theme_IsIgnored_WithoutIsolatedDataDirectory()
+    {
+        var s = WebShellTestSwitches.Parse(Env((WebShellTestSwitches.ThemeVariable, "dark")), isIsolatedDataDirectory: false);
+        Assert.Equal(WebShellThemePreference.System, s.Theme);
+        Assert.Single(s.Warnings);
+    }
+
     [Fact]
     public void UnknownValue_IsIgnored_WithWarning()
     {

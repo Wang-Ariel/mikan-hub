@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 using OrangeHub.App.Native;
@@ -25,6 +27,9 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     private readonly System.Windows.Forms.Timer _cookieSyncTimer;
     private Task<bool>? _initTask;
     private bool _everOpened;
+    private bool _hasPage;
+    private bool _exitRequested;
+    private WebShellTheme _theme = WebShellTheme.Light;
     private MainShellContext? _context;
     private WebShellCookieBridge? _cookieBridge;
     private WebShellNavigationPolicy? _navigationPolicy;
@@ -65,6 +70,8 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
         // Create the window handle now (still hidden) so calls from other threads can be marshalled with Invoke.
         _ = Handle;
+        ApplyTheme();
+        SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
     }
 
     private static readonly TimeSpan CookieSyncInterval = TimeSpan.FromSeconds(60);
@@ -127,6 +134,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
         _log.Info($"Open main window: {target.GetLeftPart(UriPartial.Path)}");
         _webView.CoreWebView2.Navigate(target.AbsoluteUri);
+        _hasPage = true;
         _cookieSyncTimer.Start();
         ShowInForeground();
     }
@@ -292,6 +300,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         settings.IsPasswordAutosaveEnabled = false;
         settings.IsGeneralAutofillEnabled = false;
         settings.IsStatusBarEnabled = false;
+        ApplyTheme();
         core.DocumentTitleChanged += (_, _) =>
         {
             var title = core.DocumentTitle?.Trim() ?? string.Empty;
@@ -484,9 +493,10 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         BringToFront();
     }
 
+    /// <summary>Shows the window as it was left (page and scroll position kept); false when it has no page yet.</summary>
     public bool TryActivateExisting()
     {
-        if (IsDisposed || !_everOpened)
+        if (IsDisposed || !_everOpened || !_hasPage)
         {
             return false;
         }
@@ -522,6 +532,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             core.Navigate("about:blank");
         }
 
+        _hasPage = false;
         Hide();
         _log.Info("Tray signed out: cleared WebView2 cookies and reset the main window.");
     }
@@ -539,6 +550,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             return;
         }
 
+        _exitRequested = true;
         _log.Info("Main window shut down (tray exit).");
         Close();
     }
@@ -546,13 +558,93 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         _ = SyncCookiesAsync("close");
+        var trigger = e.CloseReason switch
+        {
+            CloseReason.UserClosing => MainWindowCloseTrigger.UserClosing,
+            CloseReason.ApplicationExitCall => MainWindowCloseTrigger.ApplicationExit,
+            CloseReason.WindowsShutDown => MainWindowCloseTrigger.WindowsShutDown,
+            CloseReason.TaskManagerClosing => MainWindowCloseTrigger.TaskManagerClosing,
+            _ => MainWindowCloseTrigger.Other,
+        };
+        if (MainWindowClosePolicy.Decide(trigger, _exitRequested) == MainWindowCloseAction.HideToTray)
+        {
+            e.Cancel = true;
+            Hide();
+            _log.Info("Main window hidden to the tray (process keeps running).");
+            return;
+        }
+
+        _cookieSyncTimer.Stop();
         base.OnFormClosing(e);
     }
+
+    private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle
+            && IsHandleCreated && !IsDisposed)
+        {
+            BeginInvoke(ApplyTheme);
+        }
+    }
+
+    /// <summary>Applies the Windows app theme (or the test override) to the title bar and the page.</summary>
+    private void ApplyTheme()
+    {
+        var theme = WebShellThemePolicy.Resolve(_testSwitches.Theme, ReadAppsUseLightTheme());
+        var dark = theme == WebShellTheme.Dark;
+        var useDark = dark ? 1 : 0;
+        if (IsHandleCreated)
+        {
+            var hr = DwmSetWindowAttribute(Handle, DwmwaUseImmersiveDarkMode, ref useDark, sizeof(int));
+            if (hr != 0)
+            {
+                _log.Warn($"DwmSetWindowAttribute(dark title bar) returned 0x{hr:X8}.");
+            }
+        }
+
+        var background = dark ? Color.FromArgb(32, 32, 32) : Color.White;
+        BackColor = background;
+        _webView.DefaultBackgroundColor = background;
+        if (_webView.CoreWebView2 is { } core)
+        {
+            core.Profile.PreferredColorScheme = _testSwitches.Theme switch
+            {
+                WebShellThemePreference.Dark => CoreWebView2PreferredColorScheme.Dark,
+                WebShellThemePreference.Light => CoreWebView2PreferredColorScheme.Light,
+                _ => CoreWebView2PreferredColorScheme.Auto,
+            };
+        }
+
+        if (theme != _theme)
+        {
+            _log.Info($"Theme: {theme} (preference {_testSwitches.Theme}).");
+            _theme = theme;
+        }
+    }
+
+    private static int? ReadAppsUseLightTheme()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            return key?.GetValue("AppsUseLightTheme") is int value ? value : null;
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        {
+            return null;
+        }
+    }
+
+    private const int DwmwaUseImmersiveDarkMode = 20;
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             _cookieSyncTimer.Dispose();
             _webView.Dispose();
             _windowIcon.Dispose();

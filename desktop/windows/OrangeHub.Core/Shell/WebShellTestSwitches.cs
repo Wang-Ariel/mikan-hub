@@ -10,20 +10,26 @@ public sealed record WebShellTestSwitches
     /// <summary>"log": write cross-origin links to the log instead of opening the system browser.</summary>
     public const string ExternalBrowserVariable = "MIKANHUB_TEST_EXTERNAL_BROWSER";
 
+    /// <summary>"dark" or "light": force the main window theme instead of following Windows.</summary>
+    public const string ThemeVariable = "MIKANHUB_TEST_THEME";
+
     public static WebShellTestSwitches None { get; } = new();
 
     public bool ExternalBrowserLogOnly { get; init; }
 
+    public WebShellThemePreference Theme { get; init; } = WebShellThemePreference.System;
+
     public IReadOnlyList<string> Warnings { get; init; } = Array.Empty<string>();
 
-    public bool AnyEnabled => ExternalBrowserLogOnly;
+    public bool AnyEnabled => ExternalBrowserLogOnly || Theme != WebShellThemePreference.System;
 
     public static WebShellTestSwitches Parse(Func<string, string?> getEnvironmentVariable, bool isIsolatedDataDirectory)
     {
         ArgumentNullException.ThrowIfNull(getEnvironmentVariable);
         var warnings = new List<string>();
         var externalBrowser = Read(getEnvironmentVariable, ExternalBrowserVariable);
-        var requested = externalBrowser is not null;
+        var theme = Read(getEnvironmentVariable, ThemeVariable);
+        var requested = externalBrowser is not null || theme is not null;
 
         if (requested && !isIsolatedDataDirectory)
         {
@@ -44,8 +50,28 @@ public sealed record WebShellTestSwitches
             }
         }
 
-        return new WebShellTestSwitches { ExternalBrowserLogOnly = logOnly, Warnings = warnings };
+        var themePreference = WebShellThemePreference.System;
+        if (theme is not null)
+        {
+            if (string.Equals(theme, "dark", StringComparison.OrdinalIgnoreCase))
+            {
+                themePreference = WebShellThemePreference.Dark;
+            }
+            else if (string.Equals(theme, "light", StringComparison.OrdinalIgnoreCase))
+            {
+                themePreference = WebShellThemePreference.Light;
+            }
+            else
+            {
+                warnings.Add($"{ThemeVariable}: unsupported value ignored (use \"dark\" or \"light\").");
+            }
+        }
+
+        return new WebShellTestSwitches { ExternalBrowserLogOnly = logOnly, Theme = themePreference, Warnings = warnings };
     }
+
+    public override string ToString() =>
+        $"externalBrowser={(ExternalBrowserLogOnly ? "log" : "open")}, theme={Theme}";
 
     private static string? Read(Func<string, string?> getEnvironmentVariable, string name)
     {

@@ -58,7 +58,7 @@ public sealed class TrayApplicationController : ApplicationContext
         _menu.Items.Add(_hotkeyNoticeItem);
 
         // Phase 2+ full desktop shell slot — hidden in Phase 1 when no surface module is registered
-        _mainShellItem = new ToolStripMenuItem(_shellHost.MainSurfaceTitle, null, (_, _) => RunOnUi(() => _ = OpenMainShellAsync("/")))
+        _mainShellItem = new ToolStripMenuItem(_shellHost.MainSurfaceTitle, null, (_, _) => RunOnUi(ShowMainShell))
         {
             Visible = _shellHost.HasMainSurface
         };
@@ -206,10 +206,7 @@ public sealed class TrayApplicationController : ApplicationContext
             // A second launch without arguments brings the main window to the front.
             if (_shellHost.HasMainSurface)
             {
-                if (!_shellHost.TryActivateMainSurface())
-                {
-                    _ = OpenMainShellAsync("/");
-                }
+                ShowMainShell();
                 return;
             }
 
@@ -222,12 +219,23 @@ public sealed class TrayApplicationController : ApplicationContext
     {
         if (_shellHost.HasMainSurface)
         {
-            _ = OpenMainShellAsync("/");
+            ShowMainShell();
             return;
         }
 
         if (_http.HasSessionCookies) OpenSendPickerWithClipboard();
         else OpenLoginWindow();
+    }
+
+    /// <summary>Shows the main window as the user left it, or opens the Hub home page the first time.</summary>
+    private void ShowMainShell()
+    {
+        if (_http.HasSessionCookies && _shellHost.TryActivateMainSurface())
+        {
+            return;
+        }
+
+        _ = OpenMainShellAsync("/");
     }
 
     /// <summary>Opens the main window at <paramref name="route"/>; signed-out users get the login window instead.</summary>
@@ -444,6 +452,8 @@ public sealed class TrayApplicationController : ApplicationContext
             if (ReferenceEquals(_activeLogin, form)) _activeLogin = null;
             if (form.LoginSucceeded)
             {
+                // A new sign-in replaces the previous session: the main window must not keep the old one.
+                _shellHost.NotifyTraySignedOut();
                 try
                 {
                     // P1-05 & P2-07: Start both coordinator and registered background workers on first login

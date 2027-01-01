@@ -74,6 +74,8 @@ internal static class Program
                 : openRoute is not null
                     ? new IpcCommand("open", new[] { openRoute })
                     : new IpcCommand("activate", Array.Empty<string>());
+            // Let the running instance bring its window to the foreground.
+            AllowSetForegroundWindow(AsfwAny);
             // P2-05: Never silently drop failed IPC forwarding
             if (!bridge.TryForwardToPrimary(cmd))
             {
@@ -250,6 +252,11 @@ internal static class Program
             timer.Start();
         };
     }
+
+    private const int AsfwAny = -1;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int processId);
 
     private static string? GetArgValue(string[] args, string key)
     {
