@@ -65,5 +65,6 @@ All are off by default and are honoured only together with `MIKANHUB_DESKTOP_DAT
 | `MIKANHUB_TEST_EXTERNAL_BROWSER=log` | Write cross-origin URLs to the log instead of opening the default browser |
 | `MIKANHUB_TEST_THEME=dark` / `light` | Force the main window theme |
 | `MIKANHUB_TEST_WEBVIEW2_UNAVAILABLE=1` | Start WebView2 from a missing runtime folder to show the unavailable-runtime dialog |
+| `MIKANHUB_TEST_E2E_HOOKS=1` | Accept `MikanHub.exe --e2e <action> ...` from a second instance: `tray-click <menu text>` and `tray-doubleclick` run the real tray handlers, `tray-menu-show`/`tray-menu-hide` show the tray menu for screenshots, `state <name>` and `eval <name> <script>` write JSON to `<data dir>\e2e\<name>` |
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for layering, the session bridge and the navigation and failure policies.

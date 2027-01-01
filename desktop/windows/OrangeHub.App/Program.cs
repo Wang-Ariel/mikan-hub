@@ -64,12 +64,22 @@ internal static class Program
             return;
         }
 
-        var sendPaths = ParseSendFileArgs(args);
+        var e2eIndex = Array.FindIndex(args, a => string.Equals(a, "--e2e", StringComparison.OrdinalIgnoreCase));
+        var e2eArgs = e2eIndex >= 0 ? args[(e2eIndex + 1)..] : null;
+        var sendPaths = e2eArgs is null ? ParseSendFileArgs(args) : Array.Empty<string>();
         var openRoute = GetArgValue(args, "--open");
         using var bridge = new SingleInstanceBridge(dataLocation.InstanceNameSuffix);
+        if (e2eArgs is not null && bridge.IsPrimaryInstance)
+        {
+            MessageBox.Show("--e2e 只能发给已在运行的 Mikan Hub 测试实例。", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
         if (!bridge.IsPrimaryInstance)
         {
-            var cmd = sendPaths.Length > 0
+            var cmd = e2eArgs is not null
+                ? new IpcCommand("e2e", e2eArgs)
+                : sendPaths.Length > 0
                 ? new IpcCommand("send", sendPaths)
                 : openRoute is not null
                     ? new IpcCommand("open", new[] { openRoute })
@@ -111,10 +121,28 @@ internal static class Program
         shellHost.RegisterMainSurface(mainWindow);
         using var trayController = new TrayApplicationController(configStore, http, coordinator, shellHost);
 
+        var e2eHooks = testSwitches.E2eHooks ? new E2eTestHooks(trayController, mainWindow, http, dataLocation, log) : null;
         mainWindow.SignedOutInWeb += trayController.HandleWebSignedOut;
         mainWindow.UserWarning += trayController.ShowMainWindowWarning;
         log.WriteFailed += trayController.ShowMainWindowWarning;
-        bridge.CommandReceived += cmd => trayController.HandleIpcCommand(cmd);
+        bridge.CommandReceived += cmd =>
+        {
+            if (string.Equals(cmd.Action, "e2e", StringComparison.OrdinalIgnoreCase))
+            {
+                if (e2eHooks is null)
+                {
+                    log.Warn("Ignored an e2e command: E2E hooks are off.");
+                }
+                else
+                {
+                    e2eHooks.Handle(cmd);
+                }
+
+                return;
+            }
+
+            trayController.HandleIpcCommand(cmd);
+        };
         bridge.StartListening();
 
         // P1-05: Observe startup task cleanly via UI-thread synchronization

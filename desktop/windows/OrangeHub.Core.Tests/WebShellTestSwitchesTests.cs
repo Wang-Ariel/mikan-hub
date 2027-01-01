@@ -65,6 +65,14 @@ public sealed class WebShellTestSwitchesTests
     }
 
     [Fact]
+    public void E2eHooks_NeedValueOneAndIsolation()
+    {
+        Assert.True(WebShellTestSwitches.Parse(Env((WebShellE2eCommand.HooksVariable, "1")), isIsolatedDataDirectory: true).E2eHooks);
+        Assert.False(WebShellTestSwitches.Parse(Env((WebShellE2eCommand.HooksVariable, "true")), isIsolatedDataDirectory: true).E2eHooks);
+        Assert.False(WebShellTestSwitches.Parse(Env((WebShellE2eCommand.HooksVariable, "1")), isIsolatedDataDirectory: false).E2eHooks);
+    }
+
+    [Fact]
     public void UnknownValue_IsIgnored_WithWarning()
     {
         var s = WebShellTestSwitches.Parse(Env((WebShellTestSwitches.ExternalBrowserVariable, "on")), isIsolatedDataDirectory: true);

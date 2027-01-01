@@ -24,9 +24,13 @@ public sealed record WebShellTestSwitches
 
     public bool SimulateRuntimeUnavailable { get; init; }
 
+    /// <summary>Accept `--e2e` hook commands from a second instance (MIKANHUB_TEST_E2E_HOOKS=1).</summary>
+    public bool E2eHooks { get; init; }
+
     public IReadOnlyList<string> Warnings { get; init; } = Array.Empty<string>();
 
-    public bool AnyEnabled => ExternalBrowserLogOnly || Theme != WebShellThemePreference.System || SimulateRuntimeUnavailable;
+    public bool AnyEnabled =>
+        ExternalBrowserLogOnly || Theme != WebShellThemePreference.System || SimulateRuntimeUnavailable || E2eHooks;
 
     public static WebShellTestSwitches Parse(Func<string, string?> getEnvironmentVariable, bool isIsolatedDataDirectory)
     {
@@ -35,7 +39,8 @@ public sealed record WebShellTestSwitches
         var externalBrowser = Read(getEnvironmentVariable, ExternalBrowserVariable);
         var theme = Read(getEnvironmentVariable, ThemeVariable);
         var unavailable = Read(getEnvironmentVariable, SimulateRuntimeUnavailableVariable);
-        var requested = externalBrowser is not null || theme is not null || unavailable is not null;
+        var hooks = Read(getEnvironmentVariable, WebShellE2eCommand.HooksVariable);
+        var requested = externalBrowser is not null || theme is not null || unavailable is not null || hooks is not null;
 
         if (requested && !isIsolatedDataDirectory)
         {
@@ -86,17 +91,31 @@ public sealed record WebShellTestSwitches
             }
         }
 
+        var e2eHooks = false;
+        if (hooks is not null)
+        {
+            if (hooks == "1")
+            {
+                e2eHooks = true;
+            }
+            else
+            {
+                warnings.Add($"{WebShellE2eCommand.HooksVariable}: unsupported value ignored (use \"1\").");
+            }
+        }
+
         return new WebShellTestSwitches
         {
             ExternalBrowserLogOnly = logOnly,
             Theme = themePreference,
             SimulateRuntimeUnavailable = simulateUnavailable,
+            E2eHooks = e2eHooks,
             Warnings = warnings,
         };
     }
 
     public override string ToString() =>
-        $"externalBrowser={(ExternalBrowserLogOnly ? "log" : "open")}, theme={Theme}, simulateRuntimeUnavailable={SimulateRuntimeUnavailable}";
+        $"externalBrowser={(ExternalBrowserLogOnly ? "log" : "open")}, theme={Theme}, simulateRuntimeUnavailable={SimulateRuntimeUnavailable}, e2eHooks={E2eHooks}";
 
     private static string? Read(Func<string, string?> getEnvironmentVariable, string name)
     {

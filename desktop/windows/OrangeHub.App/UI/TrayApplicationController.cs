@@ -631,6 +631,58 @@ public sealed class TrayApplicationController : ApplicationContext
         }
     }
 
+    // ---- E2E hooks (used only by E2eTestHooks, on the UI thread) ----
+
+    internal bool E2eClickMenuItem(string text)
+    {
+        var item = FindMenuItem(_menu.Items, text);
+        if (item is null)
+        {
+            return false;
+        }
+
+        RefreshMenuState();
+        item.PerformClick();
+        return true;
+    }
+
+    internal void E2eDoubleClick() => OnTrayDoubleClick();
+
+    internal void E2eShowMenu()
+    {
+        var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
+        _menu.Show(new Point(area.Right - 24, area.Bottom - 24), ToolStripDropDownDirection.AboveLeft);
+    }
+
+    internal void E2eHideMenu() => _menu.Close();
+
+    internal (bool IconVisible, string Status, string Tooltip) E2eTrayState() =>
+        (_notifyIcon.Visible, _statusItem.Text ?? string.Empty, _notifyIcon.Text ?? string.Empty);
+
+    private static ToolStripMenuItem? FindMenuItem(ToolStripItemCollection items, string text)
+    {
+        foreach (ToolStripItem item in items)
+        {
+            if (item is not ToolStripMenuItem menuItem)
+            {
+                continue;
+            }
+
+            if (string.Equals(menuItem.Text, text, StringComparison.Ordinal))
+            {
+                return menuItem;
+            }
+
+            var nested = FindMenuItem(menuItem.DropDownItems, text);
+            if (nested is not null)
+            {
+                return nested;
+            }
+        }
+
+        return null;
+    }
+
     private void RunOnUi(Action action) => _uiSync.Post(_ => action(), null);
 
     private void RunOnUiSync(Action action)
