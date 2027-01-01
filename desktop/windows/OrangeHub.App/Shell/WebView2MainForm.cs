@@ -143,6 +143,8 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
         _log.Info($"Page session ready ({begin.Outcome.Kind}, tray session epoch {_sync.PageEpoch}); opening {target.GetLeftPart(UriPartial.Path)}");
 
+        // This navigation replaces any reset still on its way to about:blank.
+        _expectBlankNavigation = false;
         _webView.CoreWebView2.Navigate(target.AbsoluteUri);
         _hasPage = true;
         _cookieSyncTimer.Start();
@@ -432,8 +434,13 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
-        var expectBlank = _expectBlankNavigation;
-        _expectBlankNavigation = false;
+        // Only the shell's own about:blank consumes the expectation: another navigation starting first (or a
+        // page navigation the reset cancels) must not use it up, or the reset's about:blank would be blocked.
+        var expectBlank = _expectBlankNavigation && string.Equals(e.Uri, "about:blank", StringComparison.OrdinalIgnoreCase);
+        if (expectBlank)
+        {
+            _expectBlankNavigation = false;
+        }
         var action = _navigationPolicy?.Evaluate(e.Uri, isInitialNavigation: expectBlank)
             ?? (expectBlank ? WebShellNavigationAction.AllowInShell : WebShellNavigationAction.Block);
         if (action == WebShellNavigationAction.AllowInShell && !expectBlank)
@@ -701,7 +708,9 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     /// <summary>Shows no page of an ended session: the window is emptied and hidden.</summary>
     private void ResetSurface()
     {
+        // A reset already on its way to about:blank is not started again (a second Navigate would cancel it).
         if (_webView.CoreWebView2 is { } core
+            && !_expectBlankNavigation
             && !string.Equals(core.Source, "about:blank", StringComparison.OrdinalIgnoreCase))
         {
             _expectBlankNavigation = true;
