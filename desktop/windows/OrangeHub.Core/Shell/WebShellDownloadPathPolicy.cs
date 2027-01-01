@@ -47,7 +47,7 @@ public static class WebShellDownloadPathPolicy
         if (stem.Length + ext.Length > MaxNameLength)
         {
             ext = ext.Length > 16 ? string.Empty : ext;
-            stem = stem[..Math.Max(1, MaxNameLength - ext.Length)];
+            stem = stem[..Math.Min(stem.Length, Math.Max(1, MaxNameLength - ext.Length))];
         }
 
         return stem + ext;
@@ -59,7 +59,8 @@ public static class WebShellDownloadPathPolicy
         folder ??= DefaultDownloadsFolder();
         exists ??= p => File.Exists(p) || Directory.Exists(p);
 
-        var root = Path.GetFullPath(folder);
+        // A drive root keeps its separator, any other folder drops a trailing one, so both sides compare alike.
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
         var name = SanitizeFileName(suggestedName);
         var stem = Path.GetFileNameWithoutExtension(name);
         var ext = Path.GetExtension(name);
@@ -67,7 +68,8 @@ public static class WebShellDownloadPathPolicy
         for (var i = 0; i < 10_000; i++)
         {
             var candidate = Path.GetFullPath(Path.Combine(root, i == 0 ? name : $"{stem} ({i}){ext}"));
-            if (!string.Equals(Path.GetDirectoryName(candidate), root.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+            var parent = Path.GetDirectoryName(candidate);
+            if (parent is null || !string.Equals(Path.TrimEndingDirectorySeparator(parent), root, StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidOperationException("下载文件名无效：目标路径超出下载文件夹。");
             }

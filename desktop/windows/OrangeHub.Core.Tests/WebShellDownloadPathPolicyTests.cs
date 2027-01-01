@@ -5,6 +5,29 @@ namespace OrangeHub.Core.Tests;
 
 public sealed class WebShellDownloadPathPolicyTests
 {
+    [Fact]
+    public void ShortStemWithOverlongExtension_IsKeptAsTheStem()
+    {
+        var name = WebShellDownloadPathPolicy.SanitizeFileName("a." + new string('x', 250));
+        Assert.Equal("a", name);
+        Assert.True(name.Length <= 200);
+    }
+
+    [Fact]
+    public void DriveRootFolder_IsAccepted()
+    {
+        var root = Path.GetPathRoot(Path.GetTempPath())!;
+        var target = WebShellDownloadPathPolicy.ResolveTargetPath("report.pdf", root, _ => false);
+        Assert.Equal(Path.Combine(root, "report.pdf"), target);
+    }
+
+    [Fact]
+    public void FolderWithTrailingSeparator_IsAccepted()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "mh-dl") + Path.DirectorySeparatorChar;
+        Assert.Equal(Path.Combine(Path.GetTempPath(), "mh-dl", "a.txt"), WebShellDownloadPathPolicy.ResolveTargetPath("a.txt", folder, _ => false));
+    }
+
     private static readonly string Root = Path.Combine(Path.GetTempPath(), "OrangeHubTests-Dl");
 
     [Theory]
