@@ -399,6 +399,7 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         core.FrameNavigationStarting += OnFrameNavigationStarting;
         core.NewWindowRequested += OnNewWindowRequested;
         core.DownloadStarting += OnDownloadStarting;
+        core.PermissionRequested += OnPermissionRequested;
         // <input type="file"> (including webkitdirectory folder pickers) is left to WebView2's native
         // file/folder dialogs: no handler intercepts it.
         core.NavigationCompleted += (_, e) =>
@@ -514,6 +515,24 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
         }
     }
 
+    private void OnPermissionRequested(object? sender, CoreWebView2PermissionRequestedEventArgs e)
+    {
+        var decision = _navigationPolicy is null
+            ? WebShellPermissionDecision.Deny
+            : WebShellPermissionPolicy.Decide(_navigationPolicy, e.PermissionKind.ToString(), e.Uri);
+        switch (decision)
+        {
+            case WebShellPermissionDecision.Allow:
+                e.State = CoreWebView2PermissionState.Allow;
+                break;
+            case WebShellPermissionDecision.Deny:
+                e.State = CoreWebView2PermissionState.Deny;
+                break;
+        }
+
+        _log.Info($"Permission {e.PermissionKind} from {DescribeForLog(e.Uri)}: {decision}.");
+    }
+
     /// <summary>Saves downloads into the receive folder under a sanitized, non-colliding name.</summary>
     private void OnDownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
     {
@@ -589,7 +608,9 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
         if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
         {
-            return uri.Host.Length > 0 ? $"{uri.Scheme}://{uri.Host}" : $"{uri.Scheme}:";
+            // mailto: and similar carry addresses in the "host": log only the scheme for them.
+            var isHttp = uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps;
+            return isHttp && uri.Host.Length > 0 ? $"{uri.Scheme}://{uri.Host}" : $"{uri.Scheme}:";
         }
 
         return "(invalid URL)";
