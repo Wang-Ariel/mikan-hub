@@ -514,6 +514,10 @@ public sealed class SendPickerForm : Form
         _targetsFlow.ResumeLayout();
     }
 
+    /// <summary>Titles of the listed target cards (E2E state hook only).</summary>
+    internal IReadOnlyList<string> E2eTargetTitles =>
+        _targetsFlow.Controls.OfType<DeviceTargetCard>().Select(c => c.DeviceTitle ?? string.Empty).ToList();
+
     private void DisposeDynamicTargets()
     {
         var oldControls = _targetsFlow.Controls.Cast<Control>().ToArray();

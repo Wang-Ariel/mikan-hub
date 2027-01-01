@@ -721,8 +721,9 @@ public sealed class TrayApplicationController : ApplicationContext
 
     internal void E2eHideMenu() => _menu.Close();
 
-    internal (bool IconVisible, string Status, string Tooltip) E2eTrayState() =>
-        (_notifyIcon.Visible, _statusItem.Text ?? string.Empty, _notifyIcon.Text ?? string.Empty);
+    internal (bool IconVisible, string Status, string Tooltip, IReadOnlyList<string>? PickerTargets) E2eTrayState() =>
+        (_notifyIcon.Visible, _statusItem.Text ?? string.Empty, _notifyIcon.Text ?? string.Empty,
+            _activePicker is { IsDisposed: false, Visible: true } picker ? picker.E2eTargetTitles : null);
 
     private static ToolStripMenuItem? FindMenuItem(ToolStripItemCollection items, string text)
     {
