@@ -209,10 +209,23 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
     private void OnWebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
     {
-        if (_navigationPolicy?.IsSameHostOtherOrigin(e.Request.Uri) == true && _environment is not null)
+        if (_navigationPolicy is not { } policy || _environment is null)
+        {
+            return;
+        }
+
+        if (policy.IsSameHostOtherOrigin(e.Request.Uri))
         {
             e.Response = _environment.CreateWebResourceResponse(null, 403, "Forbidden", "Content-Type: text/plain");
             _log.Warn($"Refused a request to the server host on another origin: {DescribeForLog(e.Request.Uri)}");
+        }
+        else if (e.ResourceContext == CoreWebView2WebResourceContext.Document
+            && policy.Evaluate(e.Request.Uri) == WebShellNavigationAction.OpenNativeDrop)
+        {
+            // Second line after NavigationStarting: a cancelled /drop navigation can still have its request in
+            // flight (e.g. through the page's service worker); it never reaches the server.
+            e.Response = _environment.CreateWebResourceResponse(null, 204, "No Content", string.Empty);
+            _log.Info("Stopped a /drop page request before it reached the server.");
         }
     }
 
@@ -795,12 +808,33 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
                 WebShellThemePreference.Light => CoreWebView2PreferredColorScheme.Light,
                 _ => CoreWebView2PreferredColorScheme.Auto,
             };
+
+            // The InPrivate profile does not apply PreferredColorScheme to pages; a forced theme is also set as
+            // the emulated prefers-color-scheme (System keeps Chromium following Windows by itself).
+            if (_testSwitches.Theme != WebShellThemePreference.System)
+            {
+                _ = ApplyEmulatedColorSchemeAsync(core, dark ? "dark" : "light");
+            }
         }
 
         if (theme != _theme)
         {
             _log.Info($"Theme: {theme} (preference {_testSwitches.Theme}).");
             _theme = theme;
+        }
+    }
+
+    private async Task ApplyEmulatedColorSchemeAsync(CoreWebView2 core, string scheme)
+    {
+        try
+        {
+            await core.CallDevToolsProtocolMethodAsync(
+                "Emulation.setEmulatedMedia",
+                $"{{\"features\":[{{\"name\":\"prefers-color-scheme\",\"value\":\"{scheme}\"}}]}}");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Could not apply the {scheme} color scheme to the page: {ex.Message}");
         }
     }
 
