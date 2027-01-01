@@ -197,13 +197,14 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
     }
 
     /// <summary>
-    /// Cookies are not isolated by port: a subresource request to the server host on another port or scheme
-    /// would carry the session cookie, so such requests get a 403 from the shell.
+    /// Intercepts every request to the server host from any requester (main document, iframes, dedicated,
+    /// shared and service workers): cookies are not isolated by port, so the server host on another origin gets
+    /// a 403, and the 小橘传书 page (/drop) gets a 204 so it never loads here (see WebShellResourcePolicy).
     /// </summary>
     private void ConfigureSameHostFilter(Uri origin)
     {
         var core = _webView.CoreWebView2;
-        var filter = $"*://{origin.IdnHost}*";
+        var filter = WebShellResourcePolicy.HostFilter(origin);
         if (_resourceFilter == filter)
         {
             return;
@@ -211,10 +212,11 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
 
         if (_resourceFilter is not null)
         {
-            core.RemoveWebResourceRequestedFilter(_resourceFilter, CoreWebView2WebResourceContext.All);
+            core.RemoveWebResourceRequestedFilter(
+                _resourceFilter, CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
         }
 
-        core.AddWebResourceRequestedFilter(filter, CoreWebView2WebResourceContext.All);
+        core.AddWebResourceRequestedFilter(filter, CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
         _resourceFilter = filter;
     }
 
@@ -225,18 +227,18 @@ public sealed class WebView2MainForm : Form, IWebShellSurface, IWebShellSurfaceL
             return;
         }
 
-        if (policy.IsSameHostOtherOrigin(e.Request.Uri))
+        switch (WebShellResourcePolicy.Decide(policy, e.Request.Uri))
         {
-            e.Response = _environment.CreateWebResourceResponse(null, 403, "Forbidden", "Content-Type: text/plain");
-            _log.Warn($"Refused a request to the server host on another origin: {DescribeForLog(e.Request.Uri)}");
-        }
-        else if (e.ResourceContext == CoreWebView2WebResourceContext.Document
-            && policy.Evaluate(e.Request.Uri) == WebShellNavigationAction.OpenNativeDrop)
-        {
-            // Second line after NavigationStarting: a cancelled /drop navigation can still have its request in
-            // flight (e.g. through the page's service worker); it never reaches the server.
-            e.Response = _environment.CreateWebResourceResponse(null, 204, "No Content", string.Empty);
-            _log.Info("Stopped a /drop page request before it reached the server.");
+            case WebShellResourceDecision.Forbid:
+                e.Response = _environment.CreateWebResourceResponse(null, 403, "Forbidden", "Content-Type: text/plain");
+                _log.Warn($"Refused a request to the server host on another origin: {DescribeForLog(e.Request.Uri)} ({e.RequestedSourceKind}, {e.ResourceContext}).");
+                break;
+            case WebShellResourceDecision.NoContent:
+                // A /drop request that got past NavigationStarting (e.g. issued by the page's service worker)
+                // never reaches the server.
+                e.Response = _environment.CreateWebResourceResponse(null, 204, "No Content", string.Empty);
+                _log.Info($"Stopped a /drop page request before it reached the server ({e.RequestedSourceKind}, {e.ResourceContext}).");
+                break;
         }
     }
 
