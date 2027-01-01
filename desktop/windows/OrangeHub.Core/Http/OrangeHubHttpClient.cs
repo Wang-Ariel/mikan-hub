@@ -27,6 +27,9 @@ public sealed record SessionStateSnapshot(long Epoch, long Revision, Uri? BaseUr
 /// <summary>A sign-out in progress: the session of <see cref="Epoch"/> is no longer usable locally.</summary>
 public sealed record SignOutTicket(long Epoch, bool HadSession);
 
+/// <summary>What a 401 did: nothing when the request belonged to a session that is no longer current.</summary>
+public sealed record UnauthorizedHandling(bool Invalidated, string? CleanupWarning);
+
 /// <summary>
 /// The tray's HTTP client and the owner of its session. Every change of the session — the cookie container,
 /// who is signed in, the server — happens under one lock, together with the epoch/revision bump and the
@@ -50,12 +53,25 @@ public sealed class OrangeHubHttpClient : IDisposable
     private long _sessionRevision;
     private string _contentFingerprint = string.Empty;
     private SignOutTicket? _signingOut;
+    private Exception? _signOutClearError;
+    private HashSet<string> _credentialNames = new(StringComparer.Ordinal);
     private SessionStateSnapshot _published = SessionStateSnapshot.None;
+
+    /// <summary>The cookies family-hub uses for a sign-in (see ARCHITECTURE 4.2).</summary>
+    public static readonly IReadOnlyCollection<string> AuthCookieNames = new[] { "access_token", "refresh_token" };
+
+    private static readonly HttpRequestOptionsKey<long> SessionEpochOption = new("OrangeHub.SessionEpoch");
 
     public TimeSpan DefaultRequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public TimeSpan TransferTimeout { get; set; } = TimeSpan.FromMinutes(10);
 
     public event Action<string>? NonFatalWarning;
+
+    /// <summary>
+    /// A response of the current session removed its sign-in cookie: the session was ended locally (new epoch,
+    /// DPAPI cleared). The argument is a cleanup warning when deleting the DPAPI file failed.
+    /// </summary>
+    public event Action<string?>? SessionEndedByServer;
 
     public OrangeHubHttpClient(ISessionStore sessionStore, string? initialServerUrl = null)
     {
@@ -102,7 +118,7 @@ public sealed class OrangeHubHttpClient : IDisposable
 
     /// <summary>
     /// True only when a confirmed authenticated session (restored from DPAPI or approved via auth poll)
-    /// has unexpired session cookies. Reads the published snapshot: never waits for a DPAPI write.
+    /// has an unexpired sign-in cookie. Reads the published snapshot: never waits for a DPAPI write.
     /// </summary>
     public bool HasSessionCookies
     {
@@ -111,6 +127,16 @@ public sealed class OrangeHubHttpClient : IDisposable
             var now = DateTimeOffset.UtcNow;
             return Volatile.Read(ref _published).Cookies.Any(c => c.ExpiresUtc is not { } exp || exp > now);
         }
+    }
+
+    /// <summary>The session epoch a request was sent with (set by <see cref="SendAsync"/>), if any.</summary>
+    public static long? SessionEpochOf(HttpRequestMessage? request) =>
+        request is not null && request.Options.TryGetValue(SessionEpochOption, out var epoch) ? epoch : null;
+
+    /// <summary>True while <paramref name="ticket"/> is the sign-out in progress and nothing was committed since.</summary>
+    public bool IsCurrentSignOut(SignOutTicket ticket)
+    {
+        lock (_sync) return ReferenceEquals(_signingOut, ticket) && _sessionEpoch == ticket.Epoch;
     }
 
     /// <summary>True while a sign-out has started and not finished.</summary>
@@ -173,6 +199,7 @@ public sealed class OrangeHubHttpClient : IDisposable
                     _cookieContainer = new CookieContainer();
                     _userDisplayName = null;
                     _hasConfirmedSession = false;
+                    _credentialNames.Clear();
                     _sessionStore.Clear();
                 }
             }
@@ -227,10 +254,16 @@ public sealed class OrangeHubHttpClient : IDisposable
                 return new SessionLoadResult(SessionLoadStatus.NotFound, null);
             }
 
+            if (_signingOut is not null)
+            {
+                return new SessionLoadResult(SessionLoadStatus.NotFound, null);
+            }
+
             _baseUri ??= savedUri;
             CookieSnapshotHelper.ApplyCookies(_cookieContainer, _baseUri, saved.Cookies);
             _userDisplayName = saved.UserDisplayName;
-            _hasConfirmedSession = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri).Count > 0;
+            RecordCredentialsLocked();
+            _hasConfirmedSession = IsSignedInLocked(requireConfirmed: false);
             BumpEpochLocked();
             PublishLocked();
             return loadResult;
@@ -245,6 +278,7 @@ public sealed class OrangeHubHttpClient : IDisposable
     {
         lock (_sync)
         {
+            ThrowIfSigningOutLocked();
             if (_baseUri is null) return;
             var cookies = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
             if (cookies.Count == 0)
@@ -263,8 +297,8 @@ public sealed class OrangeHubHttpClient : IDisposable
                 UserDisplayName: _userDisplayName,
                 SavedAtUtc: DateTimeOffset.UtcNow);
             _sessionStore.Save(snapshot);
+            RecordCredentialsLocked();
             _hasConfirmedSession = true;
-            _signingOut = null;
             _lastSessionLoadStatus = SessionLoadStatus.Loaded;
             _lastSessionLoadError = null;
             BumpEpochLocked();
@@ -287,6 +321,7 @@ public sealed class OrangeHubHttpClient : IDisposable
 
         lock (_sync)
         {
+            ThrowIfSigningOutLocked();
             if (_baseUri is null)
             {
                 throw new InvalidOperationException("尚未配置 Mikan Hub 服务器地址");
@@ -312,8 +347,8 @@ public sealed class OrangeHubHttpClient : IDisposable
 
             _cookieContainer = nextContainer;
             _userDisplayName = nextUser;
+            RecordCredentialsLocked();
             _hasConfirmedSession = true;
-            _signingOut = null;
             _lastSessionLoadStatus = SessionLoadStatus.Loaded;
             _lastSessionLoadError = null;
             BumpEpochLocked();
@@ -322,9 +357,10 @@ public sealed class OrangeHubHttpClient : IDisposable
     }
 
     /// <summary>
-    /// Starts a sign-out: the session becomes unusable locally at once (no cookies published, a new epoch) while
-    /// the container keeps the cookies for the remote revoke. Calling it again during the same sign-out returns
-    /// the same ticket. Finish with <see cref="EndSignOut"/>.
+    /// Starts a sign-out: the session becomes unusable locally at once (no cookies published, a new epoch) and the
+    /// DPAPI file is deleted before anything waits for the server, so quitting or a crash during the remote revoke
+    /// can no longer restore it. The container keeps the cookies for the remote revoke. No sign-in can be
+    /// committed until <see cref="EndSignOut"/>. Calling it again during the same sign-out returns the same ticket.
     /// </summary>
     public SignOutTicket BeginSignOut()
     {
@@ -335,27 +371,37 @@ public sealed class OrangeHubHttpClient : IDisposable
                 return running;
             }
 
-            var hadSession = _hasConfirmedSession && _baseUri is not null
-                && CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri).Count > 0;
+            var hadSession = IsSignedInLocked(requireConfirmed: true);
             _hasConfirmedSession = false;
             BumpEpochLocked();
             _signingOut = new SignOutTicket(_sessionEpoch, hadSession);
             PublishLocked();
+            try
+            {
+                _sessionStore.Clear();
+                _signOutClearError = null;
+            }
+            catch (Exception ex)
+            {
+                // Retried (and reported) by EndSignOut.
+                _signOutClearError = ex;
+            }
+
             return _signingOut;
         }
     }
 
     /// <summary>
-    /// Ends the sign-out of <paramref name="ticket"/>: clears memory and the DPAPI file, unless another session was
-    /// committed meanwhile (then nothing of it is touched and false is returned). Throws when deleting the DPAPI
-    /// file fails; memory is cleared either way.
+    /// Ends the sign-out of <paramref name="ticket"/>: clears memory and makes sure the DPAPI file is gone. False
+    /// when the ticket is not the sign-out in progress (nothing is touched). Throws when deleting the DPAPI file
+    /// still fails; memory is cleared either way.
     /// </summary>
     public bool EndSignOut(SignOutTicket ticket)
     {
         ArgumentNullException.ThrowIfNull(ticket);
         lock (_sync)
         {
-            if (_sessionEpoch != ticket.Epoch)
+            if (!ReferenceEquals(_signingOut, ticket) || _sessionEpoch != ticket.Epoch)
             {
                 return false;
             }
@@ -364,8 +410,10 @@ public sealed class OrangeHubHttpClient : IDisposable
             _userDisplayName = null;
             _hasConfirmedSession = false;
             _signingOut = null;
+            _credentialNames.Clear();
             BumpEpochLocked();
             PublishLocked();
+            _signOutClearError = null;
             _sessionStore.Clear();
             return true;
         }
@@ -391,10 +439,90 @@ public sealed class OrangeHubHttpClient : IDisposable
             _userDisplayName = null;
             _hasConfirmedSession = false;
             _signingOut = null;
+            _credentialNames.Clear();
             BumpEpochLocked();
             PublishLocked();
             return _sessionEpoch;
         }
+    }
+
+    /// <summary>
+    /// Writes a renewal of the sign-in cookies made in the main window back to DPAPI (persisting first), but only
+    /// while the tray is still at <paramref name="expected"/> (same epoch and revision) and not signing out. Each
+    /// renewed cookie replaces the stored cookie of the same name and path. Returns the published state after
+    /// the write, or null (nothing written) when the session changed. Throws when the DPAPI write fails.
+    /// The caller has verified that the renewed cookies sign in the same user (<see cref="IdentifyUserAsync"/>).
+    /// </summary>
+    public SessionStateSnapshot? TryRenewSession(SessionStateSnapshot expected, IReadOnlyList<StoredCookie> renewed)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(renewed);
+        lock (_sync)
+        {
+            if (_sessionEpoch != expected.Epoch || _sessionRevision != expected.Revision
+                || _signingOut is not null || !_hasConfirmedSession || _baseUri is null || renewed.Count == 0)
+            {
+                return null;
+            }
+
+            var next = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri)
+                .Where(c => !renewed.Any(r => r.Name == c.Name && r.Path == c.Path))
+                .Concat(renewed)
+                .ToList();
+            var nextContainer = new CookieContainer();
+            CookieSnapshotHelper.ApplyCookies(nextContainer, _baseUri, next);
+            var applied = CookieSnapshotHelper.ExtractCookies(nextContainer, _baseUri);
+            _sessionStore.Save(new StoredSession(
+                ServerUrl: _baseUri.ToString().TrimEnd('/'),
+                Cookies: applied,
+                UserDisplayName: _userDisplayName,
+                SavedAtUtc: DateTimeOffset.UtcNow));
+            _cookieContainer = nextContainer;
+            RecordContentLocked();
+            PublishLocked();
+            return _published;
+        }
+    }
+
+    /// <summary>
+    /// Asks the server who <paramref name="cookies"/> sign in (GET /api/family/me, isolated from the tray's
+    /// cookies). Returns the user id, or null when the server says they sign in nobody. Throws on network errors
+    /// and unexpected responses, so "cannot tell" is never mistaken for an answer.
+    /// </summary>
+    public async Task<string?> IdentifyUserAsync(IReadOnlyList<StoredCookie> cookies, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(cookies);
+        using var req = CreateRequest(HttpMethod.Get, "/api/family/me");
+        req.Headers.TryAddWithoutValidation("Cookie", string.Join("; ", cookies.Select(c => $"{c.Name}={c.Value}")));
+        using var resp = await SendIsolatedAsync(req, ct: ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            return null;
+        }
+
+        if (!resp.IsSuccessStatusCode)
+        {
+            throw await ApiException.FromResponseAsync(resp, ct).ConfigureAwait(false);
+        }
+
+        using var doc = System.Text.Json.JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        var root = doc.RootElement;
+        if (root.TryGetProperty("authenticated", out var auth) && auth.ValueKind == System.Text.Json.JsonValueKind.False)
+        {
+            return null;
+        }
+
+        if (root.TryGetProperty("user", out var user) && user.ValueKind == System.Text.Json.JsonValueKind.Object
+            && user.TryGetProperty("id", out var id))
+        {
+            var value = id.ValueKind == System.Text.Json.JsonValueKind.String ? id.GetString() : id.GetRawText();
+            if (!string.IsNullOrEmpty(value))
+            {
+                return value;
+            }
+        }
+
+        throw new InvalidOperationException("服务器返回的登录信息中没有用户编号。");
     }
 
     /// <summary>
@@ -462,6 +590,7 @@ public sealed class OrangeHubHttpClient : IDisposable
             _userDisplayName = null;
             _hasConfirmedSession = false;
             _signingOut = null;
+            _credentialNames.Clear();
             BumpEpochLocked();
             PublishLocked();
             _sessionStore.Clear();
@@ -469,27 +598,41 @@ public sealed class OrangeHubHttpClient : IDisposable
     }
 
     /// <summary>
-    /// Invalidates the local session upon 401 Unauthorized so all UI entry points consistently
-    /// switch to unauthenticated state. Returns an optional cleanup warning if file deletion failed.
+    /// Invalidates the local session upon a 401 to a request sent with <paramref name="requestEpoch"/>, so all UI
+    /// entry points switch to unauthenticated state. A 401 of a request of an earlier session (late response after
+    /// a new sign-in, or after a sign-out) changes nothing. Returns whether the session was invalidated and a
+    /// cleanup warning if deleting the DPAPI file failed.
     /// </summary>
-    public string? InvalidateSessionOnUnauthorized()
+    public UnauthorizedHandling InvalidateSessionOnUnauthorized(long? requestEpoch)
     {
         lock (_sync)
         {
-            _cookieContainer = new CookieContainer();
-            _userDisplayName = null;
-            _hasConfirmedSession = false;
-            BumpEpochLocked();
-            PublishLocked();
-            try
+            if (requestEpoch is not { } epoch || epoch != _sessionEpoch || _signingOut is not null)
             {
-                _sessionStore.Clear();
-                return null;
+                return new UnauthorizedHandling(false, null);
             }
-            catch (Exception ex)
-            {
-                return $"登录已失效，但清理本地过期凭据文件失败：{ex.Message}";
-            }
+
+            return new UnauthorizedHandling(true, EndSessionLocked("登录已失效，但清理本地过期凭据文件失败"));
+        }
+    }
+
+    /// <summary>Ends the current session locally (new epoch, published) and deletes the DPAPI file.</summary>
+    private string? EndSessionLocked(string warningPrefix)
+    {
+        _cookieContainer = new CookieContainer();
+        _userDisplayName = null;
+        _hasConfirmedSession = false;
+        _credentialNames.Clear();
+        BumpEpochLocked();
+        PublishLocked();
+        try
+        {
+            _sessionStore.Clear();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return $"{warningPrefix}：{ex.Message}";
         }
     }
 
@@ -526,6 +669,8 @@ public sealed class OrangeHubHttpClient : IDisposable
         lock (_sync)
         {
             sentEpoch = _sessionEpoch;
+            // Every response (and every ApiException built from it) tells which session its request used.
+            request.Options.Set(SessionEpochOption, sentEpoch);
             if (request.RequestUri is { } uri)
             {
                 var header = _cookieContainer.GetCookieHeader(uri);
@@ -565,6 +710,7 @@ public sealed class OrangeHubHttpClient : IDisposable
         }
 
         string? warning = null;
+        var ended = false;
         lock (_sync)
         {
             if (_sessionEpoch != sentEpoch)
@@ -591,37 +737,87 @@ public sealed class OrangeHubHttpClient : IDisposable
                 return;
             }
 
-            PublishLocked();
-            if (!allowAutoPersistCookies || !_hasConfirmedSession || _baseUri is null)
+            if (_hasConfirmedSession && !IsSignedInLocked(requireConfirmed: true))
             {
-                return;
+                // The server removed the sign-in cookie: the session is over, also on disk, whatever auxiliary
+                // cookies remain.
+                warning = EndSessionLocked("服务器已结束登录，但清理本地凭据文件失败");
+                ended = true;
+            }
+            else
+            {
+                PublishLocked();
             }
 
-            var cookies = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
-            if (cookies.Count == 0)
+            if (!ended && allowAutoPersistCookies && _hasConfirmedSession && _baseUri is not null)
             {
-                return;
-            }
-
-            try
-            {
-                _sessionStore.Save(new StoredSession(
-                    ServerUrl: _baseUri.ToString().TrimEnd('/'),
-                    Cookies: cookies,
-                    UserDisplayName: _userDisplayName,
-                    SavedAtUtc: DateTimeOffset.UtcNow));
-            }
-            catch (Exception ex)
-            {
-                // P1-08: Never fail an already-completed 2xx request due to rotated-cookie disk save failure
-                warning = $"会话 Cookie 续期保存失败（当前操作已完成）：{ex.Message}";
+                PersistRotationLocked(ref warning);
             }
         }
 
-        if (warning is not null)
+        if (ended)
+        {
+            SessionEndedByServer?.Invoke(warning);
+        }
+        else if (warning is not null)
         {
             NonFatalWarning?.Invoke(warning);
         }
+    }
+
+    /// <summary>Persists a rotation of the confirmed session's cookies; a failure is a warning, never a failed request.</summary>
+    private void PersistRotationLocked(ref string? warning)
+    {
+        var baseUri = _baseUri!;
+        var cookies = CookieSnapshotHelper.ExtractCookies(_cookieContainer, baseUri);
+        try
+        {
+            _sessionStore.Save(new StoredSession(
+                ServerUrl: baseUri.ToString().TrimEnd('/'),
+                Cookies: cookies,
+                UserDisplayName: _userDisplayName,
+                SavedAtUtc: DateTimeOffset.UtcNow));
+        }
+        catch (Exception ex)
+        {
+            // P1-08: Never fail an already-completed 2xx request due to rotated-cookie disk save failure
+            warning = $"会话 Cookie 续期保存失败（当前操作已完成）：{ex.Message}";
+        }
+    }
+
+    private void ThrowIfSigningOutLocked()
+    {
+        if (_signingOut is not null)
+        {
+            throw new InvalidOperationException("正在退出登录，请稍后再登录。");
+        }
+    }
+
+    /// <summary>
+    /// The sign-in cookies of the session: family-hub's <see cref="AuthCookieNames"/> when present, otherwise every
+    /// cookie the sign-in brought (other servers). Auxiliary cookies the server sets later never count.
+    /// </summary>
+    private void RecordCredentialsLocked()
+    {
+        var names = _baseUri is null
+            ? new List<string>()
+            : CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri).Select(c => c.Name).Distinct().ToList();
+        var auth = names.Where(n => AuthCookieNames.Contains(n)).ToList();
+        _credentialNames = new HashSet<string>(auth.Count > 0 ? auth : names, StringComparer.Ordinal);
+    }
+
+    /// <summary>Signed in while the primary sign-in cookie (access_token if it is one) is present.</summary>
+    private bool IsSignedInLocked(bool requireConfirmed)
+    {
+        if ((requireConfirmed && !_hasConfirmedSession) || _baseUri is null || _credentialNames.Count == 0)
+        {
+            return false;
+        }
+
+        var present = CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri).Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
+        return _credentialNames.Contains("access_token")
+            ? present.Contains("access_token")
+            : _credentialNames.Any(present.Contains);
     }
 
     private void BumpEpochLocked()
@@ -645,17 +841,20 @@ public sealed class OrangeHubHttpClient : IDisposable
         return true;
     }
 
+    /// <summary>Only the sign-in cookies count: an auxiliary cookie changing is not a change of the session.</summary>
     private string Fingerprint() => _baseUri is null
         ? string.Empty
         : string.Join("\n", CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri)
+            .Where(c => _credentialNames.Contains(c.Name))
             .Select(c => $"{c.Name}\t{c.Path}\t{c.Domain}\t{c.Value}\t{c.ExpiresUtc?.ToUnixTimeSeconds()}")
             .OrderBy(s => s, StringComparer.Ordinal));
 
+    /// <summary>Publishes the signed-in session's sign-in cookies (none while signed out or signing out).</summary>
     private void PublishLocked()
     {
-        var cookies = !_hasConfirmedSession || _baseUri is null
+        IReadOnlyList<StoredCookie> cookies = !IsSignedInLocked(requireConfirmed: true)
             ? Array.Empty<StoredCookie>()
-            : CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri);
+            : CookieSnapshotHelper.ExtractCookies(_cookieContainer, _baseUri!).Where(c => _credentialNames.Contains(c.Name)).ToList();
         Volatile.Write(ref _published, new SessionStateSnapshot(_sessionEpoch, _sessionRevision, _baseUri, cookies));
     }
 

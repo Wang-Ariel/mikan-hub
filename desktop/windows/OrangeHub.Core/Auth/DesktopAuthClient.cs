@@ -187,10 +187,15 @@ public sealed class DesktopAuthClient
     /// another session was committed meanwhile. Throws if deleting the local DPAPI file fails so callers never
     /// falsely claim logout succeeded.
     /// </summary>
-    public async Task LogoutAsync(CancellationToken ct = default)
+    /// <remarks>
+    /// One sign-out uses one ticket from start to end (review R4-06): pass the ticket of
+    /// <see cref="OrangeHubHttpClient.BeginSignOut"/> if the caller started the sign-out; the remote revoke is sent
+    /// only while that ticket is still the sign-out in progress.
+    /// </remarks>
+    public async Task LogoutAsync(SignOutTicket? ticket = null, CancellationToken ct = default)
     {
-        var ticket = _http.BeginSignOut();
-        if (_http.BaseUri is not null && ticket.HadSession)
+        ticket ??= _http.BeginSignOut();
+        if (_http.BaseUri is not null && ticket.HadSession && _http.IsCurrentSignOut(ticket))
         {
             try
             {

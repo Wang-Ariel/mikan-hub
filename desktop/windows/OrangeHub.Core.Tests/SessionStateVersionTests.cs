@@ -66,7 +66,7 @@ public sealed class SessionStateVersionTests
         var e1 = http.GetSessionState().Epoch;
         Assert.True(e1 > s0.Epoch);
 
-        http.InvalidateSessionOnUnauthorized();
+        Assert.True(http.InvalidateSessionOnUnauthorized(http.GetSessionState().Epoch).Invalidated);
         var e2 = http.GetSessionState().Epoch;
         Assert.True(e2 > e1);
 
@@ -96,7 +96,7 @@ public sealed class SessionStateVersionTests
     // ---- R3-02: a sign-out makes the session unusable locally before the remote revoke ----
 
     [Fact]
-    public void BeginSignOut_EndsTheSessionLocallyAtOnce_AndIsIdempotent()
+    public void BeginSignOut_EndsTheSessionLocallyAtOnce_AndDeletesTheFileBeforeAnyWait()
     {
         var (http, store) = SignedIn();
         var before = http.GetSessionState();
@@ -108,7 +108,7 @@ public sealed class SessionStateVersionTests
         Assert.Empty(http.GetSessionState().Cookies);
         Assert.True(http.GetSessionState().Epoch > before.Epoch);
         Assert.Same(ticket, http.BeginSignOut());
-        Assert.NotNull(store.Saved);            // the file goes only when the sign-out ends
+        Assert.Null(store.Saved);               // R4-04: gone before the remote revoke is even sent
 
         Assert.True(http.EndSignOut(ticket));
         Assert.False(http.IsSigningOut);
@@ -116,16 +116,78 @@ public sealed class SessionStateVersionTests
     }
 
     [Fact]
-    public void EndSignOut_AfterANewSignIn_LeavesTheNewSessionAlone()
+    public void QuitDuringTheRemoteRevoke_AndRestart_DoesNotRestoreTheSession()
+    {
+        // R4-04: the app quits (or crashes) while the revoke waits; the next start reads the same store.
+        var (http, store) = SignedIn();
+        http.BeginSignOut();
+        http.Dispose();
+
+        using var restarted = new OrangeHubHttpClient(store, Server);
+        Assert.False(restarted.HasSessionCookies);
+        Assert.Empty(restarted.GetSessionState().Cookies);
+    }
+
+    [Fact]
+    public void FailedDeleteAtSignOutStart_IsRetried_AndReportedByEndSignOut()
     {
         var (http, store) = SignedIn();
+        store.ClearError = new UnauthorizedAccessException("locked");
         var ticket = http.BeginSignOut();
-        http.ReplaceAndPersistSessionCookies(new[] { Cookie("access_token", "B") }, "owner");
+        Assert.False(http.HasSessionCookies);
+        Assert.NotNull(store.Saved);
 
+        Assert.Throws<UnauthorizedAccessException>(() => http.EndSignOut(ticket));
+        Assert.False(http.HasSessionCookies);
+
+        store.ClearError = null;
+        var again = http.BeginSignOut();
+        Assert.True(http.EndSignOut(again));
+        Assert.Null(store.Saved);
+    }
+
+    [Fact]
+    public void NoSignInCanBeCommittedDuringASignOut_SoItsTicketNeverEndsANewerSession()
+    {
+        // R4-06: a sign-in that completes between the two halves of a sign-out is refused, not signed out.
+        var (http, store) = SignedIn();
+        var ticket = http.BeginSignOut();
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            http.ReplaceAndPersistSessionCookies(new[] { Cookie("access_token", "B") }, "owner"));
+        Assert.Contains("正在退出登录", ex.Message);
+        Assert.Same(ticket, http.BeginSignOut());
+        Assert.True(http.IsCurrentSignOut(ticket));
+        Assert.True(http.EndSignOut(ticket));
+        Assert.Null(store.Saved);
+
+        // After the sign-out a sign-in works, and the old ticket no longer applies to it.
+        http.ReplaceAndPersistSessionCookies(new[] { Cookie("access_token", "B") }, "owner");
+        Assert.False(http.IsCurrentSignOut(ticket));
         Assert.False(http.EndSignOut(ticket));
-        Assert.True(http.HasSessionCookies);
         Assert.Equal("B", Value(http));
-        Assert.Equal("B", Assert.Single(store.Saved!.Cookies).Value);
+    }
+
+    [Fact]
+    public async Task LogoutWithAStaleTicket_SendsNoRevoke_AndLeavesTheNewSession()
+    {
+        var revokes = 0;
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            Interlocked.Increment(ref revokes);
+            await ctx.WriteJsonAsync(200, "OK", "{\"ok\":true}");
+        });
+        var (http, store) = SignedIn(server.BaseUrl);
+        var host = new Uri(server.BaseUrl).Host;
+        var ticket = http.BeginSignOut();
+        Assert.True(http.EndSignOut(ticket));
+        http.ReplaceAndPersistSessionCookies(new[] { Cookie("access_token", "B", host) }, "owner");
+
+        await new DesktopAuthClient(http).LogoutAsync(ticket);
+
+        Assert.Equal(0, revokes);
+        Assert.Equal("B", Value(http));
+        Assert.NotNull(store.Saved);
     }
 
     [Fact]
@@ -197,7 +259,8 @@ public sealed class SessionStateVersionTests
         using (await http.SendAsync(http.CreateRequest(HttpMethod.Get, "/api/me"), allowAutoPersistCookies: false)) { }
 
         var after = http.GetSessionState();
-        Assert.Equal("B", Value(http));
+        // The restored (host-only) cookie is replaced, not duplicated next to the server's one.
+        Assert.Equal("B", Assert.Single(after.Cookies).Value);
         Assert.Equal(before.Epoch, after.Epoch);
         Assert.True(after.Revision > before.Revision);
         Assert.Contains("access_token=A", server.ReceivedRequests.Single().GetHeader("Cookie"));
@@ -241,6 +304,117 @@ public sealed class SessionStateVersionTests
 
         Assert.Equal("NEW", Value(http));
         Assert.True(http.GetSessionState().IsSameVersion(committed));
+    }
+
+    // ---- R4-05: the server removing the sign-in cookie ends the session, on disk too ----
+
+    [Fact]
+    public async Task ServerDeletingTheSignInCookie_EndsTheSession_AndARestartStaysSignedOut()
+    {
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+            await ctx.WriteJsonAsync(200, "OK", "{}", new[]
+            {
+                ("Set-Cookie", "access_token=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly"),
+                ("Set-Cookie", "family_ui=1; Path=/"),
+            }));
+        var (http, store) = SignedIn(server.BaseUrl);
+        var ended = new List<string?>();
+        http.SessionEndedByServer += w => ended.Add(w);
+        var before = http.GetSessionState();
+
+        using (await http.SendAsync(http.CreateRequest(HttpMethod.Get, "/api/me"))) { }
+
+        Assert.Single(ended);
+        Assert.False(http.HasSessionCookies);       // the remaining auxiliary cookie does not count
+        Assert.True(http.GetSessionState().Epoch > before.Epoch);
+        Assert.Null(store.Saved);
+        using var restarted = new OrangeHubHttpClient(store, server.BaseUrl);
+        Assert.False(restarted.HasSessionCookies);
+    }
+
+    [Fact]
+    public async Task AuxiliaryCookieChanges_AreNotSessionChanges()
+    {
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+            await ctx.WriteJsonAsync(200, "OK", "{}", new[] { ("Set-Cookie", $"family_ui={req.Path.Length}; Path=/") }));
+        var (http, _) = SignedIn(server.BaseUrl);
+        var before = http.GetSessionState();
+        using (await http.SendAsync(http.CreateRequest(HttpMethod.Get, "/a"))) { }
+        using (await http.SendAsync(http.CreateRequest(HttpMethod.Get, "/abc"))) { }
+        Assert.True(http.GetSessionState().IsSameVersion(before));
+        Assert.True(http.HasSessionCookies);
+    }
+
+    // ---- R4-03 primitives: who a cookie signs in, and the conditional renewal write ----
+
+    [Fact]
+    public async Task IdentifyUser_AsksTheServerWithExactlyTheGivenCookies()
+    {
+        string? cookieSeen = null;
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+        {
+            cookieSeen = req.GetHeader("Cookie");
+            var json = cookieSeen?.Contains("access_token=GOOD") == true
+                ? "{\"authenticated\":true,\"user\":{\"id\":\"u-owner\"}}"
+                : "{\"authenticated\":false}";
+            await ctx.WriteJsonAsync(200, "OK", json);
+        });
+        var (http, _) = SignedIn(server.BaseUrl);
+        var host = new Uri(server.BaseUrl).Host;
+
+        Assert.Equal("u-owner", await http.IdentifyUserAsync(new[] { Cookie("access_token", "GOOD", host) }));
+        Assert.Equal("access_token=GOOD", cookieSeen);      // not the tray's own cookie
+        Assert.Null(await http.IdentifyUserAsync(new[] { Cookie("access_token", "OTHER", host) }));
+    }
+
+    [Fact]
+    public async Task IdentifyUser_WhenTheServerCannotTell_Throws_InsteadOfAnswering()
+    {
+        await using var server = new MockOrangeHubServer(async (req, ctx, _) =>
+            await ctx.WriteJsonAsync(502, "Bad Gateway", "{}"));
+        var (http, _) = SignedIn(server.BaseUrl);
+        await Assert.ThrowsAsync<ApiException>(() => http.IdentifyUserAsync(new[] { Cookie("access_token", "X", new Uri(server.BaseUrl).Host) }));
+    }
+
+    [Fact]
+    public void Renewal_IsWrittenOnlyToTheVersionItWasCheckedAgainst()
+    {
+        var (http, store) = SignedIn();
+        var read = http.GetSessionState();
+        var renewed = http.TryRenewSession(read, new[] { Cookie("access_token", "A2") });
+
+        Assert.NotNull(renewed);
+        Assert.Equal(read.Epoch, renewed!.Epoch);
+        Assert.True(renewed.Revision > read.Revision);
+        Assert.Equal("A2", Value(http));
+        Assert.Equal("A2", Assert.Single(store.Saved!.Cookies).Value);
+
+        Assert.Null(http.TryRenewSession(read, new[] { Cookie("access_token", "STALE") }));   // older revision
+        http.ReplaceAndPersistSessionCookies(new[] { Cookie("access_token", "B") }, "other");
+        Assert.Null(http.TryRenewSession(renewed, new[] { Cookie("access_token", "A3") }));  // another sign-in
+        Assert.Equal("B", Value(http));
+    }
+
+    [Fact]
+    public void Renewal_DuringASignOut_IsRefused()
+    {
+        var (http, store) = SignedIn();
+        var read = http.GetSessionState();
+        http.BeginSignOut();
+        Assert.Null(http.TryRenewSession(read, new[] { Cookie("access_token", "A2") }));
+        Assert.Null(store.Saved);
+    }
+
+    [Fact]
+    public void ExpiryOnlyRenewal_IsWrittenBack()
+    {
+        var (http, store) = SignedIn();
+        var read = http.GetSessionState();
+        var later = Cookie("access_token", "A") with { ExpiresUtc = DateTimeOffset.UtcNow.AddDays(60) };
+        var renewed = http.TryRenewSession(read, new[] { later });
+        Assert.NotNull(renewed);
+        Assert.True(renewed!.Revision > read.Revision);
+        Assert.True(store.Saved!.Cookies.Single().ExpiresUtc > DateTimeOffset.UtcNow.AddDays(59));
     }
 
     // ---- R3-08: reading the session never waits for a DPAPI write ----

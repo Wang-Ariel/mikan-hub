@@ -605,16 +605,25 @@ public sealed class TrayApplicationController : ApplicationContext
         // The session becomes unusable locally first (new epoch, no cookies published): the main window's page
         // session ends at this commit, and nothing can reopen it while the remote revoke runs.
         _signingOut = true;
-        _http.BeginSignOut();
+        // One ticket for the whole sign-out (review R4-06); the DPAPI file is deleted here, before any wait.
+        var ticket = _http.BeginSignOut();
         try
         {
-            // P1-07: Synchronously close any open SendPickerForm (cancelling its send CTS) BEFORE stopping coordinator
+            // P1-07: Synchronously close any open SendPickerForm (cancelling its send CTS) BEFORE stopping coordinator.
+            // A sign-in already in progress is cancelled too (closing the login window cancels its polling); the
+            // client refuses to commit a sign-in until this sign-out has ended.
             RunOnUiSync(() =>
             {
                 if (_activePicker is not null && !_activePicker.IsDisposed)
                 {
                     _activePicker.Close();
                     _activePicker = null;
+                }
+
+                if (_activeLogin is not null && !_activeLogin.IsDisposed)
+                {
+                    _activeLogin.Close();
+                    _activeLogin = null;
                 }
             });
             ResetMainWindowAfterSignOut();
@@ -625,7 +634,7 @@ public sealed class TrayApplicationController : ApplicationContext
             try
             {
                 var auth = new DesktopAuthClient(_http);
-                await auth.LogoutAsync();
+                await auth.LogoutAsync(ticket);
                 RunOnUi(() =>
                 {
                     ApplyConnectionState(DropConnectionState.Unauthenticated);

@@ -43,6 +43,8 @@ public sealed class DropCoordinator : IDisposable
 
         _streamClient.ConnectionStateChanged += OnStreamStateChanged;
         _streamClient.UnauthorizedEncountered += OnUnauthorized;
+        // The server removed the sign-in cookie in a response: the client already ended the session.
+        _http.SessionEndedByServer += EndAuthenticatedRun;
         _streamClient.DropReceived += OnRawDropReceived;
         _streamClient.ItemDeleted += id => ItemDeleted?.Invoke(id);
         _streamClient.DeviceRemoved += id => DeviceRemoved?.Invoke(id);
@@ -153,7 +155,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized();
+            HandleUnauthorized(ex.SessionEpoch);
             throw;
         }
     }
@@ -169,7 +171,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized();
+            HandleUnauthorized(ex.SessionEpoch);
             throw;
         }
 
@@ -188,7 +190,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized();
+            HandleUnauthorized(ex.SessionEpoch);
             throw;
         }
 
@@ -207,7 +209,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized();
+            HandleUnauthorized(ex.SessionEpoch);
             throw;
         }
 
@@ -247,7 +249,7 @@ public sealed class DropCoordinator : IDisposable
             {
                 if (IsCurrentGeneration(generation))
                 {
-                    HandleUnauthorized();
+                    HandleUnauthorized(ex.SessionEpoch);
                 }
                 return;
             }
@@ -326,11 +328,25 @@ public sealed class DropCoordinator : IDisposable
         SetState(next, null);
     }
 
-    private void OnUnauthorized() => HandleUnauthorized();
+    private void OnUnauthorized(long? requestEpoch) => HandleUnauthorized(requestEpoch);
 
-    private void HandleUnauthorized()
+    /// <summary>
+    /// A 401 ends only the session its request was sent with (review R4-02): a late 401 of an earlier session
+    /// (after a new sign-in or a sign-out) changes nothing, so it can never clear a newer sign-in.
+    /// </summary>
+    private void HandleUnauthorized(long? requestEpoch)
     {
-        var cleanupWarning = _http.InvalidateSessionOnUnauthorized();
+        var handling = _http.InvalidateSessionOnUnauthorized(requestEpoch);
+        if (!handling.Invalidated)
+        {
+            return;
+        }
+
+        EndAuthenticatedRun(handling.CleanupWarning);
+    }
+
+    private void EndAuthenticatedRun(string? cleanupWarning)
+    {
         Stop();
         SetState(DropConnectionState.Unauthenticated, "登录状态已失效，请重新登录");
         AuthenticationExpired?.Invoke(cleanupWarning);
@@ -422,7 +438,7 @@ public sealed class DropCoordinator : IDisposable
         {
             if (IsCurrentGeneration(generation))
             {
-                HandleUnauthorized();
+                HandleUnauthorized(ex.SessionEpoch);
             }
         }
         catch (Exception ex)
@@ -436,6 +452,7 @@ public sealed class DropCoordinator : IDisposable
 
     public void Dispose()
     {
+        _http.SessionEndedByServer -= EndAuthenticatedRun;
         Stop();
     }
 }
