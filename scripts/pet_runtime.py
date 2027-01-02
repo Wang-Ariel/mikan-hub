@@ -417,6 +417,12 @@ def stable_ref(prefix):
     return f'{STABLE_REPO}:prev-stable-{prefix}'
 
 
+def hold_ref(prefix, rollout_id):
+    # Keeps the replaced managed image alive (containerd) until the new record is committed,
+    # so an abandoned settlement can still put the slot back.
+    return f'{STABLE_REPO}:held-' + rollback_suffix(prefix, rollout_id)[len(ROLLBACK_PREFIX):]
+
+
 def load_previous(root):
     # Missing or pre-slot records simply have no managed stable tags yet.
     path = Path(root) / PREVIOUS
@@ -432,9 +438,11 @@ def load_previous(root):
     pending = record.get('pendingSettlement')
     if pending is not None:
         targets = pending.get('targets') if isinstance(pending, dict) else None
-        if (not isinstance(pending.get('rolloutId'), str) or not pending['rolloutId'] or not isinstance(targets, dict)
-                or not set(targets) <= {stable_ref(prefix) for _, prefix in SERVICES}
-                or not all(isinstance(v, str) and IMAGE_ID.fullmatch(v) for v in targets.values())):
+        held = pending.get('held', {}) if isinstance(pending, dict) else None
+        if (not isinstance(pending.get('rolloutId'), str) or not pending['rolloutId']
+                or not isinstance(targets, dict) or not isinstance(held, dict)
+                or not set(targets) <= {stable_ref(prefix) for _, prefix in SERVICES} or not set(held) <= set(targets)
+                or not all(isinstance(v, str) and IMAGE_ID.fullmatch(v) for v in (*targets.values(), *held.values()))):
             raise ValueError('Invalid pending settlement record')
     return record, path.exists()
 
@@ -454,13 +462,16 @@ def write_previous(root, record, fence, sync_dir):
         sync_dir(root)
 
 
-def settle_verified(root, backup, rollout_id, fence=lambda: None, sync_dir=fsync_dir):
-    # Promotion of a verified rollout (CI and deploy.sh), run before the deployment is
-    # marked verified. Keeps the last distinct stable image per service: recorded in
-    # PREVIOUS and, for rollouts with rollback tags, pinned by the managed prev-stable tag
-    # (its only lasting reference on containerd). Order: check every service; persist the
-    # intent (pendingSettlement); write and verify the stable tags; commit the record;
-    # drop the rollback tags. A rerun resumes exactly the recorded intent of this rollout.
+def pin_prev_stable(root, backup, rollout_id, fence=lambda: None, sync_dir=fsync_dir):
+    # First step of promoting a verified rollout (CI and deploy.sh), while it is still
+    # pending: keep the last distinct stable image per service, recorded in PREVIOUS and,
+    # for rollouts with rollback tags, pinned by the managed prev-stable tag (its only
+    # lasting reference on containerd). The rollback tags stay until both verified records
+    # are written (cleanup_rollback_tags), so a pending rollout can always roll back.
+    # Order: check every service; persist the intent (pendingSettlement); hold each
+    # replaced managed image; write and verify the stable tags; commit the record; drop
+    # the holds. A rerun resumes exactly the recorded intent of this rollout, and a
+    # rollback of this rollout undoes it (abandon_settlement).
     previous = load_snapshot(backup, rollout_id)
     rid = previous.get('rolloutId', rollout_id)
     legacy = is_legacy(previous)
@@ -469,6 +480,7 @@ def settle_verified(root, backup, rollout_id, fence=lambda: None, sync_dir=fsync
     if pending and pending['rolloutId'] != rid:
         raise RuntimeError(f"Settlement of rollout {pending['rolloutId']} is unfinished; refusing to settle another")
     intended = pending['targets'] if pending else {}
+    held = dict(pending.get('held', {})) if pending else {}
     record, pins = {}, []
     for service, prefix in SERVICES:
         image = previous[prefix + 'ImageId']
@@ -489,26 +501,83 @@ def settle_verified(root, backup, rollout_id, fence=lambda: None, sync_dir=fsync
             if current != image and image_id(previous[prefix + 'RollbackTag']) != image:
                 raise RuntimeError(f'Rollback tag for {service} is missing or moved; cannot keep the previous '
                                    'stable image')
-            pins.append((service, previous[prefix + 'RollbackTag'], stable, image, current))
+            hold = hold_ref(prefix, rid)
+            hold_id = image_id(hold)
+            if hold_id and held.get(stable) != hold_id:
+                raise RuntimeError(f'Hold tag {hold} is not managed by this deployment; refusing to settle')
+            if stable == managed and current == managed_id and managed_id != image:
+                held[stable] = managed_id
+            pins.append((service, prefix, previous[prefix + 'RollbackTag'], stable, image, current))
             managed, managed_id = stable, image
         elif managed and image_id(managed) != managed_id:
             raise RuntimeError(f'Managed stable tag {managed} is missing or has drifted; refusing to settle')
         record[prefix + 'StableTag'], record[prefix + 'StableImageId'] = managed, managed_id
-    if any(current != image for *_, image, current in pins):
-        targets = {stable: image for _, _, stable, image, _ in pins}
-        write_previous(root, dict(older, pendingSettlement=dict(rolloutId=rid, targets=targets)), fence, sync_dir)
-    for service, ref, stable, image, current in pins:
+    if pending or any(current != image for *_, image, current in pins):
+        targets = {stable: image for _, _, _, stable, image, _ in pins}
+        intent = dict(rolloutId=rid, targets=targets, held=held)
+        write_previous(root, dict(older, pendingSettlement=intent), fence, sync_dir)
+    for service, prefix, ref, stable, image, current in pins:
         if current != image:
+            if stable in held and image_id(hold_ref(prefix, rid)) != held[stable]:
+                fence()
+                subprocess.run(DOCKER + ['tag', stable, hold_ref(prefix, rid)], stdin=subprocess.DEVNULL, check=True)
             fence()
             subprocess.run(DOCKER + ['tag', ref, stable], stdin=subprocess.DEVNULL, check=True)
         if image_id(stable) != image:
             raise RuntimeError(f'Stable tag {stable} does not resolve to the previous {service} image')
         log(f'[rollback] Previous stable {service} image kept as {stable}')
     write_previous(root, record, fence, sync_dir)  # final record, without pendingSettlement
+    release_holds(held, rid, fence)
     if legacy:
         log('[rollback] Legacy snapshot without rollback tags; previous images were not pinned')
+
+
+def release_holds(held, rid, fence):
+    for _, prefix in SERVICES:
+        if stable_ref(prefix) in held:
+            fence()
+            remove_owned_tag(hold_ref(prefix, rid), held[stable_ref(prefix)])
+
+
+def abandon_settlement(root, rollout_id, fence=lambda: None, sync_dir=fsync_dir):
+    # Rolling back a rollout whose prev-stable pinning stopped half way: put every slot it
+    # touched back to the recorded managed image (or remove a slot it created), then drop
+    # the intent. Raises, keeping the snapshot, if a slot cannot be put back.
+    older, _ = load_previous(root)
+    pending = older.get('pendingSettlement')
+    if not pending or pending['rolloutId'] != rollout_id:
         return
-    fence()
+    held = pending.get('held', {})
+    for _, prefix in SERVICES:
+        stable = stable_ref(prefix)
+        if stable not in pending['targets']:
+            continue
+        original = older.get(prefix + 'StableImageId', '') if older.get(prefix + 'StableTag') == stable else ''
+        current = image_id(stable)
+        if original:
+            if current != original:
+                hold = hold_ref(prefix, rollout_id)
+                source = hold if image_id(hold) == original else original
+                if image_id(source) != original:
+                    raise RuntimeError(f'Cannot put {stable} back: the previous managed image is gone; '
+                                       'rollback snapshot kept')
+                fence()
+                subprocess.run(DOCKER + ['tag', source, stable], stdin=subprocess.DEVNULL, check=True)
+                if image_id(stable) != original:
+                    raise RuntimeError(f'{stable} does not resolve to the previous managed image after the rollback')
+        elif current:
+            fence()
+            remove_owned_tag(stable, pending['targets'][stable])  # a slot this rollout created
+    record = {k: v for k, v in older.items() if k != 'pendingSettlement'}
+    write_previous(root, record, fence, sync_dir)
+    release_holds(held, rollout_id, fence)
+    log(f'[rollback] Unfinished prev-stable settlement of {rollout_id} undone')
+
+
+def finish_rollback(root, backup, rollout_id=None):
+    # Last step of a rollback, after services, Caddy and deployment state are restored.
+    previous = load_snapshot(backup, rollout_id)
+    abandon_settlement(root, previous.get('rolloutId', rollout_id))
     remove_rollback_tags(previous)
 
 
@@ -772,8 +841,10 @@ def main(action, *args):
         return restore_services(root, Path(args[0]))
     if action == 'cleanup-rollback-tags':
         return cleanup_rollback_tags(Path(args[0]), *args[1:2])
-    if action == 'settle-verified':
-        return settle_verified(root, Path(args[0]), args[1])
+    if action == 'pin-prev-stable':
+        return pin_prev_stable(root, Path(args[0]), args[1])
+    if action == 'finish-rollback':
+        return finish_rollback(root, Path(args[0]), *args[1:2])
     if action == 'restore-pending':
         return restore_pending(root, args[0])
     if action == 'switch':

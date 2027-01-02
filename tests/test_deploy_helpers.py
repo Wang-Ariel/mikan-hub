@@ -1076,8 +1076,8 @@ class Docker29RollbackTagTest(unittest.TestCase):
         self.assertEqual(d.containers['home-family-hub'][0], self.OLD_HUB)
         self.assertIn('Legacy snapshot', self.printed())
 
-    def run_rollback_payload(self):
-        data = dict(optDir=str(self.root), lockPath='test', lockToken='test', rolloutId=self.ROLLOUT)
+    def run_rollback_payload(self, rollout=None):
+        data = dict(optDir=str(self.root), lockPath='test', lockToken='test', rolloutId=rollout or self.ROLLOUT)
         code = self.ci.REMOTE_ROLLBACK_ROLLOUT_SCRIPT.replace(self.ci.REMOTE_VERIFY_LOCK_FUNC, '')
         with mock.patch.object(sys, 'argv', ['test', base64.b64encode(json.dumps(data).encode()).decode()]), \
                 mock.patch.object(sys, 'path', sys.path.copy()):
@@ -1112,19 +1112,19 @@ class Docker29RollbackTagTest(unittest.TestCase):
 
     def test_rollback_chains_clean_tags_only_after_caddy_and_state(self):
         for script in (self.ci.REMOTE_ROLLOUT_SCRIPT, self.ci.REMOTE_ROLLBACK_ROLLOUT_SCRIPT):
-            cleanup = script.index('cleanup_rollback_tags')
+            cleanup = script.index('finish_rollback')
             self.assertLess(script.rindex('caddy', 0, cleanup), cleanup)
             self.assertLess(script.rindex('restore_pending', 0, cleanup), cleanup)
             self.assertLess(cleanup, script.index('rmtree(backup_dir', cleanup))
-            self.assertNotIn('cleanup_rollback_tags', script[:script.index('restore_services')])
+            self.assertNotIn('finish_rollback', script[:script.index('restore_services')])
         deploy = Path(REPO_ROOT, 'scripts/deploy.sh').read_text(encoding='utf-8')
         start, end = deploy.index('restore_snapshot() {'), deploy.index('\n}\n', deploy.index('restore_snapshot() {'))
         body = deploy[start:end]
-        self.assertLess(body.index('caddy reload'), body.index('cleanup-rollback-tags'))
-        self.assertLess(body.index('cleanup-rollback-tags'), body.index('rm -rf "${BACKUP_DIR}"'))
+        self.assertLess(body.index('caddy reload'), body.index('finish-rollback'))
+        self.assertLess(body.index('finish-rollback'), body.index('rm -rf "${BACKUP_DIR}"'))
         gate6 = deploy[deploy.index("<< 'REMOTE_RB'"):deploy.index('\nREMOTE_RB\n')]
-        self.assertLess(gate6.index('restore-pending'), gate6.index('cleanup-rollback-tags'))
-        self.assertLess(gate6.index('cleanup-rollback-tags'), gate6.index('rm -rf "${BACKUP_DIR}"'))
+        self.assertLess(gate6.index('restore-pending'), gate6.index('finish-rollback'))
+        self.assertLess(gate6.index('finish-rollback'), gate6.index('rm -rf "${BACKUP_DIR}"'))
 
     def verified(self, rollout):
         verified = dict(deployState='verified', rolloutId=rollout, gitSha='a' * 40)
@@ -1136,11 +1136,13 @@ class Docker29RollbackTagTest(unittest.TestCase):
             json.dumps(dict(deployState='pending', rolloutId=rollout, gitSha='a' * 40)))
 
     def promote(self, rollout, backup, path='ci'):
-        # Both settlement paths, in the standard order: settle while pending, then mark
-        # verified, then clean up. CI: deploy_storage; manual: deploy.sh's settle-verified CLI.
+        # Both settlement paths, in the standard order: pin while pending (rollback tags
+        # stay), mark verified, then remove the rollback tags. CI: deploy_storage; manual:
+        # deploy.sh's pin-prev-stable and cleanup-rollback-tags CLI steps.
         self.pending(rollout)
         if path == 'ci':
             self.storage.settle_rollout(self.root, rollout, 'a' * 40, mock.Mock(), mock.Mock())
+            self.assertTrue(self.docker.temporary_tags(), 'rollback tags survive the pin while pending')
             self.verified(rollout)
             with mock.patch.object(self.storage, 'clean') as clean:
                 self.storage.cleanup_verified(self.root, rollout, 'a' * 40, mock.Mock(), mock.Mock())
@@ -1148,8 +1150,9 @@ class Docker29RollbackTagTest(unittest.TestCase):
             self.assertFalse(backup.exists())
         else:
             with mock.patch.object(Path, 'cwd', return_value=self.root):
-                self.pet.main('settle-verified', str(backup), rollout)
+                self.pet.main('pin-prev-stable', str(backup), rollout)
             self.verified(rollout)
+            self.pet.main('cleanup-rollback-tags', str(backup), rollout)
             shutil.rmtree(backup)
 
     def record(self):
@@ -1269,7 +1272,7 @@ class Docker29RollbackTagTest(unittest.TestCase):
                                        rolloutId=self.ROLLOUT, gitSha='a' * 40)
         command = ' '.join(sent['cmd'])
         self.assertLess(len(command), 1000, 'far below the Windows 32,767-character command line limit')
-        self.assertNotIn('def settle_verified', command)
+        self.assertNotIn('def pin_prev_stable', command)
         self.assertGreater(len(sent['input']), 30000, 'the payload embeds pet_runtime.py on stdin')
         # Run the remote side exactly as sshd would: python3 -B -c <runner> < stdin.
         envelope = json.loads(sent['input'])
@@ -1417,6 +1420,170 @@ class Docker29RollbackTagTest(unittest.TestCase):
             self.assertEqual(d.temporary_tags(), [])
             rollback.assert_not_called()
 
+    def mark_verified_harness(self, stack, exits, rollback_runs=None):
+        # Run ci-deploy-to-vm.py --mark-verified against this fake host: storage payloads and
+        # the locked rollback payload execute in process, state files live in self.root.
+        import io
+        ci, d = self.ci, self.docker
+        state = self.root / '.last-deployed-commit.json'
+        stub = 'def _verify_vm_lock(*a):\n    pass\ndef _fsync_dir(p):\n    pass\n'
+
+        def storage(ssh_target, ssh_opts, opt_dir, lock_ctx, script, **fields):
+            data = dict(optDir=str(self.root), lockPath='test', lockToken='test', **fields)
+            with mock.patch.dict(sys.modules), mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(data))):
+                sys.modules.pop('pet_runtime', None)
+                try:
+                    exec(script.replace(ci.REMOTE_VERIFY_LOCK_FUNC, stub), {'__name__': '__main__'})
+                except SystemExit as error:
+                    if error.code:
+                        exits.append(str(error.code))  # what the host prints to stderr
+                        raise RuntimeError('Remote deployment storage guard failed') from None
+
+        def rollback(ssh_target, ssh_opts, opt_dir, rollout_id, lock_ctx):
+            self.run_rollback_payload(rollout_id)
+            if rollback_runs is not None:
+                rollback_runs.append(rollout_id)
+
+        def ssh_or_docker(cmd, **kw):
+            if cmd[0] == 'ssh':
+                if d.host_verify_fails:
+                    raise subprocess.CalledProcessError(11, 'pet_runtime.py verify')
+                return subprocess.CompletedProcess(cmd, 0)  # pet_runtime.py verify on the host
+            return d.run(cmd, **kw)
+
+        def write_state(target, opts, path, data, **kw):
+            if d.state_write_fails:
+                raise RuntimeError('state write failed')
+            Path(path).write_text(json.dumps(data))
+        d.host_verify_fails = d.state_write_fails = False
+        lease = stack.enter_context(mock.patch.object(ci, 'RemoteSshDeployLock', autospec=True))
+        lease.return_value.__enter__.return_value = lease.return_value
+        lease.return_value.lock_path, lease.return_value.token = 'test', 'test'
+        stack.enter_context(mock.patch.object(ci, 'resolve_ssh_bin', return_value='ssh'))
+        stack.enter_context(mock.patch.object(ci, 'read_last_deployed_state_remote',
+                                              side_effect=lambda *a: json.loads(state.read_text())))
+        stack.enter_context(mock.patch.object(ci, 'write_last_deployed_state_remote', side_effect=write_state))
+        stack.enter_context(mock.patch.object(ci, 'run_storage_remote', side_effect=storage))
+        stack.enter_context(mock.patch.object(ci, 'rollback_locked', side_effect=rollback))
+        stack.enter_context(mock.patch.object(subprocess, 'run', side_effect=ssh_or_docker))
+        return state
+
+    def mark_args(self, rollout):
+        return SimpleNamespace(github_sha='a' * 40, rollout_id=rollout, remote_opt_dir=self.root.as_posix(),
+                               ssh_target='fixture', ssh_opts='-T', local_test_dir='')
+
+    def test_verified_write_failure_keeps_pending_and_retry_can_still_roll_back(self):
+        d = self.docker
+        self.pet.snapshot_images(self.root, self.backup)
+        self.release_new_images()
+        self.pending(self.ROLLOUT)
+        exits, runs = [], []
+        with ExitStack() as stack:
+            state = self.mark_verified_harness(stack, exits, runs)
+            d.state_write_fails = True  # the prev-stable pin succeeds, writing verified fails
+            with self.assertRaisesRegex(RuntimeError, 'state write failed'):
+                self.ci.mark_deploy_verified(self.mark_args(self.ROLLOUT))
+            self.assertEqual(json.loads(state.read_text())['deployState'], 'pending')
+            self.assertEqual(d.tags[self.STABLE_HUB], self.OLD_HUB)
+            self.assertEqual(d.temporary_tags(), [self.tag('hub'), self.tag('pingvin')],
+                             'a pending rollout keeps its rollback tags')
+            # The retry finds the live service unhealthy: it must still be able to roll back.
+            d.state_write_fails, d.host_verify_fails = False, True
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.ci.mark_deploy_verified(self.mark_args(self.ROLLOUT))
+        self.assertEqual(runs, [self.ROLLOUT])
+        self.assertEqual((d.containers['home-family-hub'][0], d.containers['home-pingvin-share'][0]),
+                         (self.OLD_HUB, self.OLD_PINGVIN))
+        self.assertEqual((d.tags[d.HUB], d.tags[d.PINGVIN]), (self.OLD_HUB, self.OLD_PINGVIN))
+        self.assertFalse(state.exists(), 'first rollout: baseline restored to no state file')
+        self.assertFalse(self.backup.exists())
+        self.assertEqual(d.temporary_tags(), [])
+        self.assertNotIn('pendingSettlement', self.record())
+
+    def test_half_pinned_settlement_is_undone_by_rollback_and_next_release_passes(self):
+        d = self.docker
+        self.pet.snapshot_images(self.root, self.backup)
+        self.release_new_images()
+        self.promote(self.ROLLOUT, self.backup)  # managed slots: OLD_HUB, OLD_PINGVIN
+        first = self.record()
+        second = self.make_backup('ci-second')
+        self.pet.snapshot_images(self.root, second)
+        newer_hub, newer_pingvin = 'sha256:' + 'e' * 64, 'sha256:' + '9' * 64
+        self.release_new_images(hub=newer_hub, pingvin=newer_pingvin)
+        last = dict(deployState='verified', rolloutId=self.ROLLOUT, gitSha='a' * 40)
+        state = self.root / '.last-deployed-commit.json'
+        state.write_text(json.dumps(dict(deployState='pending', rolloutId='ci-second', gitSha='a' * 40,
+                                         lastVerified=last)))
+        # The hub slot is rewritten, then the pingvin one fails.
+        d.faults['tag', self.STABLE_PINGVIN] = 'Error response from daemon: write failed'
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.storage.settle_rollout(self.root, 'ci-second', 'a' * 40, mock.Mock(), mock.Mock())
+        d.faults.clear()
+        self.assertEqual(d.tags[self.STABLE_HUB], self.NEW_HUB)
+        self.assertEqual(self.record()['pendingSettlement']['rolloutId'], 'ci-second')
+        self.assertEqual(d.resolve(self.OLD_HUB), self.OLD_HUB, 'the replaced managed image is held')
+        # Gate 6 / retry rolls the rollout back: the slots and the record are put back.
+        self.run_rollback_payload('ci-second')
+        self.assertEqual(json.loads(state.read_text()), last)
+        self.assertFalse(second.exists())
+        self.assertEqual((d.tags[self.STABLE_HUB], d.tags[self.STABLE_PINGVIN]), (self.OLD_HUB, self.OLD_PINGVIN))
+        self.assertEqual(self.record(), first)
+        self.assertEqual(d.temporary_tags(), [])
+        self.assertEqual(sorted(t for t in d.tags if t.startswith('mikan-hub-deploy-managed:')),
+                         sorted([self.STABLE_HUB, self.STABLE_PINGVIN]), 'no hold tags left')
+        self.assertEqual((d.containers['home-family-hub'][0], d.tags[d.HUB]), (self.NEW_HUB, self.NEW_HUB))
+        # The next release is not blocked by an orphaned intent.
+        third = self.make_backup('ci-third')
+        self.pet.snapshot_images(self.root, third)
+        self.release_new_images(hub=newer_hub, pingvin=newer_pingvin)
+        self.promote('ci-third', third)
+        self.assertEqual((d.tags[self.STABLE_HUB], d.tags[self.STABLE_PINGVIN]), (self.NEW_HUB, self.NEW_PINGVIN))
+        self.assertNotIn('pendingSettlement', self.record())
+
+    def test_settlement_created_slot_is_removed_by_rollback(self):
+        # No managed record yet: a slot this rollout created is removed again.
+        d = self.docker
+        self.pet.snapshot_images(self.root, self.backup)
+        self.release_new_images()
+        self.pending(self.ROLLOUT)
+        d.faults['tag', self.STABLE_PINGVIN] = 'Error response from daemon: write failed'
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.storage.settle_rollout(self.root, self.ROLLOUT, 'a' * 40, mock.Mock(), mock.Mock())
+        d.faults.clear()
+        self.assertEqual(d.tags[self.STABLE_HUB], self.OLD_HUB)
+        self.run_rollback_payload(self.ROLLOUT)
+        self.assertNotIn(self.STABLE_HUB, d.tags)
+        self.assertNotIn('pendingSettlement', self.record())
+        self.assertEqual(d.containers['home-family-hub'][0], self.OLD_HUB)
+
+    def test_deploy_sh_promotion_refuses_pending_rollout_without_snapshot(self):
+        bash = self.ci.resolve_bash_bin()
+        deploy = Path(REPO_ROOT, 'scripts/deploy.sh').read_text(encoding='utf-8')
+        promote = deploy[deploy.index("<< 'REMOTE_PROMOTE'\n") + len("<< 'REMOTE_PROMOTE'\n"):deploy.index('\nREMOTE_PROMOTE\n')]
+        (self.root / 'promote.sh').write_text(promote + '\n', encoding='utf-8')
+        (self.root / 'stubs.sh').write_text(
+            'flock() { :; }\npython3() { "$REAL_PY" "$@"; }\n', encoding='utf-8')
+        shutil.rmtree(self.backup)
+        state = self.root / '.last-deployed-commit.json'
+
+        def run():
+            env = dict(os.environ, DEPLOY_DIR=self.root.as_posix(), GIT_SHA='a' * 40, ROLLOUT_ID=self.ROLLOUT,
+                       REAL_PY=Path(sys.executable).as_posix(), BASH_ENV=(self.root / 'stubs.sh').as_posix())
+            return subprocess.run([bash, (self.root / 'promote.sh').as_posix()], env=env,
+                                  capture_output=True, text=True, timeout=60)
+        self.stack.close()  # this test runs the real promotion shell script: no Docker fakes needed
+        self.pending(self.ROLLOUT)
+        proc = run()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('is pending but its rollback snapshot', proc.stderr)
+        self.assertEqual(json.loads(state.read_text())['deployState'], 'pending', 'never promote write')
+        self.assertFalse((self.root / '.last-verified-commit.json').exists())
+        # A verified record of the same rollout with its snapshot already gone just re-promotes.
+        self.verified(self.ROLLOUT)
+        proc = run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(state.read_text())['deployState'], 'verified')
+
     def test_settlement_is_idempotent_and_never_swallows_errors(self):
         d = self.docker
         self.pet.snapshot_images(self.root, self.backup)
@@ -1520,7 +1687,7 @@ class Docker29RollbackTagTest(unittest.TestCase):
                 self.write_snapshot(**change)
                 for action in (lambda: self.pet.cleanup_rollback_tags(self.backup),
                                lambda: self.pet.restore_services(self.root, self.backup),
-                               lambda: self.pet.settle_verified(self.root, self.backup, self.ROLLOUT)):
+                               lambda: self.pet.pin_prev_stable(self.root, self.backup, self.ROLLOUT)):
                     with self.assertRaises((RuntimeError, ValueError)):
                         action()
                 (self.backup / 'prev-images.json').write_text(json.dumps(good))
@@ -1616,23 +1783,27 @@ class Docker29RollbackTagTest(unittest.TestCase):
         self.pet.snapshot_images(self.root, self.backup, self.ROLLOUT)
         self.release_new_images()
         with mock.patch.object(Path, 'cwd', return_value=self.root):
-            self.pet.main('settle-verified', str(self.backup), self.ROLLOUT)
+            self.pet.main('pin-prev-stable', str(self.backup), self.ROLLOUT)
+        self.assertEqual(d.temporary_tags(), [self.tag('hub'), self.tag('pingvin')], 'kept until verified')
+        self.pet.main('cleanup-rollback-tags', str(self.backup), self.ROLLOUT)
         self.assertEqual(d.temporary_tags(), [])
         self.assertEqual(self.record()['hubStableTag'], self.STABLE_HUB)
         self.assertEqual(d.tags[self.STABLE_HUB], self.OLD_HUB)
         self.assertEqual(d.tags[d.HUB], self.NEW_HUB)
         with mock.patch.object(Path, 'cwd', return_value=self.root):
-            self.pet.main('settle-verified', str(self.backup), self.ROLLOUT)  # idempotent
+            self.pet.main('pin-prev-stable', str(self.backup), self.ROLLOUT)  # idempotent
             with self.assertRaisesRegex(RuntimeError, 'belongs to another rollout'):
-                self.pet.main('settle-verified', str(self.backup), 'ci-other-rollout')
+                self.pet.main('pin-prev-stable', str(self.backup), 'ci-other-rollout')
         deploy = Path(REPO_ROOT, 'scripts/deploy.sh').read_text(encoding='utf-8')
         self.assertIn('snapshot-images "$BACKUP_DIR" "$ROLLOUT_ID"', deploy)
         promote = deploy[deploy.index("<< 'REMOTE_PROMOTE'"):]
-        settle = promote.index('(cd "${DEPLOY_DIR}" && python3 -B "${BACKUP_DIR}/pet_runtime.py" settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}"')
-        # Settle before marking verified; a verified record of the same rollout may resume.
+        settle = promote.index('(cd "${DEPLOY_DIR}" && python3 -B "${BACKUP_DIR}/pet_runtime.py" pin-prev-stable "${BACKUP_DIR}" "${ROLLOUT_ID}"')
+        # Pin before marking verified, remove the rollback tags only after it.
+        cleanup = promote.index('cleanup-rollback-tags "${BACKUP_DIR}" "${ROLLOUT_ID}"')
         self.assertLess(promote.index('\npromote check\n'), settle)
         self.assertLess(settle, promote.index('\npromote write\n'))
-        self.assertLess(promote.index('\npromote write\n'), promote.index('rm -rf "${BACKUP_DIR}"'))
+        self.assertLess(promote.index('\npromote write\n'), cleanup)
+        self.assertLess(cleanup, promote.index('rm -rf "${BACKUP_DIR}"'))
         self.assertIn('not in ("pending", "verified")', promote)
 
 

@@ -152,7 +152,7 @@ restore_snapshot() {
     sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null
   fi
   # Last step: until here the rollback tags and snapshot stay, so a rollback can be rerun.
-  if python3 -B "$PET" cleanup-rollback-tags "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
+  if python3 -B "$PET" finish-rollback "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
     rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
   else
     echo "ERROR: Services restored, but temporary rollback image tags remain; snapshot kept at ${BACKUP_DIR}" >&2
@@ -297,7 +297,8 @@ python3 -B "$PET" restore-services "$BACKUP_DIR"
 sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null || python3 -B "$PET" compose up -d --force-recreate --no-deps caddy < /dev/null
 python3 -B "$PET" restore-pending "$ROLLOUT_ID"
 # Last step: until here the rollback tags and snapshot stay, so a rollback can be rerun.
-if ! python3 -B "$PET" cleanup-rollback-tags "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
+# It also undoes an unfinished prev-stable settlement of this rollout.
+if ! python3 -B "$PET" finish-rollback "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
   echo "ERROR: Rollback complete, but temporary rollback image tags remain; snapshot kept at ${BACKUP_DIR}" >&2
   exit 1
 fi
@@ -319,9 +320,9 @@ exec 9>>"${LOCK_FILE}"
 flock -x 9
 
 promote() {
-python3 -B - "${STATE_FILE}" "${VERIFIED_FILE}" "${GIT_SHA}" "${ROLLOUT_ID}" "$1" <<'PYVER'
+python3 -B - "${STATE_FILE}" "${VERIFIED_FILE}" "${GIT_SHA}" "${ROLLOUT_ID}" "$1" "${BACKUP_DIR}" <<'PYVER'
 import datetime, json, os, sys
-state_p, verified_p, sha, rid, mode = sys.argv[1:6]
+state_p, verified_p, sha, rid, mode, backup_dir = sys.argv[1:7]
 with open(state_p, "r", encoding="utf-8") as f:
     data = json.load(f)
 # A verified record of this very rollout means an earlier promotion was interrupted.
@@ -330,6 +331,8 @@ if data.get("rolloutId") != rid or data.get("gitSha") != sha or data.get("deploy
         f"ERROR: Cannot promote deploy state: active=({data.get('rolloutId')}, {data.get('gitSha')}, {data.get('deployState')}) "
         f"expected=({rid}, {sha}, pending)"
     )
+if data.get("deployState") == "pending" and not os.path.isdir(backup_dir):
+    raise SystemExit(f"ERROR: Rollout {rid} is pending but its rollback snapshot {backup_dir} is missing; refusing to promote")
 if mode == "check":
     raise SystemExit(0)
 now = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -350,13 +353,19 @@ PYVER
 }
 
 promote check
-# Same settlement as CI, BEFORE marking verified: record and pin each replaced image as
-# prev-stable in .deploy-previous-images.json, then drop this rollout's rollback tags.
-if [ -d "${BACKUP_DIR}" ] && ! (cd "${DEPLOY_DIR}" && python3 -B "${BACKUP_DIR}/pet_runtime.py" settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}" < /dev/null); then
-  echo "ERROR: Rollout ${ROLLOUT_ID} not promoted: its rollback image tags were not settled; it stays pending with its snapshot at ${BACKUP_DIR}" >&2
+# Same order as CI. While pending: record and pin each replaced image as prev-stable in
+# .deploy-previous-images.json (the rollback tags stay). Then mark verified. Only then
+# drop this rollout's rollback tags and the snapshot. A pending rollout without its
+# snapshot was refused by the check above.
+if [ -d "${BACKUP_DIR}" ] && ! (cd "${DEPLOY_DIR}" && python3 -B "${BACKUP_DIR}/pet_runtime.py" pin-prev-stable "${BACKUP_DIR}" "${ROLLOUT_ID}" < /dev/null); then
+  echo "ERROR: Rollout ${ROLLOUT_ID} not promoted: prev-stable images were not pinned; it stays pending with its snapshot at ${BACKUP_DIR}" >&2
   exit 1
 fi
 promote write
+if [ -d "${BACKUP_DIR}" ] && ! python3 -B "${BACKUP_DIR}/pet_runtime.py" cleanup-rollback-tags "${BACKUP_DIR}" "${ROLLOUT_ID}" < /dev/null; then
+  echo "ERROR: Rollout ${ROLLOUT_ID} verified, but its rollback image tags were not removed; snapshot kept at ${BACKUP_DIR}" >&2
+  exit 1
+fi
 rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
 REMOTE_PROMOTE
 

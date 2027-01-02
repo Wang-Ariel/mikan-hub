@@ -477,7 +477,7 @@ def _rollback():
     if state_p.exists() and json.loads(state_p.read_text(encoding='utf-8')).get('deployState') == 'pending':
         pet_runtime.restore_pending(root, rollout_id)
     # Last: an interrupted rollback keeps its tags (and snapshot) and can simply be rerun.
-    pet_runtime.cleanup_rollback_tags(Path(backup_dir), rollout_id)
+    pet_runtime.finish_rollback(root, Path(backup_dir), rollout_id)
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 def _verify_live_caddy_routes(live_json_text):
@@ -610,9 +610,11 @@ if rel.returncode != 0:
 _verify_vm_lock(lp, tok)
 pet_runtime.restore_pending(root, rollout_id)
 # Last: an interrupted rollback keeps its tags (and snapshot) and can simply be rerun.
-cleanup = getattr(pet_runtime, 'cleanup_rollback_tags', None)
-if cleanup:
-    cleanup(Path(backup_dir), rollout_id)
+# Also undoes an unfinished prev-stable settlement of this rollout.
+if hasattr(pet_runtime, 'finish_rollback'):
+    pet_runtime.finish_rollback(root, Path(backup_dir), rollout_id)
+elif hasattr(pet_runtime, 'cleanup_rollback_tags'):
+    pet_runtime.cleanup_rollback_tags(Path(backup_dir), rollout_id)
 else:
     print('[rollback] Snapshot predates rollback image tags; nothing to clean')
 shutil.rmtree(backup_dir, ignore_errors=True)
@@ -1524,9 +1526,10 @@ def mark_deploy_verified(args) -> int:
             except subprocess.CalledProcessError:
                 rollback_locked(args.ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx)
                 raise
-        # Settle the stable image slots and rollback tags BEFORE marking verified: a
-        # failure leaves the rollout pending with its snapshot, and this entry point can
-        # be rerun. A rollout already verified here resumes an interrupted earlier run.
+        # Pin the prev-stable slots BEFORE marking verified: a failure leaves the rollout
+        # pending with its snapshot and rollback tags, and this entry point can be rerun.
+        # The rollback tags go only in the cleanup below, after both verified records.
+        # A rollout already verified here resumes an interrupted earlier run.
         run_storage_remote(args.ssh_target, ssh_opts, remote_opt_dir, lock_ctx, REMOTE_SETTLE_SCRIPT,
                            rolloutId=rollout_id, gitSha=github_sha)
         lock_ctx.assert_locked()

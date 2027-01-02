@@ -168,7 +168,8 @@ def rollback_dir(root, rollout):
 def settle_rollout(root, rollout, sha, fence, sync_dir):
     # Runs before the rollout is marked verified, so a failure leaves it pending and the
     # standard entry point can simply be rerun. Also resumes a rollout already marked
-    # verified whose snapshot is still there.
+    # verified whose snapshot is still there. Never removes the rollback tags: while the
+    # rollout is pending it must stay able to roll back.
     state = json.loads((root / '.last-deployed-commit.json').read_bytes())
     if (state.get('rolloutId'), state.get('gitSha')) != (rollout, sha) or state.get('deployState') not in ('pending', 'verified'):
         raise RuntimeError('Settlement requires the matching pending or verified deployment record')
@@ -180,9 +181,9 @@ def settle_rollout(root, rollout, sha, fence, sync_dir):
     # Retain the previous stable images across subsequent preflights, not just during
     # this rollout. The admitted pet_runtime (bootstrapped by the CI payload, and the same
     # code deploy.sh runs) records them in PREVIOUS, pins them with the managed prev-stable
-    # tags and removes this rollout's rollback tags. It leaves the snapshot intact on error.
+    # tags. It leaves the snapshot intact on error.
     import pet_runtime
-    pet_runtime.settle_verified(root, backup, rollout, fence, sync_dir)
+    pet_runtime.pin_prev_stable(root, backup, rollout, fence, sync_dir)
 
 
 def cleanup_verified(root, rollout, sha, fence, sync_dir):
@@ -193,6 +194,10 @@ def cleanup_verified(root, rollout, sha, fence, sync_dir):
     backup = rollback_dir(root, rollout)
     if backup.exists():
         settle_rollout(root, rollout, sha, fence, sync_dir)  # idempotent; never drop unsettled tags
+        # Both records say verified: the rollback tags are no longer needed.
+        import pet_runtime
+        fence()
+        pet_runtime.cleanup_rollback_tags(backup, rollout)
         fence()
         shutil.rmtree(backup)
     clean(root, fence)
