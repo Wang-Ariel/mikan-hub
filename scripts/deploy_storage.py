@@ -165,39 +165,22 @@ def rollback_dir(root, rollout):
     return backup
 
 
-def settle_rollout(root, rollout, sha, fence, sync_dir):
-    # Runs before the rollout is marked verified, so a failure leaves it pending and the
-    # standard entry point can simply be rerun. Also resumes a rollout already marked
-    # verified whose snapshot is still there. Never removes the rollback tags: while the
-    # rollout is pending it must stay able to roll back.
-    state = json.loads((root / '.last-deployed-commit.json').read_bytes())
-    if (state.get('rolloutId'), state.get('gitSha')) != (rollout, sha) or state.get('deployState') not in ('pending', 'verified'):
-        raise RuntimeError('Settlement requires the matching pending or verified deployment record')
-    backup = rollback_dir(root, rollout)
-    if not backup.exists():
-        if state.get('deployState') == 'verified':
-            return  # settled and cleaned up already
-        raise RuntimeError('Missing rollback snapshot for the pending rollout')
-    # Retain the previous stable images across subsequent preflights, not just during
-    # this rollout. The admitted pet_runtime (bootstrapped by the CI payload, and the same
-    # code deploy.sh runs) records them in PREVIOUS, pins them with the managed prev-stable
-    # tags. It leaves the snapshot intact on error.
-    import pet_runtime
-    pet_runtime.pin_prev_stable(root, backup, rollout, fence, sync_dir)
-
-
 def cleanup_verified(root, rollout, sha, fence, sync_dir):
     for name in ('.last-deployed-commit.json', '.last-verified-commit.json'):
         state = json.loads((root / name).read_bytes())
         if (state.get('deployState'), state.get('rolloutId'), state.get('gitSha')) != ('verified', rollout, sha):
             raise RuntimeError('Cleanup requires matching verified deployment records')
     backup = rollback_dir(root, rollout)
+    # Both records say verified. The admitted pet_runtime (bootstrapped by the CI payload,
+    # and the same code deploy.sh runs) keeps each replaced image's rollback tag as its
+    # previous stable image in PREVIOUS and removes the retired tags. On error the
+    # snapshot stays and a rerun continues.
+    import pet_runtime
+    fence()
     if backup.exists():
-        settle_rollout(root, rollout, sha, fence, sync_dir)  # idempotent; never drop unsettled tags
-        # Both records say verified: the rollback tags are no longer needed.
-        import pet_runtime
-        fence()
-        pet_runtime.cleanup_rollback_tags(backup, rollout)
+        pet_runtime.settle_verified(root, backup, rollout, fence, sync_dir)
         fence()
         shutil.rmtree(backup)
+    else:
+        pet_runtime.retire_old_tags(root, fence, sync_dir)
     clean(root, fence)

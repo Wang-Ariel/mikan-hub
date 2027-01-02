@@ -152,7 +152,7 @@ restore_snapshot() {
     sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null
   fi
   # Last step: until here the rollback tags and snapshot stay, so a rollback can be rerun.
-  if python3 -B "$PET" finish-rollback "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
+  if python3 -B "$PET" cleanup-rollback-tags "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
     rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
   else
     echo "ERROR: Services restored, but temporary rollback image tags remain; snapshot kept at ${BACKUP_DIR}" >&2
@@ -297,8 +297,7 @@ python3 -B "$PET" restore-services "$BACKUP_DIR"
 sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null || python3 -B "$PET" compose up -d --force-recreate --no-deps caddy < /dev/null
 python3 -B "$PET" restore-pending "$ROLLOUT_ID"
 # Last step: until here the rollback tags and snapshot stay, so a rollback can be rerun.
-# It also undoes an unfinished prev-stable settlement of this rollout.
-if ! python3 -B "$PET" finish-rollback "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
+if ! python3 -B "$PET" cleanup-rollback-tags "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
   echo "ERROR: Rollback complete, but temporary rollback image tags remain; snapshot kept at ${BACKUP_DIR}" >&2
   exit 1
 fi
@@ -353,17 +352,17 @@ PYVER
 }
 
 promote check
-# Same order as CI. While pending: record and pin each replaced image as prev-stable in
-# .deploy-previous-images.json (the rollback tags stay). Then mark verified. Only then
-# drop this rollout's rollback tags and the snapshot. A pending rollout without its
-# snapshot was refused by the check above.
-if [ -d "${BACKUP_DIR}" ] && ! (cd "${DEPLOY_DIR}" && python3 -B "${BACKUP_DIR}/pet_runtime.py" pin-prev-stable "${BACKUP_DIR}" "${ROLLOUT_ID}" < /dev/null); then
-  echo "ERROR: Rollout ${ROLLOUT_ID} not promoted: prev-stable images were not pinned; it stays pending with its snapshot at ${BACKUP_DIR}" >&2
-  exit 1
-fi
+# Same order as CI: nothing is tagged or recorded while pending (a pending rollout
+# without its snapshot was refused above). Mark verified, then settle the rollback tags
+# in .deploy-previous-images.json and delete the snapshot.
 promote write
-if [ -d "${BACKUP_DIR}" ] && ! python3 -B "${BACKUP_DIR}/pet_runtime.py" cleanup-rollback-tags "${BACKUP_DIR}" "${ROLLOUT_ID}" < /dev/null; then
-  echo "ERROR: Rollout ${ROLLOUT_ID} verified, but its rollback image tags were not removed; snapshot kept at ${BACKUP_DIR}" >&2
+if [ -d "${BACKUP_DIR}" ]; then
+  SETTLE=("${BACKUP_DIR}/pet_runtime.py" settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}")
+else
+  SETTLE=(scripts/pet_runtime.py retire-old-tags)
+fi
+if ! (cd "${DEPLOY_DIR}" && python3 -B "${SETTLE[@]}" < /dev/null); then
+  echo "ERROR: Rollout ${ROLLOUT_ID} verified, but its rollback image tags were not settled; rerun keeps going from .deploy-previous-images.json" >&2
   exit 1
 fi
 rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
