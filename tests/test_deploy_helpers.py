@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import tempfile
@@ -433,7 +434,8 @@ class DeployStorageTest(unittest.TestCase):
                 mock.patch.object(self.ci, 'stream_tar_fenced_remote') as stage:
             with self.assertRaisesRegex(RuntimeError, 'storage guard'):
                 self.ci.sync_and_rollout_remote(REPO_ROOT, 'fixture', [], 'test', lock_ctx=lock, pending={'rolloutId':'unit'})
-            self.assertIn('preflight(root, fence, _fsync_dir)', run.call_args.args[0][-1])
+            self.assertIn('preflight(root, fence, _fsync_dir)', json.loads(run.call_args.kwargs['input'])['script'])
+            self.assertLess(len(' '.join(run.call_args.args[0])), 1000)
             stage.assert_not_called()
 
     def test_limited_cleanup_preserves_in_use_tagged_foreign_and_rollback_images(self):
@@ -499,16 +501,20 @@ class DeployStorageTest(unittest.TestCase):
                 self.assertTrue(backup.exists())
                 clean.assert_not_called()
             state.write_text(json.dumps(verified))
-            s.cleanup_verified(self.root, 'unit', 'a'*40, self.fence, self.sync)
-            self.assertFalse(backup.exists())
-            self.assertEqual(json.loads((self.root / s.PREVIOUS).read_bytes()), ids)
-            clean.assert_called_once()
-            backup.mkdir()
             live = 'sha256:' + 'b'*64
-            (backup / 'prev-images.json').write_text(json.dumps(dict(legacy, hubImageId=live)))
-            with mock.patch.object(s, 'docker', return_value=live):
+            slots = dict(hubStableTag='', hubStableImageId='', pingvinStableTag='', pingvinStableImageId='')
+            with mock.patch.object(pet, 'container_image', return_value=live):
                 s.cleanup_verified(self.root, 'unit', 'a'*40, self.fence, self.sync)
-            self.assertEqual(json.loads((self.root / s.PREVIOUS).read_bytes()), ids, 'config-only update lost rollback ID')
+            self.assertFalse(backup.exists())
+            self.assertEqual(json.loads((self.root / s.PREVIOUS).read_bytes()), dict(ids, **slots))
+            clean.assert_called_once()
+            self.sync.assert_called_with(self.root)
+            backup.mkdir()
+            (backup / 'prev-images.json').write_text(json.dumps(dict(legacy, hubImageId=live)))
+            with mock.patch.object(pet, 'container_image', return_value=live):
+                s.cleanup_verified(self.root, 'unit', 'a'*40, self.fence, self.sync)
+            self.assertEqual(json.loads((self.root / s.PREVIOUS).read_bytes()), dict(ids, **slots),
+                             'config-only update lost rollback ID')
 
     def test_preflight_payload_uses_stdin_and_fails_without_echoing_sqlite_details(self):
         import io
@@ -1125,54 +1131,148 @@ class Docker29RollbackTagTest(unittest.TestCase):
         for name in ('.last-deployed-commit.json', '.last-verified-commit.json'):
             (self.root / name).write_text(json.dumps(verified))
 
-    def promote(self, rollout, backup):
+    def promote(self, rollout, backup, path='ci'):
+        # Both settlement paths: CI cleanup_verified, or deploy.sh's settle-verified CLI.
         self.verified(rollout)
-        with mock.patch.object(self.storage, 'clean') as clean:
-            self.storage.cleanup_verified(self.root, rollout, 'a' * 40, mock.Mock(), mock.Mock())
-        clean.assert_called_once()
-        self.assertFalse(backup.exists())
+        if path == 'ci':
+            with mock.patch.object(self.storage, 'clean') as clean:
+                self.storage.cleanup_verified(self.root, rollout, 'a' * 40, mock.Mock(), mock.Mock())
+            clean.assert_called_once()
+            self.assertFalse(backup.exists())
+        else:
+            with mock.patch.object(Path, 'cwd', return_value=self.root):
+                self.pet.main('settle-verified', str(backup), rollout)
+            shutil.rmtree(backup)
 
-    def test_cleanup_verified_keeps_previous_stable_image_resolvable(self):
+    def record(self):
+        return json.loads((self.root / self.pet.PREVIOUS).read_text())
+
+    STABLE_HUB, STABLE_PINGVIN = 'home-hub-family-hub-pet:prev-stable-hub', 'home-hub-pingvin-share:prev-stable-pingvin'
+
+    def test_previous_stable_slot_rotates_consistently_across_ci_and_manual_paths(self):
         d = self.docker
-        stable_hub, stable_pingvin = 'home-hub-family-hub-pet:prev-stable-hub', 'home-hub-pingvin-share:prev-stable-pingvin'
+        self.assertEqual(self.pet.PREVIOUS, self.storage.PREVIOUS)
         self.pet.snapshot_images(self.root, self.backup)
         self.release_new_images()
-        self.promote(self.ROLLOUT, self.backup)
+        self.promote(self.ROLLOUT, self.backup, 'ci')
         self.assertEqual(d.temporary_tags(), [])
-        self.assertEqual((d.tags[stable_hub], d.tags[stable_pingvin]), (self.OLD_HUB, self.OLD_PINGVIN))
+        self.assertEqual((d.tags[self.STABLE_HUB], d.tags[self.STABLE_PINGVIN]), (self.OLD_HUB, self.OLD_PINGVIN))
         self.assertEqual(d.resolve(self.OLD_HUB), self.OLD_HUB, 'previous stable image survives containerd GC')
-        self.assertEqual(json.loads((self.root / self.storage.PREVIOUS).read_text())['hubImageId'], self.OLD_HUB)
+        first = dict(hubImageId=self.OLD_HUB, hubStableTag=self.STABLE_HUB, hubStableImageId=self.OLD_HUB,
+                     pingvinImageId=self.OLD_PINGVIN, pingvinStableTag=self.STABLE_PINGVIN,
+                     pingvinStableImageId=self.OLD_PINGVIN)
+        self.assertEqual(self.record(), first)
         self.assertEqual((d.tags[d.HUB], d.containers['home-family-hub'][0]), (self.NEW_HUB, self.NEW_HUB))
-        # Config-only release reusing the same digests: the older distinct image stays pinned.
-        second = self.make_backup('ci-config-only')
+        # Manual deploy.sh, config-only (same digests): the older distinct image stays pinned and recorded.
+        second = self.make_backup('manual-config-only')
         self.pet.snapshot_images(self.root, second)
         self.release_new_images()
-        self.promote('ci-config-only', second)
-        self.assertEqual((d.tags[stable_hub], d.tags[stable_pingvin]), (self.OLD_HUB, self.OLD_PINGVIN))
-        self.assertEqual(d.resolve(self.OLD_HUB), self.OLD_HUB)
+        self.promote('manual-config-only', second, 'manual')
+        self.assertEqual(self.record(), first)
+        self.assertEqual((d.tags[self.STABLE_HUB], d.tags[self.STABLE_PINGVIN]), (self.OLD_HUB, self.OLD_PINGVIN))
         self.assertEqual(d.temporary_tags(), [])
-        # A real new image rotates the slot; the image two releases back may then be reclaimed.
+        # CI again with a new hub image: the managed slot rotates, metadata follows.
         third = self.make_backup('ci-third')
         newest = 'sha256:' + 'e' * 64
         self.pet.snapshot_images(self.root, third)
         self.release_new_images(hub=newest)
-        self.promote('ci-third', third)
-        self.assertEqual((d.tags[stable_hub], d.tags[stable_pingvin]), (self.NEW_HUB, self.OLD_PINGVIN))
+        self.promote('ci-third', third, 'ci')
+        self.assertEqual(self.record(), dict(first, hubImageId=self.NEW_HUB, hubStableImageId=self.NEW_HUB))
+        self.assertEqual((d.tags[self.STABLE_HUB], d.tags[self.STABLE_PINGVIN]), (self.NEW_HUB, self.OLD_PINGVIN))
         self.assertIsNone(d.resolve(self.OLD_HUB))
         self.assertEqual(d.resolve(self.NEW_HUB), self.NEW_HUB)
+        # And the manual path rotates the slot the CI path recorded.
+        fourth = self.make_backup('manual-fourth')
+        self.pet.snapshot_images(self.root, fourth)
+        self.release_new_images(hub=newest, pingvin='sha256:' + '9' * 64)
+        self.promote('manual-fourth', fourth, 'manual')
+        self.assertEqual(self.record(), dict(first, hubImageId=self.NEW_HUB, hubStableImageId=self.NEW_HUB,
+                                             pingvinImageId=self.NEW_PINGVIN, pingvinStableImageId=self.NEW_PINGVIN))
+        self.assertEqual(d.tags[self.STABLE_PINGVIN], self.NEW_PINGVIN)
 
-    def test_remote_cleanup_payload_runs_admitted_pet_runtime(self):
+    def settle_refused(self, pattern):
+        self.verified(self.ROLLOUT)
+        before = (self.root / self.pet.PREVIOUS).read_bytes() if (self.root / self.pet.PREVIOUS).exists() else None
+        writes = len(self.docker.mutations())
+        with mock.patch.object(self.storage, 'clean') as clean:
+            with self.assertRaisesRegex(RuntimeError, pattern):
+                self.storage.cleanup_verified(self.root, self.ROLLOUT, 'a' * 40, mock.Mock(), mock.Mock())
+        clean.assert_not_called()
+        self.assertEqual(len(self.docker.mutations()), writes, 'every service is checked before the first write')
+        after = (self.root / self.pet.PREVIOUS).read_bytes() if (self.root / self.pet.PREVIOUS).exists() else None
+        self.assertEqual(after, before)
+        self.assertTrue(self.backup.exists())
+        self.assertEqual(self.docker.temporary_tags(), [self.tag('hub'), self.tag('pingvin')])
+
+    def test_unmanaged_or_drifted_stable_slots_are_never_overwritten(self):
+        d = self.docker
+        foreign = 'sha256:' + 'f' * 64
+        self.pet.snapshot_images(self.root, self.backup)
+        self.release_new_images()
+        # An unknown owner already uses the pingvin slot name (no managed record at all).
+        d.tags[self.STABLE_PINGVIN] = foreign
+        d.images.add(foreign)
+        self.settle_refused('not managed by this deployment')
+        self.assertEqual(d.tags[self.STABLE_PINGVIN], foreign)
+        self.assertNotIn(self.STABLE_HUB, d.tags, 'the hub slot was not written either')
+        # A managed slot whose tag was moved elsewhere (drift) is refused too.
+        del d.tags[self.STABLE_PINGVIN]
+        record = dict(hubImageId=self.OLD_HUB, hubStableTag=self.STABLE_HUB, hubStableImageId=self.OLD_HUB,
+                      pingvinImageId='', pingvinStableTag='', pingvinStableImageId='')
+        (self.root / self.pet.PREVIOUS).write_text(json.dumps(record))
+        d.tags[self.STABLE_HUB] = foreign
+        self.settle_refused('not managed by this deployment or has drifted')
+        self.assertEqual(d.tags[self.STABLE_HUB], foreign)
+
+    def test_config_only_release_requires_intact_managed_slot(self):
+        d = self.docker
+        record = dict(hubImageId=self.NEW_HUB, hubStableTag=self.STABLE_HUB, hubStableImageId=self.NEW_HUB,
+                      pingvinImageId='', pingvinStableTag='', pingvinStableImageId='')
+        (self.root / self.pet.PREVIOUS).write_text(json.dumps(record))
+        self.pet.snapshot_images(self.root, self.backup)  # live images are reused: config-only release
+        for broken in (None, 'sha256:' + 'f' * 64):  # managed slot deleted, or moved
+            with self.subTest(broken=broken):
+                if broken:
+                    d.tags[self.STABLE_HUB] = broken
+                    d.images.add(broken)
+                else:
+                    d.tags.pop(self.STABLE_HUB, None)
+                self.settle_refused('missing or has drifted')
+        d.tags[self.STABLE_HUB] = self.NEW_HUB
+        d.images.add(self.NEW_HUB)
+        self.promote(self.ROLLOUT, self.backup)
+        self.assertEqual(self.record()['hubStableImageId'], self.NEW_HUB)
+        self.assertEqual(self.record()['hubImageId'], self.NEW_HUB)
+
+    def test_remote_cleanup_payload_travels_over_stdin(self):
         import io
         self.pet.snapshot_images(self.root, self.backup)
         self.release_new_images()
         self.verified(self.ROLLOUT)
-        self.assertIn('REMOTE_PET_RUNTIME_MODULE', Path(REPO_ROOT, 'scripts/ci-deploy-to-vm.py').read_text(encoding='utf-8'))
-        payload = self.ci.REMOTE_CLEANUP_BACKUP_SCRIPT.replace(self.ci.REMOTE_VERIFY_LOCK_FUNC, '')
-        data = dict(optDir=str(self.root), lockPath='test', lockToken='test', rolloutId=self.ROLLOUT, gitSha='a' * 40)
-        with mock.patch.dict(sys.modules), mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(data))):
+        sent = {}
+
+        def ssh(cmd, **kw):
+            sent.update(cmd=cmd, input=kw['input'])
+            return SimpleNamespace(returncode=0)
+        lock = SimpleNamespace(assert_locked=mock.Mock(), lock_path='test', token='test')
+        with mock.patch.object(subprocess, 'run', side_effect=ssh), \
+                mock.patch.object(self.ci, 'resolve_ssh_bin', return_value='ssh'):
+            self.ci.run_storage_remote('fixture', ['-T'], str(self.root), lock, self.ci.REMOTE_CLEANUP_BACKUP_SCRIPT,
+                                       rolloutId=self.ROLLOUT, gitSha='a' * 40)
+        command = ' '.join(sent['cmd'])
+        self.assertLess(len(command), 1000, 'far below the Windows 32,767-character command line limit')
+        self.assertNotIn('def settle_verified', command)
+        self.assertGreater(len(sent['input']), 30000, 'the payload embeds pet_runtime.py on stdin')
+        # Run the remote side exactly as sshd would: python3 -B -c <runner> < stdin.
+        envelope = json.loads(sent['input'])
+        envelope['script'] = envelope['script'].replace(
+            self.ci.REMOTE_VERIFY_LOCK_FUNC, 'def _verify_vm_lock(*a):\n    pass\ndef _fsync_dir(p):\n    pass\n')
+        runner = shlex.split(sent['cmd'][-1])[-1]
+        with mock.patch.dict(sys.modules), mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(envelope))):
             del sys.modules['pet_runtime']  # must come from the payload itself
-            exec(payload, {'_verify_vm_lock': mock.Mock(), '_fsync_dir': mock.Mock()})
-        self.assertEqual(self.docker.tags['home-hub-family-hub-pet:prev-stable-hub'], self.OLD_HUB)
+            exec(runner, {})
+        self.assertEqual(self.docker.tags[self.STABLE_HUB], self.OLD_HUB)
+        self.assertEqual(self.record()['hubStableImageId'], self.OLD_HUB)
         self.assertEqual(self.docker.temporary_tags(), [])
         self.assertFalse(self.backup.exists())
 
@@ -1182,7 +1282,7 @@ class Docker29RollbackTagTest(unittest.TestCase):
         self.release_new_images()
         self.verified(self.ROLLOUT)
         # An earlier interrupted settlement already pinned and removed the hub tag.
-        d.tags['home-hub-family-hub-pet:prev-stable-hub'] = d.tags.pop(self.tag('hub'))
+        d.tags[self.STABLE_HUB] = d.tags.pop(self.tag('hub'))
         d.faults['image inspect', self.tag('pingvin')] = 'Cannot connect to the Docker daemon'
         with mock.patch.object(self.storage, 'clean') as clean:
             with self.assertRaises(subprocess.CalledProcessError):
@@ -1190,11 +1290,40 @@ class Docker29RollbackTagTest(unittest.TestCase):
             clean.assert_not_called()
             self.assertTrue(self.backup.exists(), 'snapshot kept for the failed tag')
             d.faults.clear()
-            self.storage.cleanup_verified(self.root, self.ROLLOUT, 'a' * 40, mock.Mock(), mock.Mock())
+            # Stable tags written but the metadata commit interrupted: a rerun completes it.
+            real = self.pet.write_previous
+            with mock.patch.object(self.pet, 'write_previous', side_effect=OSError('disk full')):
+                with self.assertRaisesRegex(OSError, 'disk full'):
+                    self.storage.cleanup_verified(self.root, self.ROLLOUT, 'a' * 40, mock.Mock(), mock.Mock())
+            self.assertEqual(d.tags[self.STABLE_PINGVIN], self.OLD_PINGVIN)
+            self.assertFalse((self.root / self.pet.PREVIOUS).exists())
+            with mock.patch.object(self.pet, 'write_previous', wraps=real):
+                self.storage.cleanup_verified(self.root, self.ROLLOUT, 'a' * 40, mock.Mock(), mock.Mock())
             clean.assert_called_once()
         self.assertIn('already absent: ' + self.tag('hub'), self.printed())
+        self.assertEqual(self.record()['pingvinStableImageId'], self.OLD_PINGVIN)
         self.assertEqual(d.temporary_tags(), [])
         self.assertFalse(self.backup.exists())
+
+    def test_failed_production_retag_is_compensated_and_retry_succeeds(self):
+        d = self.docker
+        self.pet.snapshot_images(self.root, self.backup)
+        self.release_new_images()
+        d.faults['tag', d.PINGVIN] = 'Error response from daemon: write failed'  # the second write
+        with self.assertRaisesRegex(RuntimeError, 'rollback tags kept, rerun the rollback'):
+            self.pet.restore_services(self.root, self.backup)
+        self.assertEqual((d.tags[d.HUB], d.tags[d.PINGVIN]), (self.NEW_HUB, self.NEW_PINGVIN),
+                         'first production tag put back')
+        self.assertEqual(d.containers['home-family-hub'][0], self.NEW_HUB)
+        self.assertEqual(d.temporary_tags(), [self.tag('hub'), self.tag('pingvin')])
+        self.assertEqual([c[3:] for c in d.log if c[2] == 'tag' and c[-1] == d.HUB],
+                         [[self.tag('hub'), d.HUB], [self.NEW_HUB, d.HUB]])
+        del d.faults['tag', d.PINGVIN]
+        self.pet.restore_services(self.root, self.backup)
+        self.pet.cleanup_rollback_tags(self.backup)
+        self.assertEqual((d.tags[d.HUB], d.tags[d.PINGVIN]), (self.OLD_HUB, self.OLD_PINGVIN))
+        self.assertEqual(d.containers['home-pingvin-share'][0], self.OLD_PINGVIN)
+        self.assertEqual(d.temporary_tags(), [])
 
     def test_existing_or_production_named_targets_are_never_overwritten(self):
         d = self.docker
@@ -1240,13 +1369,14 @@ class Docker29RollbackTagTest(unittest.TestCase):
                    dict(hubRollbackTag='home-hub-family-hub-pet@sha256:' + 'e' * 64),
                    dict(hubRollbackTag=None),                       # null entry
                    dict(pingvinRollbackTag=...),                    # only one key present
-                   dict(rolloutId='ci-other-rollout')]
+                   dict(rolloutId='ci-other-rollout'),
+                   dict(hubRollbackTag=..., pingvinRollbackTag=...)]  # rollout id but no tag keys
         for change in corrupt:
             with self.subTest(change=change):
                 self.write_snapshot(**change)
                 for action in (lambda: self.pet.cleanup_rollback_tags(self.backup),
                                lambda: self.pet.restore_services(self.root, self.backup),
-                               lambda: self.pet.settle_verified(self.backup, self.ROLLOUT)):
+                               lambda: self.pet.settle_verified(self.root, self.backup, self.ROLLOUT)):
                     with self.assertRaises((RuntimeError, ValueError)):
                         action()
                 (self.backup / 'prev-images.json').write_text(json.dumps(good))
@@ -1341,17 +1471,20 @@ class Docker29RollbackTagTest(unittest.TestCase):
         d = self.docker
         self.pet.snapshot_images(self.root, self.backup, self.ROLLOUT)
         self.release_new_images()
-        self.pet.main('settle-verified', str(self.backup), self.ROLLOUT)
+        with mock.patch.object(Path, 'cwd', return_value=self.root):
+            self.pet.main('settle-verified', str(self.backup), self.ROLLOUT)
         self.assertEqual(d.temporary_tags(), [])
+        self.assertEqual(self.record()['hubStableTag'], self.STABLE_HUB)
         self.assertEqual(d.tags['home-hub-family-hub-pet:prev-stable-hub'], self.OLD_HUB)
         self.assertEqual(d.tags[d.HUB], self.NEW_HUB)
-        self.pet.main('settle-verified', str(self.backup), self.ROLLOUT)  # idempotent
-        with self.assertRaisesRegex(RuntimeError, 'belongs to another rollout'):
-            self.pet.main('settle-verified', str(self.backup), 'ci-other-rollout')
+        with mock.patch.object(Path, 'cwd', return_value=self.root):
+            self.pet.main('settle-verified', str(self.backup), self.ROLLOUT)  # idempotent
+            with self.assertRaisesRegex(RuntimeError, 'belongs to another rollout'):
+                self.pet.main('settle-verified', str(self.backup), 'ci-other-rollout')
         deploy = Path(REPO_ROOT, 'scripts/deploy.sh').read_text(encoding='utf-8')
         self.assertIn('snapshot-images "$BACKUP_DIR" "$ROLLOUT_ID"', deploy)
         promote = deploy[deploy.index("<< 'REMOTE_PROMOTE'"):]
-        settle = promote.index('settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}"')
+        settle = promote.index('(cd "${DEPLOY_DIR}" && python3 -B "${BACKUP_DIR}/pet_runtime.py" settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}"')
         self.assertLess(promote.index('PYVER\n'), settle)
         self.assertLess(settle, promote.index('rm -rf "${BACKUP_DIR}"'))
 
@@ -1559,8 +1692,9 @@ class RollbackBoundaryTest(unittest.TestCase):
                         except RuntimeError:
                             raise subprocess.CalledProcessError(1, 'verify') from None
                     else:
-                        self.assertIn('cleanup_verified(root,', cmd[-1])
-                        self.assertEqual(json.loads(kw['input'])['gitSha'], args.github_sha)
+                        envelope = json.loads(kw['input'])
+                        self.assertIn('cleanup_verified(root,', envelope['script'])
+                        self.assertEqual(json.loads(envelope['data'])['gitSha'], args.github_sha)
                         events.append('cleanup')
                     return SimpleNamespace(returncode=0)
                 patch(subprocess, 'run', side_effect=dispatch)

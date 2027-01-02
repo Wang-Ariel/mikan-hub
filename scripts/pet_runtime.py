@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 PET = Path('contrib/pet-review')
@@ -84,6 +85,9 @@ SERVICES = (('family-hub', 'hub'), ('pingvin-share', 'pingvin'))
 ROLLBACK_PREFIX = 'rollback-'
 STABLE_PREFIX = 'prev-stable-'
 ROLLBACK_BACKUP = '.deploy-rollback-'
+# Shared by CI (deploy_storage.cleanup_verified) and deploy.sh: the last distinct stable
+# image ID per service, plus the managed prev-stable tag and the image it must point to.
+PREVIOUS = '.deploy-previous-images.json'
 TAG_UNSAFE = re.compile(r'[^A-Za-z0-9_.-]')
 IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
 
@@ -279,9 +283,9 @@ def restore(root, backup):
 def load_snapshot(backup, rollout_id=None):
     previous = json.loads((Path(backup) / 'prev-images.json').read_text(encoding='utf-8'))
     keys = [prefix + 'RollbackTag' for _, prefix in SERVICES]
-    # Legacy only when neither key exists (snapshots written before rollback tags).
-    # A partial, null or foreign entry is a corrupt snapshot, never a legacy one.
-    if any(key in previous for key in keys):
+    # Legacy only without a rollout id and without any rollback tag key (snapshots written
+    # before rollback tags). A partial, null or foreign entry is corrupt, never legacy.
+    if not is_legacy(previous):
         rid = previous.get('rolloutId')
         if not isinstance(rid, str) or not rid or not all(key in previous for key in keys):
             raise RuntimeError('Corrupt rollback snapshot: incomplete rollback tag record')
@@ -301,7 +305,7 @@ def load_snapshot(backup, rollout_id=None):
 
 
 def is_legacy(previous):
-    return not any(prefix + 'RollbackTag' in previous for _, prefix in SERVICES)
+    return 'rolloutId' not in previous and not any(prefix + 'RollbackTag' in previous for _, prefix in SERVICES)
 
 
 def previous_images(root, backup):
@@ -350,14 +354,30 @@ def restore_services(root, backup):
         if image_id(source) != image:
             raise RuntimeError(f'Rollback source {source} is missing or no longer matches the previous '
                                f'{service} image; keep the snapshot for recovery')
-        retag.append((service, source, previous[prefix + 'ImageTag']))
-    for _, source, tag in retag:
-        subprocess.run(DOCKER + ['tag', source, tag], cwd=root, stdin=subprocess.DEVNULL, check=True)
+        tag = previous[prefix + 'ImageTag']
+        retag.append((service, source, tag, image_id(tag)))  # current target, for compensation
+    done = []
+    try:
+        for _, source, tag, current in retag:
+            subprocess.run(DOCKER + ['tag', source, tag], cwd=root, stdin=subprocess.DEVNULL, check=True)
+            done.append((tag, current))
+    except (OSError, subprocess.SubprocessError) as error:
+        # Put already rewritten production tags back; the rollback tags stay for a retry.
+        for tag, current in reversed(done):
+            try:
+                if current:
+                    subprocess.run(DOCKER + ['tag', current, tag], cwd=root, stdin=subprocess.DEVNULL, check=True)
+                else:
+                    subprocess.run(DOCKER + ['image', 'rm', '--no-prune', tag], cwd=root,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+            except (OSError, subprocess.SubprocessError) as undo:
+                log(f'[rollback] ERROR: could not put production tag {tag} back ({undo})')
+        raise RuntimeError('Restoring production image tags failed; rollback tags kept, rerun the rollback') from error
     cmd = compose(root)
     if absent:
         subprocess.run(cmd + ['stop', *absent], cwd=root, stdin=subprocess.DEVNULL, check=True)
     if retag:
-        subprocess.run(cmd + ['up', '-d', '--no-build', '--no-deps', *(service for service, _, _ in retag)],
+        subprocess.run(cmd + ['up', '-d', '--no-build', '--no-deps', *(service for service, *_ in retag)],
                        cwd=root, stdin=subprocess.DEVNULL, check=True)
     verify_restore(root, backup)
 
@@ -383,29 +403,90 @@ def cleanup_rollback_tags(backup, rollout_id=None):
     remove_rollback_tags(load_snapshot(backup, rollout_id))
 
 
-def settle_verified(backup, rollout_id, fence=lambda: None):
-    # Promotion of a verified rollout: move each replaced image to the per-service
-    # prev-stable tag (its only lasting reference on containerd), then drop the rollback tags.
+def fsync_dir(path):
+    if hasattr(os, 'O_DIRECTORY'):  # the deployment hosts are Linux
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def load_previous(root):
+    # Missing or pre-slot records simply have no managed stable tags yet.
+    path = Path(root) / PREVIOUS
+    if path.is_symlink():
+        raise ValueError('Invalid previous image record')
+    record = json.loads(path.read_bytes()) if path.exists() else {}
+    for _, prefix in SERVICES:
+        image, tag, stable = (record.get(prefix + k, '') for k in ('ImageId', 'StableTag', 'StableImageId'))
+        if (not all(isinstance(v, str) for v in (image, tag, stable)) or (image and not IMAGE_ID.fullmatch(image))
+                or bool(tag) != bool(stable) or (stable and not IMAGE_ID.fullmatch(stable))
+                or (tag and not tag.endswith(':' + STABLE_PREFIX + prefix))):
+            raise ValueError('Invalid previous image record')
+    return record, path.exists()
+
+
+def write_previous(root, record, fence, sync_dir):
+    root = Path(root)
+    fence()
+    with tempfile.TemporaryDirectory(dir=root) as stage:
+        tmp = Path(stage) / 'images.json'
+        with tmp.open('x', encoding='utf-8') as f:
+            tmp.chmod(0o600)
+            json.dump(record, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        fence()
+        os.replace(tmp, root / PREVIOUS)
+        sync_dir(root)
+
+
+def settle_verified(root, backup, rollout_id, fence=lambda: None, sync_dir=fsync_dir):
+    # Promotion of a verified rollout (CI and deploy.sh). Keeps the last distinct stable
+    # image per service: recorded in PREVIOUS and, for rollouts with rollback tags, pinned
+    # by the managed prev-stable tag (its only lasting reference on containerd). Order:
+    # check every service, write the stable tags, commit PREVIOUS, then drop rollback tags.
     previous = load_snapshot(backup, rollout_id)
-    if is_legacy(previous):
-        log('[rollback] Legacy snapshot without rollback tags; previous images were not pinned')
-        return
+    legacy = is_legacy(previous)
+    older, known = load_previous(root)
+    record, pins = {}, []
     for service, prefix in SERVICES:
-        image, tag, ref = (previous[prefix + k] for k in ('ImageId', 'ImageTag', 'RollbackTag'))
-        if not image or container_image(service) == image:
-            continue  # new service, or a config-only release: keep the older stable image
-        stable = sibling_ref(tag, STABLE_PREFIX + prefix)
-        if stable in {previous[p + 'ImageTag'] for _, p in SERVICES}:
-            raise RuntimeError('Stable tag equals a production tag')
-        if image_id(stable) != image:
-            if image_id(ref) != image:
-                raise RuntimeError(f'Rollback tag {ref} is missing or moved; cannot keep the previous '
-                                   f'stable {service} image')
+        image, tag = previous[prefix + 'ImageId'], previous[prefix + 'ImageTag']
+        live = container_image(service) if image else ''
+        rotate = bool(image) and image != live
+        # A config-only release reuses the live image: keep the older distinct one.
+        record[prefix + 'ImageId'] = image if rotate or not known else older.get(prefix + 'ImageId', '')
+        managed, managed_id = older.get(prefix + 'StableTag', ''), older.get(prefix + 'StableImageId', '')
+        if rotate and not legacy:
+            stable = sibling_ref(tag, STABLE_PREFIX + prefix)
+            if stable in {previous[p + 'ImageTag'] for _, p in SERVICES}:
+                raise RuntimeError('Stable tag equals a production tag')
+            current = image_id(stable)
+            # Only our own slot may be overwritten, and only while it is what we recorded.
+            # An earlier, interrupted settlement of this rollout may already have written it.
+            if current and current != image and (stable != managed or current != managed_id):
+                raise RuntimeError(f'Stable tag {stable} is not managed by this deployment or has drifted; '
+                                   'refusing to overwrite it')
+            if current != image and image_id(previous[prefix + 'RollbackTag']) != image:
+                raise RuntimeError(f'Rollback tag for {service} is missing or moved; cannot keep the previous '
+                                   'stable image')
+            pins.append((service, previous[prefix + 'RollbackTag'], stable, image, current))
+            managed, managed_id = stable, image
+        elif managed and image_id(managed) != managed_id:
+            raise RuntimeError(f'Managed stable tag {managed} is missing or has drifted; refusing to settle')
+        record[prefix + 'StableTag'], record[prefix + 'StableImageId'] = managed, managed_id
+    for service, ref, stable, image, current in pins:
+        if current != image:
             fence()
             subprocess.run(DOCKER + ['tag', ref, stable], stdin=subprocess.DEVNULL, check=True)
-            if image_id(stable) != image:
-                raise RuntimeError(f'Stable tag {stable} does not resolve to the previous {service} image')
+        if image_id(stable) != image:
+            raise RuntimeError(f'Stable tag {stable} does not resolve to the previous {service} image')
         log(f'[rollback] Previous stable {service} image kept as {stable}')
+    write_previous(root, record, fence, sync_dir)
+    if legacy:
+        log('[rollback] Legacy snapshot without rollback tags; previous images were not pinned')
+        return
     fence()
     remove_rollback_tags(previous)
 
@@ -671,7 +752,7 @@ def main(action, *args):
     if action == 'cleanup-rollback-tags':
         return cleanup_rollback_tags(Path(args[0]), *args[1:2])
     if action == 'settle-verified':
-        return settle_verified(Path(args[0]), args[1])
+        return settle_verified(root, Path(args[0]), args[1])
     if action == 'restore-pending':
         return restore_pending(root, args[0])
     if action == 'switch':

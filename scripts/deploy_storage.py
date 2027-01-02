@@ -166,36 +166,12 @@ def cleanup_verified(root, rollout, sha, fence, sync_dir):
     backup = root / ('.deploy-rollback-' + rollout)
     if backup.is_symlink() or backup.parent != root:
         raise RuntimeError('Invalid rollback directory')
-    # Retain the previous stable IDs across subsequent preflights, not just
-    # during this cleanup. Leave the snapshot intact if metadata is incomplete.
-    images = snapshot_ids(backup / 'prev-images.json')
-    previous = root / PREVIOUS
-    if previous.exists():
-        older = snapshot_ids(previous)
-        # A config-only release may reuse one or both images. Keep the last
-        # distinct stable image for each service, not two copies of the live ID.
-        for key, service in (('hubImageId', 'family-hub'), ('pingvinImageId', 'pingvin-share')):
-            live = docker('inspect', '--type', 'container', '--format', '{{.Image}}', 'home-' + service)
-            if not IMAGE_ID.fullmatch(live):
-                raise ValueError('Unknown live image')
-            if not images[key] or images[key] == live:
-                images[key] = older[key]
-    fence()
-    with tempfile.TemporaryDirectory(dir=root) as stage:
-        tmp = Path(stage) / 'images.json'
-        with tmp.open('x', encoding='utf-8') as f:
-            tmp.chmod(0o600)
-            json.dump(images, f)
-            f.flush()
-            os.fsync(f.fileno())
-        fence()
-        os.replace(tmp, previous)
-        sync_dir(root)
-    fence()
-    # Admitted pet_runtime, bootstrapped by the CI payload: the single implementation that
-    # pins the replaced images as prev-stable and removes this rollout's rollback tags.
+    # Retain the previous stable images across subsequent preflights, not just during
+    # this cleanup. The admitted pet_runtime (bootstrapped by the CI payload, and the same
+    # code deploy.sh runs) records them in PREVIOUS, pins them with the managed prev-stable
+    # tags and removes this rollout's rollback tags. It leaves the snapshot intact on error.
     import pet_runtime
-    pet_runtime.settle_verified(backup, rollout, fence)
+    pet_runtime.settle_verified(root, backup, rollout, fence, sync_dir)
     fence()
     shutil.rmtree(backup)
     clean(root, fence)

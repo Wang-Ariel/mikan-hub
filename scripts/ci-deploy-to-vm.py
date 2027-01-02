@@ -1061,11 +1061,17 @@ def stream_tar_fenced_remote(
         )
 
 
+# The storage payloads (the cleanup one embeds pet_runtime.py) travel over stdin with
+# their request: the command line stays tiny, far below the Windows 32,767-character limit.
+REMOTE_STDIN_RUNNER = ('import io,json,sys; m=json.load(sys.stdin); sys.stdin=io.StringIO(m["data"]); '
+                       'exec(compile(m["script"],"remote-storage","exec"),{"__name__":"__main__"})')
+
+
 def run_storage_remote(ssh_target, ssh_opts, opt_dir, lock_ctx, script, **fields):
     lock_ctx.assert_locked()
     request = dict(optDir=opt_dir, lockPath=lock_ctx.lock_path, lockToken=lock_ctx.token, **fields)
-    proc = subprocess.run([resolve_ssh_bin(), *ssh_opts, ssh_target, f'python3 -B -c {shlex.quote(script)}'],
-                          input=json.dumps(request), text=True)
+    proc = subprocess.run([resolve_ssh_bin(), *ssh_opts, ssh_target, f'python3 -B -c {shlex.quote(REMOTE_STDIN_RUNNER)}'],
+                          input=json.dumps(dict(script=script, data=json.dumps(request))), text=True)
     if proc.returncode:
         raise RuntimeError('Remote deployment storage guard failed')
 

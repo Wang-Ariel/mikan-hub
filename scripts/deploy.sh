@@ -344,8 +344,9 @@ for target in (verified_p, state_p):
     os.replace(tmp, target)
 PYVER
 
-# Keep each replaced image as prev-stable, then drop this rollout's rollback tags.
-if ! python3 -B "${BACKUP_DIR}/pet_runtime.py" settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}" < /dev/null; then
+# Same settlement as CI: record and pin each replaced image as prev-stable in
+# .deploy-previous-images.json, then drop this rollout's rollback tags.
+if ! (cd "${DEPLOY_DIR}" && python3 -B "${BACKUP_DIR}/pet_runtime.py" settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}" < /dev/null); then
   echo "ERROR: Rollout ${ROLLOUT_ID} verified, but its rollback image tags were not settled; snapshot kept at ${BACKUP_DIR}" >&2
   exit 1
 fi
