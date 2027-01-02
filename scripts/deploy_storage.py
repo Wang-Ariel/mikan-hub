@@ -158,39 +158,29 @@ def preflight(root, fence, sync_dir):
         raise RuntimeError('Insufficient root disk space after SQLite backup; refusing rollout')
 
 
+def rollback_dir(root, rollout):
+    backup = root / ('.deploy-rollback-' + rollout)
+    if backup.is_symlink() or backup.parent != root:
+        raise RuntimeError('Invalid rollback directory')
+    return backup
+
+
 def cleanup_verified(root, rollout, sha, fence, sync_dir):
     for name in ('.last-deployed-commit.json', '.last-verified-commit.json'):
         state = json.loads((root / name).read_bytes())
         if (state.get('deployState'), state.get('rolloutId'), state.get('gitSha')) != ('verified', rollout, sha):
             raise RuntimeError('Cleanup requires matching verified deployment records')
-    backup = root / ('.deploy-rollback-' + rollout)
-    if backup.is_symlink() or backup.parent != root:
-        raise RuntimeError('Invalid rollback directory')
-    # Retain the previous stable IDs across subsequent preflights, not just
-    # during this cleanup. Leave the snapshot intact if metadata is incomplete.
-    images = snapshot_ids(backup / 'prev-images.json')
-    previous = root / PREVIOUS
-    if previous.exists():
-        older = snapshot_ids(previous)
-        # A config-only release may reuse one or both images. Keep the last
-        # distinct stable image for each service, not two copies of the live ID.
-        for key, service in (('hubImageId', 'family-hub'), ('pingvinImageId', 'pingvin-share')):
-            live = docker('inspect', '--type', 'container', '--format', '{{.Image}}', 'home-' + service)
-            if not IMAGE_ID.fullmatch(live):
-                raise ValueError('Unknown live image')
-            if not images[key] or images[key] == live:
-                images[key] = older[key]
+    backup = rollback_dir(root, rollout)
+    # Both records say verified. The admitted pet_runtime (bootstrapped by the CI payload,
+    # and the same code deploy.sh runs) keeps each replaced image's rollback tag as its
+    # previous stable image in PREVIOUS and removes the retired tags. On error the
+    # snapshot stays and a rerun continues.
+    import pet_runtime
     fence()
-    with tempfile.TemporaryDirectory(dir=root) as stage:
-        tmp = Path(stage) / 'images.json'
-        with tmp.open('x', encoding='utf-8') as f:
-            tmp.chmod(0o600)
-            json.dump(images, f)
-            f.flush()
-            os.fsync(f.fileno())
+    if backup.exists():
+        pet_runtime.settle_verified(root, backup, rollout, fence, sync_dir)
         fence()
-        os.replace(tmp, previous)
-        sync_dir(root)
-    fence()
-    shutil.rmtree(backup)
+        shutil.rmtree(backup)
+    else:
+        pet_runtime.retire_old_tags(root, fence, sync_dir)
     clean(root, fence)

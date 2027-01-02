@@ -130,7 +130,7 @@ for sub in immich caddy family-hub patches scripts; do
     cp -a "${DEPLOY_DIR}/${sub}" "${BACKUP_DIR}/${sub}"
   fi
 done
-python3 -B "$PET" snapshot-images "$BACKUP_DIR"
+python3 -B "$PET" snapshot-images "$BACKUP_DIR" "$ROLLOUT_ID"
 
 restore_snapshot() {
   echo "ERROR: Rollout ${ROLLOUT_ID} failed — restoring full previous config and container images..." >&2
@@ -151,7 +151,12 @@ restore_snapshot() {
   else
     sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null
   fi
-  rm -rf "${BACKUP_DIR}" 2>/dev/null || true
+  # Last step: until here the rollback tags and snapshot stay, so a rollback can be rerun.
+  if python3 -B "$PET" cleanup-rollback-tags "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
+    rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
+  else
+    echo "ERROR: Services restored, but temporary rollback image tags remain; snapshot kept at ${BACKUP_DIR}" >&2
+  fi
 }
 
 # Keep the swap inside the strict subshell. Testing the subshell with || disables errexit.
@@ -291,7 +296,12 @@ PET="$BACKUP_DIR/pet_runtime.py"
 python3 -B "$PET" restore-services "$BACKUP_DIR"
 sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null || python3 -B "$PET" compose up -d --force-recreate --no-deps caddy < /dev/null
 python3 -B "$PET" restore-pending "$ROLLOUT_ID"
-rm -rf "${BACKUP_DIR}" 2>/dev/null || true
+# Last step: until here the rollback tags and snapshot stay, so a rollback can be rerun.
+if ! python3 -B "$PET" cleanup-rollback-tags "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
+  echo "ERROR: Rollback complete, but temporary rollback image tags remain; snapshot kept at ${BACKUP_DIR}" >&2
+  exit 1
+fi
+rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
 echo "[ROLLBACK OK] Restored previous verified config and container images." >&2
 REMOTE_RB
   exit "${GATE6_RC}"
@@ -308,16 +318,22 @@ BACKUP_DIR="${DEPLOY_DIR}/.deploy-rollback-${ROLLOUT_ID}"
 exec 9>>"${LOCK_FILE}"
 flock -x 9
 
-python3 -B - "${STATE_FILE}" "${VERIFIED_FILE}" "${GIT_SHA}" "${ROLLOUT_ID}" <<'PYVER'
+promote() {
+python3 -B - "${STATE_FILE}" "${VERIFIED_FILE}" "${GIT_SHA}" "${ROLLOUT_ID}" "$1" "${BACKUP_DIR}" <<'PYVER'
 import datetime, json, os, sys
-state_p, verified_p, sha, rid = sys.argv[1:5]
+state_p, verified_p, sha, rid, mode, backup_dir = sys.argv[1:7]
 with open(state_p, "r", encoding="utf-8") as f:
     data = json.load(f)
-if data.get("rolloutId") != rid or data.get("gitSha") != sha or data.get("deployState") != "pending":
+# A verified record of this very rollout means an earlier promotion was interrupted.
+if data.get("rolloutId") != rid or data.get("gitSha") != sha or data.get("deployState") not in ("pending", "verified"):
     raise SystemExit(
         f"ERROR: Cannot promote deploy state: active=({data.get('rolloutId')}, {data.get('gitSha')}, {data.get('deployState')}) "
         f"expected=({rid}, {sha}, pending)"
     )
+if data.get("deployState") == "pending" and not os.path.isfile(os.path.join(backup_dir, "prev-images.json")):
+    raise SystemExit(f"ERROR: Rollout {rid} is pending but its rollback snapshot {backup_dir} is missing; refusing to promote")
+if mode == "check":
+    raise SystemExit(0)
 now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 verified = {
     "gitSha": sha,
@@ -333,8 +349,23 @@ for target in (verified_p, state_p):
         f.write("\n")
     os.replace(tmp, target)
 PYVER
+}
 
-rm -rf "${BACKUP_DIR}" 2>/dev/null || true
+promote check
+# Same order as CI: nothing is tagged or recorded while pending (a pending rollout
+# without its snapshot was refused above). Mark verified, then settle the rollback tags
+# in .deploy-previous-images.json and delete the snapshot.
+promote write
+if [ -d "${BACKUP_DIR}" ]; then
+  SETTLE=("${BACKUP_DIR}/pet_runtime.py" settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}")
+else
+  SETTLE=(scripts/pet_runtime.py retire-old-tags)
+fi
+if ! (cd "${DEPLOY_DIR}" && python3 -B "${SETTLE[@]}" < /dev/null); then
+  echo "ERROR: Rollout ${ROLLOUT_ID} verified, but its rollback image tags were not settled; rerun keeps going from .deploy-previous-images.json" >&2
+  exit 1
+fi
+rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
 REMOTE_PROMOTE
 
 echo "Deploy & verification complete (rollout=${ROLLOUT_ID}, state=verified)!"

@@ -449,7 +449,7 @@ for sub in ('immich', 'caddy', 'family-hub', 'patches', 'scripts'):
     if os.path.isdir(src_sub):
         shutil.copytree(src_sub, os.path.join(backup_dir, sub), dirs_exist_ok=True)
 
-pet_runtime.snapshot_images(root, Path(backup_dir))
+pet_runtime.snapshot_images(root, Path(backup_dir), rollout_id)
 state_p = root / '.last-deployed-commit.json'
 
 def _rollback():
@@ -476,6 +476,8 @@ def _rollback():
         )
     if state_p.exists() and json.loads(state_p.read_text(encoding='utf-8')).get('deployState') == 'pending':
         pet_runtime.restore_pending(root, rollout_id)
+    # Last: an interrupted rollback keeps its tags (and snapshot) and can simply be rerun.
+    pet_runtime.cleanup_rollback_tags(Path(backup_dir), rollout_id)
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 def _verify_live_caddy_routes(live_json_text):
@@ -607,6 +609,11 @@ if rel.returncode != 0:
 
 _verify_vm_lock(lp, tok)
 pet_runtime.restore_pending(root, rollout_id)
+# Last: an interrupted rollback keeps its tags (and snapshot) and can simply be rerun.
+if hasattr(pet_runtime, 'cleanup_rollback_tags'):
+    pet_runtime.cleanup_rollback_tags(Path(backup_dir), rollout_id)
+else:
+    print('[rollback] Snapshot predates rollback image tags; nothing to clean')
 shutil.rmtree(backup_dir, ignore_errors=True)
 print(f'[ROLLBACK OK] Restored previous verified state after failed rollout {rollout_id}')
 """
@@ -630,7 +637,16 @@ except RuntimeError as error:
 except Exception:
     raise SystemExit('Storage preflight failed; check disk and family-hub SQLite backup access') from None
 '''
-REMOTE_CLEANUP_BACKUP_SCRIPT = REMOTE_STORAGE + '''
+# The admitted pet_runtime as an in-memory module, for the verified settlement only.
+REMOTE_PET_RUNTIME_MODULE = (
+    "import types as _types\n"
+    "_pet = _types.ModuleType('pet_runtime')\n"
+    "_pet.__file__ = 'pet_runtime.py'\n"
+    "exec(compile(" + repr(Path(__file__).with_name('pet_runtime.py').read_text(encoding='utf-8'))
+    + ", 'pet_runtime.py', 'exec'), _pet.__dict__)\n"
+    "sys.modules['pet_runtime'] = _pet\n"
+)
+REMOTE_CLEANUP_BACKUP_SCRIPT = REMOTE_STORAGE + REMOTE_PET_RUNTIME_MODULE + '''
 try:
     cleanup_verified(root, d['rolloutId'], d['gitSha'], fence, _fsync_dir)
 except Exception:
@@ -1044,11 +1060,17 @@ def stream_tar_fenced_remote(
         )
 
 
+# The storage payloads (the cleanup one embeds pet_runtime.py) travel over stdin with
+# their request: the command line stays tiny, far below the Windows 32,767-character limit.
+REMOTE_STDIN_RUNNER = ('import io,json,sys; m=json.load(sys.stdin); sys.stdin=io.StringIO(m["data"]); '
+                       'exec(compile(m["script"],"remote-storage","exec"),{"__name__":"__main__"})')
+
+
 def run_storage_remote(ssh_target, ssh_opts, opt_dir, lock_ctx, script, **fields):
     lock_ctx.assert_locked()
     request = dict(optDir=opt_dir, lockPath=lock_ctx.lock_path, lockToken=lock_ctx.token, **fields)
-    proc = subprocess.run([resolve_ssh_bin(), *ssh_opts, ssh_target, f'python3 -B -c {shlex.quote(script)}'],
-                          input=json.dumps(request), text=True)
+    proc = subprocess.run([resolve_ssh_bin(), *ssh_opts, ssh_target, f'python3 -B -c {shlex.quote(REMOTE_STDIN_RUNNER)}'],
+                          input=json.dumps(dict(script=script, data=json.dumps(request))), text=True)
     if proc.returncode:
         raise RuntimeError('Remote deployment storage guard failed')
 
@@ -1480,25 +1502,37 @@ def mark_deploy_verified(args) -> int:
             raise RuntimeError(f"Cannot mark verified: live deploy state SHA ({cur.get('gitSha')}) != {github_sha}")
         if str(cur.get("rolloutId") or "").strip() != rollout_id:
             raise RuntimeError(f"Cannot mark verified: live rolloutId ({cur.get('rolloutId')}) != {rollout_id}")
-        if cur.get("deployState") != "pending":
+        if cur.get("deployState") not in ("pending", "verified"):
             raise RuntimeError(f"Cannot mark verified: live deployState is {cur.get('deployState')!r}, expected 'pending'")
-        # Gate 6 ran outside the lease. Recheck the live container after binding
-        # this pending rollout, before either verified file or snapshot cleanup.
-        lock_ctx.assert_locked()
-        try:
-            subprocess.run([resolve_ssh_bin(), *ssh_opts, args.ssh_target,
-                            f"cd {shlex.quote(remote_opt_dir)} && python3 -B scripts/pet_runtime.py verify"],
-                           stdin=subprocess.DEVNULL, check=True)
-        except subprocess.CalledProcessError:
-            rollback_locked(args.ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx)
-            raise
+        if cur.get("deployState") == "pending":
+            # Gate 6 ran outside the lease. Recheck the live container after binding
+            # this pending rollout, before either verified file or snapshot cleanup.
+            lock_ctx.assert_locked()
+            try:
+                subprocess.run([resolve_ssh_bin(), *ssh_opts, args.ssh_target,
+                                f"cd {shlex.quote(remote_opt_dir)} && python3 -B scripts/pet_runtime.py verify"],
+                               stdin=subprocess.DEVNULL, check=True)
+            except subprocess.CalledProcessError:
+                rollback_locked(args.ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx)
+                raise
+            # Like deploy.sh: a pending rollout is only marked verified with its rollback
+            # snapshot in place (settlement and any later rollback rely on it).
+            snapshot = f"{remote_opt_dir}/.deploy-rollback-{rollout_id}/prev-images.json"
+            found = subprocess.run([resolve_ssh_bin(), *ssh_opts, args.ssh_target, f"test -f {shlex.quote(snapshot)}"],
+                                   stdin=subprocess.DEVNULL)
+            if found.returncode:
+                raise RuntimeError(f"Cannot mark verified: rollout {rollout_id} is pending but its rollback "
+                                   "snapshot is missing")
+        # Nothing is tagged or recorded while the rollout is pending: write both verified
+        # records first, then settle the rollback tags in the cleanup below. A rollout
+        # already verified here resumes an interrupted earlier run.
         lock_ctx.assert_locked()
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         verified = {
             "gitSha": github_sha,
             "rolloutId": rollout_id,
             "deployState": "verified",
-            "verifiedAt": now_iso,
+            "verifiedAt": cur.get("verifiedAt") or now_iso,
             "deployedAt": cur.get("deployedAt") or now_iso,
         }
         write_last_deployed_state_remote(
