@@ -130,7 +130,7 @@ for sub in immich caddy family-hub patches scripts; do
     cp -a "${DEPLOY_DIR}/${sub}" "${BACKUP_DIR}/${sub}"
   fi
 done
-python3 -B "$PET" snapshot-images "$BACKUP_DIR"
+python3 -B "$PET" snapshot-images "$BACKUP_DIR" "$ROLLOUT_ID"
 
 restore_snapshot() {
   echo "ERROR: Rollout ${ROLLOUT_ID} failed — restoring full previous config and container images..." >&2
@@ -334,6 +334,11 @@ for target in (verified_p, state_p):
     os.replace(tmp, target)
 PYVER
 
+# Drop this rollout's temporary rollback image tags; keep the snapshot if any removal fails.
+if ! python3 -B "${BACKUP_DIR}/pet_runtime.py" cleanup-rollback-tags "${BACKUP_DIR}" < /dev/null; then
+  echo "ERROR: Rollout ${ROLLOUT_ID} verified, but its temporary rollback image tags were not removed; snapshot kept at ${BACKUP_DIR}" >&2
+  exit 1
+fi
 rm -rf "${BACKUP_DIR}" 2>/dev/null || true
 REMOTE_PROMOTE
 

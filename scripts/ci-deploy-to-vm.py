@@ -449,7 +449,7 @@ for sub in ('immich', 'caddy', 'family-hub', 'patches', 'scripts'):
     if os.path.isdir(src_sub):
         shutil.copytree(src_sub, os.path.join(backup_dir, sub), dirs_exist_ok=True)
 
-pet_runtime.snapshot_images(root, Path(backup_dir))
+pet_runtime.snapshot_images(root, Path(backup_dir), rollout_id)
 state_p = root / '.last-deployed-commit.json'
 
 def _rollback():

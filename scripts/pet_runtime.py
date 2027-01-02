@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -74,24 +75,115 @@ def requires_snapshot(root):
 SERVICES = (('family-hub', 'hub'), ('pingvin-share', 'pingvin'))
 
 
-def snapshot_images(root, backup):
+# Docker 29 with the containerd image store reclaims an image as soon as its last
+# reference goes away, so a bare sha256 ID of the replaced image cannot be trusted
+# at rollback time. Every protected image is pinned by a per-rollout temporary tag.
+ROLLBACK_PREFIX = 'rollback-'
+ROLLBACK_BACKUP = '.deploy-rollback-'
+TAG_UNSAFE = re.compile(r'[^A-Za-z0-9_.-]')
+ROLLBACK_REF = re.compile(r'[^\s@]+:' + ROLLBACK_PREFIX + r'[A-Za-z0-9_.-]{1,119}')
+
+
+def rollback_suffix(rollout_id):
+    rid = str(rollout_id or '').strip()
+    if not rid:
+        raise ValueError('Missing rollout id for rollback image tags')
+    suffix = ROLLBACK_PREFIX + TAG_UNSAFE.sub('-', rid)
+    if suffix != ROLLBACK_PREFIX + rid or len(suffix) > 128:
+        # Keep distinct rollouts distinct after cleaning or shortening the ID.
+        suffix = suffix[:115] + '-' + hashlib.sha256(rid.encode('utf-8')).hexdigest()[:12]
+    return suffix
+
+
+def rollout_of(backup, rollout_id=None):
+    name = Path(backup).name
+    derived = name[len(ROLLBACK_BACKUP):] if name.startswith(ROLLBACK_BACKUP) else ''
+    if rollout_id and derived and rollout_id != derived:
+        raise ValueError('Rollout id does not match the rollback snapshot directory')
+    return rollout_id or derived
+
+
+def rollback_ref(image_tag, suffix):
+    # Drop the production tag (and any digest), keep registry ports in the repository.
+    repo = image_tag.split('@', 1)[0]
+    head, sep, tail = repo.rpartition(':')
+    if sep and '/' not in tail:
+        repo = head
+    if not repo or any(c.isspace() for c in repo):
+        raise ValueError('Cannot derive a rollback tag from the running image reference')
+    return repo + ':' + suffix
+
+
+def is_rollback_ref(ref, production=''):
+    return bool(ROLLBACK_REF.fullmatch(ref)) and ref != production
+
+
+def image_id(ref):
+    # '' only when Docker positively reports the reference missing; other errors raise.
+    found = subprocess.run(DOCKER + ['image', 'inspect', '--format', '{{.Id}}', ref],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if found.returncode == 0:
+        return found.stdout.strip()
+    if 'no such image' in (found.stderr or '').lower():
+        return ''
+    raise subprocess.CalledProcessError(found.returncode, found.args, found.stdout, found.stderr)
+
+
+def remove_rollback_tags(refs):
+    """Remove only temporary rollback tags. Returns the refs that could not be removed."""
+    failed = []
+    for ref in refs:
+        if not is_rollback_ref(ref):
+            raise ValueError('Refusing to remove a non-rollback image tag')
+        try:
+            if not image_id(ref):
+                print(f'[rollback] Temporary tag already absent: {ref}', file=sys.stderr, flush=True)
+                continue
+            # No force: never delete an image a container still uses.
+            subprocess.run(DOCKER + ['image', 'rm', '--no-prune', ref],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f'[rollback] ERROR: could not remove temporary tag {ref} ({error}); '
+                  f'remove it manually with: docker image rm {ref}', file=sys.stderr, flush=True)
+            failed.append(ref)
+    return failed
+
+
+def snapshot_images(root, backup, rollout_id=None):
     # A missing service is a legitimate baseline only for a non-pet rollout.
     # A Docker error is not proof of absence; list first and inspect present services strictly.
+    suffix = rollback_suffix(rollout_of(backup, rollout_id))
     names = subprocess.check_output(DOCKER + ['ps', '--format', '{{.Names}}'],
                                     stdin=subprocess.DEVNULL, text=True).splitlines()
-    images = {}
-    for service, prefix in SERVICES:
-        name = 'home-' + service
-        image_id = tag = ''
-        if name in names:
-            info = subprocess.check_output(DOCKER + ['inspect', '-f', '{{.Image}} {{.Config.Image}}', name],
-                                           stdin=subprocess.DEVNULL, text=True)
-            image_id, tag = info.strip().split()
-        images[prefix + 'ImageId'] = image_id
-        images[prefix + 'ImageTag'] = tag
-    if requires_snapshot(root) and not all(images.values()):
-        raise RuntimeError('Cannot capture all rollback images')
-    (backup / 'prev-images.json').write_text(json.dumps(images), encoding='utf-8')
+    images, pinned = {}, []
+    try:
+        for service, prefix in SERVICES:
+            name = 'home-' + service
+            image = tag = rollback = ''
+            if name in names:
+                info = subprocess.check_output(DOCKER + ['inspect', '-f', '{{.Image}} {{.Config.Image}}', name],
+                                               stdin=subprocess.DEVNULL, text=True)
+                image, tag = info.strip().split()
+                rollback = rollback_ref(tag, suffix)
+                try:
+                    subprocess.run(DOCKER + ['tag', image, rollback], stdin=subprocess.DEVNULL, check=True)
+                    pinned.append(rollback)
+                    pinned_id = image_id(rollback)
+                except (OSError, subprocess.SubprocessError) as error:
+                    raise RuntimeError(f'Cannot pin the {service} rollback image with tag {rollback}; '
+                                       'refusing rollout') from error
+                if pinned_id != image:
+                    raise RuntimeError(f'Rollback tag {rollback} does not resolve to the running {service} image')
+            images[prefix + 'ImageId'] = image
+            images[prefix + 'ImageTag'] = tag
+            images[prefix + 'RollbackTag'] = rollback
+        if requires_snapshot(root) and not all(images.values()):
+            raise RuntimeError('Cannot capture all rollback images')
+        (backup / 'prev-images.json').write_text(json.dumps(images), encoding='utf-8')
+    except BaseException:
+        # Without a snapshot file nothing else knows about these tags.
+        remove_rollback_tags(pinned)
+        raise
 
 
 def opted_in(root):
@@ -161,7 +253,21 @@ def previous_images(root, backup):
         image, tag = previous[prefix + 'ImageId'], previous[prefix + 'ImageTag']
         if bool(image) != bool(tag) or (not image and requires_snapshot(root)):
             raise RuntimeError('Incomplete rollback snapshot')
+        check_rollback_tag(previous, prefix)
     return previous
+
+
+def check_rollback_tag(previous, prefix):
+    # Snapshots written before rollback tags existed have no key at all.
+    rollback = previous.get(prefix + 'RollbackTag')
+    if rollback is not None and (bool(rollback) != bool(previous.get(prefix + 'ImageId')) or (
+            rollback and not is_rollback_ref(rollback, previous.get(prefix + 'ImageTag', '')))):
+        raise RuntimeError('Invalid rollback tag in snapshot')
+
+
+def rollback_tags(previous):
+    return [previous[prefix + 'RollbackTag'] for _, prefix in SERVICES
+            if previous.get(prefix + 'RollbackTag')]
 
 
 def verify_restore(root, backup):
@@ -190,7 +296,16 @@ def restore_services(root, backup):
     for service, prefix in SERVICES:
         image = previous[prefix + 'ImageId']
         if image:
-            subprocess.run(DOCKER + ['tag', image, previous[prefix + 'ImageTag']],
+            source = previous.get(prefix + 'RollbackTag')
+            if source:
+                if image_id(source) != image:
+                    raise RuntimeError(f'Rollback tag {source} is missing or no longer matches the previous '
+                                       f'{service} image; keep the snapshot for recovery')
+            else:
+                print(f'[rollback] Legacy snapshot without a rollback tag for {service}; retagging by image ID',
+                      file=sys.stderr, flush=True)
+                source = image
+            subprocess.run(DOCKER + ['tag', source, previous[prefix + 'ImageTag']],
                            cwd=root, stdin=subprocess.DEVNULL, check=True)
             present.append(service)
         else:
@@ -202,6 +317,20 @@ def restore_services(root, backup):
         subprocess.run(cmd + ['up', '-d', '--no-build', '--no-deps', *present],
                        cwd=root, stdin=subprocess.DEVNULL, check=True)
     verify_restore(root, backup)
+    # The production tags now hold the restored images. A leftover temporary tag is
+    # reported loudly but must not leave the recovered rollout stuck in pending.
+    if remove_rollback_tags(rollback_tags(previous)):
+        print('[rollback] WARNING: services restored, but temporary rollback tags remain (see above)',
+              file=sys.stderr, flush=True)
+
+
+def cleanup_rollback_tags(backup):
+    # Promotion of a verified rollout: drop its temporary tags, tolerating ones already gone.
+    previous = json.loads((Path(backup) / 'prev-images.json').read_text(encoding='utf-8'))
+    for _, prefix in SERVICES:
+        check_rollback_tag(previous, prefix)
+    if remove_rollback_tags(rollback_tags(previous)):
+        raise RuntimeError('Temporary rollback tag cleanup incomplete; snapshot retained')
 
 
 def restore_pending(root, rollout_id):
@@ -459,9 +588,11 @@ def main(action, *args):
     if action == 'prepare':
         return prepare(root, Path(args[0]), Path(args[1]), args[2])
     if action == 'snapshot-images':
-        return snapshot_images(root, Path(args[0]))
+        return snapshot_images(root, Path(args[0]), *args[1:2])
     if action == 'restore-services':
         return restore_services(root, Path(args[0]))
+    if action == 'cleanup-rollback-tags':
+        return cleanup_rollback_tags(Path(args[0]))
     if action == 'restore-pending':
         return restore_pending(root, args[0])
     if action == 'switch':
