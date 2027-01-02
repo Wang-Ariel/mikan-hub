@@ -23,7 +23,8 @@ RC=0
 SMOKE="$(ssh "$@" "$HOST" "python3 -B '${OPT_DIR}/scripts/deploy_helpers.py' smoke-env '${OPT_DIR}/.env'")" || RC=$?
 [ "$RC" -eq 0 ] || fail "setup (reading smoke settings from the host)" "$RC"
 field() {
-  printf '%s' "$SMOKE" | "$PY" -B -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+  printf '%s' "$SMOKE" | "$PY" -B -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1" \
+    || fail "setup (parsing $1 from the host smoke settings)" "$?"
 }
 ENABLE_IMMICH="$(field ENABLE_IMMICH)"
 ENABLE_ARTIFACT_HOST="$(field ENABLE_ARTIFACT_HOST)"

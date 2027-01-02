@@ -476,6 +476,8 @@ def _rollback():
         )
     if state_p.exists() and json.loads(state_p.read_text(encoding='utf-8')).get('deployState') == 'pending':
         pet_runtime.restore_pending(root, rollout_id)
+    # Last: an interrupted rollback keeps its tags (and snapshot) and can simply be rerun.
+    pet_runtime.cleanup_rollback_tags(Path(backup_dir), rollout_id)
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 def _verify_live_caddy_routes(live_json_text):
@@ -607,6 +609,12 @@ if rel.returncode != 0:
 
 _verify_vm_lock(lp, tok)
 pet_runtime.restore_pending(root, rollout_id)
+# Last: an interrupted rollback keeps its tags (and snapshot) and can simply be rerun.
+cleanup = getattr(pet_runtime, 'cleanup_rollback_tags', None)
+if cleanup:
+    cleanup(Path(backup_dir), rollout_id)
+else:
+    print('[rollback] Snapshot predates rollback image tags; nothing to clean')
 shutil.rmtree(backup_dir, ignore_errors=True)
 print(f'[ROLLBACK OK] Restored previous verified state after failed rollout {rollout_id}')
 """
@@ -630,7 +638,16 @@ except RuntimeError as error:
 except Exception:
     raise SystemExit('Storage preflight failed; check disk and family-hub SQLite backup access') from None
 '''
-REMOTE_CLEANUP_BACKUP_SCRIPT = REMOTE_STORAGE + '''
+# The admitted pet_runtime as an in-memory module, for the verified settlement only.
+REMOTE_PET_RUNTIME_MODULE = (
+    "import types as _types\n"
+    "_pet = _types.ModuleType('pet_runtime')\n"
+    "_pet.__file__ = 'pet_runtime.py'\n"
+    "exec(compile(" + repr(Path(__file__).with_name('pet_runtime.py').read_text(encoding='utf-8'))
+    + ", 'pet_runtime.py', 'exec'), _pet.__dict__)\n"
+    "sys.modules['pet_runtime'] = _pet\n"
+)
+REMOTE_CLEANUP_BACKUP_SCRIPT = REMOTE_STORAGE + REMOTE_PET_RUNTIME_MODULE + '''
 try:
     cleanup_verified(root, d['rolloutId'], d['gitSha'], fence, _fsync_dir)
 except Exception:

@@ -151,7 +151,12 @@ restore_snapshot() {
   else
     sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null
   fi
-  rm -rf "${BACKUP_DIR}" 2>/dev/null || true
+  # Last step: until here the rollback tags and snapshot stay, so a rollback can be rerun.
+  if python3 -B "$PET" cleanup-rollback-tags "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
+    rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
+  else
+    echo "ERROR: Services restored, but temporary rollback image tags remain; snapshot kept at ${BACKUP_DIR}" >&2
+  fi
 }
 
 # Keep the swap inside the strict subshell. Testing the subshell with || disables errexit.
@@ -291,7 +296,12 @@ PET="$BACKUP_DIR/pet_runtime.py"
 python3 -B "$PET" restore-services "$BACKUP_DIR"
 sudo docker exec home-caddy caddy reload --config /etc/caddy/Caddyfile < /dev/null || python3 -B "$PET" compose up -d --force-recreate --no-deps caddy < /dev/null
 python3 -B "$PET" restore-pending "$ROLLOUT_ID"
-rm -rf "${BACKUP_DIR}" 2>/dev/null || true
+# Last step: until here the rollback tags and snapshot stay, so a rollback can be rerun.
+if ! python3 -B "$PET" cleanup-rollback-tags "$BACKUP_DIR" "$ROLLOUT_ID" < /dev/null; then
+  echo "ERROR: Rollback complete, but temporary rollback image tags remain; snapshot kept at ${BACKUP_DIR}" >&2
+  exit 1
+fi
+rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
 echo "[ROLLBACK OK] Restored previous verified config and container images." >&2
 REMOTE_RB
   exit "${GATE6_RC}"
@@ -334,12 +344,12 @@ for target in (verified_p, state_p):
     os.replace(tmp, target)
 PYVER
 
-# Drop this rollout's temporary rollback image tags; keep the snapshot if any removal fails.
-if ! python3 -B "${BACKUP_DIR}/pet_runtime.py" cleanup-rollback-tags "${BACKUP_DIR}" < /dev/null; then
-  echo "ERROR: Rollout ${ROLLOUT_ID} verified, but its temporary rollback image tags were not removed; snapshot kept at ${BACKUP_DIR}" >&2
+# Keep each replaced image as prev-stable, then drop this rollout's rollback tags.
+if ! python3 -B "${BACKUP_DIR}/pet_runtime.py" settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}" < /dev/null; then
+  echo "ERROR: Rollout ${ROLLOUT_ID} verified, but its rollback image tags were not settled; snapshot kept at ${BACKUP_DIR}" >&2
   exit 1
 fi
-rm -rf "${BACKUP_DIR}" 2>/dev/null || true
+rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
 REMOTE_PROMOTE
 
 echo "Deploy & verification complete (rollout=${ROLLOUT_ID}, state=verified)!"

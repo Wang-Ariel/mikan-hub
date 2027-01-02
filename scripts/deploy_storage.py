@@ -18,8 +18,6 @@ KEEP_DATABASES = 5
 CACHE_AGE = '168h'
 IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
 PREVIOUS = '.deploy-previous-images.json'
-# Same format as pet_runtime.ROLLBACK_REF: only these per-rollout tags are ever removed here.
-ROLLBACK_TAG = re.compile(r'[^\s@]+:rollback-[A-Za-z0-9_.-]{1,119}')
 
 
 def docker(*args):
@@ -36,35 +34,6 @@ def snapshot_ids(path):
     if not all(i == '' or IMAGE_ID.fullmatch(i) for i in ids.values()):
         raise ValueError('Invalid rollback image ID')
     return ids
-
-
-def remove_rollback_tags(snapshot, fence):
-    # Verified rollout: its temporary rollback tags are no longer needed. Idempotent:
-    # a tag Docker reports as missing is fine; any other failure keeps the snapshot.
-    data = json.loads(snapshot.read_bytes())
-    failed = []
-    for prefix, service in (('hub', 'family-hub'), ('pingvin', 'pingvin-share')):
-        tag = data.get(prefix + 'RollbackTag') or ''
-        if not tag:
-            continue  # service absent, or a snapshot written before rollback tags existed
-        if not ROLLBACK_TAG.fullmatch(tag) or tag == data.get(prefix + 'ImageTag'):
-            raise ValueError('Invalid rollback tag')
-        try:
-            found = subprocess.run(['sudo', 'docker', 'image', 'inspect', '--format', '{{.Id}}', tag],
-                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
-            if found.returncode:
-                if 'no such image' not in found.stderr.lower():
-                    raise subprocess.CalledProcessError(found.returncode, 'docker image inspect')
-                print(f'[storage] Temporary {service} rollback tag already removed')
-                continue
-            fence()
-            # No force: never delete an image a container still uses.
-            docker('image', 'rm', '--no-prune', tag)
-        except (OSError, subprocess.SubprocessError):
-            print(f'[storage] ERROR: could not remove the temporary {service} rollback tag; snapshot retained')
-            failed.append(service)
-    if failed:
-        raise RuntimeError('Temporary rollback tag cleanup incomplete')
 
 
 def clean_images(root, fence):
@@ -223,7 +192,10 @@ def cleanup_verified(root, rollout, sha, fence, sync_dir):
         os.replace(tmp, previous)
         sync_dir(root)
     fence()
-    remove_rollback_tags(backup / 'prev-images.json', fence)
+    # Admitted pet_runtime, bootstrapped by the CI payload: the single implementation that
+    # pins the replaced images as prev-stable and removes this rollout's rollback tags.
+    import pet_runtime
+    pet_runtime.settle_verified(backup, rollout, fence)
     fence()
     shutil.rmtree(backup)
     clean(root, fence)
