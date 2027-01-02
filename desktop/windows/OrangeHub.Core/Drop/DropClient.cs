@@ -74,7 +74,7 @@ public sealed class DropClient
     {
         var path = string.IsNullOrWhiteSpace(currentDeviceId)
             ? "/api/drop/devices"
-            : $"/api/drop/devices?deviceId={Uri.EscapeDataString(currentDeviceId)}";
+            : $"/api/drop/devices?device={Uri.EscapeDataString(currentDeviceId)}";
 
         using var req = _http.CreateRequest(HttpMethod.Get, path);
         using var resp = await _http.SendAsync(req, ct: ct).ConfigureAwait(false);
@@ -218,6 +218,53 @@ public sealed class DropClient
         }
     }
 
+    /// <summary>
+    /// The multipart body of POST /api/drop/items. Every part name is a quoted string (<c>name="fromDeviceId"</c>):
+    /// family-hub reads only that form (drop-relay.js parsePartHeaders), while MultipartFormDataContent.Add(content,
+    /// name) writes an unquoted token, with which the server sees no fields at all and answers 400. The file name
+    /// goes as RFC 5987 <c>filename*=utf-8''…</c> (which the server prefers) plus a quoted ASCII fallback.
+    /// </summary>
+    internal static MultipartFormDataContent BuildUploadForm(
+        string fromDeviceId, DropTarget target, Stream contentStream, string filename, string mimeType)
+    {
+        var form = new MultipartFormDataContent();
+        if (!string.IsNullOrWhiteSpace(fromDeviceId))
+        {
+            AddTextField(form, "fromDeviceId", fromDeviceId);
+        }
+
+        foreach (var (key, value) in BuildTargetFields(target))
+        {
+            AddTextField(form, key, value);
+        }
+
+        AddTextField(form, "filename", filename);
+
+        var filePart = new StreamContent(contentStream);
+        filePart.Headers.ContentType = MediaTypeHeaderValue.Parse(mimeType);
+        filePart.Headers.ContentDisposition = new ContentDispositionHeaderValue("form-data")
+        {
+            Name = "\"file\"",
+            FileName = "\"" + AsciiFileNameFallback(filename) + "\"",
+            FileNameStar = filename,
+        };
+        form.Add(filePart);
+        return form;
+    }
+
+    private static void AddTextField(MultipartFormDataContent form, string name, string value)
+    {
+        var part = new StringContent(value, Encoding.UTF8);
+        part.Headers.ContentDisposition = new ContentDispositionHeaderValue("form-data") { Name = "\"" + name + "\"" };
+        form.Add(part);
+    }
+
+    private static string AsciiFileNameFallback(string filename)
+    {
+        var chars = filename.Select(c => c is >= ' ' and <= '~' and not '"' and not '\\' ? c : '_').ToArray();
+        return chars.Length == 0 ? "file" : new string(chars);
+    }
+
     private async Task<DropItem> SendStreamAsync(
         string fromDeviceId,
         DropTarget target,
@@ -226,23 +273,7 @@ public sealed class DropClient
         string mimeType,
         CancellationToken ct)
     {
-        using var form = new MultipartFormDataContent();
-        if (!string.IsNullOrWhiteSpace(fromDeviceId))
-        {
-            form.Add(new StringContent(fromDeviceId, Encoding.UTF8), "fromDeviceId");
-        }
-
-        foreach (var (key, value) in BuildTargetFields(target))
-        {
-            form.Add(new StringContent(value, Encoding.UTF8), key);
-        }
-
-        form.Add(new StringContent(filename, Encoding.UTF8), "filename");
-
-        var filePart = new StreamContent(contentStream);
-        filePart.Headers.ContentType = MediaTypeHeaderValue.Parse(mimeType);
-        form.Add(filePart, "file", filename);
-
+        using var form = BuildUploadForm(fromDeviceId, target, contentStream, filename, mimeType);
         using var req = _http.CreateRequest(HttpMethod.Post, "/api/drop/items");
         req.Content = form;
 

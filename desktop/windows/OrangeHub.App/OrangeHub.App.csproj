@@ -8,9 +8,25 @@
     <AssemblyName>MikanHub</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <!-- Do not ship package XML doc files (WebView2 Core/WinForms docs are ~0.7 MB). -->
+    <AllowedReferenceRelatedFileExtensions>.pdb</AllowedReferenceRelatedFileExtensions>
+    <!-- The SDK already places WebView2Loader.dll from the package's runtime assets (next to the exe for a
+         -r win-x64 publish, under runtimes/<rid>/native otherwise); skip the package's extra Content copy,
+         which put a second WebView2Loader.dll into runtimes/win-x64/native of the publish output. -->
+    <WebView2NeverCopyLoaderDllToOutputDirectory>true</WebView2NeverCopyLoaderDllToOutputDirectory>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\OrangeHub.Core\OrangeHub.Core.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" />
+  </ItemGroup>
+  <!-- WinForms only: drop the WPF control assembly the WebView2 package references unconditionally. -->
+  <Target Name="RemoveWebView2Wpf" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
 </Project>

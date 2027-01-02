@@ -10,6 +10,7 @@ using OrangeHub.Core.Config;
 using OrangeHub.Core.Drop;
 using OrangeHub.Core.Http;
 using OrangeHub.Core.Security;
+using OrangeHub.Core.Shell;
 
 namespace OrangeHub.App;
 
@@ -20,15 +21,30 @@ internal static class Program
     {
         ApplicationConfiguration.Initialize();
 
-        if (args.Contains("--register-sendto", StringComparer.OrdinalIgnoreCase))
+        DesktopDataLocation dataLocation;
+        try
         {
-            SendToIntegrator.RegisterSendTo();
+            dataLocation = DesktopDataLocation.FromEnvironment();
+        }
+        catch (ArgumentException ex)
+        {
+            // ArgumentException.Message ends with "(Parameter '...')", which means nothing to the user.
+            var reason = ex.ParamName is null ? ex.Message : ex.Message.Replace($" (Parameter '{ex.ParamName}')", string.Empty);
+            MessageBox.Show($"数据目录设置无效：{reason}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
-        if (args.Contains("--unregister-sendto", StringComparer.OrdinalIgnoreCase))
+        // System integration commands run only once the data directory is known, never for an isolated one,
+        // and only from the allowlist as the sole argument.
+        if (SystemIntegrationCommandLine.Mentions(args))
         {
-            SendToIntegrator.UnregisterSendTo();
+            var result = SystemIntegrationCommandLine.Run(args, dataLocation, new SendToActions());
+            if (result.Status != SystemIntegrationCommandStatus.Done)
+            {
+                MessageBox.Show(result.Message, "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+
+            Environment.ExitCode = result.ExitCode;
             return;
         }
 
@@ -52,13 +68,28 @@ internal static class Program
             return;
         }
 
-        var sendPaths = ParseSendFileArgs(args);
-        using var bridge = new SingleInstanceBridge();
+        var e2eIndex = Array.FindIndex(args, a => string.Equals(a, "--e2e", StringComparison.OrdinalIgnoreCase));
+        var e2eArgs = e2eIndex >= 0 ? args[(e2eIndex + 1)..] : null;
+        var sendPaths = e2eArgs is null ? ParseSendFileArgs(args) : Array.Empty<string>();
+        var openRoute = GetArgValue(args, "--open");
+        using var bridge = new SingleInstanceBridge(dataLocation.InstanceNameSuffix);
+        if (e2eArgs is not null && bridge.IsPrimaryInstance)
+        {
+            MessageBox.Show("--e2e 只能发给已在运行的 Mikan Hub 测试实例。", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
         if (!bridge.IsPrimaryInstance)
         {
-            var cmd = sendPaths.Length > 0
+            var cmd = e2eArgs is not null
+                ? new IpcCommand("e2e", e2eArgs)
+                : sendPaths.Length > 0
                 ? new IpcCommand("send", sendPaths)
-                : new IpcCommand("activate", Array.Empty<string>());
+                : openRoute is not null
+                    ? new IpcCommand("open", new[] { openRoute })
+                    : new IpcCommand("activate", Array.Empty<string>());
+            // Let the running instance bring its window to the foreground.
+            AllowSetForegroundWindow(AsfwAny);
             // P2-05: Never silently drop failed IPC forwarding
             if (!bridge.TryForwardToPrimary(cmd))
             {
@@ -71,19 +102,65 @@ internal static class Program
             return;
         }
 
-        var configStore = new JsonConfigStore();
+        var configStore = new JsonConfigStore(dataLocation.DataDirectory);
         var cfg = configStore.Load();
-        var sessionStore = new DpapiSessionStore();
+        var sessionStore = new DpapiSessionStore(dataLocation.DataDirectory);
         using var http = new OrangeHubHttpClient(sessionStore, string.IsNullOrWhiteSpace(cfg.ServerUrl) ? null : cfg.ServerUrl);
         using var coordinator = new DropCoordinator(configStore, http);
         var shellHost = new MainShellHost(configStore, http);
-        using var trayController = new TrayApplicationController(configStore, http, coordinator, shellHost);
+        var log = new DesktopLog(dataLocation.LogsDirectory);
+        log.Info($"Mikan Hub desktop starting (isolated data directory: {dataLocation.IsIsolated}).");
+        var testSwitches = WebShellTestSwitches.Parse(Environment.GetEnvironmentVariable, dataLocation.IsIsolated);
+        foreach (var warning in testSwitches.Warnings)
+        {
+            log.Warn(warning);
+        }
 
-        bridge.CommandReceived += cmd => trayController.HandleIpcCommand(cmd);
+        if (testSwitches.AnyEnabled)
+        {
+            log.Warn($"Test switches active: {testSwitches}");
+        }
+
+        using var mainWindow = new WebView2MainForm(dataLocation, log, testSwitches);
+        shellHost.RegisterMainSurface(mainWindow);
+        if (dataLocation.IsIsolated)
+        {
+            log.Warn("Isolated data directory: Send To, the HKCU context menu and the global hotkey are left untouched.");
+        }
+
+        Action<Uri>? loginBrowserOverride = testSwitches.ExternalBrowserLogOnly
+            ? uri => log.Info($"[test] External browser suppressed (login authorization): {uri}")
+            : null;
+        using var trayController = new TrayApplicationController(
+            configStore, http, coordinator, shellHost, systemIntegrationEnabled: !dataLocation.IsIsolated, loginBrowserOverride);
+
+        var e2eHooks = testSwitches.E2eHooks ? new E2eTestHooks(trayController, mainWindow, http, dataLocation, log) : null;
+        mainWindow.SignedOutInWeb += trayController.HandleWebSignedOut;
+        mainWindow.NativeDropRequested += trayController.HandleNativeDropRequested;
+        mainWindow.UserWarning += trayController.ShowMainWindowWarning;
+        log.WriteFailed += trayController.ShowMainWindowWarning;
+        bridge.CommandReceived += cmd =>
+        {
+            if (string.Equals(cmd.Action, "e2e", StringComparison.OrdinalIgnoreCase))
+            {
+                if (e2eHooks is null)
+                {
+                    log.Warn("Ignored an e2e command: E2E hooks are off.");
+                }
+                else
+                {
+                    e2eHooks.Handle(cmd);
+                }
+
+                return;
+            }
+
+            trayController.HandleIpcCommand(cmd);
+        };
         bridge.StartListening();
 
         // P1-05: Observe startup task cleanly via UI-thread synchronization
-        var initTask = trayController.InitializeAsync(sendPaths);
+        var initTask = trayController.InitializeAsync(sendPaths, openRoute);
         _ = initTask.ContinueWith(t =>
         {
             if (t.Exception is not null)
@@ -97,6 +174,7 @@ internal static class Program
         }, TaskContinuationOptions.OnlyOnFaulted);
 
         Application.Run(trayController);
+        log.Info("Mikan Hub desktop exited.");
 
         // P1-07 & P2-07: Cancel in-flight coordinator operations & stop all background workers on exit
         coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
@@ -215,6 +293,18 @@ internal static class Program
             timer.Start();
         };
     }
+
+    private sealed class SendToActions : ISystemIntegrationActions
+    {
+        public void RegisterSendTo() => SendToIntegrator.RegisterSendTo();
+
+        public void UnregisterSendTo() => SendToIntegrator.UnregisterSendTo();
+    }
+
+    private const int AsfwAny = -1;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int processId);
 
     private static string? GetArgValue(string[] args, string key)
     {

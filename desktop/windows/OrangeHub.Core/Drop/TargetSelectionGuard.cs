@@ -118,6 +118,13 @@ public static class TargetSelectionGuard
         return new TargetResolutionResult(null, PreviousTargetMissing: false, WarningMessage: null);
     }
 
+    /// <summary>
+    /// Own devices that may be offered as send targets: everything in <c>MyDevices</c> except this device.
+    /// Used by the send picker so the local machine is never selectable as a target.
+    /// </summary>
+    public static IReadOnlyList<DropDevice> SelectableOwnDevices(DropDeviceList directory)
+        => directory.MyDevices.Where(d => !d.IsThis).ToList();
+
     public static bool IsTargetStillAvailable(DropTarget? target, DropDeviceList directory)
     {
         if (target is null) return false;

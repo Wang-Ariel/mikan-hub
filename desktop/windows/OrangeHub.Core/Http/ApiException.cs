@@ -9,6 +9,12 @@ public sealed class ApiException : Exception
     public string ErrorCode { get; }
     public string? ResponseBody { get; }
 
+    /// <summary>The credentials the failed request was sent with; a 401 only ends the session while they are current.</summary>
+    public SessionVersion? RequestSession { get; init; }
+
+    /// <summary>The tray session epoch the failed request was sent with.</summary>
+    public long? SessionEpoch => RequestSession?.Epoch;
+
     public ApiException(HttpStatusCode statusCode, string errorCode, string message, string? responseBody = null)
         : base(message)
     {
@@ -59,6 +65,9 @@ public sealed class ApiException : Exception
             }
         }
 
-        return new ApiException(response.StatusCode, errorCode, message, body);
+        return new ApiException(response.StatusCode, errorCode, message, body)
+        {
+            RequestSession = OrangeHubHttpClient.SessionVersionOf(response.RequestMessage),
+        };
     }
 }

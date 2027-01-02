@@ -86,6 +86,23 @@ public sealed class MainShellHost : IMainShellHost
         await surface.OpenRouteAsync(relativeRoute, _context, ct).ConfigureAwait(false);
     }
 
+    /// <summary>Brings an already opened main window to the foreground; false when there is none.</summary>
+    public bool TryActivateMainSurface() => CurrentLifecycle()?.TryActivateExisting() ?? false;
+
+    /// <summary>Tells the main surface the tray signed out so the web session is cleared too.</summary>
+    public void NotifyTraySignedOut() => CurrentLifecycle()?.OnTraySignedOut();
+
+    /// <summary>Flushes and closes the main surface for good (tray exit only); false when the user cancelled.</summary>
+    public Task<bool> ShutdownMainSurfaceAsync() => CurrentLifecycle()?.ShutdownAsync() ?? Task.FromResult(true);
+
+    private IWebShellSurfaceLifecycle? CurrentLifecycle()
+    {
+        lock (_sync)
+        {
+            return _mainSurface as IWebShellSurfaceLifecycle;
+        }
+    }
+
     public async Task StartBackgroundWorkersAsync(CancellationToken ct = default)
     {
         await _workerLifecycleGate.WaitAsync(ct).ConfigureAwait(false);

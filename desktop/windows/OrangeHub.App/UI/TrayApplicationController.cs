@@ -34,15 +34,27 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private Icon? _currentIcon;
     private SendPickerForm? _activePicker;
+    private readonly Action<Uri>? _loginBrowserOverride;
     private LoginForm? _activeLogin;
     private string? _hotkeyConflictMessage;
 
+    private readonly bool _systemIntegrationEnabled;
+
+    /// <param name="systemIntegrationEnabled">
+    /// False for an isolated (test/portable) data directory: the per-user Windows integration (Send To shortcut,
+    /// HKCU context menu, global hotkey) is neither migrated, registered nor toggled, so such a run never
+    /// changes the user's real setup.
+    /// </param>
     public TrayApplicationController(
         IConfigStore configStore,
         OrangeHubHttpClient http,
         DropCoordinator coordinator,
-        MainShellHost shellHost)
+        MainShellHost shellHost,
+        bool systemIntegrationEnabled = true,
+        Action<Uri>? loginBrowserOverride = null)
     {
+        _systemIntegrationEnabled = systemIntegrationEnabled;
+        _loginBrowserOverride = loginBrowserOverride;
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _http = http ?? throw new ArgumentNullException(nameof(http));
         _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
@@ -58,20 +70,7 @@ public sealed class TrayApplicationController : ApplicationContext
         _menu.Items.Add(_hotkeyNoticeItem);
 
         // Phase 2+ full desktop shell slot — hidden in Phase 1 when no surface module is registered
-        _mainShellItem = new ToolStripMenuItem(_shellHost.MainSurfaceTitle, null, async (_, _) =>
-        {
-            if (_shellHost.HasMainSurface)
-            {
-                try
-                {
-                    await _shellHost.OpenMainShellAsync("/");
-                }
-                catch (Exception ex)
-                {
-                    ShowBalloon("Mikan Hub", $"打开主界面失败：{ex.Message}", ToolTipIcon.Error);
-                }
-            }
-        })
+        _mainShellItem = new ToolStripMenuItem(_shellHost.MainSurfaceTitle, null, (_, _) => RunOnUi(ShowMainShell))
         {
             Visible = _shellHost.HasMainSurface
         };
@@ -84,7 +83,12 @@ public sealed class TrayApplicationController : ApplicationContext
         _menu.Items.Add(_downloadDirItem);
         _menu.Items.Add(new ToolStripSeparator());
 
-        var integrationMenu = new ToolStripMenuItem("系统右键集成（免管理员）");
+        var integrationMenu = new ToolStripMenuItem(_systemIntegrationEnabled
+            ? "系统右键集成（免管理员）"
+            : "系统右键集成（隔离数据目录下已停用）")
+        {
+            Enabled = _systemIntegrationEnabled,
+        };
         _sendToToggleItem = new ToolStripMenuItem(string.Empty, null, (_, _) => ToggleSendToShortcut());
         _contextMenuToggleItem = new ToolStripMenuItem(string.Empty, null, (_, _) => ToggleContextMenu());
         integrationMenu.DropDownItems.Add(_sendToToggleItem);
@@ -97,7 +101,7 @@ public sealed class TrayApplicationController : ApplicationContext
         _menu.Items.Add(accountMenu);
 
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("退出 Mikan Hub", null, (_, _) => ExitThread());
+        _menu.Items.Add("退出 Mikan Hub", null, async (_, _) => await ExitApplicationAsync());
 
         _menu.Opening += (_, _) => RefreshMenuState();
 
@@ -106,11 +110,7 @@ public sealed class TrayApplicationController : ApplicationContext
             ContextMenuStrip = _menu,
             Visible = true
         };
-        _notifyIcon.DoubleClick += (_, _) => RunOnUi(() =>
-        {
-            if (_http.HasSessionCookies) OpenSendPickerWithClipboard();
-            else OpenLoginWindow();
-        });
+        _notifyIcon.DoubleClick += (_, _) => RunOnUi(OnTrayDoubleClick);
 
         _hotkeyManager = new GlobalHotkeyManager();
         _hotkeyManager.HotkeyPressed += () => RunOnUi(OpenSendPickerWithClipboard);
@@ -132,7 +132,7 @@ public sealed class TrayApplicationController : ApplicationContext
         ApplyConnectionState(_http.HasSessionCookies ? DropConnectionState.Connecting : DropConnectionState.Unauthenticated);
     }
 
-    public async Task InitializeAsync(string[]? initialSendFiles = null)
+    public async Task InitializeAsync(string[]? initialSendFiles = null, string? initialRoute = null)
     {
         try
         {
@@ -144,14 +144,21 @@ public sealed class TrayApplicationController : ApplicationContext
                 RunOnUi(() => ShowBalloon("Mikan Hub", loadResult.WarningMessage, ToolTipIcon.Warning));
             }
 
-            // 改名升级：已启用的「发送到」/右键菜单若仍指向旧版 exe，就地改指向当前程序
-            foreach (var warning in SendToIntegrator.RefreshStaleRegistrations())
+            if (_systemIntegrationEnabled)
             {
-                RunOnUi(() => ShowBalloon("小橘传书", warning, ToolTipIcon.Warning));
+                // 改名升级：已启用的「发送到」/右键菜单若仍指向旧版 exe，就地改指向当前程序
+                foreach (var warning in SendToIntegrator.RefreshStaleRegistrations())
+                {
+                    RunOnUi(() => ShowBalloon("小橘传书", warning, ToolTipIcon.Warning));
+                }
             }
 
             // P2-04: Never ignore global hotkey registration conflicts
-            if (!_hotkeyManager.TryRegister(cfg.HotkeyModifiers, cfg.HotkeyVirtualKey))
+            if (!_systemIntegrationEnabled)
+            {
+                _hotkeyConflictMessage = "隔离数据目录：未注册全局快捷键与系统右键集成";
+            }
+            else if (!_hotkeyManager.TryRegister(cfg.HotkeyModifiers, cfg.HotkeyVirtualKey))
             {
                 _hotkeyConflictMessage = "提示：快捷键 Ctrl+Alt+V 已被其他程序占用，可使用托盘菜单或右键「发送到 → 小橘传书」";
                 RunOnUi(() => ShowBalloon("小橘传书", _hotkeyConflictMessage, ToolTipIcon.Warning));
@@ -169,6 +176,10 @@ public sealed class TrayApplicationController : ApplicationContext
                 if (queued.Length > 0)
                 {
                     RunOnUi(() => OpenSendPickerForFiles(queued));
+                }
+                else if (initialRoute is not null)
+                {
+                    RunOnUi(() => _ = OpenMainShellAsync(initialRoute));
                 }
             }
             else
@@ -190,6 +201,11 @@ public sealed class TrayApplicationController : ApplicationContext
     {
         RunOnUi(() =>
         {
+            if (RefusedWhileSigningOut())
+            {
+                return;
+            }
+
             if (string.Equals(command.Action, "send", StringComparison.OrdinalIgnoreCase) && command.Paths.Length > 0)
             {
                 // 文件与文件夹都转给选择器（文件夹在发送时自动打包成 .zip）；找不到的路径也交给选择器如实列出
@@ -210,10 +226,170 @@ public sealed class TrayApplicationController : ApplicationContext
                 }
             }
 
+            if (string.Equals(command.Action, "open", StringComparison.OrdinalIgnoreCase))
+            {
+                _ = OpenMainShellAsync(command.Paths.FirstOrDefault() ?? "/");
+                return;
+            }
+
+            // A second launch without arguments brings the main window to the front.
+            if (_shellHost.HasMainSurface)
+            {
+                ShowMainShell();
+                return;
+            }
+
             if (_http.HasSessionCookies) OpenSendPickerWithClipboard();
             else OpenLoginWindow();
         });
     }
+
+    private void OnTrayDoubleClick()
+    {
+        if (RefusedWhileSigningOut())
+        {
+            return;
+        }
+
+        if (_shellHost.HasMainSurface)
+        {
+            ShowMainShell();
+            return;
+        }
+
+        if (_http.HasSessionCookies) OpenSendPickerWithClipboard();
+        else OpenLoginWindow();
+    }
+
+    /// <summary>Shows the main window as the user left it, or opens the Hub home page the first time.</summary>
+    private void ShowMainShell()
+    {
+        if (RefusedWhileSigningOut())
+        {
+            return;
+        }
+
+        if (_http.HasSessionCookies && _shellHost.TryActivateMainSurface())
+        {
+            return;
+        }
+
+        _ = OpenMainShellAsync("/");
+    }
+
+    /// <summary>Opens the main window at <paramref name="route"/>; signed-out users get the login window instead.</summary>
+    private async Task OpenMainShellAsync(string route)
+    {
+        if (!_shellHost.HasMainSurface || RefusedWhileSigningOut())
+        {
+            return;
+        }
+
+        if (!_http.HasSessionCookies)
+        {
+            OpenLoginWindow();
+            return;
+        }
+
+        try
+        {
+            await _shellHost.OpenMainShellAsync(route);
+        }
+        catch (Exception ex)
+        {
+            ShowBalloon("Mikan Hub", $"打开主界面失败：{ex.Message}", ToolTipIcon.Error);
+        }
+    }
+
+    private bool _exiting;
+
+    /// <summary>Tray exit: the main window flushes its session state while the message loop still runs.</summary>
+    private async Task ExitApplicationAsync()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+
+        _exiting = true;
+        if (!ConfirmEndedSessionDeleted())
+        {
+            // The user cancelled the exit in the local-credentials prompt: keep running.
+            _exiting = false;
+            return;
+        }
+
+        try
+        {
+            if (!await _shellHost.ShutdownMainSurfaceAsync())
+            {
+                // The user cancelled the exit in the main window's sync prompt: keep running.
+                _exiting = false;
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"关闭主界面时出错：{ex.Message}", "Mikan Hub", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        ExitThread();
+    }
+
+    /// <summary>
+    /// Exit reads whether the DPAPI file of an ended session (a sign-out, also one still waiting for the server, or an
+    /// expired session) is still owed a delete (review R5-06): it is retried now, without waiting for the server;
+    /// if it still fails, the user chooses to retry, exit anyway (the next start would restore that session) or
+    /// cancel the exit. Closing the prompt cancels the exit. True when the exit may go on.
+    /// </summary>
+    private bool ConfirmEndedSessionDeleted()
+    {
+        while (_http.RetryPendingStoreClear() is { } error)
+        {
+            var retry = new TaskDialogButton("重试");
+            var exit = new TaskDialogButton("仍然退出");
+            var cancel = new TaskDialogButton("取消退出");
+            var page = new TaskDialogPage
+            {
+                Caption = "Mikan Hub",
+                Heading = "已退出的登录凭据未能从本机删除",
+                Text = $"删除本机加密保存的登录凭据失败：{error.Message}\n\n仍然退出时，下次启动 Mikan Hub 会恢复这次已经退出的登录。",
+                Icon = TaskDialogIcon.Warning,
+                AllowCancel = true,
+                Buttons = { retry, exit, cancel },
+                DefaultButton = retry,
+            };
+            var clicked = TaskDialog.ShowDialog(page, TaskDialogStartupLocation.CenterScreen);
+            if (clicked == exit)
+            {
+                return true;
+            }
+
+            if (clicked != retry)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>The main window asked for 小橘传书: open the native send window (never the web /drop page).</summary>
+    public void HandleNativeDropRequested() => RunOnUi(() =>
+    {
+        if (RefusedWhileSigningOut())
+        {
+            return;
+        }
+
+        if (!_http.HasSessionCookies)
+        {
+            OpenLoginWindow();
+            return;
+        }
+
+        ShowSendPicker(new DropPayload(DropPayloadKind.Empty));
+    });
 
     private async Task StartAuthenticatedServicesAsync()
     {
@@ -231,9 +407,50 @@ public sealed class TrayApplicationController : ApplicationContext
         }
     }
 
+    /// <summary>
+    /// The main window's page signed out and the DPAPI session was cleared, leaving the tray at
+    /// <paramref name="epochAfterClear"/>. If the tray has moved on since (a new sign-in), that newer session is
+    /// left alone.
+    /// </summary>
+    public void HandleWebSignedOut(long epochAfterClear)
+    {
+        RunOnUi(async () =>
+        {
+            if (_http.GetSessionState().Epoch != epochAfterClear)
+            {
+                return;
+            }
+
+            if (_activePicker is not null && !_activePicker.IsDisposed)
+            {
+                _activePicker.Close();
+                _activePicker = null;
+            }
+
+            try
+            {
+                await _coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3));
+                await StopBackgroundWorkersSafelyAsync();
+                ApplyConnectionState(DropConnectionState.Unauthenticated);
+                _shellHost.NotifyTraySignedOut();
+                ShowBalloon("Mikan Hub", "已在主界面退出登录，本机登录凭据已同步清除。", ToolTipIcon.Info);
+            }
+            catch (Exception ex)
+            {
+                ApplyConnectionState(DropConnectionState.Unauthenticated);
+                ShowBalloon("Mikan Hub", $"主界面已退出登录，但停止托盘服务时出错：{ex.Message}", ToolTipIcon.Error);
+            }
+        });
+    }
+
+    /// <summary>Shows a problem reported by the main window.</summary>
+    public void ShowMainWindowWarning(string message) =>
+        RunOnUi(() => ShowBalloon("Mikan Hub", message, ToolTipIcon.Warning));
+
     private void HandleAuthenticationExpired(string? cleanupWarning)
     {
         _ = StopBackgroundWorkersSafelyAsync();
+        _shellHost.NotifyTraySignedOut();
         ApplyConnectionState(DropConnectionState.Unauthenticated);
         if (_activePicker is not null && !_activePicker.IsDisposed)
         {
@@ -265,6 +482,13 @@ public sealed class TrayApplicationController : ApplicationContext
         _hotkeyNoticeItem.Visible = !string.IsNullOrWhiteSpace(_hotkeyConflictMessage);
         _hotkeyNoticeItem.Text = _hotkeyConflictMessage ?? string.Empty;
         _downloadDirItem.Text = DownloadMenuText();
+
+        if (!_systemIntegrationEnabled)
+        {
+            _sendToToggleItem.Text = "（隔离数据目录下不可用）";
+            _contextMenuToggleItem.Text = "（隔离数据目录下不可用）";
+            return;
+        }
 
         _sendToToggleItem.Text = SendToIntegrator.IsSendToRegistered()
             ? "✓ 已注册「发送到 → 小橘传书」（点击移除）"
@@ -314,6 +538,11 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private void OpenFilePickerAndSend()
     {
+        if (RefusedWhileSigningOut())
+        {
+            return;
+        }
+
         if (!_http.HasSessionCookies) { OpenLoginWindow(); return; }
         using var dlg = new OpenFileDialog
         {
@@ -328,6 +557,11 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private void ShowSendPicker(DropPayload payload)
     {
+        if (RefusedWhileSigningOut())
+        {
+            return;
+        }
+
         if (_activePicker is not null && !_activePicker.IsDisposed)
         {
             _activePicker.Close();
@@ -346,19 +580,32 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private void OpenLoginWindow(string? initialNotice = null)
     {
+        if (RefusedWhileSigningOut())
+        {
+            return;
+        }
+
         if (_activeLogin is not null && !_activeLogin.IsDisposed)
         {
             _activeLogin.Activate();
             return;
         }
 
-        var form = new LoginForm(_configStore, _http, demoMode: false, initialNotice: initialNotice);
+        var form = new LoginForm(_configStore, _http, demoMode: false, initialNotice: initialNotice, openBrowser: _loginBrowserOverride);
         _activeLogin = form;
         form.FormClosed += async (_, _) =>
         {
             if (ReferenceEquals(_activeLogin, form)) _activeLogin = null;
+            if (!form.LoginSucceeded && !_http.HasSessionCookies)
+            {
+                // E.g. the server was switched (which clears the tray session) and the sign-in was cancelled.
+                _shellHost.NotifyTraySignedOut();
+            }
+
             if (form.LoginSucceeded)
             {
+                // A new sign-in replaces the previous session: the main window must not keep the old one.
+                _shellHost.NotifyTraySignedOut();
                 try
                 {
                     // P1-05 & P2-07: Start both coordinator and registered background workers on first login
@@ -379,41 +626,98 @@ public sealed class TrayApplicationController : ApplicationContext
         form.Activate();
     }
 
+    private bool _signingOut;
+
+    /// <summary>
+    /// During a tray sign-out every entry point (main window, send window, login, IPC, hotkey) is refused with a
+    /// message, so nothing can reopen or use the session that is being signed out.
+    /// </summary>
+    private bool RefusedWhileSigningOut()
+    {
+        if (!_signingOut)
+        {
+            return false;
+        }
+
+        ShowBalloon("Mikan Hub", "正在退出登录，请稍候再试。", ToolTipIcon.Info);
+        return true;
+    }
+
     private async Task LogoutAsync()
     {
-        // P1-07: Synchronously close any open SendPickerForm (cancelling its send CTS) BEFORE stopping coordinator
-        RunOnUiSync(() =>
+        if (_signingOut)
         {
-            if (_activePicker is not null && !_activePicker.IsDisposed)
-            {
-                _activePicker.Close();
-                _activePicker = null;
-            }
-        });
+            return;
+        }
 
-        await _coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3));
-        await StopBackgroundWorkersSafelyAsync();
-
+        // The session becomes unusable locally first (new epoch, no cookies published): the main window's page
+        // session ends at this commit, and nothing can reopen it while the remote revoke runs.
+        _signingOut = true;
+        // One ticket for the whole sign-out (review R4-06); the DPAPI file is deleted here, before any wait.
+        var ticket = _http.BeginSignOut();
         try
         {
-            var auth = new DesktopAuthClient(_http);
-            await auth.LogoutAsync();
-            RunOnUi(() =>
+            // P1-07: Synchronously close any open SendPickerForm (cancelling its send CTS) BEFORE stopping coordinator.
+            // A sign-in already in progress is cancelled too (closing the login window cancels its polling); the
+            // client refuses to commit a sign-in until this sign-out has ended.
+            RunOnUiSync(() =>
             {
-                ApplyConnectionState(DropConnectionState.Unauthenticated);
-                ShowBalloon("Mikan Hub", "已退出登录并清除本地加密会话。", ToolTipIcon.Info);
+                if (_activePicker is not null && !_activePicker.IsDisposed)
+                {
+                    _activePicker.Close();
+                    _activePicker = null;
+                }
+
+                if (_activeLogin is not null && !_activeLogin.IsDisposed)
+                {
+                    _activeLogin.Close();
+                    _activeLogin = null;
+                }
             });
+            ResetMainWindowAfterSignOut();
+
+            await _coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(3));
+            await StopBackgroundWorkersSafelyAsync();
+
+            try
+            {
+                var auth = new DesktopAuthClient(_http);
+                await auth.LogoutAsync(ticket);
+                RunOnUi(() =>
+                {
+                    ApplyConnectionState(DropConnectionState.Unauthenticated);
+                    ShowBalloon("Mikan Hub", "已退出登录并清除本地加密会话。", ToolTipIcon.Info);
+                });
+            }
+            catch (Exception ex)
+            {
+                // P1-04: Never report logout succeeded when local DPAPI file removal failed
+                RunOnUi(() =>
+                {
+                    ApplyConnectionState(DropConnectionState.Unauthenticated);
+                    ShowBalloon("Mikan Hub", $"退出登录时清理本地凭据文件失败：{ex.Message}", ToolTipIcon.Error);
+                });
+            }
+        }
+        finally
+        {
+            // Success or failure, the main window is reset again for the final session version.
+            ResetMainWindowAfterSignOut();
+            _signingOut = false;
+        }
+    }
+
+    private void ResetMainWindowAfterSignOut() => RunOnUiSync(() =>
+    {
+        try
+        {
+            _shellHost.NotifyTraySignedOut();
         }
         catch (Exception ex)
         {
-            // P1-04: Never report logout succeeded when local DPAPI file removal failed
-            RunOnUi(() =>
-            {
-                ApplyConnectionState(DropConnectionState.Unauthenticated);
-                ShowBalloon("Mikan Hub", $"退出登录时清理本地凭据文件失败：{ex.Message}", ToolTipIcon.Error);
-            });
+            ShowBalloon("Mikan Hub", $"清除主界面登录状态失败：{ex.Message}", ToolTipIcon.Error);
         }
-    }
+    });
 
     // 显示实际收件目录：老配置仍可能是 下载\OrangeHub 或自定义目录
     private string DownloadMenuText()
@@ -444,6 +748,11 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private void ToggleSendToShortcut()
     {
+        if (!_systemIntegrationEnabled)
+        {
+            return;
+        }
+
         try
         {
             if (SendToIntegrator.IsSendToRegistered())
@@ -465,6 +774,11 @@ public sealed class TrayApplicationController : ApplicationContext
 
     private void ToggleContextMenu()
     {
+        if (!_systemIntegrationEnabled)
+        {
+            return;
+        }
+
         try
         {
             if (SendToIntegrator.IsContextMenuRegistered())
@@ -521,6 +835,64 @@ public sealed class TrayApplicationController : ApplicationContext
         {
             // NotifyIcon may already be disposed during shutdown
         }
+    }
+
+    // ---- E2E hooks (used only by E2eTestHooks, on the UI thread) ----
+
+    internal bool E2eClickMenuItem(string text)
+    {
+        var item = FindMenuItem(_menu.Items, text);
+        if (item is null)
+        {
+            return false;
+        }
+
+        RefreshMenuState();
+        item.PerformClick();
+        return true;
+    }
+
+    internal void E2eDoubleClick() => OnTrayDoubleClick();
+
+    internal bool E2eClickLogin() => _activeLogin is { IsDisposed: false } login && login.E2eClickAuthorize();
+
+    internal bool E2eClickPickerTarget(string title) =>
+        _activePicker is { IsDisposed: false } picker && picker.E2eClickTarget(title);
+
+    internal void E2eShowMenu()
+    {
+        var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
+        _menu.Show(new Point(area.Right - 24, area.Bottom - 24), ToolStripDropDownDirection.AboveLeft);
+    }
+
+    internal void E2eHideMenu() => _menu.Close();
+
+    internal (bool IconVisible, string Status, string Tooltip, IReadOnlyList<string>? PickerTargets, bool SigningOut) E2eTrayState() =>
+        (_notifyIcon.Visible, _statusItem.Text ?? string.Empty, _notifyIcon.Text ?? string.Empty,
+            _activePicker is { IsDisposed: false, Visible: true } picker ? picker.E2eTargetTitles : null, _signingOut);
+
+    private static ToolStripMenuItem? FindMenuItem(ToolStripItemCollection items, string text)
+    {
+        foreach (ToolStripItem item in items)
+        {
+            if (item is not ToolStripMenuItem menuItem)
+            {
+                continue;
+            }
+
+            if (string.Equals(menuItem.Text, text, StringComparison.Ordinal))
+            {
+                return menuItem;
+            }
+
+            var nested = FindMenuItem(menuItem.DropDownItems, text);
+            if (nested is not null)
+            {
+                return nested;
+            }
+        }
+
+        return null;
     }
 
     private void RunOnUi(Action action) => _uiSync.Post(_ => action(), null);

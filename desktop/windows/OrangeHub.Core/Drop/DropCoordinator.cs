@@ -43,6 +43,8 @@ public sealed class DropCoordinator : IDisposable
 
         _streamClient.ConnectionStateChanged += OnStreamStateChanged;
         _streamClient.UnauthorizedEncountered += OnUnauthorized;
+        // The server removed the sign-in cookie in a response: the client already ended the session.
+        _http.SessionEndedByServer += EndAuthenticatedRun;
         _streamClient.DropReceived += OnRawDropReceived;
         _streamClient.ItemDeleted += id => ItemDeleted?.Invoke(id);
         _streamClient.DeviceRemoved += id => DeviceRemoved?.Invoke(id);
@@ -153,7 +155,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized();
+            HandleUnauthorized(ex.RequestSession);
             throw;
         }
     }
@@ -169,7 +171,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized();
+            HandleUnauthorized(ex.RequestSession);
             throw;
         }
 
@@ -188,7 +190,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized();
+            HandleUnauthorized(ex.RequestSession);
             throw;
         }
 
@@ -207,7 +209,7 @@ public sealed class DropCoordinator : IDisposable
         }
         catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            HandleUnauthorized();
+            HandleUnauthorized(ex.RequestSession);
             throw;
         }
 
@@ -231,6 +233,22 @@ public sealed class DropCoordinator : IDisposable
     {
         var retryDelay = InitialRegisterRetryDelay;
 
+        // Waits before the next registration attempt (exponential backoff); false when the run was stopped.
+        async Task<bool> BackOffAsync()
+        {
+            try
+            {
+                await Task.Delay(retryDelay, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+
+            retryDelay = TimeSpan.FromMilliseconds(Math.Min(retryDelay.TotalMilliseconds * 2, MaxRegisterRetryDelay.TotalMilliseconds));
+            return true;
+        }
+
         // P1-05 & P1-07: Register with exponential backoff retry; strictly abort if Stop() incremented generation or cancelled ct
         while (!ct.IsCancellationRequested && IsCurrentGeneration(generation))
         {
@@ -245,11 +263,19 @@ public sealed class DropCoordinator : IDisposable
             }
             catch (ApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
             {
-                if (IsCurrentGeneration(generation))
+                if (!IsCurrentGeneration(generation) || HandleUnauthorized(ex.RequestSession)
+                    || !IsReplacedWithinSameSignIn(ex.RequestSession))
                 {
-                    HandleUnauthorized();
+                    return;
                 }
-                return;
+
+                // Review R6-01: the 401 answered cookies this same sign-in has replaced since (an adopted renewal or
+                // a rotation); the current cookies register again after the usual backoff.
+                SetState(DropConnectionState.Reconnecting, "登录凭据已更新，正在重新登记设备…");
+                if (!await BackOffAsync().ConfigureAwait(false))
+                {
+                    return;
+                }
             }
             catch (Exception ex)
             {
@@ -261,16 +287,10 @@ public sealed class DropCoordinator : IDisposable
                 SetState(DropConnectionState.Reconnecting, $"设备登记失败（{ex.Message}），正在自动重试…");
                 NonFatalWarning?.Invoke($"设备登记失败，将在 {retryDelay.TotalSeconds:F0} 秒后自动重试：{ex.Message}");
 
-                try
-                {
-                    await Task.Delay(retryDelay, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
+                if (!await BackOffAsync().ConfigureAwait(false))
                 {
                     return;
                 }
-
-                retryDelay = TimeSpan.FromMilliseconds(Math.Min(retryDelay.TotalMilliseconds * 2, MaxRegisterRetryDelay.TotalMilliseconds));
             }
         }
 
@@ -326,11 +346,32 @@ public sealed class DropCoordinator : IDisposable
         SetState(next, null);
     }
 
-    private void OnUnauthorized() => HandleUnauthorized();
+    private void OnUnauthorized(SessionVersion? used) => HandleUnauthorized(used);
 
-    private void HandleUnauthorized()
+    /// <summary>
+    /// A 401 ends the session only while the credentials its request used are current (reviews R4-02, R5-03): a
+    /// late 401 of an earlier session, or of cookies replaced since by a rotation or an adopted renewal, changes
+    /// nothing, so it can never clear newer credentials.
+    /// </summary>
+    private bool HandleUnauthorized(SessionVersion? used)
     {
-        var cleanupWarning = _http.InvalidateSessionOnUnauthorized();
+        var handling = _http.InvalidateSessionOnUnauthorized(used);
+        if (!handling.Invalidated)
+        {
+            return false;
+        }
+
+        EndAuthenticatedRun(handling.CleanupWarning);
+        return true;
+    }
+
+    /// <summary>The request's sign-in is still the current one, with newer cookies (a renewal or a rotation).</summary>
+    private bool IsReplacedWithinSameSignIn(SessionVersion? used) =>
+        used is { } version && _http.GetSessionState() is var now
+        && now.Epoch == version.Epoch && now.Revision != version.Revision && _http.HasSessionCookies;
+
+    private void EndAuthenticatedRun(string? cleanupWarning)
+    {
         Stop();
         SetState(DropConnectionState.Unauthenticated, "登录状态已失效，请重新登录");
         AuthenticationExpired?.Invoke(cleanupWarning);
@@ -422,7 +463,7 @@ public sealed class DropCoordinator : IDisposable
         {
             if (IsCurrentGeneration(generation))
             {
-                HandleUnauthorized();
+                HandleUnauthorized(ex.RequestSession);
             }
         }
         catch (Exception ex)
@@ -436,6 +477,7 @@ public sealed class DropCoordinator : IDisposable
 
     public void Dispose()
     {
+        _http.SessionEndedByServer -= EndAuthenticatedRun;
         Stop();
     }
 }
