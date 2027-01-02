@@ -90,6 +90,7 @@ ROLLBACK_BACKUP = '.deploy-rollback-'
 # Shared by CI (deploy_storage.cleanup_verified) and deploy.sh.
 PREVIOUS = '.deploy-previous-images.json'
 VERIFIED = '.last-verified-commit.json'
+VERIFIED_BACKUP = 'last-verified-backup.json'  # in the snapshot: the record before this rollout
 TAG_UNSAFE = re.compile(r'[^A-Za-z0-9_.-]')
 IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
 
@@ -205,8 +206,9 @@ def snapshot_images(root, backup, rollout_id=None):
         # restore_pending puts both state files back, even if only one verified record was
         # written before the rollback.
         verified = Path(root) / VERIFIED
-        prior = verified.read_text(encoding='utf-8') if verified.exists() else None
-        (backup / 'last-verified.json').write_text(json.dumps({'previous': prior}), encoding='utf-8')
+        existed = verified.exists()
+        saved = {'existed': existed, 'content': verified.read_text(encoding='utf-8') if existed else None}
+        (backup / VERIFIED_BACKUP).write_text(json.dumps(saved), encoding='utf-8')
         (backup / 'prev-images.json').write_text(json.dumps(images), encoding='utf-8')
     except BaseException:
         # Without a snapshot file nothing else knows about these tags.
@@ -498,6 +500,15 @@ def settle_verified(root, backup, rollout_id, fence=lambda: None, sync_dir=fsync
             kept[prefix] = entry
         elif kept.get(prefix) != entry and entry not in retire:
             retire.append(entry)
+    # Before committing anything: every kept tag must still pin exactly its image, and no
+    # tag may be both kept and retired. Otherwise PREVIOUS, the kept images and the
+    # snapshot stay as they are.
+    kept_tags = {entry['tag'] for entry in kept.values()}
+    if kept_tags & {entry['tag'] for entry in retire}:
+        raise RuntimeError('A rollback tag is both kept and retired; refusing to settle')
+    for prefix, entry in kept.items():
+        if image_id(entry['tag']) != entry['imageId']:
+            raise RuntimeError(f"Kept rollback tag {entry['tag']} is missing or has drifted; refusing to settle")
     write_previous(root, dict(updated, keptTags=kept, retireTags=retire), fence, sync_dir)
     retire_old_tags(root, fence, sync_dir)
 
@@ -510,13 +521,20 @@ def restore_pending(root, rollout_id):
         raise RuntimeError('Refusing to restore another rollout')
     # The verified record may already have been written when the second write failed:
     # put it back first, so a rerun still finds this rollout pending.
-    saved = root / (ROLLBACK_BACKUP + rollout_id) / 'last-verified.json'
-    if saved.is_file():
-        prior = json.loads(saved.read_text(encoding='utf-8'))['previous']
-        if prior is None:
-            (root / VERIFIED).unlink(missing_ok=True)
+    backup = root / (ROLLBACK_BACKUP + rollout_id)
+    snapshot = backup / 'prev-images.json'
+    if snapshot.is_file() and not is_legacy(json.loads(snapshot.read_text(encoding='utf-8'))):
+        # Snapshots written before this record existed (legacy) have nothing to restore.
+        saved = backup / VERIFIED_BACKUP
+        data = json.loads(saved.read_text(encoding='utf-8')) if saved.is_file() else None
+        if (not isinstance(data, dict) or set(data) != {'existed', 'content'} or not isinstance(data['existed'], bool)
+                or not isinstance(data['content'], str if data['existed'] else type(None))):
+            raise RuntimeError('Missing or invalid verified-record backup in the rollback snapshot; '
+                               'refusing to restore the deployment state')
+        if data['existed']:
+            write_atomic(root / VERIFIED, data['content'])
         else:
-            write_atomic(root / VERIFIED, prior)
+            (root / VERIFIED).unlink(missing_ok=True)
     previous = cur.get('lastVerified')
     if isinstance(previous, dict) and previous.get('gitSha'):
         tmp = state.with_suffix(f'.tmp.{os.getpid()}')

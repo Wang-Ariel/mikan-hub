@@ -1515,6 +1515,14 @@ def mark_deploy_verified(args) -> int:
             except subprocess.CalledProcessError:
                 rollback_locked(args.ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx)
                 raise
+            # Like deploy.sh: a pending rollout is only marked verified with its rollback
+            # snapshot in place (settlement and any later rollback rely on it).
+            snapshot = f"{remote_opt_dir}/.deploy-rollback-{rollout_id}/prev-images.json"
+            found = subprocess.run([resolve_ssh_bin(), *ssh_opts, args.ssh_target, f"test -f {shlex.quote(snapshot)}"],
+                                   stdin=subprocess.DEVNULL)
+            if found.returncode:
+                raise RuntimeError(f"Cannot mark verified: rollout {rollout_id} is pending but its rollback "
+                                   "snapshot is missing")
         # Nothing is tagged or recorded while the rollout is pending: write both verified
         # records first, then settle the rollback tags in the cleanup below. A rollout
         # already verified here resumes an interrupted earlier run.

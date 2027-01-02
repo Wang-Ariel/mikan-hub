@@ -1291,6 +1291,104 @@ class Docker29RollbackTagTest(unittest.TestCase):
         self.assertEqual(self.managed_tags(), {self.tag('hub', 'ci-fourth'): 'sha256:' + '7' * 64,
                                                self.tag('pingvin'): self.OLD_PINGVIN})
 
+    def settle_refused_keeping_a(self, pattern, second):
+        d = self.docker
+        before = (self.previous_bytes(), dict(self.managed_tags()))
+        with mock.patch.object(self.storage, 'clean') as clean:
+            with self.assertRaisesRegex(RuntimeError, pattern):
+                self.storage.cleanup_verified(self.root, 'ci-second', 'a' * 40, mock.Mock(), mock.Mock())
+        clean.assert_not_called()
+        self.assertEqual((self.previous_bytes(), dict(self.managed_tags())), before, 'nothing committed or retired')
+        self.assertEqual(d.tags[self.tag('hub')], self.OLD_HUB, 'kept image A intact')
+        self.assertEqual(d.resolve(self.OLD_HUB), self.OLD_HUB)
+        self.assertTrue(second.exists())
+        self.assertFalse(any(c[2:4] == ['image', 'rm'] for c in d.log))
+
+    def test_settlement_validates_kept_tags_before_committing(self):
+        d = self.docker
+        self.pet.snapshot_images(self.root, self.backup)
+        self.release_new_images()
+        self.promote(self.ROLLOUT, self.backup)  # kept: A (OLD) for both services
+        second = self.make_backup('ci-second')
+        self.pet.snapshot_images(self.root, second)
+        self.release_new_images(hub='sha256:' + 'e' * 64)  # hub rotates, pingvin keeps A
+        self.verified('ci-second')
+        d.log.clear()
+        foreign = 'sha256:' + 'f' * 64
+        d.images.add(foreign)
+        cases = [('kept pingvin tag deleted', lambda: d.tags.pop(self.tag('pingvin'))),
+                 ('kept pingvin tag moved', lambda: d.tags.__setitem__(self.tag('pingvin'), foreign)),
+                 ('new kept hub tag moved', lambda: d.tags.__setitem__(self.tag('hub', 'ci-second'), foreign))]
+        for name, break_it in cases:
+            with self.subTest(name):
+                saved = dict(d.tags)
+                break_it()
+                self.settle_refused_keeping_a('missing or has drifted', second)
+                d.tags.clear()
+                d.tags.update(saved)
+        # A record that already lists a kept tag as retired is refused as well.
+        record = self.record()
+        (self.root / self.pet.PREVIOUS).write_text(json.dumps(dict(record, retireTags=[record['keptTags']['pingvin']])))
+        self.settle_refused_keeping_a('both kept and retired', second)
+        self.assertIn(self.tag('pingvin'), d.tags)
+        (self.root / self.pet.PREVIOUS).write_text(json.dumps(record))
+        with mock.patch.object(self.storage, 'clean'):
+            self.storage.cleanup_verified(self.root, 'ci-second', 'a' * 40, mock.Mock(), mock.Mock())
+        self.assertEqual(self.managed_tags(), {self.tag('hub', 'ci-second'): self.NEW_HUB,
+                                               self.tag('pingvin'): self.OLD_PINGVIN})
+
+    def test_mark_verified_refuses_a_pending_rollout_without_its_snapshot(self):
+        d = self.docker
+        self.pet.snapshot_images(self.root, self.backup)
+        self.release_new_images()
+        self.pending(self.ROLLOUT)
+        (self.backup / 'prev-images.json').unlink()
+        exits = []
+        with ExitStack() as stack:
+            state = self.mark_verified_harness(stack, exits)
+            with self.assertRaisesRegex(RuntimeError, 'pending but its rollback snapshot is missing'):
+                self.ci.mark_deploy_verified(self.mark_args(self.ROLLOUT))
+            self.assertEqual(json.loads(state.read_text())['deployState'], 'pending')
+            self.assertFalse((self.root / '.last-verified-commit.json').exists(), 'no verified record written')
+            self.assertEqual(exits, [])
+            # An already verified rollout with its snapshot gone is still finished idempotently.
+            shutil.rmtree(self.backup)
+            self.verified(self.ROLLOUT)
+            self.assertEqual(self.ci.mark_deploy_verified(self.mark_args(self.ROLLOUT)), 0)
+        checks = [c for c in d.log if isinstance(c, list) and c and c[0] == 'ssh' and 'test -f' in c[-1]]
+        self.assertEqual(len(checks), 1, 'the snapshot check runs only for a pending rollout')
+
+    def test_restore_pending_refuses_a_snapshot_without_its_verified_backup(self):
+        self.pet.snapshot_images(self.root, self.backup)
+        self.release_new_images()
+        last = dict(deployState='verified', rolloutId='ci-before', gitSha='b' * 40)
+        self.pending(self.ROLLOUT, last=last)
+        state = self.root / '.last-deployed-commit.json'
+        saved = self.backup / self.pet.VERIFIED_BACKUP
+        good = saved.read_text()
+        self.assertEqual(json.loads(good), {'existed': False, 'content': None})
+        for broken in (None, '{"previous": null}', '{"existed": true, "content": null}', 'not json'):
+            with self.subTest(broken=broken):
+                if broken is None:
+                    saved.unlink()
+                else:
+                    saved.write_text(broken)
+                with self.assertRaises((RuntimeError, ValueError)):
+                    self.pet.restore_pending(self.root, self.ROLLOUT)
+                self.assertEqual(json.loads(state.read_text())['deployState'], 'pending', 'state left for a retry')
+        saved.write_text(good)
+        (self.root / '.last-verified-commit.json').write_text('{"deployState": "verified", "rolloutId": "x"}')
+        self.pet.restore_pending(self.root, self.ROLLOUT)
+        self.assertFalse((self.root / '.last-verified-commit.json').exists())
+        self.assertEqual(json.loads(state.read_text()), last)
+        # A real legacy snapshot (no rollout id, no rollback tags) keeps working without it.
+        legacy = self.make_backup('ci-legacy')
+        (legacy / 'prev-images.json').write_text(json.dumps(dict(
+            hubImageId=self.OLD_HUB, hubImageTag=self.docker.HUB, pingvinImageId='', pingvinImageTag='')))
+        self.pending('ci-legacy', last=last)
+        self.pet.restore_pending(self.root, 'ci-legacy')
+        self.assertEqual(json.loads(state.read_text()), last)
+
     def test_drifted_retired_tag_is_reported_and_never_removed(self):
         d = self.docker
         self.pet.snapshot_images(self.root, self.backup)
@@ -1414,6 +1512,9 @@ class Docker29RollbackTagTest(unittest.TestCase):
 
         def ssh_or_docker(cmd, **kw):
             if cmd[0] == 'ssh':
+                d.log.append(cmd)
+                if cmd[-1].startswith('test -f '):  # the pending rollout's snapshot check
+                    return subprocess.CompletedProcess(cmd, int(not Path(shlex.split(cmd[-1])[-1]).is_file()))
                 if d.host_verify_fails:
                     raise subprocess.CalledProcessError(11, 'pet_runtime.py verify')
                 return subprocess.CompletedProcess(cmd, 0)  # pet_runtime.py verify on the host
@@ -1882,7 +1983,10 @@ class RollbackBoundaryTest(unittest.TestCase):
                 def dispatch(cmd, **kw):
                     if cmd[:2] == pet.DOCKER:
                         return SimpleNamespace(returncode=rc)
-                    if 'scripts/pet_runtime.py verify' in cmd[-1]:
+                    if cmd[-1].startswith('test -f '):
+                        self.assertTrue(cmd[-1].endswith('/.deploy-rollback-unit/prev-images.json'))
+                        events.append('snapshot')
+                    elif 'scripts/pet_runtime.py verify' in cmd[-1]:
                         events.append('verify')
                         try:
                             pet.verify(Path('.'))
@@ -1903,7 +2007,7 @@ class RollbackBoundaryTest(unittest.TestCase):
                 else:
                     self.assertEqual(ci.mark_deploy_verified(args), 0)
                     rollback.assert_not_called()
-                    self.assertEqual(events, ['verify', 'verified', 'verified', 'cleanup'])
+                    self.assertEqual(events, ['verify', 'snapshot', 'verified', 'verified', 'cleanup'])
 
     def test_android_and_journal_failures_rollback_only_own_pending_under_same_lock(self):
         ci = self.ci

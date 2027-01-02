@@ -330,7 +330,7 @@ if data.get("rolloutId") != rid or data.get("gitSha") != sha or data.get("deploy
         f"ERROR: Cannot promote deploy state: active=({data.get('rolloutId')}, {data.get('gitSha')}, {data.get('deployState')}) "
         f"expected=({rid}, {sha}, pending)"
     )
-if data.get("deployState") == "pending" and not os.path.isdir(backup_dir):
+if data.get("deployState") == "pending" and not os.path.isfile(os.path.join(backup_dir, "prev-images.json")):
     raise SystemExit(f"ERROR: Rollout {rid} is pending but its rollback snapshot {backup_dir} is missing; refusing to promote")
 if mode == "check":
     raise SystemExit(0)
