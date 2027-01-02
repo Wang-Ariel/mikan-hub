@@ -1358,6 +1358,55 @@ class Docker29RollbackTagTest(unittest.TestCase):
         checks = [c for c in d.log if isinstance(c, list) and c and c[0] == 'ssh' and 'test -f' in c[-1]]
         self.assertEqual(len(checks), 1, 'the snapshot check runs only for a pending rollout')
 
+    def test_gc_without_snapshot_refuses_overlapping_kept_and_retired_tags(self):
+        d = self.docker
+        self.pet.snapshot_images(self.root, self.backup)
+        self.release_new_images()
+        self.promote(self.ROLLOUT, self.backup)  # kept: A for both services, no snapshot left
+        record = self.record()
+        broken = dict(record, retireTags=[record['keptTags']['pingvin']])
+        (self.root / self.pet.PREVIOUS).write_text(json.dumps(broken))
+        before = (self.previous_bytes(), dict(self.managed_tags()))
+        d.log.clear()
+        with mock.patch.object(self.storage, 'clean') as clean:  # CI: verified, snapshot gone
+            with self.assertRaisesRegex(RuntimeError, 'both kept and retired'):
+                self.storage.cleanup_verified(self.root, self.ROLLOUT, 'a' * 40, mock.Mock(), mock.Mock())
+        clean.assert_not_called()
+        with mock.patch.object(Path, 'cwd', return_value=self.root):  # deploy.sh: retire-old-tags
+            with self.assertRaisesRegex(RuntimeError, 'both kept and retired'):
+                self.pet.main('retire-old-tags')
+        # A kept tag that drifted is refused by the standalone GC too.
+        (self.root / self.pet.PREVIOUS).write_text(json.dumps(dict(record, retireTags=[])))
+        d.tags[self.tag('hub')] = self.NEW_HUB
+        with self.assertRaisesRegex(RuntimeError, 'missing or has drifted'):
+            self.pet.retire_old_tags(self.root)
+        d.tags[self.tag('hub')] = self.OLD_HUB
+        (self.root / self.pet.PREVIOUS).write_text(json.dumps(broken))
+        self.assertEqual((self.previous_bytes(), dict(self.managed_tags())), before)
+        self.assertEqual((d.resolve(self.OLD_HUB), d.resolve(self.OLD_PINGVIN)), (self.OLD_HUB, self.OLD_PINGVIN))
+        self.assertFalse(any(c[2:4] == ['image', 'rm'] for c in d.log), 'nothing removed')
+
+    def test_restore_pending_refuses_a_corrupt_saved_verified_record(self):
+        self.pet.snapshot_images(self.root, self.backup)
+        self.release_new_images()
+        last = dict(deployState='verified', rolloutId='ci-before', gitSha='b' * 40)
+        self.pending(self.ROLLOUT, last=last)
+        state = self.root / '.last-deployed-commit.json'
+        verified = self.root / '.last-verified-commit.json'
+        verified.write_text('{"deployState": "verified", "rolloutId": "' + self.ROLLOUT + '"}')
+        saved = self.backup / self.pet.VERIFIED_BACKUP
+        for content in ('{"gitSha": "bbbb', '[]', '{}', '{"gitSha": ""}', 'null'):
+            with self.subTest(content=content):
+                saved.write_text(json.dumps({'existed': True, 'content': content}))  # valid outer JSON
+                with self.assertRaisesRegex(RuntimeError, 'invalid verified-record backup'):
+                    self.pet.restore_pending(self.root, self.ROLLOUT)
+                self.assertEqual(json.loads(state.read_text())['deployState'], 'pending')
+                self.assertEqual(json.loads(verified.read_text())['rolloutId'], self.ROLLOUT, 'not overwritten')
+                self.assertTrue(saved.exists())
+        saved.write_text(json.dumps({'existed': True, 'content': json.dumps(last)}))
+        self.pet.restore_pending(self.root, self.ROLLOUT)
+        self.assertEqual((json.loads(verified.read_text()), json.loads(state.read_text())), (last, last))
+
     def test_restore_pending_refuses_a_snapshot_without_its_verified_backup(self):
         self.pet.snapshot_images(self.root, self.backup)
         self.release_new_images()

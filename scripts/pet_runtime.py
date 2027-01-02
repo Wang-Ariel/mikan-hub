@@ -455,11 +455,22 @@ def write_previous(root, record, fence, sync_dir):
     write_atomic(Path(root) / PREVIOUS, json.dumps(record, sort_keys=True), fence, sync_dir)
 
 
+def check_kept(kept, retire):
+    # Every kept tag must still pin exactly its image, and no tag may be both kept and
+    # retired. Checked before anything is committed or removed.
+    if {entry['tag'] for entry in kept.values()} & {entry['tag'] for entry in retire}:
+        raise RuntimeError('A rollback tag is both kept and retired; refusing to settle')
+    for entry in kept.values():
+        if image_id(entry['tag']) != entry['imageId']:
+            raise RuntimeError(f"Kept rollback tag {entry['tag']} is missing or has drifted; refusing to settle")
+
+
 def retire_old_tags(root, fence=lambda: None, sync_dir=fsync_dir):
     # Remove the retired rollback tags recorded in PREVIOUS. A tag that is gone is done;
     # one that now points elsewhere, or a Docker error, stays recorded for the next run.
     record, _ = load_previous(root)
     retire = record.get('retireTags', [])
+    check_kept(record.get('keptTags', {}), retire)
     remaining = []
     for entry in retire:
         try:
@@ -500,17 +511,20 @@ def settle_verified(root, backup, rollout_id, fence=lambda: None, sync_dir=fsync
             kept[prefix] = entry
         elif kept.get(prefix) != entry and entry not in retire:
             retire.append(entry)
-    # Before committing anything: every kept tag must still pin exactly its image, and no
-    # tag may be both kept and retired. Otherwise PREVIOUS, the kept images and the
-    # snapshot stay as they are.
-    kept_tags = {entry['tag'] for entry in kept.values()}
-    if kept_tags & {entry['tag'] for entry in retire}:
-        raise RuntimeError('A rollback tag is both kept and retired; refusing to settle')
-    for prefix, entry in kept.items():
-        if image_id(entry['tag']) != entry['imageId']:
-            raise RuntimeError(f"Kept rollback tag {entry['tag']} is missing or has drifted; refusing to settle")
+    # Before committing anything; otherwise PREVIOUS, the kept images and the snapshot
+    # stay as they are.
+    check_kept(kept, retire)
     write_previous(root, dict(updated, keptTags=kept, retireTags=retire), fence, sync_dir)
     retire_old_tags(root, fence, sync_dir)
+
+
+def valid_state(text):
+    # A deployment record worth restoring: a JSON object naming a commit.
+    try:
+        state = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(state, dict) and isinstance(state.get('gitSha'), str) and bool(state['gitSha'])
 
 
 def restore_pending(root, rollout_id):
@@ -528,7 +542,8 @@ def restore_pending(root, rollout_id):
         saved = backup / VERIFIED_BACKUP
         data = json.loads(saved.read_text(encoding='utf-8')) if saved.is_file() else None
         if (not isinstance(data, dict) or set(data) != {'existed', 'content'} or not isinstance(data['existed'], bool)
-                or not isinstance(data['content'], str if data['existed'] else type(None))):
+                or not isinstance(data['content'], str if data['existed'] else type(None))
+                or (data['existed'] and not valid_state(data['content']))):
             raise RuntimeError('Missing or invalid verified-record backup in the rollback snapshot; '
                                'refusing to restore the deployment state')
         if data['existed']:
