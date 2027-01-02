@@ -647,6 +647,14 @@ REMOTE_PET_RUNTIME_MODULE = (
     + ", 'pet_runtime.py', 'exec'), _pet.__dict__)\n"
     "sys.modules['pet_runtime'] = _pet\n"
 )
+REMOTE_SETTLE_SCRIPT = REMOTE_STORAGE + REMOTE_PET_RUNTIME_MODULE + '''
+try:
+    settle_rollout(root, d['rolloutId'], d['gitSha'], fence, _fsync_dir)
+except RuntimeError as error:
+    raise SystemExit(f'Settlement incomplete, rollout not marked verified ({error}); rerun --mark-verified') from None
+except Exception:
+    raise SystemExit('Settlement incomplete, rollout not marked verified; rerun --mark-verified') from None
+'''
 REMOTE_CLEANUP_BACKUP_SCRIPT = REMOTE_STORAGE + REMOTE_PET_RUNTIME_MODULE + '''
 try:
     cleanup_verified(root, d['rolloutId'], d['gitSha'], fence, _fsync_dir)
@@ -1503,25 +1511,31 @@ def mark_deploy_verified(args) -> int:
             raise RuntimeError(f"Cannot mark verified: live deploy state SHA ({cur.get('gitSha')}) != {github_sha}")
         if str(cur.get("rolloutId") or "").strip() != rollout_id:
             raise RuntimeError(f"Cannot mark verified: live rolloutId ({cur.get('rolloutId')}) != {rollout_id}")
-        if cur.get("deployState") != "pending":
+        if cur.get("deployState") not in ("pending", "verified"):
             raise RuntimeError(f"Cannot mark verified: live deployState is {cur.get('deployState')!r}, expected 'pending'")
-        # Gate 6 ran outside the lease. Recheck the live container after binding
-        # this pending rollout, before either verified file or snapshot cleanup.
-        lock_ctx.assert_locked()
-        try:
-            subprocess.run([resolve_ssh_bin(), *ssh_opts, args.ssh_target,
-                            f"cd {shlex.quote(remote_opt_dir)} && python3 -B scripts/pet_runtime.py verify"],
-                           stdin=subprocess.DEVNULL, check=True)
-        except subprocess.CalledProcessError:
-            rollback_locked(args.ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx)
-            raise
+        if cur.get("deployState") == "pending":
+            # Gate 6 ran outside the lease. Recheck the live container after binding
+            # this pending rollout, before either verified file or snapshot cleanup.
+            lock_ctx.assert_locked()
+            try:
+                subprocess.run([resolve_ssh_bin(), *ssh_opts, args.ssh_target,
+                                f"cd {shlex.quote(remote_opt_dir)} && python3 -B scripts/pet_runtime.py verify"],
+                               stdin=subprocess.DEVNULL, check=True)
+            except subprocess.CalledProcessError:
+                rollback_locked(args.ssh_target, ssh_opts, remote_opt_dir, rollout_id, lock_ctx)
+                raise
+        # Settle the stable image slots and rollback tags BEFORE marking verified: a
+        # failure leaves the rollout pending with its snapshot, and this entry point can
+        # be rerun. A rollout already verified here resumes an interrupted earlier run.
+        run_storage_remote(args.ssh_target, ssh_opts, remote_opt_dir, lock_ctx, REMOTE_SETTLE_SCRIPT,
+                           rolloutId=rollout_id, gitSha=github_sha)
         lock_ctx.assert_locked()
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         verified = {
             "gitSha": github_sha,
             "rolloutId": rollout_id,
             "deployState": "verified",
-            "verifiedAt": now_iso,
+            "verifiedAt": cur.get("verifiedAt") or now_iso,
             "deployedAt": cur.get("deployedAt") or now_iso,
         }
         write_last_deployed_state_remote(

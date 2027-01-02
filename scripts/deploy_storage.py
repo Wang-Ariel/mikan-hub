@@ -158,20 +158,41 @@ def preflight(root, fence, sync_dir):
         raise RuntimeError('Insufficient root disk space after SQLite backup; refusing rollout')
 
 
+def rollback_dir(root, rollout):
+    backup = root / ('.deploy-rollback-' + rollout)
+    if backup.is_symlink() or backup.parent != root:
+        raise RuntimeError('Invalid rollback directory')
+    return backup
+
+
+def settle_rollout(root, rollout, sha, fence, sync_dir):
+    # Runs before the rollout is marked verified, so a failure leaves it pending and the
+    # standard entry point can simply be rerun. Also resumes a rollout already marked
+    # verified whose snapshot is still there.
+    state = json.loads((root / '.last-deployed-commit.json').read_bytes())
+    if (state.get('rolloutId'), state.get('gitSha')) != (rollout, sha) or state.get('deployState') not in ('pending', 'verified'):
+        raise RuntimeError('Settlement requires the matching pending or verified deployment record')
+    backup = rollback_dir(root, rollout)
+    if not backup.exists():
+        if state.get('deployState') == 'verified':
+            return  # settled and cleaned up already
+        raise RuntimeError('Missing rollback snapshot for the pending rollout')
+    # Retain the previous stable images across subsequent preflights, not just during
+    # this rollout. The admitted pet_runtime (bootstrapped by the CI payload, and the same
+    # code deploy.sh runs) records them in PREVIOUS, pins them with the managed prev-stable
+    # tags and removes this rollout's rollback tags. It leaves the snapshot intact on error.
+    import pet_runtime
+    pet_runtime.settle_verified(root, backup, rollout, fence, sync_dir)
+
+
 def cleanup_verified(root, rollout, sha, fence, sync_dir):
     for name in ('.last-deployed-commit.json', '.last-verified-commit.json'):
         state = json.loads((root / name).read_bytes())
         if (state.get('deployState'), state.get('rolloutId'), state.get('gitSha')) != ('verified', rollout, sha):
             raise RuntimeError('Cleanup requires matching verified deployment records')
-    backup = root / ('.deploy-rollback-' + rollout)
-    if backup.is_symlink() or backup.parent != root:
-        raise RuntimeError('Invalid rollback directory')
-    # Retain the previous stable images across subsequent preflights, not just during
-    # this cleanup. The admitted pet_runtime (bootstrapped by the CI payload, and the same
-    # code deploy.sh runs) records them in PREVIOUS, pins them with the managed prev-stable
-    # tags and removes this rollout's rollback tags. It leaves the snapshot intact on error.
-    import pet_runtime
-    pet_runtime.settle_verified(root, backup, rollout, fence, sync_dir)
-    fence()
-    shutil.rmtree(backup)
+    backup = rollback_dir(root, rollout)
+    if backup.exists():
+        settle_rollout(root, rollout, sha, fence, sync_dir)  # idempotent; never drop unsettled tags
+        fence()
+        shutil.rmtree(backup)
     clean(root, fence)

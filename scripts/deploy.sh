@@ -318,16 +318,20 @@ BACKUP_DIR="${DEPLOY_DIR}/.deploy-rollback-${ROLLOUT_ID}"
 exec 9>>"${LOCK_FILE}"
 flock -x 9
 
-python3 -B - "${STATE_FILE}" "${VERIFIED_FILE}" "${GIT_SHA}" "${ROLLOUT_ID}" <<'PYVER'
+promote() {
+python3 -B - "${STATE_FILE}" "${VERIFIED_FILE}" "${GIT_SHA}" "${ROLLOUT_ID}" "$1" <<'PYVER'
 import datetime, json, os, sys
-state_p, verified_p, sha, rid = sys.argv[1:5]
+state_p, verified_p, sha, rid, mode = sys.argv[1:6]
 with open(state_p, "r", encoding="utf-8") as f:
     data = json.load(f)
-if data.get("rolloutId") != rid or data.get("gitSha") != sha or data.get("deployState") != "pending":
+# A verified record of this very rollout means an earlier promotion was interrupted.
+if data.get("rolloutId") != rid or data.get("gitSha") != sha or data.get("deployState") not in ("pending", "verified"):
     raise SystemExit(
         f"ERROR: Cannot promote deploy state: active=({data.get('rolloutId')}, {data.get('gitSha')}, {data.get('deployState')}) "
         f"expected=({rid}, {sha}, pending)"
     )
+if mode == "check":
+    raise SystemExit(0)
 now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 verified = {
     "gitSha": sha,
@@ -343,13 +347,16 @@ for target in (verified_p, state_p):
         f.write("\n")
     os.replace(tmp, target)
 PYVER
+}
 
-# Same settlement as CI: record and pin each replaced image as prev-stable in
-# .deploy-previous-images.json, then drop this rollout's rollback tags.
-if ! (cd "${DEPLOY_DIR}" && python3 -B "${BACKUP_DIR}/pet_runtime.py" settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}" < /dev/null); then
-  echo "ERROR: Rollout ${ROLLOUT_ID} verified, but its rollback image tags were not settled; snapshot kept at ${BACKUP_DIR}" >&2
+promote check
+# Same settlement as CI, BEFORE marking verified: record and pin each replaced image as
+# prev-stable in .deploy-previous-images.json, then drop this rollout's rollback tags.
+if [ -d "${BACKUP_DIR}" ] && ! (cd "${DEPLOY_DIR}" && python3 -B "${BACKUP_DIR}/pet_runtime.py" settle-verified "${BACKUP_DIR}" "${ROLLOUT_ID}" < /dev/null); then
+  echo "ERROR: Rollout ${ROLLOUT_ID} not promoted: its rollback image tags were not settled; it stays pending with its snapshot at ${BACKUP_DIR}" >&2
   exit 1
 fi
+promote write
 rm -rf "${BACKUP_DIR}" || echo "WARNING: could not remove ${BACKUP_DIR}" >&2
 REMOTE_PROMOTE
 
